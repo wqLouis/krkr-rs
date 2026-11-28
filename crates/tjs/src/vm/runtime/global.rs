@@ -1,49 +1,108 @@
-//! The global object: a scope's members in front of the engine's.
+//! The global object: a scope's members, and the engine's view of them.
 //!
 //! A script's top-level scope is one object. A `var` the script declares and a
-//! `function` it declares are that object's members, the class names it reads
-//! are members too, and the object a script calls `this` at the top level is
-//! this object.
+//! `function` it declares are members of the global scope, the class names it
+//! reads are members too, and the object a script calls `this` at the top level
+//! is this object.
+//!
+//! # Two homes, one owner per name
+//!
+//! The engine's global object is the object the engine's own code reaches its
+//! globals through, and this object is what a Rust-run script's top-level scope
+//! is. They cannot be the same object, so a name belongs to exactly one of
+//! them, and the other holds a copy only for as long as it is being kept
+//! current:
+//!
+//! * a name **this object created** — a `var`, a `function`, any assignment
+//!   that made the member — is owned here, and the engine's global object
+//!   holds a **projection** of it: the same value, written through before
+//!   anything can read a global in the engine, so the engine's own code reads
+//!   what the script wrote;
+//! * a name the **engine created** stays the engine's: this object keeps no
+//!   copy of it, reads it through the engine, and writes reach the engine.
+//!
+//! A read of a name this object owns never enters the engine, which is what
+//! makes a script global as cheap as a register: the engine is asked only for a
+//! name this object does not hold, and only for a member the engine may have
+//! overwritten since its copy was written.
+//!
+//! # The record of a name's engine copy
+//!
+//! A name this object owns has at most one copy in the engine, and the object
+//! keeps one record of that copy per name:
+//!
+//! * a name the engine is given a copy of is **pending** from the write that
+//!   changed it until the copy is written, and **held** from then on, stamped
+//!   with the moment the two were last known to match;
+//! * a name the engine is never given — a class name the script shadowed — is
+//!   the object's alone: the engine's own member of that name is a different
+//!   thing;
+//! * a name with no record has no copy in the engine: what this object holds is
+//!   the only value there is.
+//!
+//! A write records the name, and the flush that keeps the engine current
+//! rewrites the record once the copy is written. A read therefore answers an
+//! owned name from one member lookup and one record lookup, and reads the
+//! moment only when the record says the engine's copy was current before the
+//! last entry — a pending copy and an absent one are this object's own value.
+//!
+//! # When the engine's copy is written
+//!
+//! A write records the name as pending; the copy is written when something
+//! could read it in the engine — every entry into the engine through the
+//! adapter ([`crate::vm::runtime::bridge`]) and the end of a script run — and
+//! not at the write itself, because a loop over a script's own globals would
+//! then pay a crossing per assignment. Nothing reads a global in the engine
+//! except while the engine is running, and the engine only runs inside one of
+//! those two moments.
+//!
+//! # When the engine may have overwritten a copy
+//!
+//! The engine's own code can write its global object: a script the engine
+//! evaluates, a method of an engine object, a native that assigns one. A copy
+//! that has not been confirmed since the last such entry may therefore differ
+//! from the value this object holds, and answering it would be a second home
+//! for the name.
+//!
+//! The scope counts the moments it enters the engine — one counter for the
+//! crossings the adapter makes, plus the scripts the engine itself evaluated —
+//! and every copy records the moment it was last known to match. A read of a
+//! member whose copy is stamped with an earlier moment asks the engine once,
+//! and:
+//!
+//! * adopts the value the engine holds, so the two agree again;
+//! * drops the member when the engine no longer holds the name, because the
+//!   engine's delete removed the only copy.
+//!
+//! Between two entries into the engine the stamp never changes, so a loop over
+//! a script's own globals reads its own members and enters the engine never. A
+//! member whose copy is pending or absent is answered from this object alone,
+//! and the moment is not read at all.
 //!
 //! # The resolution order
 //!
 //! The object answers a name from three places, in this order:
 //!
-//! 1. its own members — everything a script or the host wrote;
+//! 1. its own members — the names the script created, and a class name it
+//!    shadowed;
 //! 2. the class objects its registry publishes — `Math`, `Exception`,
 //!    `RegExp`, `Date`;
 //! 3. the engine's global object, for a name that is neither of those.
 //!
-//! That is the whole rule, and it is the only place it is written: a name the
-//! object does not hold and the registry does not publish is asked of the
-//! engine's global object as one source, not merged with it. A name none of the
-//! three holds is absent — a different answer from a member that holds the
-//! empty value, and the one `typeof` reports as `undefined`.
+//! A name the object does not hold and the registry does not publish is asked
+//! of the engine's global object as one source, not merged with it. A name none
+//! of the three holds is absent — a different answer from a member that holds
+//! the empty value, and the one `typeof` reports as `undefined`.
 //!
 //! A class name a script deletes stays deleted: the registry does not come back
 //! through a deletion, and neither does the engine's copy of the name.
-//!
-//! # Where a write goes
-//!
-//! A write stays on this object in two cases:
-//!
-//! * the value cannot cross into the engine — an object of the Rust object
-//!   model has no engine handle, so the engine has nowhere to put it
-//!   ([`crate::vm::runtime::bridge::unaddressable`]);
-//! * the name is a class name this object publishes, so the write installs a
-//!   member that shadows the class object.
-//!
-//! Every other value the engine can hold, so the engine holds it: the engine's
-//! own code reads its global object directly, and a value kept only here would
-//! be invisible to it. A write to a name the engine holds drops this object's
-//! member of that name, so the two views cannot answer different values.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 
-use super::bridge::{CHandle, unaddressable};
+use super::bridge::CHandle;
+use super::member::MemberMap;
 use super::natives::registry::NativeRegistry;
 use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use super::string::TjsString;
@@ -63,6 +122,22 @@ fn absent(flags: MemberFlags) -> ObjectError {
     }
 }
 
+/// The state of a member's copy on the engine's global object.
+///
+/// One record per name says everything this object knows about that name's
+/// copy, so a read asks it once and only a copy the engine holds costs the
+/// moment comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mirror {
+    /// The engine is never given a copy: the name is a class name the script
+    /// shadowed, and the engine's member of that name is a different thing.
+    Private,
+    /// The engine's copy is behind the member's value.
+    Pending,
+    /// The engine holds the member's value as of this moment.
+    Held(u64),
+}
+
 /// A scope's global object.
 ///
 /// The members a script and the host declare live in a [`CustomObject`], the
@@ -76,12 +151,48 @@ pub struct GlobalObject {
     /// The class objects the object publishes.
     natives: NativeRegistry,
     /// The class names a script deleted.
-    removed: RefCell<BTreeSet<TjsString>>,
-    /// The engine's global object, asked for a name this object does not hold.
+    removed: RefCell<NameSet>,
+    /// The names the engine's global object holds a copy of, with the state of
+    /// that copy: pending, held as of a moment, or never given to the engine.
+    mirror: RefCell<MemberMap<Mirror>>,
+    /// The members written since the engine's copy was last kept current.
+    ///
+    /// A write reaches the engine when something could read it there — an
+    /// engine call, an engine script, the end of the script that wrote it —
+    /// not at the write itself, because a loop over a script's own globals
+    /// must not pay a crossing per assignment.
+    pending: RefCell<MemberMap<()>>,
+    /// The engine's global object, carrying this object's copies of its
+    /// members.
     ///
     /// It is also the object's engine identity: the script-visible global is
     /// the engine's global, with these members in front of it.
     fallback: Option<Rc<CHandle>>,
+}
+
+/// The names a set holds, in the order the text sorts by.
+///
+/// A text carries the cell its member hash is computed into, so it cannot be a
+/// key of an ordered collection from the standard library: a key type must not
+/// have interior mutability. The order here is the code units' — which is what
+/// the derivation would order by — so the set behaves as the one it replaces.
+#[derive(Default)]
+struct NameSet {
+    names: Vec<TjsString>,
+}
+
+impl NameSet {
+    /// Holds the name, and answers whether it was new.
+    fn insert(&mut self, name: &TjsString) {
+        if let Err(at) = self.names.binary_search_by(|held| held.cmp(name)) {
+            self.names.insert(at, name.clone());
+        }
+    }
+
+    /// Whether the name is held.
+    fn contains(&self, name: &TjsString) -> bool {
+        self.names.binary_search_by(|held| held.cmp(name)).is_ok()
+    }
 }
 
 impl GlobalObject {
@@ -94,12 +205,15 @@ impl GlobalObject {
     /// A global whose unheld names are asked of `fallback`.
     ///
     /// `fallback` is the engine's global object, which is the one source a name
-    /// this object does not hold is asked of.
+    /// this object does not hold is asked of, and the object the copies of the
+    /// members this object owns are written to.
     pub fn over(fallback: Option<Rc<CHandle>>) -> Self {
         Self {
             members: CustomObject::new(Vec::new()),
             natives: NativeRegistry::over(fallback.clone()),
-            removed: RefCell::new(BTreeSet::new()),
+            removed: RefCell::new(NameSet::default()),
+            mirror: RefCell::new(MemberMap::new()),
+            pending: RefCell::new(MemberMap::new()),
             fallback,
         }
     }
@@ -116,6 +230,205 @@ impl GlobalObject {
             return None;
         }
         self.natives.get(name)
+    }
+
+    /// The moment the engine may last have changed a member of its global
+    /// object.
+    fn epoch(&self) -> u64 {
+        match &self.fallback {
+            Some(fallback) => fallback.epoch(),
+            None => 0,
+        }
+    }
+
+    /// The state of `name`'s copy on the engine's global object.
+    fn mirror_of(&self, name: &TjsString) -> Option<Mirror> {
+        self.mirror.borrow().get(name).copied()
+    }
+
+    /// Whether the engine may hold a different value for `name` than this
+    /// object does.
+    ///
+    /// Only a copy the engine holds is one that can have moved since it was
+    /// written; a name the engine is never given, and one it has not been
+    /// given yet, are answered from this object alone, which is also why the
+    /// moment is read for one and not the others.
+    fn engine_copy_moved(&self, name: &TjsString) -> bool {
+        match self.mirror_of(name) {
+            Some(Mirror::Held(stamp)) => stamp != self.epoch(),
+            _ => false,
+        }
+    }
+
+    /// Writes `value` to the engine's member of that name and records that the
+    /// engine now holds it.
+    ///
+    /// A name this object does not hold yet is created on the engine's global
+    /// object, so a copy always has a member to be written into.
+    ///
+    /// # Errors
+    ///
+    /// The engine refused the write, or could not publish the value.
+    fn project(&self, name: &TjsString, value: &Variant) -> Result<(), ObjectError> {
+        let Some(fallback) = &self.fallback else {
+            return Ok(());
+        };
+        fallback.project_member(name, value)?;
+        let stamp = fallback.epoch();
+        if let Some(state) = self.mirror.borrow_mut().get_mut(name) {
+            *state = Mirror::Held(stamp);
+        }
+        Ok(())
+    }
+
+    /// Records that `name` holds a value the engine's copy does not.
+    ///
+    /// The name is queued once, at the first write the engine has not been
+    /// given: a name the engine is never given keeps its record and is never
+    /// queued, and one that is already waiting to be written is queued again
+    /// only when a flush took it out.
+    fn record_write(&self, name: &TjsString) {
+        if self.fallback.is_none() {
+            return;
+        }
+        {
+            let mut mirror = self.mirror.borrow_mut();
+            match mirror.get_mut(name) {
+                // the engine is never given this name
+                Some(Mirror::Private) => return,
+                Some(state) => *state = Mirror::Pending,
+                None => {
+                    mirror.insert(name.clone(), Mirror::Pending);
+                }
+            }
+        }
+        let mut pending = self.pending.borrow_mut();
+        if pending.get(name).is_none() {
+            pending.insert(name.clone(), ());
+        }
+    }
+
+    /// Writes `value` to a name the registry publishes, which the class object
+    /// is the first value of.
+    ///
+    /// The name is this object's member from then on, and the engine is never
+    /// given a copy of it: the engine's member of that name is the class it
+    /// publishes, and not this member.
+    fn shadow(
+        &self,
+        name: &TjsString,
+        class: &Variant,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.members
+            .prop_set(name, MemberFlags::ENSURE, class, objthis)?;
+        self.mirror
+            .borrow_mut()
+            .insert(name.clone(), Mirror::Private);
+        self.pending.borrow_mut().remove(name);
+        self.members.prop_set(name, flags, value, objthis)
+    }
+
+    /// Records that the engine's copy of `name` is still behind the member's
+    /// value.
+    fn mark_pending(&self, name: &TjsString) {
+        if self.fallback.is_none() {
+            return;
+        }
+        self.pending.borrow_mut().insert(name.clone(), ());
+    }
+
+    /// Gives the engine every value the member set has changed since the last
+    /// time it was kept current.
+    ///
+    /// The write of one member may publish a Rust object behind an anchor, and
+    /// that walk can reach this object again, so the set is taken out before
+    /// anything is written.
+    ///
+    /// # Errors
+    ///
+    /// A copy the engine refused. The names that were refused stay pending, so
+    /// a later flush offers them again rather than leaving the engine's copy
+    /// behind for good.
+    pub fn flush(&self) -> Result<(), ObjectError> {
+        if self.pending.borrow().is_empty() {
+            return Ok(());
+        }
+        let names: Vec<TjsString> = {
+            let mut pending = self.pending.borrow_mut();
+            let names = pending.iter().map(|(name, ())| name.clone()).collect();
+            pending.clear();
+            names
+        };
+        let mut failure = None;
+        for name in names {
+            let written = match self
+                .members
+                .prop_get(&name, MemberFlags::IGNORE_PROPERTY, None)
+            {
+                Ok(value) => self.project(&name, &value),
+                // the member left the object after it was written
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = written {
+                self.mark_pending(&name);
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Asks the engine for the value of a member whose copy it may have
+    /// overwritten, and makes the answer this object's member.
+    ///
+    /// `None` when the engine no longer holds the name: the member leaves this
+    /// object, because the engine's delete removed the one copy there was.
+    ///
+    /// # Errors
+    ///
+    /// The read or the adoption of the engine's value failed.
+    fn reconfirm(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Variant>, ObjectError> {
+        let Some(fallback) = &self.fallback else {
+            return Ok(None);
+        };
+        let read_flags = if flags.contains(MemberFlags::IGNORE_PROPERTY) {
+            MemberFlags::IGNORE_PROPERTY
+        } else {
+            MemberFlags::NONE
+        };
+        match fallback.read_projection(name, read_flags, objthis) {
+            Ok(value) => {
+                self.members.prop_set(
+                    name,
+                    MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+                    &value,
+                    None,
+                )?;
+                let stamp = fallback.epoch();
+                if let Some(state) = self.mirror.borrow_mut().get_mut(name) {
+                    *state = Mirror::Held(stamp);
+                }
+                Ok(Some(value))
+            }
+            Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {
+                self.drop_member(name)?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The class names the object publishes, with their class objects.
@@ -148,14 +461,17 @@ impl GlobalObject {
         Ok(entries)
     }
 
-    /// Drops this object's member of `name`, when it holds one.
+    /// Drops this object's member of `name`, and the record of its engine copy,
+    /// when it holds one.
     ///
     /// # Errors
     ///
     /// [`ObjectError::InvalidObject`] when the object has been invalidated; a
     /// name the object does not hold is not a failure, because the caller is
-    /// removing a member the engine now holds.
+    /// removing a member on the engine's word that the name is gone.
     fn drop_member(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.mirror.borrow_mut().remove(name);
+        self.pending.borrow_mut().remove(name);
         match self.members.delete_member(name, MemberFlags::NONE, None) {
             Ok(()) | Err(ObjectError::MemberNotFound) => Ok(()),
             Err(error) => Err(error),
@@ -185,7 +501,18 @@ impl Dispatch for GlobalObject {
             return Ok(value);
         }
         match self.members.prop_get(name, flags, objthis) {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                if !self.engine_copy_moved(name) {
+                    return Ok(value);
+                }
+                // the engine's copy may have moved, but the value this object
+                // changed after the last flush is newer than the engine's: it
+                // is written first, and the engine is asked after
+                self.flush()?;
+                if let Some(value) = self.reconfirm(name, flags, objthis)? {
+                    return Ok(value);
+                }
+            }
             Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
             Err(error) => return Err(error),
         }
@@ -214,25 +541,40 @@ impl Dispatch for GlobalObject {
         if !self.members.is_valid() {
             return Err(ObjectError::InvalidObject);
         }
-        // a name this object answers is a member the write reaches, so a write
-        // that does not ask for the member to be created finds it: the class
-        // object a published name stands for becomes its first value
-        if self.is_published(name) {
-            if let Some(class) = self.published(name) {
-                self.members
-                    .prop_set(name, MemberFlags::ENSURE, &class, objthis)?;
+        // a write that creates the member it names may name a class the object
+        // publishes: the member it makes is the class object the name stands
+        // for, and it is this object's own from then on
+        if flags.contains(MemberFlags::ENSURE)
+            && let Some(class) = self.published(name)
+        {
+            return self.shadow(name, &class, flags, value, objthis);
+        }
+        match self.members.prop_set(name, flags, value, objthis) {
+            Ok(()) => {
+                self.record_write(name);
+                Ok(())
             }
-            return self.members.prop_set(name, flags, value, objthis);
+            // the name is not a member yet: a class name the object publishes
+            // is the member this write makes, whatever the flags say about
+            // creating one, and any other name is the engine's. A write that
+            // does not ask for the member to be created reaches the member the
+            // engine holds, and only that one: an absent name is refused rather
+            // than made here or there.
+            Err(error @ (ObjectError::MemberNotFound | ObjectError::MemberMustExist))
+                if !flags.contains(MemberFlags::ENSURE) =>
+            {
+                if let Some(class) = self.published(name) {
+                    return self.shadow(name, &class, flags, value, objthis);
+                }
+                let flags = flags | MemberFlags::MUST_EXIST;
+                match &self.fallback {
+                    Some(fallback) => fallback.prop_set(name, flags, value, objthis),
+                    // no engine holds the name: the write reached nothing
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         }
-        let Some(fallback) = &self.fallback else {
-            return self.members.prop_set(name, flags, value, objthis);
-        };
-        // a value the engine cannot address has no home but this object
-        if unaddressable(value) {
-            return self.members.prop_set(name, flags, value, objthis);
-        }
-        fallback.prop_set(name, flags, value, objthis)?;
-        self.drop_member(name)
     }
 
     fn delete_member(
@@ -247,8 +589,10 @@ impl Dispatch for GlobalObject {
             Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => false,
             Err(error) => return Err(error),
         };
+        self.mirror.borrow_mut().remove(name);
+        self.pending.borrow_mut().remove(name);
         if published {
-            self.removed.borrow_mut().insert(name.clone());
+            self.removed.borrow_mut().insert(name);
         }
         let engine = match &self.fallback {
             Some(fallback) => match fallback.delete_member(name, flags, objthis) {
@@ -269,11 +613,11 @@ impl Dispatch for GlobalObject {
         flags: MemberFlags,
         callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
     ) -> Result<(), ObjectError> {
-        let mut seen: BTreeSet<TjsString> = BTreeSet::new();
+        let mut seen = NameSet::default();
         let mut stopped = false;
         self.members
             .enum_members(flags, &mut |name, member_flags, value| {
-                seen.insert(name.clone());
+                seen.insert(name);
                 let keep = callback(name, member_flags, value);
                 stopped = !keep;
                 keep
@@ -293,7 +637,8 @@ impl Dispatch for GlobalObject {
             return Ok(());
         };
         // the engine's names, without the ones this object has already
-        // answered and without the class names a script deleted
+        // answered — this object's copies included — and without the class
+        // names a script deleted
         fallback.enum_members(flags, &mut |name, member_flags, value| {
             if seen.contains(name) || self.removed.borrow().contains(name) {
                 return true;
@@ -328,33 +673,32 @@ impl Dispatch for GlobalObject {
         self.fallback.as_ref().map(|fallback| fallback.id())
     }
 
-    /// The member a named call reaches through the scope's own store.
+    /// The member a named call reaches: this object's own, or an anchored Rust
+    /// object on the engine's global object.
     ///
     /// The frame's `this` view asks this before its call entry, so a function a
-    /// script declared at the top level is called by the value this answers. Only
-    /// a value whose call can run — an object — is answered here: a name of a
-    /// value that is not callable is left to the call entry, which reports the
-    /// name with the refusal.
+    /// script declared at the top level is called by the value this answers,
+    /// whether it is declared on this object or published on the engine's
+    /// global behind an anchor. Only a value whose call can run — an object —
+    /// is answered here: a name of a value that is not callable is left to the
+    /// call entry, which reports the name with the refusal.
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
-        let value = match self.members.prop_get(name, MemberFlags::NONE, None) {
-            Ok(value) => value,
+        match self.members.prop_get(name, MemberFlags::NONE, None) {
+            Ok(value @ Variant::Object(_)) => return Some(value),
+            Ok(_) => return None,
             Err(
                 ObjectError::MemberNotFound
                 | ObjectError::MemberMustExist
                 | ObjectError::CallNotServed
                 | ObjectError::ParameterCount
+                | ObjectError::ArgumentOutOfRange
                 | ObjectError::NotImplemented
                 | ObjectError::InvalidObject,
-            ) => return None,
-        };
-        match value {
-            Variant::Object(_) => Some(value),
-            Variant::Void
-            | Variant::Integer(_)
-            | Variant::Real(_)
-            | Variant::String(_)
-            | Variant::Octet(_) => None,
+            ) => {}
         }
+        self.fallback
+            .as_ref()
+            .and_then(|fallback| fallback.anchored_member(name))
     }
 
     /// The member a named call reaches, resolved through this object's own
@@ -380,6 +724,8 @@ impl Dispatch for GlobalObject {
     }
 
     fn invalidate(&self) -> bool {
+        self.mirror.borrow_mut().clear();
+        self.pending.borrow_mut().clear();
         self.members.invalidate()
     }
 
@@ -407,6 +753,8 @@ impl fmt::Debug for GlobalObject {
             .debug_struct("GlobalObject")
             .field("members", &self.members.len())
             .field("natives", &self.natives.names().count())
+            .field("pending", &self.pending.borrow().len())
+            .field("mirror", &self.mirror.borrow().len())
             .field("fallback", &self.fallback.is_some())
             .finish()
     }

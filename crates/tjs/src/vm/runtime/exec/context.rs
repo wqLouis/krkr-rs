@@ -59,15 +59,16 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::vm::codegen::context::ContextType;
+use crate::vm::codegen::context::{ContextType, SourcePos};
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 
 use super::Fault;
 use super::Machine;
-use super::frame::{Code, Frame};
+use super::frame::{Argv, Code, Frame};
 use super::instruction::Slot;
+use super::source::{FrameSource, ScriptText};
 use super::throw::Unwind;
 
 /// The member flags a published member carries: it is created when absent, and
@@ -89,10 +90,7 @@ pub fn global(
         Some(global) => global.clone(),
         None => return Err(Fault::Broken("the machine has no global object to name").into()),
     };
-    let value = Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object),
-    });
+    let value = Variant::Object(Closure::bound(object));
     frame.store(dst, value);
     Ok(())
 }
@@ -100,16 +98,13 @@ pub fn global(
 /// `%t`: the object a register holds, with the receiver another register names.
 pub fn change_this(frame: &mut Frame, target: Slot, receiver: Slot) -> Result<(), Unwind> {
     let new = match frame.slot(receiver) {
-        Variant::Object(closure) => closure.object.clone(),
+        Variant::Object(closure) => closure.object().cloned(),
         _ => None,
     };
     let value = frame.slot(target).clone();
     match &value {
         Variant::Object(closure) => {
-            let rebound = Variant::Object(Closure {
-                object: closure.object.clone(),
-                objthis: new,
-            });
+            let rebound = Variant::Object(closure.rebind(new));
             frame.store(target, rebound);
             Ok(())
         }
@@ -123,7 +118,7 @@ pub fn add_class_name(frame: &mut Frame, target: Slot, name: Slot) -> Result<(),
     let value = frame.slot(name).clone();
     let named = frame.slot(target).clone();
     let object = match &named {
-        Variant::Object(closure) => closure.object.clone(),
+        Variant::Object(closure) => closure.object().cloned(),
         _ => None,
     };
     let object = match object {
@@ -169,10 +164,12 @@ fn publish(context: &ContextObject, frame: &mut Frame) -> Result<(), Unwind> {
             if flags & MemberFlags::STATIC.bits() != 0 {
                 return true;
             }
-            let mut copied = value.clone();
-            if let Variant::Object(closure) = &mut copied {
-                closure.objthis = Some(destination.clone());
-            }
+            let copied = match value {
+                Variant::Object(closure) => {
+                    Variant::Object(closure.rebind(Some(destination.clone())))
+                }
+                other => other.clone(),
+            };
             match destination.prop_set(name, publish_flags(), &copied, Some(destination.as_ref())) {
                 Ok(()) => true,
                 Err(error) => {
@@ -218,6 +215,13 @@ pub struct ContextObject {
     /// its parent's; a name added here is a name an instance of the class
     /// answers to.
     added: RefCell<Vec<TjsString>>,
+    /// The places in the script its code positions came from.
+    source_positions: Rc<[SourcePos]>,
+    /// The script the context was compiled from.
+    ///
+    /// It is set when the block is run, and it outlives the block: a declared
+    /// function can be called after the script that declared it has finished.
+    script: RefCell<Option<Rc<ScriptText>>>,
 }
 
 impl ContextObject {
@@ -230,7 +234,31 @@ impl ContextObject {
             parent: RefCell::new(None),
             members: CustomObject::new(Vec::new()),
             added: RefCell::new(Vec::new()),
+            source_positions: Rc::from(Vec::new()),
+            script: RefCell::new(None),
         }
+    }
+
+    /// Gives the context the places in the script its code positions came from.
+    pub(crate) fn with_source_positions(mut self, positions: Vec<SourcePos>) -> Self {
+        self.source_positions = Rc::from(positions);
+        self
+    }
+
+    /// Binds the script the context was compiled from.
+    pub(crate) fn bind_text(&self, text: Rc<ScriptText>) {
+        *self.script.borrow_mut() = Some(text);
+    }
+
+    /// The places in the script the context's code positions came from.
+    pub(crate) fn source_positions(&self) -> &[SourcePos] {
+        &self.source_positions
+    }
+
+    /// The script and positions a frame of this context can be placed with.
+    pub(crate) fn frame_source(&self) -> Option<FrameSource> {
+        let script = self.script.borrow().as_ref().cloned()?;
+        Some(FrameSource::new(script, Rc::clone(&self.source_positions)))
     }
 
     /// Makes `parent` the context that holds this one.
@@ -287,13 +315,26 @@ impl ContextObject {
     /// The refusal for a value that is not a class, and any raise the class's own
     /// code or its constructor made.
     pub fn construct(&self, machine: &Machine, argv: &[Variant]) -> Result<Variant, Unwind> {
+        self.construct_from(machine, Argv::values(argv))
+    }
+
+    /// Constructs an instance of this class from the arguments a call hands over.
+    ///
+    /// A call instruction hands a listed argument list as a view of the caller's
+    /// registers, so the class's own code and its constructor read the values
+    /// where they lie instead of from a list gathered for them.
+    pub(crate) fn construct_from(
+        &self,
+        machine: &Machine,
+        argv: Argv<'_>,
+    ) -> Result<Variant, Unwind> {
         if self.kind != ContextType::Class {
             return Err(super::Raise::NotCallable.into());
         }
         let instance: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
         // the class's own code, in the object it made: the class names, the
         // members the class carries, and the statements of its body
-        machine.call_context(self, Some(instance.clone()), &[])?;
+        machine.call_context(self, Some(instance.clone()), Argv::values(&[]))?;
         // the constructor is the member the class is named after, and it runs in
         // the object the class made
         match self.prop_get(
@@ -307,10 +348,7 @@ impl ContextObject {
             Err(ObjectError::MemberNotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(Variant::Object(Closure {
-            object: Some(instance.clone()),
-            objthis: Some(instance),
-        }))
+        Ok(Variant::Object(Closure::bound(instance)))
     }
 
     /// The context a lookup of this one's members continues into.
@@ -443,12 +481,12 @@ fn call_constructor(
     machine: &Machine,
     constructor: &Variant,
     instance: &Rc<dyn Dispatch>,
-    argv: &[Variant],
+    argv: Argv<'_>,
 ) -> Result<(), Unwind> {
     let Variant::Object(closure) = constructor else {
         return Ok(());
     };
-    let Some(object) = &closure.object else {
+    let Some(object) = closure.object() else {
         return Ok(());
     };
     let Some(context) = object.context() else {
@@ -458,10 +496,9 @@ fn call_constructor(
     if context.kind() == ContextType::Property {
         return Ok(());
     }
-    let receiver = closure
-        .objthis
-        .clone()
-        .unwrap_or_else(|| Rc::clone(instance));
+    // The construction's object is the constructor's `this`, whatever receiver
+    // the class's closure carried when it was published.
+    let receiver = Rc::clone(instance);
     // running the constructor is the construction's, and its answer is not
     machine
         .call_context(context, Some(receiver), argv)
@@ -573,13 +610,7 @@ mod tests {
             "Child",
         ));
         parent
-            .define(
-                &text("m"),
-                Variant::Object(Closure {
-                    object: Some(child.clone()),
-                    objthis: None,
-                }),
-            )
+            .define(&text("m"), Variant::Object(Closure::new(child.clone())))
             .expect("the member is stored");
         child.set_parent(&parent);
         let parent_link = Rc::downgrade(&parent);
@@ -659,9 +690,9 @@ mod tests {
         let Variant::Object(closure) = answer else {
             panic!("the answer is not an object");
         };
-        let object = closure.object.expect("an object");
+        let object = closure.object().cloned().expect("an object");
         assert!(Rc::ptr_eq(&object, &global));
-        let receiver = closure.objthis.expect("a receiver");
+        let receiver = closure.objthis().cloned().expect("a receiver");
         assert!(Rc::ptr_eq(&receiver, &global));
     }
 
@@ -700,14 +731,8 @@ mod tests {
                 vm::RET,
             ],
             vec![
-                Variant::Object(Closure {
-                    object: Some(callee),
-                    objthis: None,
-                }),
-                Variant::Object(Closure {
-                    object: Some(receiver.clone()),
-                    objthis: Some(receiver.clone()),
-                }),
+                Variant::Object(Closure::new(callee)),
+                Variant::Object(Closure::bound(receiver.clone())),
             ],
         );
         let mut machine = super::super::Machine::new();
@@ -715,7 +740,7 @@ mod tests {
         let Variant::Object(closure) = answer else {
             panic!("the answer is not an object");
         };
-        let rebound = closure.objthis.expect("a receiver");
+        let rebound = closure.objthis().cloned().expect("a receiver");
         assert!(Rc::ptr_eq(&rebound, &receiver));
     }
 
@@ -737,13 +762,7 @@ mod tests {
             "C",
         ));
         context
-            .define(
-                &text("m"),
-                Variant::Object(Closure {
-                    object: Some(function),
-                    objthis: None,
-                }),
-            )
+            .define(&text("m"), Variant::Object(Closure::new(function)))
             .expect("the function is stored");
         let instance: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
         let mut machine = super::super::Machine::new();
@@ -756,7 +775,7 @@ mod tests {
         let Variant::Object(closure) = member else {
             panic!("the published member is not an object");
         };
-        let rebound = closure.objthis.expect("a receiver");
+        let rebound = closure.objthis().cloned().expect("a receiver");
         assert!(
             Rc::ptr_eq(&rebound, &instance),
             "the published function's receiver is the instance"
@@ -821,10 +840,7 @@ mod tests {
                 vm::RET,
             ],
             vec![
-                Variant::Object(Closure {
-                    object: Some(handle),
-                    objthis: None,
-                }),
+                Variant::Object(Closure::new(handle)),
                 Variant::String(text("C")),
             ],
         );

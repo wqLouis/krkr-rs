@@ -32,11 +32,32 @@ use super::string::TjsString;
 /// Both handles are shared, so cloning an object value never copies the
 /// object. An absent object is the language's `null`.
 #[derive(Clone, Default)]
-pub struct Closure {
-    /// The object; `None` is `null`.
-    pub object: Option<Rc<dyn Dispatch>>,
-    /// The receiver, when it differs from the object.
-    pub objthis: Option<Rc<dyn Dispatch>>,
+pub struct Closure(Option<Rc<Handles>>);
+
+/// The handles an object value carries, in the form that holds them.
+///
+/// Each form names the handles the value carries; only [`Handles::Pair`]
+/// carries two of them, and the form is shared, so a copy of a value is a copy
+/// of one handle and an absent form is the null object.
+#[derive(Clone)]
+enum Handles {
+    /// The object, with no receiver of its own.
+    Object(Rc<dyn Dispatch>),
+    /// A receiver, and no object.
+    Receiver(Rc<dyn Dispatch>),
+    /// The object, and itself as its receiver.
+    Bound(Rc<dyn Dispatch>),
+    /// The object, and another object as its receiver.
+    Pair(Pair),
+}
+
+/// An object, and a receiver that is another object.
+#[derive(Clone)]
+struct Pair {
+    /// The object.
+    object: Rc<dyn Dispatch>,
+    /// The receiver.
+    objthis: Rc<dyn Dispatch>,
 }
 
 impl Closure {
@@ -45,24 +66,109 @@ impl Closure {
         Self::default()
     }
 
+    /// A value of one object, with no receiver of its own.
+    pub fn new(object: Rc<dyn Dispatch>) -> Self {
+        Self::of(Handles::Object(object))
+    }
+
+    /// A value of one object that is its own receiver.
+    pub fn bound(object: Rc<dyn Dispatch>) -> Self {
+        Self::of(Handles::Bound(object))
+    }
+
+    /// A value of the two handles.
+    pub fn with(object: Option<Rc<dyn Dispatch>>, objthis: Option<Rc<dyn Dispatch>>) -> Self {
+        match (object, objthis) {
+            (None, None) => Self::null(),
+            (Some(object), None) => Self::new(object),
+            (None, Some(objthis)) => Self::of(Handles::Receiver(objthis)),
+            (Some(object), Some(objthis)) => {
+                if Rc::ptr_eq(&object, &objthis) {
+                    Self::bound(object)
+                } else {
+                    Self::of(Handles::Pair(Pair { object, objthis }))
+                }
+            }
+        }
+    }
+
+    /// The value of the form, in its shared handle.
+    fn of(handles: Handles) -> Self {
+        Self(Some(Rc::new(handles)))
+    }
+
     /// Whether the value is the null object.
     pub fn is_null(&self) -> bool {
-        self.object.is_none()
+        self.object().is_none()
+    }
+
+    /// The object handle; `None` is `null`.
+    pub fn object(&self) -> Option<&Rc<dyn Dispatch>> {
+        self.0.as_deref().and_then(Handles::object)
+    }
+
+    /// The receiver, when it differs from the object.
+    pub fn objthis(&self) -> Option<&Rc<dyn Dispatch>> {
+        self.0.as_deref().and_then(Handles::objthis)
+    }
+
+    /// The same object, with `objthis` as its receiver.
+    pub fn rebind(&self, objthis: Option<Rc<dyn Dispatch>>) -> Self {
+        Self::with(self.object().cloned(), objthis)
+    }
+
+    /// Whether the two values carry one object handle.
+    pub fn same_object(&self, other: &Self) -> bool {
+        same_handle(self.object(), other.object())
+    }
+
+    /// Whether the two values carry one object and one receiver.
+    pub fn same(&self, other: &Self) -> bool {
+        self.same_object(other) && same_handle(self.objthis(), other.objthis())
     }
 
     /// The object form: the two handles.
     fn form(&self) -> TjsString {
-        let object = match &self.object {
+        let object = match self.object() {
             // the data address, not the fat pointer: its metadata half is
             // Rust's, and the engine's form is one address per handle
             Some(object) => format!("{:p}", Rc::as_ptr(object) as *const ()),
             None => String::from("0x0"),
         };
-        let objthis = match &self.objthis {
+        let objthis = match self.objthis() {
             Some(objthis) => format!("{:p}", Rc::as_ptr(objthis) as *const ()),
             None => String::from("0x0"),
         };
         TjsString::from(format!("(object {object}:{objthis})"))
+    }
+}
+
+impl Handles {
+    /// The object handle, when the value carries one.
+    fn object(&self) -> Option<&Rc<dyn Dispatch>> {
+        match self {
+            Self::Receiver(_) => None,
+            Self::Object(object) | Self::Bound(object) => Some(object),
+            Self::Pair(pair) => Some(&pair.object),
+        }
+    }
+
+    /// The receiver handle, when the value carries one.
+    fn objthis(&self) -> Option<&Rc<dyn Dispatch>> {
+        match self {
+            Self::Object(_) => None,
+            Self::Receiver(objthis) | Self::Bound(objthis) => Some(objthis),
+            Self::Pair(pair) => Some(&pair.objthis),
+        }
+    }
+}
+
+/// Whether two object handles name the same object; two absent handles match.
+fn same_handle(left: Option<&Rc<dyn Dispatch>>, right: Option<&Rc<dyn Dispatch>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -71,8 +177,8 @@ impl fmt::Debug for Closure {
         write!(
             formatter,
             "Closure {{ object: {}, objthis: {} }}",
-            self.object.is_some(),
-            self.objthis.is_some()
+            self.object().is_some(),
+            self.objthis().is_some()
         )
     }
 }
@@ -464,13 +570,7 @@ impl Variant {
             (Self::Real(left), Self::Real(right)) => return left == right,
             (Self::Octet(left), Self::Octet(right)) => return left == right,
             (Self::String(left), Self::String(right)) => return left == right,
-            (Self::Object(left), Self::Object(right)) => {
-                return match (&left.object, &right.object) {
-                    (Some(left), Some(right)) => Rc::ptr_eq(left, right),
-                    (None, None) => true,
-                    _ => false,
-                };
-            }
+            (Self::Object(left), Self::Object(right)) => return left.same_object(right),
             _ => {}
         }
         // a text operand compares as text; a conversion the language refuses
@@ -616,9 +716,12 @@ pub enum VariantError {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::mem::size_of;
     use std::rc::Rc;
 
     use super::{Closure, Dispatch, Target, Variant, VariantError, conversion_message};
+    use crate::vm::runtime::exec::Fault;
+    use crate::vm::runtime::exec::throw::Unwind;
     use crate::vm::runtime::number::Number;
     use crate::vm::runtime::object::{MemberFlags, ObjectError};
     use crate::vm::runtime::octet::Octet;
@@ -691,10 +794,7 @@ mod tests {
 
     /// The object value over a dispatch.
     fn object_of(dispatch: &Rc<dyn Dispatch>) -> Variant {
-        Variant::Object(Closure {
-            object: Some(Rc::clone(dispatch)),
-            objthis: None,
-        })
+        Variant::Object(Closure::new(Rc::clone(dispatch)))
     }
 
     /// The answer of an operator as `kind: text`, so one comparison checks
@@ -1221,4 +1321,28 @@ mod tests {
         assert!(value.equals(&object_of(&first)));
         assert!(!value.equals(&object_of(&second)));
     }
+
+    /// A value is two words: its tag and the widest payload it carries.
+    ///
+    /// Every register read, register write, argument and block copy moves a
+    /// value, so a payload that grows costs an instruction stream.
+    #[test]
+    fn a_value_is_two_words() {
+        assert_eq!(size_of::<TjsString>(), size_of::<usize>());
+        assert_eq!(size_of::<Octet>(), size_of::<usize>());
+        assert_eq!(size_of::<Closure>(), size_of::<usize>());
+        assert_eq!(size_of::<Variant>(), 2 * size_of::<usize>());
+        assert_eq!(size_of::<Variant>(), 16);
+    }
+
+    /// The failure a fallible operation hands back: its reason, the value a
+    /// failure may name, and the frames it passed. The reason is static and the
+    /// rest travels in a box made by the first part, so a failure is its reason
+    /// and one pointer, and a value and a failure travel together in no more
+    /// than the failure's own size.
+    const _: () = {
+        assert!(size_of::<Fault>() == 32);
+        assert!(size_of::<Unwind>() == 40);
+        assert!(size_of::<Result<Variant, Unwind>>() == 40);
+    };
 }

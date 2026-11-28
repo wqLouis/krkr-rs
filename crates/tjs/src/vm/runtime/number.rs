@@ -24,6 +24,7 @@
 //! fifteen significant digits, and the named forms `NaN`, `+Infinity`,
 //! `-Infinity`, `+0.0` and `-0.0`.
 
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
 /// The number of significant digits a real's text holds.
@@ -211,15 +212,6 @@ impl<'a> Cursor<'a> {
         self.units.get(self.position).copied()
     }
 
-    /// The number of code units the cursor has left.
-    ///
-    /// The extracted text is a subsequence of them, so this bounds its
-    /// length; a number that ends the text (the usual case) gives it
-    /// exactly.
-    fn remaining(&self) -> usize {
-        self.units.len() - self.position
-    }
-
     /// The sign the cursor is at, if it is at one.
     fn sign(&self) -> Option<u16> {
         match self.at() {
@@ -306,26 +298,28 @@ fn parse_body(cursor: &mut Cursor) -> Result<Number, NumberError> {
 /// The decimal number at the cursor.
 fn parse_decimal(cursor: &mut Cursor) -> Result<Number, NumberError> {
     let (text, is_real) = extract(cursor, decimal_digit, *b"Ee");
-    if text.is_empty() {
+    let units = text.as_ref();
+    if units.is_empty() {
         return Err(NumberError::NotANumber);
     }
     if is_real {
-        Ok(Number::Real(decimal_real(&text)))
+        Ok(Number::Real(decimal_real(units)))
     } else {
-        parse_decimal_integer(&text).map(Number::Integer)
+        parse_decimal_integer(units).map(Number::Integer)
     }
 }
 
 /// The number of the given non-decimal base at the cursor.
 fn parse_non_decimal(cursor: &mut Cursor, digits: Digits) -> Result<Number, NumberError> {
     let (text, is_real) = extract(cursor, |unit| digits.value(unit), *b"Pp");
-    if text.is_empty() {
+    let units = text.as_ref();
+    if units.is_empty() {
         return Err(NumberError::NotANumber);
     }
     if is_real {
-        non_decimal_real(&text, digits).map(Number::Real)
+        non_decimal_real(units, digits).map(Number::Real)
     } else {
-        non_decimal_integer(&text, digits).map(Number::Integer)
+        non_decimal_integer(units, digits).map(Number::Integer)
     }
 }
 
@@ -335,23 +329,32 @@ fn parse_non_decimal(cursor: &mut Cursor, digits: Digits) -> Result<Number, Numb
 /// The text holds the digits of the given base before an exponent mark, the
 /// point, and decimal digits after the mark. The cursor is left after the
 /// text.
-fn extract(
-    cursor: &mut Cursor,
+///
+/// The answer borrows the cursor's units while the number's own units stand
+/// next to each other; a unit between two of them — a space after an
+/// exponent's sign, a hole the conditional compilation left — makes the answer
+/// a copy of the units that belong to the number.
+fn extract<'a>(
+    cursor: &mut Cursor<'a>,
     digit: impl Fn(u16) -> Option<u8>,
     exponent_marks: [u8; 2],
-) -> (Vec<u16>, bool) {
-    let mut text: Vec<u16> = Vec::with_capacity(cursor.remaining());
+) -> (Cow<'a, [u16]>, bool) {
+    let units = cursor.units;
+    let start = cursor.position;
+    // the number of units that belong to the number, which the span holds one
+    // for one while no unit stands between them
+    let mut accepted = 0usize;
     let mut point_found = false;
     let mut exponent_found = false;
     while let Some(character) = cursor.at() {
         if !exponent_found && digit(character).is_some() {
-            text.push(character);
+            accepted += 1;
             if !cursor.advance() {
                 break;
             }
         } else if !point_found && !exponent_found && character == u16::from(b'.') {
             point_found = true;
-            text.push(character);
+            accepted += 1;
             if !cursor.advance() {
                 break;
             }
@@ -360,15 +363,15 @@ fn extract(
                 || character == u16::from(exponent_marks[1]))
         {
             exponent_found = true;
-            text.push(character);
+            accepted += 1;
             if !cursor.advance() {
                 break;
             }
             if !cursor.skip_space() {
                 break;
             }
-            if let Some(sign) = cursor.sign() {
-                text.push(sign);
+            if cursor.sign().is_some() {
+                accepted += 1;
                 if !cursor.advance() {
                     break;
                 }
@@ -377,7 +380,7 @@ fn extract(
                 }
             }
         } else if exponent_found && decimal_digit(character).is_some() {
-            text.push(character);
+            accepted += 1;
             if !cursor.advance() {
                 break;
             }
@@ -385,6 +388,20 @@ fn extract(
             break;
         }
     }
+    let span = &units[start..cursor.position];
+    // a unit the cursor stepped over — a space after an exponent's sign, a hole
+    // the conditional compilation left — is in the span but is no part of the
+    // number's text
+    let text = if span.len() == accepted {
+        Cow::Borrowed(span)
+    } else {
+        Cow::Owned(
+            span.iter()
+                .copied()
+                .filter(|&unit| unit != SKIP_CODE && !is_space(unit))
+                .collect(),
+        )
+    };
     (text, point_found || exponent_found)
 }
 

@@ -14,3 +14,12 @@ thiserror = "2"
 # lookaround, and the Oniguruma mode supplies the dialect the patterns are
 # written in.
 fancy-regex = "0.20.2"
+
+[features]
+# The interpreter's per-operation counters, for `examples/op_cost.rs`. Off in
+# production, so the run loop carries no counter code.
+op-count = []
+
+[[example]]
+name = "op_cost"
+required-features = ["op-count"]

@@ -447,6 +447,10 @@ void tjs2_free_string(char *s);
  * against). */
 tjs2_value_id tjs2_retain_value(void *engine, const tjs2_value *v);
 
+/* The id the engine's retained map already holds for the same value as
+ * `id`, or NULL. Looks only; neither retains nor releases anything. */
+tjs2_value_id tjs2_canonical_retained_id(void *engine, tjs2_value_id id);
+
 /* Release a retained value. Idempotent: releasing an unknown or NULL id is
  * a safe no-op. */
 void tjs2_release_value(void *engine, tjs2_value_id id);
@@ -786,6 +790,49 @@ typedef struct tjs2_native_method {
     const char *name;         /* UTF-8, method name on the class */
     tjs2_native_method_fn fn; /* Rust callback */
 } tjs2_native_method;
+
+/* A native function object implemented in Rust.
+ *
+ * A script value, not a class member: the VM calls it directly with no
+ * member name. `construct` is 0 for a call and 1 for `new`; `objthis` is the
+ * receiver the VM passed (NULL when the value itself is the receiver). The
+ * callback follows the same result/error convention as
+ * tjs2_native_method_fn.
+ *
+ *   engine     opaque tjs2_engine* the function was made on
+ *   host       the opaque owner handle passed to tjs2_make_native_function
+ *   construct  0 for a call, 1 for a construction
+ *   objthis    the receiver, or NULL
+ *   argc       number of arguments
+ *   argv       argc tjs2_value entries, valid only during the call
+ *   out        return slot, filled by the callback on success
+ */
+typedef int (*tjs2_native_function_fn)(void *engine, void *host,
+                                       int construct, void *objthis, int argc,
+                                       const tjs2_value *argv,
+                                       tjs2_value *out, char **out_error);
+
+/* Release the owner handle when the native function object is destroyed.
+ * Called exactly once, from the engine thread. */
+typedef void (*tjs2_native_function_release_fn)(void *host);
+
+/*
+ * Create a callable TJS value backed by a Rust callback and retain it.
+ *
+ * The value is a real native function object: the engine can hold it, call
+ * it, pass it to another script, and construct through it when the Rust
+ * object answers a construction. The owner handle is consumed by this call:
+ * the value's destructor calls `release(host)` exactly once, including when
+ * this entry fails. On success `out` is a TJS2_VAL_RETAINED value whose id
+ * the caller owns (release it with tjs2_release_value).
+ *
+ * Returns 0 on success; non-zero on failure, with a malloc'd UTF-8 message
+ * in *out_error when it is non-NULL.
+ */
+int tjs2_make_native_function(tjs2_engine *e, void *host,
+                              tjs2_native_function_fn fn,
+                              tjs2_native_function_release_fn release,
+                              tjs2_value *out, char **out_error);
 
 /*
  * Register a native class named `class_name` on the VM **global object** so

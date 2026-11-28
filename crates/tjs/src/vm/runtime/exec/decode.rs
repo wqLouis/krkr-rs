@@ -488,6 +488,52 @@ impl Operator {
     pub fn right_first(self) -> bool {
         matches!(self, Self::Mod | Self::IDiv)
     }
+
+    /// The operand byte a decoded operator instruction carries this operator in.
+    ///
+    /// The byte is the operator's position in the language's operator table, so
+    /// the decoder writes it and the run loop reads it back without a table on
+    /// either side.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::LOr => 0,
+            Self::LAnd => 1,
+            Self::BOr => 2,
+            Self::BXor => 3,
+            Self::BAnd => 4,
+            Self::Sar => 5,
+            Self::Sal => 6,
+            Self::Sr => 7,
+            Self::Add => 8,
+            Self::Sub => 9,
+            Self::Mod => 10,
+            Self::Div => 11,
+            Self::IDiv => 12,
+            Self::Mul => 13,
+        }
+    }
+
+    /// The operator an operand byte names, when it names one.
+    pub fn from_code(code: u8) -> Option<Self> {
+        let operator = match code {
+            0 => Self::LOr,
+            1 => Self::LAnd,
+            2 => Self::BOr,
+            3 => Self::BXor,
+            4 => Self::BAnd,
+            5 => Self::Sar,
+            6 => Self::Sal,
+            7 => Self::Sr,
+            8 => Self::Add,
+            9 => Self::Sub,
+            10 => Self::Mod,
+            11 => Self::Div,
+            12 => Self::IDiv,
+            13 => Self::Mul,
+            _ => return None,
+        };
+        Some(operator)
+    }
 }
 
 /// The operator an opcode names, when it names one.

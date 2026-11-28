@@ -294,7 +294,7 @@ fn container_object<'a>(
 /// The handle a walk follows: the receiver when the value carries one, and the
 /// object otherwise.
 fn walked_handle(closure: &Closure) -> Option<&Rc<dyn Dispatch>> {
-    closure.objthis.as_ref().or(closure.object.as_ref())
+    closure.objthis().or(closure.object())
 }
 
 /// The address a walk compares to refuse a second descent into one container.
@@ -307,10 +307,7 @@ pub fn identity(object: &dyn Dispatch) -> *const () {
 
 /// The value that holds a container the walk made.
 fn container_value(container: Rc<dyn Dispatch>) -> Variant {
-    Variant::Object(Closure {
-        object: Some(Rc::clone(&container)),
-        objthis: Some(container),
-    })
+    Variant::Object(Closure::bound(container))
 }
 
 /// The whole text of a structured save of `object`.
@@ -414,16 +411,16 @@ pub fn copy_value(value: &Variant, stack: &mut Vec<*const ()>) -> Result<Variant
     let Variant::Object(closure) = value else {
         return Ok(value.clone());
     };
-    let Some(object) = closure.object.as_deref() else {
+    let Some(object) = closure.object() else {
         return Ok(value.clone());
     };
-    let Some(kind) = container_kind(object) else {
+    let Some(kind) = container_kind(&**object) else {
         return Ok(value.clone());
     };
-    if stack.contains(&identity(object)) {
+    if stack.contains(&identity(&**object)) {
         return Ok(Variant::Object(Closure::null()));
     }
-    copy_container(kind, object, stack)
+    copy_container(kind, &**object, stack)
 }
 
 /// The deep copy of a container.
@@ -655,10 +652,7 @@ fn write_object(
     };
     // The comment names the walked handle as both its object and its
     // receiver, so the text is the object's own.
-    let shown = Closure {
-        object: Some(Rc::clone(handle)),
-        objthis: Some(Rc::clone(handle)),
-    };
+    let shown = Closure::bound(Rc::clone(handle));
     let text = Variant::Object(shown).to_string()?;
     push_text(out, "null /* (object) \"");
     out.extend_from_slice(text.escape_c().as_utf16());
@@ -1568,7 +1562,9 @@ pub fn load_struct_into(
     }
     let value = read_struct_stream(name, mode)?;
     let root = match &value {
-        Variant::Object(closure) => closure.object.as_deref().and_then(container_kind),
+        Variant::Object(closure) => closure
+            .object()
+            .and_then(|object| container_kind(&**object)),
         Variant::Void
         | Variant::Integer(_)
         | Variant::Real(_)
@@ -1582,10 +1578,10 @@ pub fn load_struct_into(
         let Variant::Object(closure) = &value else {
             return Err(StructError::Read);
         };
-        let Some(source) = closure.object.as_deref() else {
+        let Some(source) = closure.object() else {
             return Err(StructError::Read);
         };
-        assign_members(receiver.object, source)?;
+        assign_members(receiver.object, &**source)?;
         let answer = receiver.handle.clone();
         if let Some(answer) = answer {
             return Ok(answer);
@@ -1644,17 +1640,17 @@ pub fn assign_into(
     let Variant::Object(closure) = source else {
         return Err(StructError::NullAccess);
     };
-    let Some(object) = closure.objthis.as_deref().or(closure.object.as_deref()) else {
+    let Some(object) = walked_handle(closure) else {
         return Err(StructError::NullAccess);
     };
-    if container_kind(object) == Some(Container::Array) {
+    if container_kind(&**object) == Some(Container::Array) {
         if clear {
             clear_object(destination).map_err(member_error)?;
         }
-        let count = array_count(object)?;
+        let count = array_count(&**object)?;
         let mut index = 0usize;
         while index < count {
-            let name = array_element(object, index)?;
+            let name = array_element(&**object, index)?;
             let name = name
                 .to_string()
                 .map_err(|_| StructError::Members(ObjectError::CallNotServed))?;
@@ -1662,7 +1658,7 @@ pub fn assign_into(
             if index >= count {
                 break;
             }
-            let value = array_element(object, index)?;
+            let value = array_element(&**object, index)?;
             index += 1;
             destination
                 .prop_set(
@@ -1678,7 +1674,7 @@ pub fn assign_into(
     if clear {
         clear_object(destination).map_err(member_error)?;
     }
-    assign_members(destination, object)
+    assign_members(destination, &**object)
 }
 
 /// Copies `source`'s structure into `destination`, one deep copy per value.
@@ -1692,14 +1688,14 @@ pub fn assign_struct_into(destination: &dyn Dispatch, source: &Variant) -> Resul
     let Variant::Object(closure) = source else {
         return Err(StructError::NullAccess);
     };
-    let Some(object) = closure.objthis.as_deref().or(closure.object.as_deref()) else {
+    let Some(object) = walked_handle(closure) else {
         return Err(StructError::NullAccess);
     };
-    if container_kind(object) != Some(Container::Dictionary) {
+    if container_kind(&**object) != Some(Container::Dictionary) {
         return Err(StructError::NotAContainer);
     }
     clear_object(destination).map_err(member_error)?;
-    let mut stack = vec![identity(object)];
+    let mut stack = vec![identity(&**object)];
     let mut failure = None;
     object
         .enum_members(MemberFlags::IGNORE_PROPERTY, &mut |name, flags, value| {
@@ -1867,19 +1863,13 @@ mod tests {
     /// The value that holds a dictionary the test created.
     fn dictionary_value(dictionary: &Rc<Dictionary>) -> Variant {
         let handle: Rc<dyn Dispatch> = dictionary.clone();
-        Variant::Object(Closure {
-            object: Some(handle),
-            objthis: None,
-        })
+        Variant::Object(Closure::new(handle))
     }
 
     /// The value that holds an array the test created.
     fn array_value(array: &Rc<ArrayObject>) -> Variant {
         let handle: Rc<dyn Dispatch> = array.clone();
-        Variant::Object(Closure {
-            object: Some(handle),
-            objthis: None,
-        })
+        Variant::Object(Closure::new(handle))
     }
 
     // reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:745-758
@@ -2110,14 +2100,7 @@ mod tests {
         let dictionary = Dictionary::new();
         // a plain object is neither container, so the save writes it as one
         let handle: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
-        write(
-            &dictionary,
-            "other",
-            Variant::from(Closure {
-                object: Some(handle),
-                objthis: None,
-            }),
-        );
+        write(&dictionary, "other", Variant::from(Closure::new(handle)));
         let text = saved(&dictionary);
         assert!(
             text.starts_with("(const) %[\r\n \"other\" => null /* (object) \"(object 0x"),
@@ -2173,7 +2156,10 @@ mod tests {
         let Variant::Object(closure) = value else {
             panic!("the body describes an object");
         };
-        let object = closure.object.expect("the body describes an object");
+        let object = closure
+            .object()
+            .cloned()
+            .expect("the body describes an object");
         assert_eq!(container_kind(&*object), Some(Container::Dictionary));
         assert_eq!(
             object
@@ -2215,7 +2201,7 @@ mod tests {
         let Variant::Object(list) = list else {
             panic!("the list is an object");
         };
-        let list = list.object.expect("the list is an object");
+        let list = list.object().cloned().expect("the list is an object");
         assert_eq!(container_kind(&*list), Some(Container::Array));
         assert!(
             matches!(
@@ -2241,7 +2227,10 @@ mod tests {
         let Variant::Object(closure) = value else {
             panic!("the body describes an object");
         };
-        let object = closure.object.expect("the body describes an object");
+        let object = closure
+            .object()
+            .cloned()
+            .expect("the body describes an object");
         object
             .prop_get(&name("0"), MemberFlags::NONE, None)
             .expect("the element is read")
@@ -2301,10 +2290,7 @@ mod tests {
 
         // the receiver is the container and the object is empty: the walk
         // follows the receiver
-        let receiver_value = Variant::Object(Closure {
-            object: None,
-            objthis: Some(Rc::clone(&inner_handle)),
-        });
+        let receiver_value = Variant::Object(Closure::with(None, Some(Rc::clone(&inner_handle))));
         assert_eq!(
             frame_body(receiver_value.clone()),
             [0x91, 0x81, 0xA1, 0x78, 0x00, 0x01],
@@ -2320,10 +2306,8 @@ mod tests {
         // the receiver is no container and the object is one: the walk
         // follows the receiver, so the value is the null object
         let other: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
-        let object_value = Variant::Object(Closure {
-            object: Some(Rc::clone(&inner_handle)),
-            objthis: Some(other),
-        });
+        let object_value =
+            Variant::Object(Closure::with(Some(Rc::clone(&inner_handle)), Some(other)));
         assert_eq!(
             frame_body(object_value.clone()),
             [0x91, 0xC0],
@@ -2420,7 +2404,7 @@ mod tests {
         let Variant::Object(copied) = copied else {
             panic!("the copy is an object");
         };
-        let copied = copied.object.expect("the copy is an object");
+        let copied = copied.object().cloned().expect("the copy is an object");
         assert!(
             !Rc::ptr_eq(&copied, &inner_handle),
             "the member must be a new dictionary"
@@ -2449,7 +2433,7 @@ mod tests {
 
     impl StructObjects for Named {
         fn dictionary(&self, value: &Closure) -> Option<&Dictionary> {
-            let object = value.object.as_ref()?;
+            let object = value.object()?;
             if Rc::ptr_eq(object, &self.handle) {
                 return Some(self.dictionary.as_ref());
             }
@@ -2470,14 +2454,7 @@ mod tests {
             dictionary: Rc::clone(&inner),
         };
         let outer = Dictionary::new();
-        write(
-            &outer,
-            "inner",
-            Variant::from(Closure {
-                object: Some(plain),
-                objthis: None,
-            }),
-        );
+        write(&outer, "inner", Variant::from(Closure::new(plain)));
 
         // the class names identify nothing, so the caller's answer is the one
         // the walk follows

@@ -279,22 +279,19 @@ impl RandomGenerator {
     /// Every failure is the one refusal the member raises: the object is not
     /// a reconstructible state.
     fn randomize_from_object(&mut self, closure: &Closure) -> Result<(), RandomError> {
-        let object = closure
-            .object
-            .as_deref()
-            .ok_or(RandomError::NotReconstructive)?;
-        let objthis = closure.objthis.as_deref();
+        let object = closure.object().ok_or(RandomError::NotReconstructive)?;
+        let objthis = closure.objthis().map(|handle| &**handle);
         let state = self
-            .member(object, objthis, "state")?
+            .member(&**object, objthis, "state")?
             .to_string()
             .map_err(|_| RandomError::NotReconstructive)?;
         let state = parse_state(&state)?;
-        let left = self.member(object, objthis, "left")?;
+        let left = self.member(&**object, objthis, "left")?;
         let left = field32(
             left.to_integer()
                 .map_err(|_| RandomError::NotReconstructive)?,
         );
-        let next = self.member(object, objthis, "next")?;
+        let next = self.member(&**object, objthis, "next")?;
         let next = field32(
             next.to_integer()
                 .map_err(|_| RandomError::NotReconstructive)?,
@@ -434,10 +431,7 @@ fn serialize_value(state: SerializedState) -> Result<Variant, RandomError> {
             Some(object.as_ref()),
         )?;
     }
-    Ok(Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object),
-    }))
+    Ok(Variant::Object(Closure::bound(object)))
 }
 
 /// The failure of a generator operation.
@@ -793,10 +787,7 @@ mod tests {
         value("state", Variant::String(state.state));
         value("left", Variant::Integer(state.left));
         value("next", Variant::Integer(state.next));
-        let object = Variant::Object(Closure {
-            object: Some(dictionary.clone()),
-            objthis: Some(dictionary),
-        });
+        let object = Variant::Object(Closure::bound(dictionary));
         let mut restored = RandomGenerator::seeded(2);
         restored
             .randomize(&[object], Seed::Time(0))

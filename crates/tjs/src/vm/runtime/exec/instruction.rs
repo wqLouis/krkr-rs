@@ -1,4 +1,5 @@
-//! The decoded instruction stream: one entry per instruction, operands resolved.
+//! The decoded instruction stream: the instructions a context runs, encoded as
+//! bytes with their operands resolved.
 //!
 //! The code stream is words: an opcode, then operands that are a byte offset
 //! into a frame, an offset into a constant area, or a distance to a code
@@ -7,24 +8,40 @@
 //!
 //! | operand | in the stream | here |
 //! |---|---|---|
-//! | a register | a byte offset from the frame base | a slot of the frame's block |
-//! | a constant | a byte offset into the constant area | an index into it |
-//! | a jump | a distance in code words | an index into the stream |
+//! | a register | a byte offset from the frame base | a `u16` slot of the frame's block |
+//! | a constant | a byte offset into the constant area | a `u32` index into it |
+//! | a jump | a distance in code words | a distance in decoded bytes |
 //! | an argument list | a count and a tail of registers | a range of one table |
 //!
-//! The run loop then walks a slice with a plain position: no address is scaled,
-//! no alignment is checked and no operand is proved in range per instruction,
-//! because the conversion either produced an in-range value or refused the
-//! stream.
+//! The run loop then walks a slice of bytes with a plain position: no address is
+//! scaled, no alignment is checked and no operand is proved in range per
+//! instruction, because the conversion either produced an in-range value or
+//! refused the stream.
+//!
+//! # Why bytes and not a structure per instruction
+//!
+//! An instruction is decoded once and run many times, so what the loop walks is
+//! a compact encoding: one tag byte, then the operands that tag names, the
+//! instructions an executed script spends its time in first. A step of the loop
+//! reads a few bytes of one cache line instead of a structure of forty, and the
+//! operand a tag names sits in the same line as the tag that named it.
+//!
+//! The tags, their names and their lengths are one list ([`tag`]). A call is the
+//! one instruction whose operands are wider than the stream should carry (a
+//! name, an argument range and a code position), so it carries an index into a
+//! table of calls beside the stream instead.
 //!
 //! # What the conversion refuses
 //!
 //! A word that is not an opcode, a stream that ends inside an instruction, a
 //! register outside the frame's window, a constant outside the constant area, a
-//! jump outside the stream, an argument flag that is not one — each is a defect
-//! in the stream and is refused with the failure the encoding names for it. A
-//! script cannot reach this: its text compiles into a stream that is in range by
-//! construction, and a stream that is not is refused rather than run.
+//! jump outside the stream, an argument flag that is not one, a frame larger than
+//! a register slot holds, a member instruction whose flags are not ones the
+//! encoding carries, and an instruction whose encoded length is not the one its
+//! tag names — each is a defect in the stream and is refused with the failure the
+//! encoding names for it. A script cannot reach this: its text compiles into a
+//! stream that is in range by construction, and a stream that is not is refused
+//! rather than run.
 
 use super::Fault;
 use super::decode::{self, Operator, PropertyForm};
@@ -37,21 +54,34 @@ use crate::vm::runtime::object::MemberFlags;
 /// offset, its alignment and the frame base are spent here and not per
 /// instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slot(u32);
+pub struct Slot(u16);
 
 impl Slot {
     /// The slot an instruction keeps no result in.
-    pub const DISCARD: Self = Self(u32::MAX);
+    pub const DISCARD: Self = Self(u16::MAX);
+
+    /// The greatest number of values a frame may hold.
+    ///
+    /// A slot is a `u16` and [`Self::DISCARD`] is the largest value one carries,
+    /// so a block of this many values still has a slot for every register and a
+    /// value that names none: an index of 65 535 is the discard register. A
+    /// stream whose window is larger is refused rather than truncated.
+    pub const LIMIT: i32 = u16::MAX as i32;
 
     /// A slot of the given block index.
-    pub(super) fn of(index: u32) -> Self {
+    pub(super) fn of(index: u16) -> Self {
         Self(index)
     }
 
     /// The block index.
     #[inline]
     pub(super) fn index(self) -> usize {
-        self.0 as usize
+        usize::from(self.0)
+    }
+
+    /// The encoded slot: the block index, or the value that names none.
+    fn code(self) -> u16 {
+        self.0
     }
 }
 
@@ -109,10 +139,12 @@ pub enum Arguments {
 
 /// What one instruction does, and what it does it to.
 ///
-/// The fields are the ones the arm reads, in the order it reads them, already
-/// resolved: a [`Slot`] indexes the frame's block, a `u32` constant is an index
-/// into the constant area, a `u32` target is an index into the stream, and an
-/// [`Arguments`] is a range of the argument table.
+/// This is the decoder's own description, and it is what the encoder walks: the
+/// run loop reads the encoded form ([`tag`]), not this. The fields are the ones
+/// the arm reads, in the order it reads them, already resolved: a [`Slot`]
+/// indexes the frame's block, a `u32` constant is an index into the constant
+/// area, a `usize` target is an index into the instruction list the encoder
+/// writes, and an [`Arguments`] is a range of the argument table.
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     /// Nothing to do.
@@ -289,7 +321,7 @@ pub enum Op {
     },
     /// Answer the result.
     Return,
-    /// Leave a protected region, answering the result.
+    /// Leave the innermost open protected region.
     ExitProtected,
     /// Compile and run the script text a register holds.
     Evaluate {
@@ -431,7 +463,8 @@ pub enum Op {
         /// The register the name is in.
         name: Slot,
     },
-    /// Run a protected region, and the catch's body if it fails.
+    /// Open a protected region: a failure inside it resumes at the entry's
+    /// target with the value in the entry's register.
     Enter(Protected),
     /// Throw the value a register holds.
     Throw {
@@ -440,6 +473,75 @@ pub enum Op {
         /// The instruction's code position, for a trace.
         at: u32,
     },
+    /// `%d = %s` followed by `%d op= %o`, as one instruction.
+    ///
+    /// The copy runs first, so the register the operator reads is the one the
+    /// copy wrote, whichever registers the two halves share.
+    CopyOperateReg {
+        /// The register the copy writes, and the operator's left operand.
+        dst: Slot,
+        /// The register the copy reads.
+        source: Slot,
+        /// The operator.
+        operator: Operator,
+        /// The register the operator's right operand is in.
+        operand: Slot,
+    },
+    /// `%l < %r` followed by the jump that reads the flag it set, as one
+    /// instruction.
+    LessJumpIfNotFlag {
+        /// The left operand.
+        left: Slot,
+        /// The right operand.
+        right: Slot,
+        /// The instruction index the flag's falsity jumps to.
+        target: usize,
+    },
+    /// `%d = #v` followed by `%l < %r` whose left operand is `%d`, as one
+    /// instruction.
+    ///
+    /// The constant is stored before the comparison runs, so the register the
+    /// comparison reads is the one the store wrote, whichever registers the two
+    /// halves share.
+    ConstLess {
+        /// The register the constant is stored in, and the comparison's left
+        /// operand.
+        dst: Slot,
+        /// The constant-area index.
+        value: u32,
+        /// The right operand.
+        right: Slot,
+    },
+}
+
+impl Op {
+    /// The instruction this one jumps to, when it jumps.
+    ///
+    /// A protected region's target is one: nothing jumps there, but the entry
+    /// names an instruction, and an instruction is what the stream must still
+    /// start one at.
+    fn target(&self) -> Option<usize> {
+        match self {
+            Self::Jump { target }
+            | Self::JumpIfFlag { target }
+            | Self::JumpIfNotFlag { target }
+            | Self::LessJumpIfNotFlag { target, .. } => Some(*target),
+            Self::Enter(entry) => Some(entry.target),
+            _ => None,
+        }
+    }
+
+    /// Points the instruction at the instruction the fused list puts it at.
+    fn relink(&mut self, map: &[usize]) {
+        match self {
+            Self::Jump { target }
+            | Self::JumpIfFlag { target }
+            | Self::JumpIfNotFlag { target }
+            | Self::LessJumpIfNotFlag { target, .. } => *target = map[*target],
+            Self::Enter(entry) => entry.target = map[entry.target],
+            _ => {}
+        }
+    }
 }
 
 /// The operands of a call instruction.
@@ -462,25 +564,271 @@ pub struct Call {
 /// The operands of a protected region.
 #[derive(Clone, Copy, Debug)]
 pub struct Protected {
-    /// The instruction index the catch's body starts at.
+    /// The stream position the catch's body starts at.
     pub target: usize,
     /// The register the failure is handed to.
     pub register: Slot,
 }
 
-/// One instruction: what it does, and the code position it came from.
-#[derive(Clone, Copy, Debug)]
-pub struct Instruction {
-    /// The word position the instruction starts at.
-    pub at: u32,
-    /// What it does.
-    pub op: Op,
-}
+/// The tags the decoder writes, by the instruction they introduce.
+///
+/// The families occupy a run of tags whose low bits are the operand the family
+/// varies on — a form, a flag — so the arm that runs one reads the operand back
+/// out of the tag instead of out of the stream, and the encoder writes the tag
+/// from the operand.
+pub mod tag {
+    use super::Form;
+    use super::decode::PropertyForm;
+    use crate::vm::runtime::object::MemberFlags;
 
-impl Instruction {
-    /// The code position a trace names for this instruction.
-    pub fn position(&self) -> usize {
-        self.at as usize
+    /// The instruction tags: the byte that names an instruction, its name, the
+    /// constant that carries its length, and that length.
+    ///
+    /// The list is the encoding: a tag's position is its value, its name is what
+    /// a message and a counter call it, and its length is how many bytes the tag
+    /// and its operands take. The list is dense and ordered, which the macro
+    /// checks at compile time — a tag is an index into [`SIZES`] and into the
+    /// counters, and a gap would shift one of them.
+    ///
+    /// The order is the frequency the instructions run at: the register copy,
+    /// the compound assignment, the constant load and the compare-and-jump of a
+    /// loop head come first; the instruction a script runs once (an evaluate, a
+    /// throw) comes after them.
+    macro_rules! tags {
+        ($($value:literal $name:ident $length:ident $label:literal $size:literal),* $(,)?) => {
+            $(
+                #[doc = concat!("The tag of ", $label, ".")]
+                pub const $name: u8 = $value;
+            )*
+            $(
+                #[doc = concat!("The encoded length of ", $label, ", its tag included.")]
+                pub const $length: usize = $size;
+            )*
+            /// The number of instruction tags.
+            pub const COUNT: usize = <[()]>::len(&[$({ let _ = $name; }),*]);
+            /// The name of each tag, in tag order: what the operation counters
+            /// report and what a message spells.
+            #[cfg(feature = "op-count")]
+            pub const NAMES: [&str; COUNT] = [$($label),*];
+            /// The length of each tag's instruction, by tag value: what the
+            /// decoder checks the bytes it wrote against. A byte that introduces
+            /// no instruction is zero and is never read.
+            pub const SIZES: [u8; 256] = {
+                let mut table = [0u8; 256];
+                $(table[$name as usize] = $size;)*
+                table
+            };
+            const _: () = {
+                let mut expected = 0u8;
+                $(
+                    assert!($name == expected, "the instruction tags are dense and in order");
+                    expected += 1;
+                )*
+            };
+        };
+    }
+
+    tags![
+        // the loop: a copy, a compound assignment, a constant load, a comparison,
+        // the flag jump after it and the step of a counted loop
+        0  COPY             SIZE_COPY              "Copy"                     5,
+        1  OPERATEREG       SIZE_OPERATEREG        "OperateReg"               6,
+        2  CONST            SIZE_CONST             "Const"                    7,
+        3  JNF              SIZE_JNF               "JumpIfNotFlag"            3,
+        4  LESS             SIZE_LESS              "Less"                     5,
+        5  EQUAL            SIZE_EQUAL             "Equal"                    5,
+        6  STEPREG_UP       SIZE_STEPREG_UP        "StepRegUp"                3,
+        7  STEPREG_DOWN     SIZE_STEPREG_DOWN      "StepRegDown"              3,
+        8  JMP              SIZE_JMP               "Jump"                     3,
+        9  JF               SIZE_JF                "JumpIfFlag"               3,
+        10 GREATER          SIZE_GREATER           "Greater"                  5,
+        11 DISCRETEQUAL     SIZE_DISCRETEQUAL      "DiscernEqual"             5,
+        // the condition flag
+        12 TRUTH            SIZE_TRUTH             "Truth"                    3,
+        13 FALSITY          SIZE_FALSITY           "Falsity"                  3,
+        14 CLEAR            SIZE_CLEAR             "Clear"                    3,
+        15 STORE_FLAG       SIZE_STORE_FLAG        "StoreFlag"                3,
+        16 STORE_NOT_FLAG   SIZE_STORE_NOT_FLAG    "StoreNotFlag"             3,
+        17 NOT_FLAG         SIZE_NOT_FLAG          "NotFlag"                  1,
+        // the result and the return
+        18 RESULT           SIZE_RESULT            "Result"                   3,
+        19 RETURN           SIZE_RETURN            "Return"                   1,
+        20 NOP              SIZE_NOP               "Nop"                      1,
+        21 DEBUGGER         SIZE_DEBUGGER          "Debugger"                 1,
+        // the single-operand operators
+        22 LOGICAL_NOT      SIZE_LOGICAL_NOT       "LogicalNot"               3,
+        23 COMPLEMENT       SIZE_COMPLEMENT        "Complement"               3,
+        24 NEGATE           SIZE_NEGATE            "Negate"                   3,
+        25 TO_NUMBER        SIZE_TO_NUMBER         "ToNumber"                 3,
+        26 CHARACTER_CODE   SIZE_CHARACTER_CODE    "CharacterCode"            3,
+        27 CHARACTER        SIZE_CHARACTER         "Character"                3,
+        28 TO_INTEGER       SIZE_TO_INTEGER        "ToInteger"                3,
+        29 TO_REAL          SIZE_TO_REAL           "ToReal"                   3,
+        30 TO_STRING        SIZE_TO_STRING         "ToString"                 3,
+        31 TO_OCTET         SIZE_TO_OCTET          "ToOctet"                  3,
+        32 TYPE_OF          SIZE_TYPE_OF           "TypeOf"                   3,
+        33 INSTANCE_OF      SIZE_INSTANCE_OF       "InstanceOf"               5,
+        34 INVALIDATE       SIZE_INVALIDATE        "Invalidate"               3,
+        35 IS_VALID         SIZE_IS_VALID          "IsValid"                  3,
+        36 CLEAR_RUN        SIZE_CLEAR_RUN         "ClearRun"                 7,
+        // a member read: the low bit is the read's flags and the bit
+        // above it the form, the direct form in the low half of each pair
+        37 READMEMBER_D     SIZE_READMEMBER_D      "ReadMemberDirect"         9,
+        38 READMEMBER_DI    SIZE_READMEMBER_DI     "ReadMemberDirectIgnore"   9,
+        39 READMEMBER_I     SIZE_READMEMBER_I      "ReadMemberIndirect"       9,
+        40 READMEMBER_II    SIZE_READMEMBER_II     "ReadMemberIndirectIgnore" 9,
+        // a member write: the two low bits are the flags it carries and
+        // the bit above them its form, so one form's four flag sets are a run
+        41 WRITEMEMBER_D    SIZE_WRITEMEMBER_D     "WriteMemberDirect"        9,
+        42 WRITEMEMBER_DE   SIZE_WRITEMEMBER_DE    "WriteMemberDirectEnsure"  9,
+        43 WRITEMEMBER_DEH  SIZE_WRITEMEMBER_DEH   "WriteMemberDirectHidden"  9,
+        44 WRITEMEMBER_DEI  SIZE_WRITEMEMBER_DEI   "WriteMemberDirectIgnore"  9,
+        45 WRITEMEMBER_I    SIZE_WRITEMEMBER_I     "WriteMemberIndirect"      9,
+        46 WRITEMEMBER_IE   SIZE_WRITEMEMBER_IE    "WriteMemberIndirectEnsure" 9,
+        47 WRITEMEMBER_IEH  SIZE_WRITEMEMBER_IEH   "WriteMemberIndirectHidden" 9,
+        48 WRITEMEMBER_IEI  SIZE_WRITEMEMBER_IEI   "WriteMemberIndirectIgnore" 9,
+        // the other member instructions: the low bit is the form
+        49 DELETEMEMBER_D   SIZE_DELETEMEMBER_D    "DeleteMemberDirect"       9,
+        50 DELETEMEMBER_I   SIZE_DELETEMEMBER_I    "DeleteMemberIndirect"     9,
+        51 TYPEOFMEMBER_D   SIZE_TYPEOFMEMBER_D    "TypeOfMemberDirect"       9,
+        52 TYPEOFMEMBER_I   SIZE_TYPEOFMEMBER_I    "TypeOfMemberIndirect"     9,
+        53 READPROPERTY     SIZE_READPROPERTY      "ReadProperty"             5,
+        54 WRITEPROPERTY    SIZE_WRITEPROPERTY     "WriteProperty"            5,
+        // a step on a member: the low bit is the direction and the two
+        // above it the form
+        55 STEPMEMBER_DU    SIZE_STEPMEMBER_DU     "StepMemberDirectUp"       9,
+        56 STEPMEMBER_DD    SIZE_STEPMEMBER_DD     "StepMemberDirectDown"     9,
+        57 STEPMEMBER_IU    SIZE_STEPMEMBER_IU     "StepMemberIndirectUp"     9,
+        58 STEPMEMBER_ID    SIZE_STEPMEMBER_ID     "StepMemberIndirectDown"   9,
+        59 STEPMEMBER_CU    SIZE_STEPMEMBER_CU     "StepMemberClosureUp"      9,
+        60 STEPMEMBER_CD    SIZE_STEPMEMBER_CD     "StepMemberClosureDown"    9,
+        // a compound assignment on a member, one tag per form
+        61 OPERATEMEMBER_D  SIZE_OPERATEMEMBER_D   "OperateMemberDirect"      12,
+        62 OPERATEMEMBER_I  SIZE_OPERATEMEMBER_I   "OperateMemberIndirect"    12,
+        63 OPERATEMEMBER_C  SIZE_OPERATEMEMBER_C   "OperateMemberClosure"     12,
+        // the context instructions
+        64 GLOBAL           SIZE_GLOBAL            "Global"                   3,
+        65 CHANGE_THIS      SIZE_CHANGE_THIS       "ChangeThis"               5,
+        66 PUBLISH_MEMBERS  SIZE_PUBLISH_MEMBERS   "PublishMembers"           1,
+        67 ADD_CLASS_NAME   SIZE_ADD_CLASS_NAME    "AddClassName"             5,
+        // the exception instructions
+        68 ENTER            SIZE_ENTER             "Enter"                    5,
+        69 THROW            SIZE_THROW             "Throw"                    7,
+        70 EXIT_PROTECTED   SIZE_EXIT_PROTECTED    "ExitProtected"            1,
+        // the compile instructions
+        71 EVALUATE         SIZE_EVALUATE          "Evaluate"                 7,
+        72 EVALUATE_DISCARD SIZE_EVALUATE_DISCARD  "EvaluateDiscard"          7,
+        // the escape: a call keeps its operands in the table beside the stream
+        73 CALL             SIZE_CALL              "Call"                     3,
+        // the wide forms: a jump whose distance does not fit a `i16`, and
+        // the entry that opens a region the same way
+        74 JMP_WIDE         SIZE_JMP_WIDE          "JumpWide"                 5,
+        75 JF_WIDE          SIZE_JF_WIDE           "JumpIfFlagWide"           5,
+        76 JNF_WIDE         SIZE_JNF_WIDE          "JumpIfNotFlagWide"        5,
+        77 ENTER_WIDE       SIZE_ENTER_WIDE        "EnterWide"                7,
+        // the pairs a compiled loop head runs as one instruction each, and the
+        // wide form of the fused compare-and-jump
+        78 COPY_OPERATEREG  SIZE_COPY_OPERATEREG   "CopyOperateReg"           8,
+        79 LESS_JNF         SIZE_LESS_JNF          "LessJumpIfNotFlag"        7,
+        80 LESS_JNF_WIDE    SIZE_LESS_JNF_WIDE     "LessJumpIfNotFlagWide"    9,
+        81 CONST_LESS       SIZE_CONST_LESS        "ConstLess"                9,
+    ];
+
+    // a family's tags are a run whose width is the packing its encoder uses, so
+    // the last tag's value is the first's plus the codes the packing spans
+    const _: () = assert!(
+        READMEMBER_D + 3 == READMEMBER_II,
+        "a read is two forms of two flag sets"
+    );
+    const _: () = assert!(
+        WRITEMEMBER_D + 7 == WRITEMEMBER_IEI,
+        "a write is two forms of four flag sets"
+    );
+    const _: () = assert!(DELETEMEMBER_D + 1 == DELETEMEMBER_I);
+    const _: () = assert!(TYPEOFMEMBER_D + 1 == TYPEOFMEMBER_I);
+    const _: () = assert!(
+        STEPMEMBER_DU + 5 == STEPMEMBER_CD,
+        "a step is three forms of two directions"
+    );
+    const _: () = assert!(OPERATEMEMBER_D + 2 == OPERATEMEMBER_C);
+
+    // a family's tags share a length, because the arm that runs the family
+    // advances the position past whichever of them it read
+    const _: () = assert!(SIZE_READMEMBER_D == SIZE_READMEMBER_II);
+    const _: () = assert!(SIZE_READMEMBER_D == SIZE_READMEMBER_DI);
+    const _: () = assert!(SIZE_READMEMBER_D == SIZE_READMEMBER_I);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_IEI);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_DE);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_DEH);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_DEI);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_I);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_IE);
+    const _: () = assert!(SIZE_WRITEMEMBER_D == SIZE_WRITEMEMBER_IEH);
+    const _: () = assert!(SIZE_DELETEMEMBER_D == SIZE_DELETEMEMBER_I);
+    const _: () = assert!(SIZE_TYPEOFMEMBER_D == SIZE_TYPEOFMEMBER_I);
+    const _: () = assert!(SIZE_STEPMEMBER_DU == SIZE_STEPMEMBER_CD);
+    const _: () = assert!(SIZE_STEPMEMBER_DU == SIZE_STEPMEMBER_DD);
+    const _: () = assert!(SIZE_STEPMEMBER_DU == SIZE_STEPMEMBER_IU);
+    const _: () = assert!(SIZE_STEPMEMBER_DU == SIZE_STEPMEMBER_ID);
+    const _: () = assert!(SIZE_STEPMEMBER_DU == SIZE_STEPMEMBER_CU);
+    const _: () = assert!(SIZE_OPERATEMEMBER_D == SIZE_OPERATEMEMBER_C);
+    const _: () = assert!(SIZE_OPERATEMEMBER_D == SIZE_OPERATEMEMBER_I);
+
+    /// The flags a member read's code names.
+    pub fn read_member_flags_of(code: u8) -> MemberFlags {
+        if code & 1 == 0 {
+            MemberFlags::NONE
+        } else {
+            MemberFlags::IGNORE_PROPERTY
+        }
+    }
+
+    /// The form a member read's code names: the bit above the flags bit.
+    pub fn read_member_form_of(code: u8) -> Form {
+        if code & 2 == 0 {
+            Form::Direct
+        } else {
+            Form::Indirect
+        }
+    }
+
+    /// The flags a member write's code names: the low two bits.
+    pub fn write_member_flags_of(code: u8) -> MemberFlags {
+        match code & 3 {
+            0 => MemberFlags::NONE,
+            1 => MemberFlags::ENSURE,
+            2 => MemberFlags::ENSURE | MemberFlags::HIDDEN,
+            _ => MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+        }
+    }
+
+    /// The form a member write's code names: the bit above the flags.
+    pub fn write_member_form_of(code: u8) -> Form {
+        if code & 4 == 0 {
+            Form::Direct
+        } else {
+            Form::Indirect
+        }
+    }
+
+    /// The form a form index names: the direct form is zero, the indirect one
+    /// next and the closure form last.
+    pub fn form_of(index: u8) -> PropertyForm {
+        match index {
+            0 => PropertyForm::Direct,
+            1 => PropertyForm::Indirect,
+            _ => PropertyForm::Closure,
+        }
+    }
+
+    /// The form index a form names, for the two instructions whose tag carries
+    /// it.
+    pub fn form_index(form: PropertyForm) -> u8 {
+        match form {
+            PropertyForm::Direct | PropertyForm::Plain => 0,
+            PropertyForm::Indirect => 1,
+            PropertyForm::Closure => 2,
+        }
     }
 }
 
@@ -493,24 +841,48 @@ pub struct Window {
     pub len: i32,
 }
 
+/// One jump the encoder wrote, and what it needs once the layout is known.
+#[derive(Clone, Copy, Debug)]
+struct Jump {
+    /// The byte position of the distance operand.
+    operand: usize,
+    /// The byte position the instruction ends at.
+    end: usize,
+    /// The instruction index the jump lands on.
+    target: usize,
+    /// Whether the distance is a `i32` rather than a `i16`.
+    wide: bool,
+}
+
+/// An instruction the decoder has resolved and the encoder has not written.
+#[derive(Clone, Copy, Debug)]
+struct Planned {
+    /// What it does.
+    op: Op,
+}
+
 /// The decoded stream of one code area.
 ///
 /// An argument list lives in a table of its own rather than in the instruction,
 /// because it has as many entries as the call has arguments: the instruction
-/// carries the range and the table the entries.
+/// carries the range and the table the entries. A call's operands live in a
+/// second table for the same reason: they are wider than the stream should
+/// carry.
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
-    /// The instructions, in the order they run.
-    instructions: Vec<Instruction>,
+    /// The instructions, in the order they run: a tag byte and its operands.
+    bytes: Vec<u8>,
     /// Every argument list of the stream, in one table.
     arguments: Vec<Argument>,
+    /// Every call of the stream, in one table.
+    calls: Vec<Call>,
 }
 
 impl Stream {
-    /// The instructions, in the order they run.
+    /// The encoded instructions, in the order they run.
     #[inline]
-    pub fn instructions(&self) -> &[Instruction] {
-        &self.instructions
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The entries of one argument list.
@@ -524,6 +896,13 @@ impl Stream {
             .ok_or(Fault::Broken("an argument list is out of range"))
     }
 
+    /// The call an instruction names.
+    pub fn call(&self, index: u16) -> Result<&Call, Fault> {
+        self.calls
+            .get(usize::from(index))
+            .ok_or(Fault::Broken("a call instruction names no call"))
+    }
+
     /// Decodes a code stream into the instructions it runs.
     ///
     /// # Errors
@@ -531,8 +910,15 @@ impl Stream {
     /// The failure the encoding names for the first defect in the stream: a
     /// word that is not an opcode, an instruction that ends past the stream, a
     /// register outside the window, a constant outside the constant area, a
-    /// jump outside the stream, or an argument flag that is not one.
+    /// jump outside the stream, an argument flag that is not one, a frame larger
+    /// than a register slot holds, or an encoded length that is not the one the
+    /// tag names.
     pub fn decode(code: &[i32], window: Window, constants: usize) -> Result<Self, Fault> {
+        if window.len > Slot::LIMIT {
+            return Err(Fault::Broken(
+                "a frame is larger than a register slot holds",
+            ));
+        }
         let mut starts = Vec::new();
         let mut at = 0;
         while at < code.len() {
@@ -546,19 +932,101 @@ impl Stream {
             })?;
             index_of[*start] = index;
         }
-        let mut stream = Self {
-            instructions: Vec::with_capacity(starts.len()),
-            arguments: Vec::new(),
-        };
+        let mut stream = Self::default();
+        let mut planned = Vec::with_capacity(starts.len());
         for start in starts {
             let op = stream.operation(code, start, &index_of, window, constants)?;
-            stream.instructions.push(Instruction {
-                at: u32::try_from(start)
-                    .map_err(|_| Fault::Broken("a code stream is longer than a jump holds"))?,
-                op,
-            });
+            planned.push(Planned { op });
         }
+        let planned = fused(planned);
+        stream.write(&planned)?;
         Ok(stream)
+    }
+
+    /// Writes the encoded stream and the tables beside it.
+    ///
+    /// A jump's distance is written once the layout is known, because a jump may
+    /// reach an instruction the layout has not placed yet. A jump that cannot
+    /// reach its target within a `i16` distance is written wide, which makes the
+    /// stream longer than the narrow layout, so the layout is computed again
+    /// until every narrow jump reaches and the widths stop changing.
+    fn write(&mut self, planned: &[Planned]) -> Result<(), Fault> {
+        let mut wide = vec![false; planned.len()];
+        let offsets = loop {
+            let mut scratch = Vec::new();
+            let mut scratch_calls = Vec::new();
+            let mut scratch_jumps = Vec::new();
+            let mut lengths = Vec::with_capacity(planned.len());
+            for (index, item) in planned.iter().enumerate() {
+                scratch.clear();
+                encode(
+                    &item.op,
+                    wide[index],
+                    &mut scratch,
+                    &mut scratch_calls,
+                    &mut scratch_jumps,
+                )?;
+                lengths.push(scratch.len());
+            }
+            let mut offsets = Vec::with_capacity(planned.len());
+            let mut cursor = 0usize;
+            for length in &lengths {
+                offsets.push(cursor);
+                cursor = cursor.checked_add(*length).ok_or(Fault::Broken(
+                    "a decoded stream is longer than a jump holds",
+                ))?;
+            }
+            let mut widened = false;
+            for (index, item) in planned.iter().enumerate() {
+                if wide[index] {
+                    continue;
+                }
+                let Some(target) = item.op.target() else {
+                    continue;
+                };
+                let end = offsets[index] + lengths[index];
+                let distance = offsets[target] as i64 - end as i64;
+                if i16::try_from(distance).is_err() {
+                    wide[index] = true;
+                    widened = true;
+                }
+            }
+            if !widened {
+                break offsets;
+            }
+        };
+        let mut out = Vec::new();
+        let mut calls = Vec::new();
+        let mut jumps = Vec::new();
+        for (index, item) in planned.iter().enumerate() {
+            let start = out.len();
+            if start != offsets[index] {
+                return Err(Fault::Broken("the decoded layout moved"));
+            }
+            encode(&item.op, wide[index], &mut out, &mut calls, &mut jumps)?;
+            let tag = out[start];
+            let length = usize::from(tag::SIZES[usize::from(tag)]);
+            if out.len() - start != length {
+                return Err(Fault::Broken(
+                    "an instruction is not the length its tag names",
+                ));
+            }
+        }
+        for jump in &jumps {
+            let distance = offsets[jump.target] as i64 - jump.end as i64;
+            if jump.wide {
+                let distance = i32::try_from(distance)
+                    .map_err(|_| Fault::Broken("a jump is longer than its operand holds"))?;
+                out[jump.operand..jump.operand + 4].copy_from_slice(&distance.to_le_bytes());
+            } else {
+                let distance = i16::try_from(distance)
+                    .map_err(|_| Fault::Broken("a jump is longer than its operand holds"))?;
+                out[jump.operand..jump.operand + 2].copy_from_slice(&distance.to_le_bytes());
+            }
+        }
+        self.bytes = out;
+        self.calls = calls;
+        Ok(())
     }
 
     /// The instruction at a word position, decoded.
@@ -907,6 +1375,550 @@ impl Stream {
     }
 }
 
+/// The instructions, with the pairs that run as one fused.
+///
+/// A pair is fused only when the instruction that runs second is not the target
+/// of a jump or of a protected region: that instruction must stay one the stream
+/// can start at, and fusing deletes it. The instruction that runs first keeps its
+/// position, so a target of it still names the fused instruction.
+///
+/// # The pairs that are not fused
+///
+/// * `ReadMember` then `Call`: the call takes its receiver from the member it
+///   names only when the call names one, and a plain call's receiver is the
+///   frame's. Fusing would have to prove the two receiver rules equal for every
+///   callee kind, and the call's own work dominates the one dispatch the fuse
+///   would save.
+/// * `Truth` and `Falsity` then `JumpIfNotFlag`: the three pairs below cover the
+///   loop heads the corpus runs; a fourth family of tags is a second change with
+///   its own measurement.
+/// * `OperateReg` then `JumpIfNotFlag`: the operator raises on a value it cannot
+///   convert, so the fused instruction would have to keep its own effect and
+///   report the failure of its second half — and the flag the jump reads is not
+///   the operator's.
+/// * `Const` then `OperateReg`: the constant's register is the operator's left
+///   operand only in a shape the generator does not emit, and the shape it does
+///   emit — a constant the comparison reads — is the one `ConstLess` covers.
+fn fused(planned: Vec<Planned>) -> Vec<Planned> {
+    let mut targeted = vec![false; planned.len()];
+    for item in &planned {
+        if let Some(target) = item.op.target() {
+            targeted[target] = true;
+        }
+    }
+    let mut out: Vec<Planned> = Vec::with_capacity(planned.len());
+    let mut map = vec![0usize; planned.len()];
+    let mut cursor = 0;
+    while cursor < planned.len() {
+        let first = planned[cursor];
+        let pair = match planned.get(cursor + 1) {
+            Some(next) if !targeted[cursor + 1] => fused_pair(&first.op, &next.op),
+            _ => None,
+        };
+        match pair {
+            Some(op) => {
+                map[cursor] = out.len();
+                map[cursor + 1] = out.len();
+                out.push(Planned { op });
+                cursor += 2;
+            }
+            None => {
+                map[cursor] = out.len();
+                out.push(first);
+                cursor += 1;
+            }
+        }
+    }
+    for item in &mut out {
+        item.op.relink(&map);
+    }
+    out
+}
+
+/// The one instruction a pair of instructions becomes, when the pair is one the
+/// encoding carries.
+fn fused_pair(first: &Op, second: &Op) -> Option<Op> {
+    match (first, second) {
+        // the copy writes the register the operator reads first
+        (
+            Op::Copy { dst, source },
+            Op::OperateReg {
+                operator,
+                target,
+                source: operand,
+            },
+        ) if dst == target => Some(Op::CopyOperateReg {
+            dst: *dst,
+            source: *source,
+            operator: *operator,
+            operand: *operand,
+        }),
+        // the comparison sets the flag the jump reads, and nothing runs between
+        (Op::Less { left, right }, Op::JumpIfNotFlag { target }) => Some(Op::LessJumpIfNotFlag {
+            left: *left,
+            right: *right,
+            target: *target,
+        }),
+        // the constant is the comparison's left operand
+        (Op::Const { dst, value }, Op::Less { left, right }) if dst == left => {
+            Some(Op::ConstLess {
+                dst: *dst,
+                value: *value,
+                right: *right,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Writes one instruction's tag and operands.
+fn encode(
+    op: &Op,
+    wide: bool,
+    out: &mut Vec<u8>,
+    calls: &mut Vec<Call>,
+    jumps: &mut Vec<Jump>,
+) -> Result<(), Fault> {
+    match op {
+        Op::Nop => push_tag(out, tag::NOP),
+        Op::Debugger => push_tag(out, tag::DEBUGGER),
+        Op::Const { dst, value } => {
+            push_tag(out, tag::CONST);
+            push_slot(out, *dst);
+            push_word(out, *value);
+        }
+        Op::Copy { dst, source } => {
+            push_tag(out, tag::COPY);
+            push_slot(out, *dst);
+            push_slot(out, *source);
+        }
+        Op::Clear { dst } => {
+            push_tag(out, tag::CLEAR);
+            push_slot(out, *dst);
+        }
+        Op::ClearRun { start, count } => {
+            push_tag(out, tag::CLEAR_RUN);
+            push_slot(out, *start);
+            push_word(out, *count);
+        }
+        Op::Truth { source } => {
+            push_tag(out, tag::TRUTH);
+            push_slot(out, *source);
+        }
+        Op::Falsity { source } => {
+            push_tag(out, tag::FALSITY);
+            push_slot(out, *source);
+        }
+        Op::Equal { left, right } => {
+            push_tag(out, tag::EQUAL);
+            push_slot(out, *left);
+            push_slot(out, *right);
+        }
+        Op::DiscernEqual { left, right } => {
+            push_tag(out, tag::DISCRETEQUAL);
+            push_slot(out, *left);
+            push_slot(out, *right);
+        }
+        Op::Less { left, right } => {
+            push_tag(out, tag::LESS);
+            push_slot(out, *left);
+            push_slot(out, *right);
+        }
+        Op::Greater { left, right } => {
+            push_tag(out, tag::GREATER);
+            push_slot(out, *left);
+            push_slot(out, *right);
+        }
+        Op::StoreFlag { dst } => {
+            push_tag(out, tag::STORE_FLAG);
+            push_slot(out, *dst);
+        }
+        Op::StoreNotFlag { dst } => {
+            push_tag(out, tag::STORE_NOT_FLAG);
+            push_slot(out, *dst);
+        }
+        Op::NotFlag => push_tag(out, tag::NOT_FLAG),
+        Op::LogicalNot { target } => {
+            push_tag(out, tag::LOGICAL_NOT);
+            push_slot(out, *target);
+        }
+        Op::Complement { target } => {
+            push_tag(out, tag::COMPLEMENT);
+            push_slot(out, *target);
+        }
+        Op::Negate { target } => {
+            push_tag(out, tag::NEGATE);
+            push_slot(out, *target);
+        }
+        Op::ToInteger { target } => {
+            push_tag(out, tag::TO_INTEGER);
+            push_slot(out, *target);
+        }
+        Op::ToReal { target } => {
+            push_tag(out, tag::TO_REAL);
+            push_slot(out, *target);
+        }
+        Op::ToString { target } => {
+            push_tag(out, tag::TO_STRING);
+            push_slot(out, *target);
+        }
+        Op::ToOctet { target } => {
+            push_tag(out, tag::TO_OCTET);
+            push_slot(out, *target);
+        }
+        Op::ToNumber { target } => {
+            push_tag(out, tag::TO_NUMBER);
+            push_slot(out, *target);
+        }
+        Op::CharacterCode { target } => {
+            push_tag(out, tag::CHARACTER_CODE);
+            push_slot(out, *target);
+        }
+        Op::Character { target } => {
+            push_tag(out, tag::CHARACTER);
+            push_slot(out, *target);
+        }
+        Op::TypeOf { target } => {
+            push_tag(out, tag::TYPE_OF);
+            push_slot(out, *target);
+        }
+        Op::InstanceOf { target, class } => {
+            push_tag(out, tag::INSTANCE_OF);
+            push_slot(out, *target);
+            push_slot(out, *class);
+        }
+        Op::Invalidate { target } => {
+            push_tag(out, tag::INVALIDATE);
+            push_slot(out, *target);
+        }
+        Op::IsValid { target } => {
+            push_tag(out, tag::IS_VALID);
+            push_slot(out, *target);
+        }
+        Op::Jump { target } => {
+            let tag = if wide { tag::JMP_WIDE } else { tag::JMP };
+            push_tag(out, tag);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::JumpIfFlag { target } => {
+            let tag = if wide { tag::JF_WIDE } else { tag::JF };
+            push_tag(out, tag);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::JumpIfNotFlag { target } => {
+            let tag = if wide { tag::JNF_WIDE } else { tag::JNF };
+            push_tag(out, tag);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::Result { source } => {
+            push_tag(out, tag::RESULT);
+            push_slot(out, *source);
+        }
+        Op::Return => push_tag(out, tag::RETURN),
+        Op::ExitProtected => push_tag(out, tag::EXIT_PROTECTED),
+        Op::Evaluate { text, keep, at } => {
+            let tag = if *keep {
+                tag::EVALUATE
+            } else {
+                tag::EVALUATE_DISCARD
+            };
+            push_tag(out, tag);
+            push_slot(out, *text);
+            push_word(out, *at);
+        }
+        Op::StepReg { up, target } => {
+            let tag = if *up {
+                tag::STEPREG_UP
+            } else {
+                tag::STEPREG_DOWN
+            };
+            push_tag(out, tag);
+            push_slot(out, *target);
+        }
+        Op::StepMember {
+            up,
+            form,
+            target,
+            object,
+            name,
+        } => {
+            let offset = tag::form_index(*form) * 2 + u8::from(*up);
+            push_tag(out, tag::STEPMEMBER_DU + offset);
+            push_slot(out, *target);
+            push_slot(out, *object);
+            push_name(out, name);
+        }
+        Op::OperateReg {
+            operator,
+            target,
+            source,
+        } => {
+            push_tag(out, tag::OPERATEREG);
+            push_byte(out, operator.code());
+            push_slot(out, *target);
+            push_slot(out, *source);
+        }
+        Op::OperateMember {
+            operator,
+            form,
+            target,
+            object,
+            name,
+            parameter,
+        } => {
+            let offset = tag::form_index(*form);
+            push_tag(out, tag::OPERATEMEMBER_D + offset);
+            push_byte(out, operator.code());
+            push_slot(out, *target);
+            push_slot(out, *object);
+            push_name(out, name);
+            push_slot(out, *parameter);
+        }
+        Op::ReadMember {
+            form,
+            flags,
+            dst,
+            object,
+            name,
+        } => {
+            let offset = read_member_offset(*flags)?
+                + match form {
+                    Form::Direct => 0,
+                    Form::Indirect => 2,
+                };
+            push_tag(out, tag::READMEMBER_D + offset);
+            push_slot(out, *dst);
+            push_slot(out, *object);
+            push_name(out, name);
+        }
+        Op::WriteMember {
+            form,
+            flags,
+            object,
+            name,
+            value,
+        } => {
+            let offset = write_member_offset(*flags)?
+                + match form {
+                    Form::Direct => 0,
+                    Form::Indirect => 4,
+                };
+            push_tag(out, tag::WRITEMEMBER_D + offset);
+            push_slot(out, *object);
+            push_name(out, name);
+            push_slot(out, *value);
+        }
+        Op::DeleteMember {
+            form,
+            dst,
+            object,
+            name,
+        } => {
+            let offset = match form {
+                Form::Direct => 0,
+                Form::Indirect => 1,
+            };
+            push_tag(out, tag::DELETEMEMBER_D + offset);
+            push_slot(out, *dst);
+            push_slot(out, *object);
+            push_name(out, name);
+        }
+        Op::TypeOfMember {
+            form,
+            flags,
+            dst,
+            object,
+            name,
+        } => {
+            if *flags != MemberFlags::MUST_EXIST {
+                return Err(Fault::Broken("a member type names flags it cannot carry"));
+            }
+            let offset = match form {
+                Form::Direct => 0,
+                Form::Indirect => 1,
+            };
+            push_tag(out, tag::TYPEOFMEMBER_D + offset);
+            push_slot(out, *dst);
+            push_slot(out, *object);
+            push_name(out, name);
+        }
+        Op::ReadProperty { dst, object } => {
+            push_tag(out, tag::READPROPERTY);
+            push_slot(out, *dst);
+            push_slot(out, *object);
+        }
+        Op::WriteProperty { object, value } => {
+            push_tag(out, tag::WRITEPROPERTY);
+            push_slot(out, *object);
+            push_slot(out, *value);
+        }
+        Op::Call(call) => {
+            let index = u16::try_from(calls.len())
+                .map_err(|_| Fault::Broken("a stream holds more calls than a call index holds"))?;
+            calls.push(*call);
+            push_tag(out, tag::CALL);
+            push_index(out, index);
+        }
+        Op::Global { dst } => {
+            push_tag(out, tag::GLOBAL);
+            push_slot(out, *dst);
+        }
+        Op::ChangeThis { target, receiver } => {
+            push_tag(out, tag::CHANGE_THIS);
+            push_slot(out, *target);
+            push_slot(out, *receiver);
+        }
+        Op::PublishMembers => push_tag(out, tag::PUBLISH_MEMBERS),
+        Op::AddClassName { target, name } => {
+            push_tag(out, tag::ADD_CLASS_NAME);
+            push_slot(out, *target);
+            push_slot(out, *name);
+        }
+        Op::Enter(entry) => {
+            let tag = if wide { tag::ENTER_WIDE } else { tag::ENTER };
+            push_tag(out, tag);
+            let operand = out.len();
+            push_gap(out, if wide { 4 } else { 2 });
+            push_slot(out, entry.register);
+            jumps.push(Jump {
+                operand,
+                end: out.len(),
+                target: entry.target,
+                wide,
+            });
+        }
+        Op::CopyOperateReg {
+            dst,
+            source,
+            operator,
+            operand,
+        } => {
+            push_tag(out, tag::COPY_OPERATEREG);
+            push_slot(out, *dst);
+            push_slot(out, *source);
+            push_byte(out, operator.code());
+            push_slot(out, *operand);
+        }
+        Op::LessJumpIfNotFlag {
+            left,
+            right,
+            target,
+        } => {
+            let tag = if wide {
+                tag::LESS_JNF_WIDE
+            } else {
+                tag::LESS_JNF
+            };
+            push_tag(out, tag);
+            push_slot(out, *left);
+            push_slot(out, *right);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::ConstLess { dst, value, right } => {
+            push_tag(out, tag::CONST_LESS);
+            push_slot(out, *dst);
+            push_word(out, *value);
+            push_slot(out, *right);
+        }
+        Op::Throw { value, at } => {
+            push_tag(out, tag::THROW);
+            push_slot(out, *value);
+            push_word(out, *at);
+        }
+    }
+    Ok(())
+}
+
+/// Writes a jump's distance operand and answers the jump to patch.
+///
+/// The distance is filled once the layout is known. What it lands on is the
+/// instruction's own end plus the distance, so the run loop advances its position
+/// past the instruction and adds the distance to that.
+fn push_distance(out: &mut Vec<u8>, wide: bool, target: usize) -> Jump {
+    let operand = out.len();
+    push_gap(out, if wide { 4 } else { 2 });
+    Jump {
+        operand,
+        end: out.len(),
+        target,
+        wide,
+    }
+}
+
+/// The one-bit offset a member read's flags are carried in.
+fn read_member_offset(flags: MemberFlags) -> Result<u8, Fault> {
+    if flags == MemberFlags::NONE {
+        Ok(0)
+    } else if flags == MemberFlags::IGNORE_PROPERTY {
+        Ok(1)
+    } else {
+        Err(Fault::Broken("a member read names flags it cannot carry"))
+    }
+}
+
+/// The two-bit offset a member write's flags are carried in.
+fn write_member_offset(flags: MemberFlags) -> Result<u8, Fault> {
+    let offset = if flags == MemberFlags::NONE {
+        0
+    } else if flags == MemberFlags::ENSURE {
+        1
+    } else if flags == (MemberFlags::ENSURE | MemberFlags::HIDDEN) {
+        2
+    } else if flags == (MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY) {
+        3
+    } else {
+        return Err(Fault::Broken("a member write names flags it cannot carry"));
+    };
+    Ok(offset)
+}
+
+/// One tag byte.
+fn push_tag(out: &mut Vec<u8>, tag: u8) {
+    out.push(tag);
+}
+
+/// One operand byte.
+fn push_byte(out: &mut Vec<u8>, byte: u8) {
+    out.push(byte);
+}
+
+/// One slot: its block index, or the value that names none.
+fn push_slot(out: &mut Vec<u8>, slot: Slot) {
+    push_index(out, slot.code());
+}
+
+/// One two-byte index.
+fn push_index(out: &mut Vec<u8>, index: u16) {
+    out.extend_from_slice(&index.to_le_bytes());
+}
+
+/// One four-byte word.
+fn push_word(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+/// A member's name, in the four bytes every member instruction spends on it.
+///
+/// The form decides what the four bytes hold: a constant-area index is all four,
+/// a register is the first two and the last two are the zero the encoder writes
+/// for the form that does not read them, and an instruction that names no member
+/// fills none of them.
+fn push_name(out: &mut Vec<u8>, name: &Name) {
+    match name {
+        Name::Constant(index) => push_word(out, *index),
+        Name::Register(slot) => {
+            push_slot(out, *slot);
+            push_gap(out, 2);
+        }
+        Name::None => push_gap(out, 4),
+    }
+}
+
+/// Zero bytes, for an operand the encoder fills once the layout is known.
+fn push_gap(out: &mut Vec<u8>, len: usize) {
+    out.resize(out.len() + len, 0);
+}
+
 /// The flag a call instruction writes before an argument that passes the
 /// register's value: `fatNormal`.
 const FLAG_NORMAL: i32 = 0;
@@ -934,7 +1946,7 @@ fn register(code: &[i32], at: usize, slot: usize, window: Window) -> Result<Slot
     if index < 0 || index >= i64::from(window.len) {
         return Err(Fault::RegisterOutOfWindow { address });
     }
-    u32::try_from(index)
+    u16::try_from(index)
         .map(Slot::of)
         .map_err(|_| Fault::RegisterOutOfWindow { address })
 }
@@ -1016,22 +2028,35 @@ mod tests {
         Window { base: 2, len: 7 }
     }
 
+    /// A decoded stream's bytes.
+    fn emitted(words: &[i32]) -> Vec<u8> {
+        Stream::decode(words, window(), 1)
+            .expect("the stream decodes")
+            .bytes()
+            .to_vec()
+    }
+
+    /// The two bytes at `at`, as a slot.
+    fn slot_of(bytes: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    }
+
+    /// The four bytes at `at`, as a word.
+    fn word_of(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    }
+
     /// A register operand is a slot of the block, so the byte offset, its
     /// alignment and the frame base are spent once and not per instruction
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.h:35`, where a register
     /// address is the register number times the size of a variant).
     #[test]
     fn a_register_operand_becomes_a_slot_of_the_block() {
-        let words = [vm::CONST, vm_reg_addr(1), vm_reg_addr(0)];
-        let stream = Stream::decode(&words, window(), 1).expect("the stream decodes");
-        let instructions = stream.instructions();
-        assert_eq!(instructions.len(), 1);
-        let Op::Const { dst, value } = instructions[0].op else {
-            panic!("the instruction is not a constant load");
-        };
-        assert_eq!(dst, Slot::of(3), "register 1 is the base plus one");
-        assert_eq!(value, 0);
-        assert_eq!(instructions[0].position(), 0);
+        let bytes = emitted(&[vm::CONST, vm_reg_addr(1), vm_reg_addr(0)]);
+        assert_eq!(bytes[0], tag::CONST);
+        assert_eq!(slot_of(&bytes, 1), 3, "register 1 is the base plus one");
+        assert_eq!(word_of(&bytes, 3), 0, "the constant-area index");
+        assert_eq!(bytes.len(), tag::SIZE_CONST);
         assert_eq!(VARIANT_SIZE, 20, "the address the slot replaced");
     }
 
@@ -1057,25 +2082,50 @@ mod tests {
         ));
     }
 
-    /// A jump is a distance in code words, and it becomes the index of the
-    /// instruction it lands on
+    /// A window larger than a slot holds is refused rather than truncated: the
+    /// largest value a slot carries names the discard register.
+    #[test]
+    fn a_frame_larger_than_a_slot_holds_is_refused() {
+        let words = [vm::RET];
+        let too_wide = Window {
+            base: 0,
+            len: Slot::LIMIT + 1,
+        };
+        assert!(matches!(
+            Stream::decode(&words, too_wide, 0),
+            Err(Fault::Broken(_))
+        ));
+        let widest = Window {
+            base: 0,
+            len: Slot::LIMIT,
+        };
+        assert!(Stream::decode(&words, widest, 0).is_ok());
+    }
+
+    /// A jump is a distance in code words, and it becomes a distance in decoded
+    /// bytes from the end of the jump instruction
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.h:34`, the code address,
     /// and `tjsInterCodeExec.cpp:952-970`, the jump from the instruction's own
     /// position).
     #[test]
-    fn a_jump_becomes_an_instruction_index() {
+    fn a_jump_becomes_a_distance_from_the_end_of_its_instruction() {
         // JNF over one instruction: the jump is two words, so the second
-        // instruction is the target
+        // instruction is its target. The jump is three bytes and the clear it
+        // lands on starts three bytes in, so the distance is zero.
         let words = [vm::JNF, vm_code_addr(2), vm::CL, vm_reg_addr(1), vm::RET];
-        let stream = Stream::decode(&words, window(), 0).expect("the stream decodes");
-        let instructions = stream.instructions();
-        assert_eq!(instructions.len(), 3);
-        let Op::JumpIfNotFlag { target } = instructions[0].op else {
-            panic!("the first instruction is not a jump");
-        };
-        assert_eq!(target, 1, "the jump lands on the second instruction");
-        assert_eq!(instructions[1].position(), 2, "its word position");
-        assert!(matches!(instructions[2].op, Op::Return));
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::JNF);
+        assert_eq!(i16::from_le_bytes([bytes[1], bytes[2]]), 0);
+        assert_eq!(bytes[3], tag::CLEAR, "the jump lands on the clear");
+        assert_eq!(bytes[6], tag::RETURN);
+        assert_eq!(
+            bytes.len(),
+            tag::SIZE_JNF + tag::SIZE_CLEAR + tag::SIZE_RETURN
+        );
+        // a jump over the clear lands six bytes in, so the distance is three
+        let words = [vm::JNF, vm_code_addr(4), vm::CL, vm_reg_addr(1), vm::RET];
+        let bytes = emitted(&words);
+        assert_eq!(i16::from_le_bytes([bytes[1], bytes[2]]), 3);
         // a jump that lands between two instructions is not one
         let words = [vm::JNF, vm_code_addr(1), vm::RET];
         assert!(matches!(
@@ -1084,8 +2134,32 @@ mod tests {
         ));
     }
 
-    /// An argument list becomes a range of one table: the registers of a listed
-    /// list, and the pairs of an expanded one with each pair's own flag
+    /// A distance that does not fit a `i16` is written wide, and the wide form
+    /// still lands on the instruction the narrow one could not reach.
+    #[test]
+    fn a_long_jump_is_written_wide() {
+        let mut words = vec![vm::JNF, 0];
+        // 30 000 clears: more decoded bytes than a `i16` distance reaches
+        for _ in 0..30_000 {
+            words.push(vm::CL);
+            words.push(vm_reg_addr(1));
+        }
+        let last = i32::try_from(words.len()).expect("a short stream");
+        words.push(vm::RET);
+        words[1] = vm_code_addr(last);
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::JNF_WIDE);
+        let distance = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert_eq!(
+            usize::try_from(distance).expect("a forward jump"),
+            bytes.len() - tag::SIZE_RETURN - tag::SIZE_JNF_WIDE,
+            "the jump lands on the return after the last clear"
+        );
+        assert_eq!(*bytes.last().expect("a return"), tag::RETURN);
+    }
+
+    /// An argument list becomes a range of one table, and the call it belongs to
+    /// lives in the table beside the stream
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1994-2098`).
     #[test]
     fn an_argument_list_becomes_a_range_of_the_table() {
@@ -1100,9 +2174,14 @@ mod tests {
             vm::RET,
         ];
         let stream = Stream::decode(&listed, window(), 0).expect("the stream decodes");
-        let Op::Call(call) = stream.instructions()[0].op else {
-            panic!("the instruction is not a call");
-        };
+        assert_eq!(stream.bytes()[0], tag::CALL);
+        let call = stream
+            .call(slot_of(stream.bytes(), 1))
+            .expect("the call is there");
+        assert!(!call.construct);
+        assert_eq!(call.named, Name::None);
+        assert_eq!(call.result, Slot::of(4), "the call's first operand");
+        assert_eq!(call.callee, Slot::of(3), "the register the callee is in");
         let Arguments::Listed { start, count } = call.arguments else {
             panic!("the list is not a listed one");
         };
@@ -1115,9 +2194,9 @@ mod tests {
         // the same call with the caller's own list
         let spread = [vm::CALL, vm_reg_addr(2), vm_reg_addr(1), -1, vm::RET];
         let stream = Stream::decode(&spread, window(), 0).expect("the stream decodes");
-        let Op::Call(call) = stream.instructions()[0].op else {
-            panic!("the instruction is not a call");
-        };
+        let call = stream
+            .call(slot_of(stream.bytes(), 1))
+            .expect("the call is there");
         assert_eq!(call.arguments, Arguments::Caller);
         // and with one value, one expansion and the caller's surplus
         let expanded = [
@@ -1135,9 +2214,9 @@ mod tests {
             vm::RET,
         ];
         let stream = Stream::decode(&expanded, window(), 0).expect("the stream decodes");
-        let Op::Call(call) = stream.instructions()[0].op else {
-            panic!("the instruction is not a call");
-        };
+        let call = stream
+            .call(slot_of(stream.bytes(), 1))
+            .expect("the call is there");
         let Arguments::Expanded { start, count } = call.arguments else {
             panic!("the list is not an expanded one");
         };
@@ -1154,34 +2233,337 @@ mod tests {
     }
 
     /// A member instruction names its member in the constant area or in a
-    /// register, and the stream records which and what
+    /// register, and the tag records which
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.h:42`, the four forms of
     /// a family).
     #[test]
     fn a_member_instruction_names_its_member_by_constant_or_register() {
         let direct = [vm::GPD, vm_reg_addr(1), vm_reg_addr(2), vm_reg_addr(0)];
-        let stream = Stream::decode(&direct, window(), 1).expect("the stream decodes");
-        let Op::ReadMember {
-            form,
-            flags,
-            dst,
-            object,
-            name,
-        } = stream.instructions()[0].op
-        else {
-            panic!("the instruction is not a member read");
-        };
-        assert_eq!(form, Form::Direct);
-        assert_eq!(flags, MemberFlags::NONE);
-        assert_eq!(dst, Slot::of(3));
-        assert_eq!(object, Slot::of(4));
-        assert_eq!(name, Name::Constant(0));
+        let bytes = emitted(&direct);
+        assert_eq!(bytes[0], tag::READMEMBER_D);
+        assert_eq!(slot_of(&bytes, 1), 3, "the result register");
+        assert_eq!(slot_of(&bytes, 3), 4, "the object register");
+        assert_eq!(word_of(&bytes, 5), 0, "the constant-area name");
         let indirect = [vm::GPI, vm_reg_addr(1), vm_reg_addr(2), vm_reg_addr(3)];
-        let stream = Stream::decode(&indirect, window(), 0).expect("the stream decodes");
-        let Op::ReadMember { form, name, .. } = stream.instructions()[0].op else {
-            panic!("the instruction is not a member read");
-        };
-        assert_eq!(form, Form::Indirect);
-        assert_eq!(name, Name::Register(Slot::of(5)));
+        let bytes = emitted(&indirect);
+        assert_eq!(bytes[0], tag::READMEMBER_I);
+        assert_eq!(slot_of(&bytes, 5), 5, "the name register");
+        // the ignore flag is the low bit of the tag and moves no operand
+        let ignoring = [vm::GPDS, vm_reg_addr(1), vm_reg_addr(2), vm_reg_addr(0)];
+        assert_eq!(emitted(&ignoring)[0], tag::READMEMBER_DI);
+        // a write's flags are the low two bits and its form the bit above them
+        let write = [vm::SPDEH, vm_reg_addr(2), vm_reg_addr(0), vm_reg_addr(3)];
+        let stream = Stream::decode(&write, window(), 1).expect("the stream decodes");
+        assert_eq!(stream.bytes()[0], tag::WRITEMEMBER_DEH);
+        let write = [vm::SPI, vm_reg_addr(2), vm_reg_addr(3), vm_reg_addr(1)];
+        let stream = Stream::decode(&write, window(), 0).expect("the stream decodes");
+        assert_eq!(stream.bytes()[0], tag::WRITEMEMBER_I);
+    }
+
+    /// The five instructions a script spends its time in are the five shortest,
+    /// and a call is one index into its table whatever its operands hold.
+    #[test]
+    fn the_frequent_instructions_are_the_shortest() {
+        assert_eq!(tag::SIZES[usize::from(tag::COPY)], 5, "tag and two slots");
+        assert_eq!(
+            tag::SIZES[usize::from(tag::OPERATEREG)],
+            6,
+            "and an operator"
+        );
+        assert_eq!(
+            tag::SIZES[usize::from(tag::CONST)],
+            7,
+            "and a constant index"
+        );
+        assert_eq!(tag::SIZES[usize::from(tag::JNF)], 3, "tag and a distance");
+        assert_eq!(tag::SIZES[usize::from(tag::JMP)], 3);
+        assert_eq!(
+            tag::SIZES[usize::from(tag::CALL)],
+            3,
+            "tag and a call index"
+        );
+        assert_eq!(tag::SIZES[usize::from(tag::STEPREG_UP)], 3);
+        assert_eq!(tag::SIZES[usize::from(tag::LESS)], 5);
+        assert_eq!(tag::SIZES[usize::from(tag::EQUAL)], 5);
+        assert_eq!(tag::SIZES[usize::from(tag::RETURN)], 1);
+        assert!(
+            tag::SIZES[usize::from(tag::COPY)] * 4 <= 20,
+            "four copies fit in the space one decoded structure took"
+        );
+        // a fused pair is shorter than the two instructions it replaces; the
+        // comparison is between constants, so it is made at compile time
+        const _: () = assert!(tag::SIZE_COPY_OPERATEREG < tag::SIZE_COPY + tag::SIZE_OPERATEREG);
+        const _: () = assert!(tag::SIZE_LESS_JNF < tag::SIZE_LESS + tag::SIZE_JNF);
+        const _: () = assert!(tag::SIZE_CONST_LESS < tag::SIZE_CONST + tag::SIZE_LESS);
+    }
+
+    /// A copy into the register an operator reads and that operator are one
+    /// instruction, and the copy runs before the operator reads it
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1010-1043`, the
+    /// operator's left operand, and `:869-880`, the copy).
+    #[test]
+    fn a_copy_and_the_operator_it_feeds_are_one_instruction() {
+        let words = [
+            vm::CP,
+            vm_reg_addr(1),
+            vm_reg_addr(2),
+            vm::ADD,
+            vm_reg_addr(1),
+            vm_reg_addr(3),
+            vm::RET,
+        ];
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::COPY_OPERATEREG);
+        assert_eq!(slot_of(&bytes, 1), 3, "the register the copy writes");
+        assert_eq!(slot_of(&bytes, 3), 4, "the register the copy reads");
+        assert_eq!(bytes[5], 8, "the operator is the addition");
+        assert_eq!(slot_of(&bytes, 6), 5, "the register the operator reads");
+        assert_eq!(bytes.len(), tag::SIZE_COPY_OPERATEREG + tag::SIZE_RETURN);
+        assert_eq!(bytes[8], tag::RETURN);
+    }
+
+    /// A pair is not fused when its second half is the target of a jump: that
+    /// position must stay one the stream can start at.
+    #[test]
+    fn a_pair_is_not_fused_when_its_second_half_is_a_target() {
+        // the jump lands on the operator, which is the copy's second half
+        let words = [
+            vm::CP,
+            vm_reg_addr(1),
+            vm_reg_addr(2),
+            vm::ADD,
+            vm_reg_addr(1),
+            vm_reg_addr(3),
+            vm::JMP,
+            vm_code_addr(-3),
+            vm::RET,
+        ];
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::COPY);
+        assert_eq!(bytes[tag::SIZE_COPY], tag::OPERATEREG);
+    }
+
+    /// A comparison and the jump that reads its flag are one instruction, and
+    /// the distance still lands on the instruction the jump named
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970`).
+    #[test]
+    fn a_comparison_and_the_jump_it_feeds_are_one_instruction() {
+        // the jump lands on the return after it
+        let words = [
+            vm::CLT,
+            vm_reg_addr(1),
+            vm_reg_addr(2),
+            vm::JNF,
+            vm_code_addr(2),
+            vm::RET,
+        ];
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::LESS_JNF);
+        assert_eq!(slot_of(&bytes, 1), 3);
+        assert_eq!(slot_of(&bytes, 3), 4);
+        assert_eq!(i16::from_le_bytes([bytes[5], bytes[6]]), 0);
+        assert_eq!(bytes.len(), tag::SIZE_LESS_JNF + tag::SIZE_RETURN);
+        assert_eq!(bytes[tag::SIZE_LESS_JNF], tag::RETURN);
+    }
+
+    /// A constant and the comparison that reads its register are one
+    /// instruction, and the constant keeps its slot
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1244-1252`).
+    #[test]
+    fn a_constant_and_the_comparison_it_feeds_are_one_instruction() {
+        let words = [
+            vm::CONST,
+            vm_reg_addr(1),
+            vm_reg_addr(0),
+            vm::CLT,
+            vm_reg_addr(1),
+            vm_reg_addr(2),
+            vm::RET,
+        ];
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::CONST_LESS);
+        assert_eq!(slot_of(&bytes, 1), 3);
+        assert_eq!(word_of(&bytes, 3), 0, "the constant-area index");
+        assert_eq!(slot_of(&bytes, 7), 4, "the register the comparison reads");
+        assert_eq!(bytes.len(), tag::SIZE_CONST_LESS + tag::SIZE_RETURN);
+    }
+
+    /// A fused compare-and-jump whose target is out of a `i16` distance is
+    /// written wide.
+    #[test]
+    fn a_long_fused_jump_is_written_wide() {
+        let mut words = vec![vm::CLT, vm_reg_addr(1), vm_reg_addr(2), vm::JNF, 0];
+        for _ in 0..30_000 {
+            words.push(vm::CL);
+            words.push(vm_reg_addr(1));
+        }
+        let last = i32::try_from(words.len()).expect("a short stream");
+        words.push(vm::RET);
+        // the jump sits at word 3, so the distance is the return's word less it
+        words[4] = vm_code_addr(last - 3);
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::LESS_JNF_WIDE);
+        let distance = i32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        assert_eq!(
+            usize::try_from(distance).expect("a forward jump"),
+            bytes.len() - tag::SIZE_RETURN - tag::SIZE_LESS_JNF_WIDE
+        );
+    }
+
+    /// Every member instruction the decoder can produce encodes to a tag of its
+    /// own family, and the tag names back the form, the flags and the direction
+    /// it was built from. The tag is the packing, so a family that is one tag
+    /// short puts its last combination in the next family — with the same
+    /// length, which is why nothing else notices.
+    #[test]
+    fn a_member_tag_names_the_form_and_flags_it_was_built_from() {
+        let operator = Operator::Add;
+        let slot = Slot::of(3);
+        let name = Name::Constant(0);
+        // one case per member instruction: the tag it writes, the family's
+        // bounds, and what the tag names back
+        let cases: Vec<(Op, u8, u8)> = vec![
+            (
+                Op::ReadMember {
+                    form: Form::Direct,
+                    flags: MemberFlags::NONE,
+                    dst: slot,
+                    object: slot,
+                    name,
+                },
+                tag::READMEMBER_D,
+                tag::READMEMBER_II,
+            ),
+            (
+                Op::ReadMember {
+                    form: Form::Indirect,
+                    flags: MemberFlags::IGNORE_PROPERTY,
+                    dst: slot,
+                    object: slot,
+                    name,
+                },
+                tag::READMEMBER_D,
+                tag::READMEMBER_II,
+            ),
+            (
+                Op::DeleteMember {
+                    form: Form::Indirect,
+                    dst: slot,
+                    object: slot,
+                    name,
+                },
+                tag::DELETEMEMBER_D,
+                tag::DELETEMEMBER_I,
+            ),
+            (
+                Op::TypeOfMember {
+                    form: Form::Indirect,
+                    flags: MemberFlags::MUST_EXIST,
+                    dst: slot,
+                    object: slot,
+                    name,
+                },
+                tag::TYPEOFMEMBER_D,
+                tag::TYPEOFMEMBER_I,
+            ),
+            (
+                Op::StepMember {
+                    up: true,
+                    form: PropertyForm::Closure,
+                    target: slot,
+                    object: slot,
+                    name,
+                },
+                tag::STEPMEMBER_DU,
+                tag::STEPMEMBER_CD,
+            ),
+            (
+                Op::OperateMember {
+                    operator,
+                    form: PropertyForm::Indirect,
+                    target: slot,
+                    object: slot,
+                    name,
+                    parameter: slot,
+                },
+                tag::OPERATEMEMBER_D,
+                tag::OPERATEMEMBER_C,
+            ),
+        ];
+        for (op, first, last) in cases {
+            let mut out = Vec::new();
+            encode(&op, false, &mut out, &mut Vec::new(), &mut Vec::new())
+                .expect("the encoding carries the instruction");
+            let value = out[0];
+            assert!(
+                (first..=last).contains(&value),
+                "tag {value} is outside its family {first}..={last}"
+            );
+            assert_eq!(
+                usize::from(tag::SIZES[usize::from(value)]),
+                out.len(),
+                "the tag's length is the instruction's"
+            );
+        }
+        // a write: every form of every flag set, and the tag names both back
+        for form in [Form::Direct, Form::Indirect] {
+            for flags in [
+                MemberFlags::NONE,
+                MemberFlags::ENSURE,
+                MemberFlags::ENSURE | MemberFlags::HIDDEN,
+                MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            ] {
+                let op = Op::WriteMember {
+                    form,
+                    flags,
+                    object: slot,
+                    name,
+                    value: slot,
+                };
+                let mut out = Vec::new();
+                encode(&op, false, &mut out, &mut Vec::new(), &mut Vec::new())
+                    .expect("the encoding carries the write");
+                let value = out[0];
+                assert!(
+                    (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI).contains(&value),
+                    "the write's tag {value} is outside its family"
+                );
+                let code = value - tag::WRITEMEMBER_D;
+                assert_eq!(tag::write_member_form_of(code), form);
+                assert_eq!(tag::write_member_flags_of(code), flags);
+                assert_eq!(usize::from(tag::SIZES[usize::from(value)]), out.len());
+            }
+        }
+        // a read names its form and its flags back too
+        for form in [Form::Direct, Form::Indirect] {
+            for flags in [MemberFlags::NONE, MemberFlags::IGNORE_PROPERTY] {
+                let op = Op::ReadMember {
+                    form,
+                    flags,
+                    dst: slot,
+                    object: slot,
+                    name,
+                };
+                let mut out = Vec::new();
+                encode(&op, false, &mut out, &mut Vec::new(), &mut Vec::new())
+                    .expect("the encoding carries the read");
+                let code = out[0] - tag::READMEMBER_D;
+                assert_eq!(tag::read_member_form_of(code), form);
+                assert_eq!(tag::read_member_flags_of(code), flags);
+            }
+        }
+    }
+
+    /// Every tag introduces one instruction of the length it names.
+    #[test]
+    fn every_tag_introduces_one_instruction_of_the_length_it_names() {
+        for value in 0..tag::COUNT {
+            let value = u8::try_from(value).expect("a tag is a byte");
+            assert_ne!(
+                tag::SIZES[usize::from(value)],
+                0,
+                "tag {value} introduces no instruction"
+            );
+        }
     }
 }

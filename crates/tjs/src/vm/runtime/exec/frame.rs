@@ -16,7 +16,7 @@
 //! |---|---|
 //! | `ra[0]` … `ra[max_frame_count]` | the temporaries; `ra[0]` is the discard register, and an operand address of `0` asks for no result |
 //! | `ra[-1]` | `this` — the receiver the frame's members are read on |
-//! | `ra[-2]` | the objthis-context: the receiver with the global object behind it |
+//! | `ra[-2]` | the objthis-context: the receiver with the global object behind it, which is what a bare name is read through |
 //! | `ra[-3]`, `ra[-4]`, … | the declared arguments, in order |
 //! | `ra[-3-n]` and below | the local variables, `n` being the name space's index |
 //!
@@ -35,12 +35,24 @@
 //! one call that may never happen again. The values a call leaves behind are not
 //! cleared: a register the new call never writes holds the previous call's value,
 //! and the code clears what it needs.
+//!
+//! # The register access
+//!
+//! The run loop reads or writes a register between one and three times per
+//! instruction, and each of those accesses names a slot the decoder resolved and
+//! proved before the stream ran: the window it proves against is the block this
+//! frame holds, so a bounds check per access repeats a proof that was already
+//! made. [`Frame::slot`] and [`Frame::slot_mut`] read the block without the check
+//! and carry the proof in their safety note; the debug build keeps the check, so
+//! a stream naming a register the block does not hold still fails where the check
+//! is cheap.
+#![allow(unsafe_code)]
 
 use std::rc::Rc;
 
 use super::Fault;
 use super::decode;
-use super::instruction::{Slot, Stream, Window};
+use super::instruction::{Argument, Slot, Stream, Window};
 use crate::vm::runtime::array::ArrayObject;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
@@ -536,6 +548,140 @@ impl std::fmt::Debug for ObjThisContext {
     }
 }
 
+/// The arguments a call hands the frame it enters.
+///
+/// A written list of registers is not gathered into a buffer: the values stay
+/// where they lie in the caller's frame, and the window takes each one as it
+/// lays it down, which is one copy per argument. The other two lists — the
+/// caller's own, passed through unchanged, and the buffer a splice built — are
+/// slices of values; a spliced list also records the caller register each value
+/// came from, which is where a native member's writeback lands.
+#[derive(Clone, Copy, Debug)]
+pub enum Argv<'a> {
+    /// The values where they lie.
+    Values(&'a [Variant]),
+    /// The caller's registers, named by the instruction's argument entries.
+    Listed {
+        /// The frame the registers belong to.
+        frame: &'a Frame,
+        /// The entries, each the register of one argument.
+        entries: &'a [Argument],
+    },
+    /// A list a splice gathered, and the caller register each value came from.
+    Spliced {
+        /// The values, in the order the call hands them over.
+        values: &'a [Variant],
+        /// The register each value was read from, when it was read from one.
+        origins: &'a [Option<Slot>],
+    },
+}
+
+impl<'a> Argv<'a> {
+    /// A list whose values lie elsewhere.
+    pub fn values(values: &'a [Variant]) -> Self {
+        Self::Values(values)
+    }
+
+    /// The registers the instruction's listed entries name.
+    pub(super) fn listed(frame: &'a Frame, entries: &'a [Argument]) -> Self {
+        Self::Listed { frame, entries }
+    }
+
+    /// The values a splice gathered, and where each of them came from.
+    pub(super) fn spliced(values: &'a [Variant], origins: &'a [Option<Slot>]) -> Self {
+        Self::Spliced { values, origins }
+    }
+
+    /// The number of arguments.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Values(values) | Self::Spliced { values, .. } => values.len(),
+            Self::Listed { entries, .. } => entries.len(),
+        }
+    }
+
+    /// Whether the list holds no argument.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The value of the argument at `index`, or `None` when the list holds
+    /// fewer than that.
+    ///
+    /// # Errors
+    ///
+    /// A listed entry that names no register, which a stream the decoder read
+    /// cannot hold.
+    pub fn get(&self, index: usize) -> Result<Option<&'a Variant>, Fault> {
+        match *self {
+            Self::Values(values) | Self::Spliced { values, .. } => Ok(values.get(index)),
+            Self::Listed { frame, entries } => match entries.get(index) {
+                None => Ok(None),
+                Some(Argument::Value(slot)) => Ok(Some(frame.slot(*slot))),
+                Some(Argument::Expand(_) | Argument::ExpandCaller) => {
+                    Err(Fault::Broken("a listed argument is not a register"))
+                }
+            },
+        }
+    }
+
+    /// The value of the argument at `index`, which the list holds.
+    ///
+    /// # Errors
+    ///
+    /// An index past the end of the list, and a listed entry that names no
+    /// register.
+    pub(super) fn at(&self, index: usize) -> Result<&'a Variant, Fault> {
+        self.get(index)?.ok_or(Fault::Broken(
+            "an argument is not the value its index names",
+        ))
+    }
+
+    /// The caller register the argument at `index` was read from, when it names
+    /// one.
+    ///
+    /// A list the call was handed names none: its values are what the caller
+    /// received, and the registers behind them are not this call's to write.
+    pub(super) fn origin(&self, index: usize) -> Option<Slot> {
+        let slot = match *self {
+            Self::Values(_) => None,
+            Self::Spliced { origins, .. } => origins.get(index).copied().flatten(),
+            Self::Listed { entries, .. } => match entries.get(index) {
+                Some(Argument::Value(slot)) => Some(*slot),
+                Some(Argument::Expand(_) | Argument::ExpandCaller) | None => None,
+            },
+        };
+        // the discard register names no slot a call can write
+        slot.filter(|slot| *slot != Slot::DISCARD)
+    }
+
+    /// The values as a slice, with a register list copied into `buffer` first.
+    ///
+    /// The object surfaces take the values themselves and not a view of a
+    /// frame, so a call that reaches one gathers its register list. The list
+    /// the machine keeps between calls is the buffer for it.
+    ///
+    /// # Errors
+    ///
+    /// A listed entry that names no register, which a stream the decoder read
+    /// cannot hold.
+    pub(super) fn gathered<'b>(&self, buffer: &'b mut Vec<Variant>) -> Result<&'b [Variant], Fault>
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Values(values) | Self::Spliced { values, .. } => Ok(values),
+            Self::Listed { .. } => {
+                buffer.clear();
+                for index in 0..self.len() {
+                    buffer.push(self.at(index)?.clone());
+                }
+                Ok(buffer)
+            }
+        }
+    }
+}
+
 /// One call's register window.
 ///
 /// The window borrows nothing: it owns its block, which the [`BlockStack`] takes
@@ -562,7 +708,7 @@ impl Frame {
         code: &Code,
         receiver: Option<Rc<dyn Dispatch>>,
         fallback: Option<Rc<dyn Dispatch>>,
-        argv: &[Variant],
+        argv: Argv<'_>,
     ) -> Result<Self, Fault> {
         let base = code.frame_base()?;
         if block.len() != code.block_len()? || base >= block.len() {
@@ -572,7 +718,8 @@ impl Frame {
         // that its members fall through to, or the fallback alone when there is
         // no receiver. A receiver with no fallback of its own *is* the view: the
         // wrapper exists to continue a lookup into another object, and there is
-        // no other object when the two are one.
+        // no other object when the two are one. The register is what a bare name
+        // is read through, so its value is one object and not a pair.
         let context = match (&receiver, &fallback) {
             (Some(receiver), Some(fallback)) if !Rc::ptr_eq(receiver, fallback) => Some(Rc::new(
                 ObjThisContext::new(receiver.clone(), Some(fallback.clone())),
@@ -604,7 +751,7 @@ impl Frame {
         let declared = usize::try_from(code.func_decl_arg_count)
             .map_err(|_| Fault::Broken("a declared argument count is negative"))?;
         for index in 0..declared {
-            let value = match argv.get(index) {
+            let value = match argv.get(index)? {
                 Some(value) => value.clone(),
                 None => Variant::Void,
             };
@@ -620,13 +767,13 @@ impl Frame {
     }
 
     /// Builds the array a named collapse argument receives.
-    fn build_collapse(&mut self, code: &Code, argv: &[Variant]) -> Result<(), Fault> {
+    fn build_collapse(&mut self, code: &Code, argv: Argv<'_>) -> Result<(), Fault> {
         let index = usize::try_from(code.func_decl_collapse_base)
             .map_err(|_| Fault::Broken("a collapse base is negative"))?;
         let array = Rc::new(ArrayObject::new());
-        for value in argv.iter().skip(index) {
+        for at in index..argv.len() {
             array
-                .append(value.clone())
+                .append(argv.at(at)?.clone())
                 .map_err(|_| Fault::Broken("a collapse array does not fit a length"))?;
         }
         let handle = array as Rc<dyn Dispatch>;
@@ -634,13 +781,7 @@ impl Frame {
             i64::try_from(index).map_err(|_| Fault::Broken("a collapse base is too large"))?;
         let base = i64::try_from(self.base)
             .map_err(|_| Fault::Broken("a frame base does not fit an address"))?;
-        self.put(
-            base - 3 - index,
-            Variant::Object(Closure {
-                object: Some(handle.clone()),
-                objthis: Some(handle),
-            }),
-        );
+        self.put(base - 3 - index, Variant::Object(Closure::bound(handle)));
         Ok(())
     }
 
@@ -721,13 +862,31 @@ impl Frame {
     /// register names no read.
     #[inline]
     pub(super) fn slot(&self, slot: Slot) -> &Variant {
-        &self.block[slot.index()]
+        debug_assert!(
+            slot.index() < self.block.len(),
+            "a decoded slot names a register the block holds"
+        );
+        // SAFETY: `Stream::decode` resolved every register operand against the
+        // window `(base, len)` of its own context and refused the stream when one
+        // was outside it, and `Frame::new` refused a block whose length is not the
+        // `block_len` that window was built from, so `slot.index()` is below the
+        // block's length. It is also never the discard value: the decoder writes
+        // that only into an instruction's result register, which every arm passes
+        // to `store` and no arm reads.
+        unsafe { self.block.get_unchecked(slot.index()) }
     }
 
     /// The value a decoded slot names, for change.
     #[inline]
     pub(super) fn slot_mut(&mut self, slot: Slot) -> &mut Variant {
-        &mut self.block[slot.index()]
+        debug_assert!(
+            slot.index() < self.block.len(),
+            "a decoded slot names a register the block holds"
+        );
+        // SAFETY: the proof is `slot`'s — the decoder proved the slot against the
+        // window, `Frame::new` refused a block of another length — and `store`
+        // returns on the discard value before it reaches this.
+        unsafe { self.block.get_unchecked_mut(slot.index()) }
     }
 
     /// Writes a decoded slot, and nothing when the instruction keeps no result.
@@ -742,15 +901,15 @@ impl Frame {
     /// The receiver the frame acts on, when it has one.
     pub fn receiver(&self) -> Option<Rc<dyn Dispatch>> {
         match self.reg(REG_THIS) {
-            Ok(Variant::Object(closure)) => closure.object.clone(),
+            Ok(Variant::Object(closure)) => closure.object().cloned(),
             _ => None,
         }
     }
 
-    /// The objthis-context, when the frame has one.
+    /// The objthis-context: what a bare name in this frame is read through.
     pub fn context(&self) -> Option<Rc<dyn Dispatch>> {
         match self.reg(REG_CONTEXT) {
-            Ok(Variant::Object(closure)) => closure.object.clone(),
+            Ok(Variant::Object(closure)) => closure.object().cloned(),
             _ => None,
         }
     }
@@ -826,10 +985,7 @@ pub fn address_of_argument(index: usize) -> Result<i32, Fault> {
 /// The object a handle names, or the null object when there is none.
 fn object_or_null(handle: Option<Rc<dyn Dispatch>>) -> Variant {
     match handle {
-        Some(handle) => Variant::Object(Closure {
-            object: Some(handle.clone()),
-            objthis: Some(handle),
-        }),
+        Some(handle) => Variant::Object(Closure::bound(handle)),
         None => Variant::Object(Closure::null()),
     }
 }
@@ -861,7 +1017,8 @@ mod tests {
         .expect("the stream decodes");
         assert_eq!(code.block_len(), Ok(3));
         assert_eq!(code.frame_base(), Ok(2));
-        let frame = Frame::new(block_of(&code), &code, None, None, &[]).expect("a frame");
+        let frame =
+            Frame::new(block_of(&code), &code, None, None, Argv::values(&[])).expect("a frame");
         assert_eq!(frame.base(), 2);
         assert_eq!(frame.len(), 3);
     }
@@ -878,8 +1035,14 @@ mod tests {
         .decoded()
         .expect("the stream decodes");
         let this = object();
-        let frame =
-            Frame::new(block_of(&code), &code, Some(this.clone()), None, &[]).expect("a frame");
+        let frame = Frame::new(
+            block_of(&code),
+            &code,
+            Some(this.clone()),
+            None,
+            Argv::values(&[]),
+        )
+        .expect("a frame");
         assert!(matches!(frame.reg(REG_THIS), Ok(Variant::Object(_))));
         assert!(matches!(frame.reg(REG_CONTEXT), Ok(Variant::Object(_))));
         let receiver = frame.receiver().expect("a receiver");
@@ -927,7 +1090,7 @@ mod tests {
             &code,
             Some(this.clone()),
             Some(global),
-            &[],
+            Argv::values(&[]),
         )
         .expect("a frame");
         let context = frame.context().expect("a context");
@@ -952,7 +1115,8 @@ mod tests {
         }
         .decoded()
         .expect("the stream decodes");
-        let frame = Frame::new(block_of(&code), &code, None, None, &[]).expect("a frame");
+        let frame =
+            Frame::new(block_of(&code), &code, None, None, Argv::values(&[])).expect("a frame");
         assert!(matches!(frame.reg(0), Ok(Variant::Void)));
         // the window is the base and the temporaries above it: two registers of
         // reserve, the discard register and two temporaries - so a third
@@ -979,7 +1143,8 @@ mod tests {
         .decoded()
         .expect("the stream decodes");
         let argv = [Variant::Integer(7)];
-        let frame = Frame::new(block_of(&code), &code, None, None, &argv).expect("a frame");
+        let frame =
+            Frame::new(block_of(&code), &code, None, None, Argv::values(&argv)).expect("a frame");
         assert!(matches!(
             frame.reg(address_of_argument(0).expect("an address")),
             Ok(Variant::Integer(7))
@@ -1019,14 +1184,15 @@ mod tests {
             Variant::Integer(2),
             Variant::Integer(3),
         ];
-        let frame = Frame::new(block_of(&code), &code, None, None, &argv).expect("a frame");
+        let frame =
+            Frame::new(block_of(&code), &code, None, None, Argv::values(&argv)).expect("a frame");
         let collapse = frame
             .reg(address_of_argument(1).expect("an address"))
             .expect("the collapse register");
         let Variant::Object(closure) = collapse else {
             panic!("the collapse argument is not an object");
         };
-        let array = closure.object.as_ref().expect("an array");
+        let array = closure.object().cloned().expect("an array");
         let length = array
             .prop_get(&TjsString::from("length"), MemberFlags::NONE, None)
             .expect("the array answers its length");
@@ -1086,7 +1252,8 @@ mod tests {
         }
         .decoded()
         .expect("the stream decodes");
-        let mut frame = Frame::new(block_of(&code), &code, None, None, &[]).expect("a frame");
+        let mut frame =
+            Frame::new(block_of(&code), &code, None, None, Argv::values(&[])).expect("a frame");
         assert!(matches!(
             frame.reg(20),
             Err(Fault::RegisterOutOfWindow { address: 20 })
@@ -1113,11 +1280,12 @@ mod tests {
         }
         .decoded()
         .expect("the stream decodes");
-        let mut frame = Frame::new(block_of(&code), &code, None, None, &[]).expect("a frame");
+        let mut frame =
+            Frame::new(block_of(&code), &code, None, None, Argv::values(&[])).expect("a frame");
         *frame.reg_mut(0).expect("a register") = Variant::Integer(1);
         *frame.reg_mut(20).expect("a register") = Variant::Integer(2);
         *frame.reg_mut(40).expect("a register") = Variant::Integer(3);
-        let start = Slot::of(frame.base() as u32);
+        let start = Slot::of(u16::try_from(frame.base()).expect("a frame base is a slot"));
         frame
             .clear_run(start, 3)
             .expect("the run is inside the window");

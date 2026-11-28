@@ -280,13 +280,21 @@ pub fn open_binary_write(
     installed()?.open_binary_write(name, mode)
 }
 
+/// The code units a text given as UTF-8 is stored as.
+fn stored_units(text: &str) -> Vec<u16> {
+    TjsString::from(text).as_utf16().to_vec()
+}
+
 /// The store [`MemoryStreams`] keeps.
+///
+/// A name and a text are code units, so a value with a lone surrogate survives
+/// a write and a read unchanged.
 #[derive(Debug, Default)]
 struct MemoryStore {
     /// The text each name holds.
-    text: BTreeMap<TjsString, TjsString>,
+    text: BTreeMap<Vec<u16>, Vec<u16>>,
     /// The bytes each name holds.
-    bytes: BTreeMap<TjsString, Vec<u8>>,
+    bytes: BTreeMap<Vec<u16>, Vec<u8>>,
 }
 
 /// An in-memory stream host.
@@ -319,24 +327,29 @@ impl MemoryStreams {
     pub fn set_text(&self, name: &str, text: &str) {
         self.store()
             .text
-            .insert(TjsString::from(name), TjsString::from(text));
+            .insert(stored_units(name), stored_units(text));
     }
 
     /// The text `name` holds.
     pub fn text(&self, name: &str) -> Option<TjsString> {
-        self.store().text.get(&TjsString::from(name)).cloned()
+        let name = TjsString::from(name);
+        self.store()
+            .text
+            .get(name.as_utf16())
+            .map(|units| TjsString::from(units.as_slice()))
     }
 
     /// Stores `bytes` under `name`.
     pub fn set_bytes(&self, name: &str, bytes: &[u8]) {
         self.store()
             .bytes
-            .insert(TjsString::from(name), bytes.to_vec());
+            .insert(stored_units(name), bytes.to_vec());
     }
 
     /// The bytes `name` holds.
     pub fn bytes(&self, name: &str) -> Option<Vec<u8>> {
-        self.store().bytes.get(&TjsString::from(name)).cloned()
+        let name = TjsString::from(name);
+        self.store().bytes.get(name.as_utf16()).cloned()
     }
 }
 
@@ -354,24 +367,21 @@ impl TextWriteStream for MemoryTextWrite {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let entry = store
-            .text
-            .entry(self.name.clone())
-            .or_insert_with(TjsString::new);
-        *entry = entry.concat(text);
+        let entry = store.text.entry(self.name.as_utf16().to_vec()).or_default();
+        entry.extend_from_slice(text.as_utf16());
         Ok(())
     }
 }
 
 /// A text load reading what the store holds.
 struct MemoryTextRead {
-    /// The text the name held when the stream opened.
-    text: TjsString,
+    /// The code units the name held when the stream opened.
+    units: Vec<u16>,
 }
 
 impl TextReadStream for MemoryTextRead {
     fn read_all(&mut self) -> Result<TjsString, StreamError> {
-        Ok(self.text.clone())
+        Ok(TjsString::from(self.units.as_slice()))
     }
 }
 
@@ -391,7 +401,7 @@ impl BinaryWriteStream for MemoryBinaryWrite {
         };
         store
             .bytes
-            .entry(self.name.clone())
+            .entry(self.name.as_utf16().to_vec())
             .or_default()
             .extend_from_slice(bytes);
         Ok(())
@@ -431,8 +441,8 @@ impl StreamHost for MemoryStreams {
         name: &TjsString,
         _mode: &TjsString,
     ) -> Result<Box<dyn TextReadStream>, StreamError> {
-        match self.store().text.get(name).cloned() {
-            Some(text) => Ok(Box::new(MemoryTextRead { text })),
+        match self.store().text.get(name.as_utf16()).cloned() {
+            Some(units) => Ok(Box::new(MemoryTextRead { units })),
             None => Err(StreamError::CannotOpen { name: name.clone() }),
         }
     }
@@ -442,7 +452,9 @@ impl StreamHost for MemoryStreams {
         name: &TjsString,
         _mode: &TjsString,
     ) -> Result<Box<dyn TextWriteStream>, StreamError> {
-        self.store().text.insert(name.clone(), TjsString::new());
+        self.store()
+            .text
+            .insert(name.as_utf16().to_vec(), Vec::new());
         Ok(Box::new(MemoryTextWrite {
             store: Arc::clone(&self.store),
             name: name.clone(),
@@ -454,7 +466,7 @@ impl StreamHost for MemoryStreams {
         name: &TjsString,
         _mode: &TjsString,
     ) -> Result<Box<dyn BinaryReadStream>, StreamError> {
-        match self.store().bytes.get(name).cloned() {
+        match self.store().bytes.get(name.as_utf16()).cloned() {
             Some(bytes) => Ok(Box::new(MemoryBinaryRead { bytes, position: 0 })),
             None => Err(StreamError::CannotOpen { name: name.clone() }),
         }
@@ -465,7 +477,9 @@ impl StreamHost for MemoryStreams {
         name: &TjsString,
         _mode: &TjsString,
     ) -> Result<Box<dyn BinaryWriteStream>, StreamError> {
-        self.store().bytes.insert(name.clone(), Vec::new());
+        self.store()
+            .bytes
+            .insert(name.as_utf16().to_vec(), Vec::new());
         Ok(Box::new(MemoryBinaryWrite {
             store: Arc::clone(&self.store),
             name: name.clone(),

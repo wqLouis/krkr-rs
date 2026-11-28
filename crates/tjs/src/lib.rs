@@ -200,6 +200,31 @@ pub struct NativeMethod {
     pub f: NativeMethodFn,
 }
 
+/// A callable TJS value implemented in Rust, invoked by the VM when a script
+/// calls the value itself or constructs through it.
+///
+/// The callback follows the same result/error convention as
+/// [`NativeMethodFn`]. `construct` is 0 for a call and 1 for `new`; `objthis`
+/// is the receiver the VM passed, or null when the value itself is the
+/// receiver. `host` is the owner handle the native-function entry was given;
+/// the callback may interpret it.
+///
+/// The callback runs on the VM thread and must not panic.
+pub type NativeFunctionFn = extern "C" fn(
+    engine: *mut c_void,
+    host: *mut c_void,
+    construct: c_int,
+    objthis: *mut c_void,
+    argc: c_int,
+    argv: *const Value,
+    out: *mut Value,
+    out_error: *mut *mut c_char,
+) -> c_int;
+
+/// Releases the owner handle of a native function value when the VM destroys
+/// the value. Called exactly once, on the VM thread.
+pub type NativeFunctionReleaseFn = extern "C" fn(host: *mut c_void);
+
 /// A native property accessor pair implemented in Rust (see
 /// [`NativePropertyDef`]). Mirrors the `tjs2_native_property` C ABI entry.
 pub type NativePropertyGetFn =
@@ -599,6 +624,17 @@ unsafe extern "C" {
         properties: *const NativeObjThisProperty,
         prop_count: c_int,
     ) -> c_int;
+    /// Create a callable TJS value backed by a Rust callback and retain it.
+    /// The owner handle `host` is consumed by this call: the value's
+    /// destructor calls `release(host)` exactly once, including on failure.
+    fn tjs2_make_native_function(
+        engine: *mut Engine,
+        host: *mut c_void,
+        function: NativeFunctionFn,
+        release: NativeFunctionReleaseFn,
+        out: *mut Value,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
     /// Opaque, per-engine id of a retained script value (the `tjs2_value_id`
     /// type of the C ABI).
     fn tjs2_retain_value(engine: *mut Engine, v: *const Value) -> Tjs2ValueId;
@@ -611,6 +647,8 @@ unsafe extern "C" {
     /// Duplicate an existing retained id into a fresh id (the original stays
     /// live). A duplicate lets a cached object be handed out again.
     fn tjs2_retain_retained_id(engine: *mut Engine, id: Tjs2ValueId) -> Tjs2ValueId;
+    /// The id the retained map already holds for the same value as `id`.
+    fn tjs2_canonical_retained_id(engine: *mut Engine, id: Tjs2ValueId) -> Tjs2ValueId;
     /// Stack trace string (Scripts.getTraceString); malloc'd, free with
     /// `tjs2_free_string`.
     pub fn tjs2_get_stack_trace_string(engine: *mut Engine, limit: c_int) -> *mut c_char;
@@ -983,6 +1021,37 @@ pub struct Tjs2Engine {
 /// One VM's lifetime, shared by every [`Tjs2Engine`] handle that names it.
 struct EngineLife {
     inner: *mut Engine,
+}
+
+/// A non-owning handle to a VM, for a value whose lifetime the VM itself
+/// controls.
+///
+/// A host function is owned by the VM, so holding a [`Tjs2Engine`] in it would
+/// keep the VM's lifetime alive and prevent the VM from ever releasing the
+/// function. This handle upgrades to a temporary engine for one callback and
+/// holds nothing between callbacks.
+#[derive(Clone)]
+pub(crate) struct EngineHandle {
+    inner: *mut Engine,
+    life: std::rc::Weak<EngineLife>,
+}
+
+impl EngineHandle {
+    /// The raw engine pointer (for the callback's identity check).
+    pub(crate) fn raw(&self) -> *mut Engine {
+        self.inner
+    }
+
+    /// The engine this handle names, while it is alive.
+    pub(crate) fn upgrade(&self) -> Option<Tjs2Engine> {
+        let life = self.life.upgrade()?;
+        Some(Tjs2Engine {
+            inner: self.inner,
+            retained: std::cell::RefCell::new(Vec::new()),
+            evaluations: std::cell::Cell::new(0),
+            life,
+        })
+    }
 }
 
 impl Drop for EngineLife {
@@ -1406,6 +1475,14 @@ impl Tjs2Engine {
             retained: std::cell::RefCell::new(Vec::new()),
             evaluations: std::cell::Cell::new(0),
             life: std::rc::Rc::clone(&self.life),
+        }
+    }
+
+    /// A non-owning handle for a value the VM owns.
+    pub(crate) fn weak_handle(&self) -> EngineHandle {
+        EngineHandle {
+            inner: self.inner,
+            life: std::rc::Rc::downgrade(&self.life),
         }
     }
 
@@ -2488,6 +2565,19 @@ name), and none was available"
         })
     }
 
+    /// The id the engine's retained map already holds for `id`'s value.
+    ///
+    /// A read of an object member hands back a fresh retained id even when the
+    /// same engine object is already retained, so a caller that keys state by
+    /// retained id needs the canonical entry. This only looks the value up; it
+    /// neither retains nor releases anything.
+    pub(crate) fn find_retained_id(&self, id: Tjs2ValueId) -> Option<Tjs2ValueId> {
+        // SAFETY: self.inner is a live engine and `id` is a live retained id
+        // the caller keeps alive for the call.
+        let found = unsafe { tjs2_canonical_retained_id(self.inner, id) };
+        (!found.is_null()).then_some(found)
+    }
+
     /// Duplicate an existing retained id into a fresh id, leaving the
     /// original live (`tjs2_retain_retained_id`).
     ///
@@ -2510,6 +2600,49 @@ name), and none was available"
         Ok(DetachedValue {
             engine: self.inner,
             id: duplicate,
+        })
+    }
+
+    /// Create a callable TJS value backed by `function` and retain it.
+    ///
+    /// `host` is an opaque owner handle the callback receives; ownership of
+    /// it passes to this call, and `release` is called exactly once when the
+    /// value is destroyed (including when this call fails). The returned
+    /// [`DetachedValue`] owns the retention.
+    ///
+    /// # Errors
+    ///
+    /// The VM refused to create the value or returned no retention.
+    pub(crate) fn make_native_function(
+        &self,
+        host: *mut c_void,
+        function: NativeFunctionFn,
+        release: NativeFunctionReleaseFn,
+    ) -> Result<DetachedValue, String> {
+        let mut out = Value {
+            ty: VAL_VOID,
+            integer: 0,
+            real: 0.0,
+            string: ptr::null(),
+            array: ptr::null(),
+            array_count: 0,
+            retained: 0,
+        };
+        let mut error: *mut c_char = ptr::null_mut();
+        // SAFETY: `host` is the owner handle whose contract the caller
+        // upholds; the entry consumes it. `out` is a live result slot.
+        let rc = unsafe {
+            tjs2_make_native_function(self.inner, host, function, release, &mut out, &mut error)
+        };
+        if rc != 0 {
+            return Err(take_error_string(error));
+        }
+        if out.ty != VAL_RETAINED || out.retained == 0 {
+            return Err("the VM returned no retention for a native function".into());
+        }
+        Ok(DetachedValue {
+            engine: self.inner,
+            id: Tjs2ValueId::from_raw(out.retained as *mut c_void),
         })
     }
 

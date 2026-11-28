@@ -224,7 +224,7 @@ pub struct FuncArgList {
 }
 
 /// A place in the script, and the place in the code it names.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourcePos {
     /// The place in the code stream.
     pub code_pos: i32,

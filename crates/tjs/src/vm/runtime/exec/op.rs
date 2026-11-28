@@ -27,13 +27,11 @@
 //! integer division, which read the divisor first.
 
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 use super::Raise;
 use super::decode::Operator;
 use super::throw::Unwind;
 use crate::vm::runtime::number::Number;
-use crate::vm::runtime::object::Dispatch;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Variant, VariantError};
 
@@ -126,7 +124,7 @@ pub fn truth(value: &Variant) -> Result<bool, Unwind> {
         Variant::Void => Ok(false),
         Variant::Integer(number) => Ok(*number != 0),
         Variant::Real(number) => Ok(*number != 0.0),
-        Variant::Object(closure) => Ok(closure.object.is_some()),
+        Variant::Object(closure) => Ok(closure.object().is_some()),
         Variant::Octet(octet) => Ok(!octet.is_empty()),
         Variant::String(_) => match value.to_integer() {
             Ok(number) => Ok(number != 0),
@@ -159,21 +157,7 @@ pub fn discern_equals(left: &Variant, right: &Variant) -> bool {
         }
         (Variant::String(left), Variant::String(right)) => left == right,
         (Variant::Octet(left), Variant::Octet(right)) => left.as_slice() == right.as_slice(),
-        (Variant::Object(left), Variant::Object(right)) => {
-            same_handle(&left.object, &right.object) && same_handle(&left.objthis, &right.objthis)
-        }
-        _ => false,
-    }
-}
-
-/// Whether two optional object handles name the same object.
-///
-/// An absent handle names no object, and two absent handles are the same
-/// nothing.
-fn same_handle(left: &Option<Rc<dyn Dispatch>>, right: &Option<Rc<dyn Dispatch>>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+        (Variant::Object(left), Variant::Object(right)) => left.same(right),
         _ => false,
     }
 }
@@ -272,9 +256,11 @@ pub fn refused_conversion(error: VariantError, value: &Variant) -> Unwind {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
     use crate::vm::runtime::exec::Fault;
-    use crate::vm::runtime::object::CustomObject;
+    use crate::vm::runtime::object::{CustomObject, Dispatch};
     use crate::vm::runtime::octet::Octet;
     use crate::vm::runtime::variant::Closure;
 
@@ -292,10 +278,7 @@ mod tests {
 
     fn object_value() -> Variant {
         let object = an_object();
-        Variant::Object(Closure {
-            object: Some(object.clone()),
-            objthis: Some(object),
-        })
+        Variant::Object(Closure::bound(object))
     }
 
     /// The operator answers the expected value.
@@ -365,10 +348,7 @@ mod tests {
     /// (`reference/krkr2/cpp/core/tjs2/tjsVariant.h:917-920`).
     #[test]
     fn an_object_without_a_receiver_is_still_true() {
-        let value = Variant::Object(Closure {
-            object: Some(an_object()),
-            objthis: None,
-        });
+        let value = Variant::Object(Closure::new(an_object()));
         assert!(truth(&value).expect("a truth"));
     }
 
@@ -408,18 +388,9 @@ mod tests {
     fn the_strict_comparison_sees_the_receiver() {
         let first = an_object();
         let second = an_object();
-        let bound = Variant::Object(Closure {
-            object: Some(first.clone()),
-            objthis: Some(second.clone()),
-        });
-        let same = Variant::Object(Closure {
-            object: Some(first.clone()),
-            objthis: Some(second.clone()),
-        });
-        let other_receiver = Variant::Object(Closure {
-            object: Some(first.clone()),
-            objthis: Some(first.clone()),
-        });
+        let bound = Variant::Object(Closure::with(Some(first.clone()), Some(second.clone())));
+        let same = Variant::Object(Closure::with(Some(first.clone()), Some(second.clone())));
+        let other_receiver = Variant::Object(Closure::bound(first.clone()));
         assert!(discern_equals(&bound, &same));
         assert!(
             !discern_equals(&bound, &other_receiver),

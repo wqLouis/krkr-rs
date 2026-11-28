@@ -31,8 +31,11 @@
 use std::rc::Rc;
 
 use crate::vm::runtime::bridge::CHandle;
-use crate::vm::runtime::bridge::{SharedGlobals, global_members, global_object, scope_global};
+use crate::vm::runtime::bridge::{
+    SharedGlobals, flush_globals, global_members, global_object, scope_global,
+};
 use crate::vm::runtime::exec::build::{Block, BuildError};
+use crate::vm::runtime::exec::source::ScriptText;
 use crate::vm::runtime::exec::throw::Unwind;
 use crate::vm::runtime::exec::throw::{self, FrameTrace};
 use crate::vm::runtime::exec::{Fault, Machine};
@@ -100,12 +103,18 @@ pub struct ScriptFailure {
     pub error: Box<EngineError>,
     /// The frames the code passed, innermost first.
     pub trace: Vec<FrameTrace>,
-    /// The label of the block that failed.
+    /// The label of the script the failure belongs to.
     name: String,
-    /// The source line the failure names, before the caller's offset.
+    /// The source line the failure names, before the offset of that script.
     line: Option<usize>,
-    /// The line-number offset the caller gave the block.
+    /// The line-number offset the script's caller gave its block.
     lineofs: i32,
+    /// The script the reported line belongs to.
+    ///
+    /// It is the script of the innermost frame that can be placed, which is not
+    /// always the block this entry ran: a declared function keeps the text of
+    /// the script that declared it.
+    source: Option<Rc<ScriptText>>,
 }
 
 impl ScriptFailure {
@@ -127,6 +136,7 @@ impl ScriptFailure {
             name: name.to_string(),
             line,
             lineofs,
+            source: Some(Rc::new(ScriptText::new(name, source, Vec::new(), lineofs))),
         }
     }
 
@@ -140,14 +150,27 @@ impl ScriptFailure {
         usize::try_from(shifted.max(1)).ok()
     }
 
+    /// The text of the script the reported line belongs to.
+    ///
+    /// `None` when the failure names no script text, which is the case for a
+    /// block a loader built without text.
+    pub fn source_text(&self) -> Option<&str> {
+        self.source.as_ref().map(|source| source.text())
+    }
+
     /// The failure's own message, without the block and line prefix.
     pub fn message(&self) -> String {
         match self.error.as_ref() {
             EngineError::Compile(error) => error.message().to_string(),
-            EngineError::Run(unwind) if matches!(unwind.fault(), Fault::Raised(_)) => {
-                throw::message_of(unwind)
-            }
-            EngineError::Run(_) => String::from("script exception"),
+            EngineError::Run(unwind) => match unwind.fault() {
+                Fault::Object(error) => match unwind.text() {
+                    Some(member) => {
+                        format!("the object surface failed on {member}: {error}")
+                    }
+                    None => format!("the object surface failed: {error}"),
+                },
+                _ => throw::message_of(unwind),
+            },
             EngineError::Build(error) => error.to_string(),
             EngineError::Object(error) => error.to_string(),
             EngineError::Global(error) => error.clone(),
@@ -156,9 +179,16 @@ impl ScriptFailure {
     }
 
     /// The failure as a script diagnostic names it: `block(line): message`.
+    ///
+    /// A failure whose frames are all outside any kept script text names the
+    /// block and says that it has no source line, rather than borrowing the
+    /// line of a caller from another script.
     pub fn diagnostic(&self) -> String {
         match self.line() {
             Some(line) => format!("{}({line}): {}", self.name, self.message()),
+            None if !self.trace.is_empty() && !self.name.is_empty() => {
+                format!("{}: {} (no source line)", self.name, self.message())
+            }
             None => self.message(),
         }
     }
@@ -242,7 +272,7 @@ pub fn retained_value_with_members(
         Variant::Octet(octet) => Ok(RetainedValue::Value(TjsValue::Octet(
             octet.as_slice().to_vec(),
         ))),
-        Variant::Object(closure) => match &closure.object {
+        Variant::Object(closure) => match closure.object() {
             None => engine
                 .retain_null()
                 .map(RetainedValue::Object)
@@ -267,7 +297,7 @@ pub fn retained_value_with_members(
 fn engine_id(
     closure: &crate::vm::runtime::variant::Closure,
 ) -> Result<Option<Tjs2ValueId>, AnswerError> {
-    match &closure.object {
+    match closure.object() {
         None => Ok(None),
         Some(object) => object
             .engine_id()
@@ -329,6 +359,28 @@ pub fn run_with_members_options(
         ScriptFailure::before_run(error.into(), name, script, options.lineofs, None)
     })?;
     run_block(engine, block, globals, name, script, options)
+}
+
+/// Runs a block a caller built instead of compiled.
+///
+/// The compiled-script loader makes a block of its own; this entry runs it
+/// with the global object and the receiver a compiled script gets, so a
+/// compiled storage and a text storage reach the engine one way. The block
+/// carries no script text, so a failure names its block and its message and
+/// no source line.
+///
+/// # Errors
+///
+/// The code's own failure, or an object entry's; a code failure carries the
+/// frames it passed.
+pub fn run_loaded_with_members_options(
+    engine: Rc<Tjs2Engine>,
+    block: Block,
+    globals: SharedGlobals,
+    name: &str,
+    options: ScriptOptions,
+) -> Result<Variant, ScriptFailure> {
+    run_block(engine, block, globals, name, "", options)
 }
 
 /// Compiles `expression` and runs its top-level context.
@@ -432,6 +484,9 @@ fn run_block(
             )
         })?;
     let context = top_level.object().clone();
+    if !source.is_empty() {
+        block.bind_text(name, source, options.lineofs);
+    }
     let receiver = match options.context {
         None => None,
         Some(id) if id.is_null() => None,
@@ -462,33 +517,45 @@ fn run_block(
     let mut machine = Machine::with_global(global);
     // A top-level context handed no receiver runs with the machine's global
     // object, which is the scope a script's own body runs in.
-    match machine.run_context_traced(&context, receiver, &[]) {
-        Ok(answer) => Ok(answer),
+    let outcome = machine.run_context_traced(&context, receiver, &[]);
+    // The script's globals reach the engine before the run answers: whatever
+    // the engine reads next sees what the script wrote.
+    let flushed = flush_globals(&globals).map_err(|error| {
+        ScriptFailure::before_run(
+            EngineError::Object(error),
+            name,
+            source,
+            options.lineofs,
+            None,
+        )
+    });
+    match outcome {
+        Ok(answer) => {
+            flushed?;
+            Ok(answer)
+        }
         Err(unwind) => {
             let trace = unwind.trace().to_vec();
-            let line = failure_line(&block, source, &trace);
+            let placed = trace.iter().find_map(FrameTrace::placement);
+            let (name, line, lineofs, source) = match placed {
+                Some(placed) => (
+                    placed.name().to_string(),
+                    Some(placed.line),
+                    0,
+                    Some(Rc::clone(&placed.script)),
+                ),
+                None => (name.to_string(), None, options.lineofs, None),
+            };
             Err(ScriptFailure {
                 error: Box::new(EngineError::Run(unwind)),
                 trace,
-                name: name.to_string(),
+                name,
                 line,
-                lineofs: options.lineofs,
+                lineofs,
+                source,
             })
         }
     }
-}
-
-/// The source line a failure names, when its innermost frame can be placed in
-/// the block.
-fn failure_line(block: &Block, source: &str, trace: &[FrameTrace]) -> Option<usize> {
-    let frame = trace.first()?;
-    let index = block
-        .contexts()
-        .iter()
-        .position(|record| record.object().name().to_string() == frame.name)
-        .or_else(|| block.top_level_index())?;
-    let position = block.source_position(index, frame.position)?;
-    line_at(source, position)
 }
 
 /// The one-based source line that holds `position`, in UTF-16 code units.

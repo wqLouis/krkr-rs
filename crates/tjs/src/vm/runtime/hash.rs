@@ -32,14 +32,21 @@
 //! of the order in which their keys were last written. A consumer that needs
 //! the oldest entry first walks the entries back to front.
 //!
-//! # The buckets
+//! # The buckets, and their growth
 //!
-//! The table files a key into `hash % BUCKET_COUNT` and has [`BUCKET_COUNT`]
-//! buckets. A bucket holds its first entry and a chain of the entries that
-//! followed it, and a chain has no length limit, so any number of keys fits
-//! without the bucket array changing. A probe compares the stored hash before
-//! the key, so a key that merely shares a bucket costs one integer comparison
-//! rather than a key comparison.
+//! The table files a key into the low bits of its hash — the count, a power of
+//! two, less one, ANDed with the hash — and starts with 64 buckets. A bucket
+//! holds its first entry and a chain of the entries that followed it. A probe
+//! compares the stored hash before the key, so a key that merely shares a
+//! bucket costs one integer comparison rather than a key comparison.
+//!
+//! The bucket array doubles when a new entry would take the number of entries
+//! past one half of the bucket count, so the table keeps at least two buckets
+//! per entry and a chain stays short however many keys the table holds.
+//! Growing re-files every entry: the bucket heads are rebuilt and each entry's
+//! two chain links are rewritten. The order list is left alone — no entry joins
+//! it or leaves it, and no entry changes place — so the enumeration order is
+//! the same before and after a growth.
 //!
 //! The bucket count, the hash values and the chain order are internal wiring.
 //! No script-visible value depends on any of them: a lookup answers by key,
@@ -65,8 +72,8 @@
 //! at the front and one that unlinks an entry, while the count is the arena's
 //! own length. A walk would only re-derive what the type already maintains.
 
-/// The number of buckets the table files keys into.
-pub const BUCKET_COUNT: usize = 64;
+/// The number of buckets a table starts with; the array doubles from there.
+const START_BUCKETS: usize = 64;
 
 /// A key of the table: an equality and the 32-bit hash the table files it under.
 pub trait TableKey: Eq {
@@ -141,8 +148,9 @@ struct Entry<K, V> {
 /// ownership of the entries.
 pub struct HashTable<K, V> {
     /// One slot per bucket: the index of the bucket's first entry, or
-    /// `NO_ENTRY` when the bucket is empty.
-    buckets: [u32; BUCKET_COUNT],
+    /// `NO_ENTRY` when the bucket is empty. The count is a power of two and
+    /// doubles when the entries reach one half of it.
+    buckets: Vec<u32>,
     /// Every live entry; the arena has no empty slot.
     entries: Vec<Entry<K, V>>,
     /// The index of the entry the enumeration starts at, or `NO_ENTRY`.
@@ -151,16 +159,17 @@ pub struct HashTable<K, V> {
     order_last: u32,
 }
 
-/// The bucket a key with `hash` is filed in.
-fn bucket_of(hash: u32) -> usize {
-    (hash as usize) % BUCKET_COUNT
+/// The bucket a key with `hash` is filed in. `count` is a power of two, so the
+/// index is the hash's low bits.
+fn bucket_of(hash: u32, count: usize) -> usize {
+    (hash as usize) & (count - 1)
 }
 
 impl<K, V> HashTable<K, V> {
     /// Creates an empty table.
     pub fn new() -> Self {
         Self {
-            buckets: [NO_ENTRY; BUCKET_COUNT],
+            buckets: vec![NO_ENTRY; START_BUCKETS],
             entries: Vec::new(),
             order_first: NO_ENTRY,
             order_last: NO_ENTRY,
@@ -179,7 +188,7 @@ impl<K, V> HashTable<K, V> {
 
     /// Removes every entry, keeping the bucket array at its size.
     pub fn clear(&mut self) {
-        self.buckets = [NO_ENTRY; BUCKET_COUNT];
+        self.buckets.fill(NO_ENTRY);
         self.entries.clear();
         self.order_first = NO_ENTRY;
         self.order_last = NO_ENTRY;
@@ -191,6 +200,11 @@ impl<K, V> HashTable<K, V> {
             table: self,
             next: self.order_first,
         }
+    }
+
+    /// The bucket a key with `hash` is filed in.
+    fn bucket_of(&self, hash: u32) -> usize {
+        bucket_of(hash, self.buckets.len())
     }
 
     /// The entry at `index`.
@@ -267,7 +281,8 @@ impl<K, V> HashTable<K, V> {
         if chain_prev != NO_ENTRY {
             self.entry_mut(chain_prev).chain = chain;
         } else {
-            self.buckets[bucket_of(hash)] = chain;
+            let bucket = self.bucket_of(hash);
+            self.buckets[bucket] = chain;
         }
         if chain != NO_ENTRY {
             self.entry_mut(chain).chain_prev = chain_prev;
@@ -307,7 +322,8 @@ impl<K, V> HashTable<K, V> {
         if chain_prev != NO_ENTRY {
             self.entry_mut(chain_prev).chain = to;
         } else {
-            self.buckets[bucket_of(hash)] = to;
+            let bucket = self.bucket_of(hash);
+            self.buckets[bucket] = to;
         }
         if chain != NO_ENTRY {
             self.entry_mut(chain).chain_prev = to;
@@ -323,6 +339,35 @@ impl<K, V> HashTable<K, V> {
             self.order_last = to;
         }
     }
+
+    /// Doubles the bucket array and re-files every entry into it.
+    ///
+    /// Only the bucket heads and the entries' two chain links change: the
+    /// order list keeps every entry where it stands, so the enumeration order
+    /// survives the growth.
+    fn grow(&mut self) {
+        let count = self
+            .buckets
+            .len()
+            .checked_mul(2)
+            .expect("a bucket array fits the address space");
+        let mut buckets = vec![NO_ENTRY; count];
+        for slot in 0..self.entries.len() {
+            let index = u32::try_from(slot).expect("an entry index fits a u32");
+            let bucket = bucket_of(self.entry(index).hash, count);
+            let head = buckets[bucket];
+            {
+                let entry = self.entry_mut(index);
+                entry.chain = head;
+                entry.chain_prev = NO_ENTRY;
+            }
+            if head != NO_ENTRY {
+                self.entry_mut(head).chain_prev = index;
+            }
+            buckets[bucket] = index;
+        }
+        self.buckets = buckets;
+    }
 }
 
 impl<K: TableKey, V> HashTable<K, V> {
@@ -330,7 +375,8 @@ impl<K: TableKey, V> HashTable<K, V> {
     ///
     /// A key that is already present keeps its single entry: its value is
     /// replaced and the entry moves to the front of the enumeration order. A
-    /// key that is absent is linked at the front as a new entry.
+    /// key that is absent is linked at the front as a new entry; the bucket
+    /// array doubles first when the entries have reached one half of it.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let hash = key.table_hash();
         if let Some(index) = self.find(&key, hash) {
@@ -338,7 +384,10 @@ impl<K: TableKey, V> HashTable<K, V> {
             return Some(std::mem::replace(&mut self.entry_mut(index).value, value));
         }
 
-        let bucket = bucket_of(hash);
+        if self.entries.len() >= self.buckets.len() / 2 {
+            self.grow();
+        }
+        let bucket = self.bucket_of(hash);
         let head = self.buckets[bucket];
         let index = u32::try_from(self.entries.len()).expect("an entry index fits a u32");
         self.entries.push(Entry {
@@ -410,7 +459,7 @@ impl<K: TableKey, V> HashTable<K, V> {
     /// names a live entry, and a link that points past it is caught by the
     /// arena's own bounds check.
     fn find(&self, key: &K, hash: u32) -> Option<u32> {
-        let mut index = self.buckets[bucket_of(hash)];
+        let mut index = self.buckets[self.bucket_of(hash)];
         while index != NO_ENTRY {
             let entry = self.entry(index);
             if entry.hash == hash && &entry.key == key {
@@ -453,26 +502,54 @@ impl<'a, K: 'a, V: 'a> Iterator for Iter<'a, K, V> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{BUCKET_COUNT, HashTable, TableKey, bucket_of};
+    use super::{HashTable, NO_ENTRY, START_BUCKETS, TableKey, bucket_of};
     use crate::vm::runtime::string::TjsString;
 
     // Citations name reference/krkr2/cpp/core/tjs2/tjsHashSearch.h, whose
-    // bucket array, chain, order list and deletion this table reproduces.
-    // The bucket count is a capacity property: the table keeps the same fixed
-    // bucket array and lets a bucket's chain grow, so no assertion below
-    // depends on which bucket a key lands in.
+    // bucket array, chain, order list and deletion this table reproduces; the
+    // growth cites the object's rebuild, which files its members again in a
+    // larger bucket array. The bucket count follows the entry count, so an
+    // assertion below pins the load factor and the length of a chain, never
+    // which bucket a key lands in.
 
     /// The keys of a table, in the order the enumeration yields them.
     fn keys(table: &HashTable<u32, u32>) -> Vec<u32> {
         table.iter().map(|(key, _)| *key).collect()
     }
 
+    /// The number of entries in the longest bucket chain of `table`.
+    fn longest_chain<K, V>(table: &HashTable<K, V>) -> usize {
+        let mut longest = 0;
+        for &head in &table.buckets {
+            let mut length = 0;
+            let mut index = head;
+            while index != NO_ENTRY {
+                length += 1;
+                index = table.entry(index).chain;
+            }
+            longest = longest.max(length);
+        }
+        longest
+    }
+
+    /// Checks the table's load factor: at least two buckets per entry, the
+    /// point at which the array doubles.
+    fn assert_load<K, V>(table: &HashTable<K, V>) {
+        assert!(table.buckets.len().is_power_of_two());
+        assert!(
+            table.buckets.len() >= 2 * table.len(),
+            "{} buckets hold {} entries",
+            table.buckets.len(),
+            table.len()
+        );
+    }
+
     /// Two different keys filed in the same bucket.
     fn colliding_pair() -> (u32, u32) {
         let first = 0u32;
-        let bucket = bucket_of(first.table_hash());
+        let bucket = bucket_of(first.table_hash(), START_BUCKETS);
         let second = (1..10_000u32)
-            .find(|key| bucket_of(key.table_hash()) == bucket)
+            .find(|key| bucket_of(key.table_hash(), START_BUCKETS) == bucket)
             .expect("a bucket holds a second key among ten thousand keys");
         (first, second)
     }
@@ -530,15 +607,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_table_is_empty_with_the_sixty_four_buckets() {
+    fn a_new_table_is_empty_with_every_bucket_free() {
         // reference/krkr2/cpp/core/tjs2/tjsHashSearch.h:20 — TJS_HS_DEFAULT_HASH_SIZE 64
-        // reference/krkr2/cpp/core/tjs2/tjsHashSearch.h:151 — the bucket array is the
-        // table's own storage, one element per bucket
-        assert_eq!(BUCKET_COUNT, 64);
+        // reference/krkr2/cpp/core/tjs2/tjsHashSearch.h:602-610 — an empty table
+        // holds no element, and every bucket's head is cleared
         let table: HashTable<u32, u32> = HashTable::new();
-        assert_eq!(table.buckets.len(), BUCKET_COUNT);
         assert!(table.is_empty());
         assert!(table.iter().next().is_none());
+        assert!(table.buckets.iter().all(|head| *head == NO_ENTRY));
     }
 
     #[test]
@@ -759,13 +835,15 @@ mod tests {
         for key in 0..200 {
             table.insert(key, key);
         }
+        let buckets = table.buckets.len();
         table.clear();
         assert!(table.is_empty());
         assert!(table.iter().next().is_none());
-        assert_eq!(table.buckets.len(), BUCKET_COUNT);
+        assert_eq!(table.buckets.len(), buckets);
         assert_eq!(table.get(&7), None);
         table.insert(7, 7);
         assert_eq!(keys(&table), vec![7]);
+        assert_load(&table);
     }
 
     #[test]
@@ -800,7 +878,9 @@ mod tests {
         for key in 0..200 {
             table.insert(key, key * 3);
         }
-        assert_eq!(table.buckets.len(), BUCKET_COUNT);
+        assert_load(&table);
+        assert!(table.buckets.len() > START_BUCKETS);
+        assert!(longest_chain(&table) <= 8);
         assert_eq!(table.len(), 200);
         let mut expected: Vec<u32> = (0..200).rev().collect();
         assert_eq!(keys(&table), expected);
@@ -813,7 +893,104 @@ mod tests {
         expected.retain(|key| *key != 150);
         expected.insert(0, 150);
         assert_eq!(keys(&table), expected);
-        assert_eq!(table.buckets.len(), BUCKET_COUNT);
+        assert_load(&table);
+    }
+
+    #[test]
+    fn a_growth_keeps_every_entry_and_the_enumeration_order() {
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:526 — an absent member grows
+        // the bucket table before it is stored
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:719-760 — the rebuild files
+        // every member again and leaves the member order alone
+        let mut table: HashTable<u32, u32> = HashTable::new();
+        for key in 0..40u32 {
+            table.insert(key, key);
+            assert_load(&table);
+        }
+        // a write to a present key moves it to the front, so the order is not
+        // simply the reverse of the insertion sequence
+        table.insert(7, 77);
+        let before = keys(&table);
+        let buckets = table.buckets.len();
+        for key in 40..1_000u32 {
+            table.insert(key, key);
+            assert_load(&table);
+        }
+        assert!(table.buckets.len() > buckets);
+        let mut expected: Vec<u32> = (40..1_000u32).rev().collect();
+        expected.extend(before);
+        assert_eq!(keys(&table), expected);
+        assert!(longest_chain(&table) <= 8);
+        for key in 0..1_000u32 {
+            let value = if key == 7 { 77 } else { key };
+            assert_eq!(table.get(&key), Some(&value), "key {key}");
+        }
+    }
+
+    #[test]
+    fn removal_and_re_insertion_work_after_a_growth() {
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:526 — the table is rebuilt
+        // into a larger bucket array as members are added
+        // reference/krkr2/cpp/core/tjs2/tjsHashSearch.h:260-268 — a bucket whose
+        // element was deleted takes the next key as a fresh element
+        let mut table: HashTable<u32, u32> = HashTable::new();
+        for key in 0..1_000u32 {
+            table.insert(key, key * 3);
+        }
+        assert_load(&table);
+        assert!(table.buckets.len() > START_BUCKETS);
+        assert!(longest_chain(&table) <= 8);
+        assert!(table.remove(&500));
+        assert_eq!(table.get(&500), None);
+        table.insert(500, 1);
+        assert_eq!(table.get(&500), Some(&1));
+        let order = keys(&table);
+        assert_eq!(order.len(), 1_000);
+        assert_eq!(order[0], 500);
+        assert_eq!(table.get(&999), Some(&(999 * 3)));
+        assert_load(&table);
+
+        // a removal leaves the neighbours linked to each other, and the oldest
+        // entry is still the back of the order
+        assert!(table.remove(&0));
+        assert!(table.remove(&999));
+        assert_eq!(table.get(&0), None);
+        assert_eq!(table.get(&999), None);
+        assert_eq!(table.len(), 998);
+        assert_eq!(table.chop_last(), Some((1, 3)));
+        assert_eq!(table.len(), 997);
+        assert_load(&table);
+    }
+
+    #[test]
+    fn ten_thousand_keys_all_resolve() {
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:526 — the bucket table grows
+        // with the member count
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:684-705 — the rebuild sizes
+        // the new bucket array from the member count
+        // reference/krkr2/cpp/core/tjs2/tjsHashSearch.h:57-78 — a string key is
+        // hashed over its code units
+        const KEYS: usize = 10_000;
+        let keys: Vec<TjsString> = (0..KEYS)
+            .map(|index| TjsString::from(format!("member_{index}")))
+            .collect();
+        let mut table: HashTable<TjsString, u32> = HashTable::new();
+        for (index, key) in keys.iter().enumerate() {
+            let index = u32::try_from(index).expect("a key index fits a u32");
+            assert_eq!(table.insert(key.clone(), index), None);
+        }
+        assert_eq!(table.len(), KEYS);
+        assert_load(&table);
+        assert!(table.buckets.len() > START_BUCKETS);
+        let longest = longest_chain(&table);
+        assert!(longest <= 8, "the longest chain holds {longest} entries");
+        for (index, key) in keys.iter().enumerate() {
+            let index = u32::try_from(index).expect("a key index fits a u32");
+            assert_eq!(table.get(key), Some(&index), "member_{index}");
+        }
+        let order: Vec<&TjsString> = table.iter().map(|(key, _)| key).collect();
+        let expected: Vec<&TjsString> = keys.iter().rev().collect();
+        assert_eq!(order, expected);
     }
 
     #[test]

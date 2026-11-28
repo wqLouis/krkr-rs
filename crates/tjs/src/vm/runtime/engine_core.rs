@@ -223,7 +223,9 @@ impl EngineCore {
             ScriptKind::Script => compile(source, name)?,
             ScriptKind::Expression => compile_expression_result(source, name, true)?,
         };
-        let block = Rc::new(Block::build(&image)?);
+        let block = Block::build(&image)?;
+        block.bind_text(name, source, 0);
+        let block = Rc::new(block);
         self.scripts.borrow_mut().insert(
             key,
             Compiled {
@@ -294,10 +296,12 @@ impl EngineCore {
     /// [`RetainError::NullObject`] when it names the null object.
     fn object(&self, id: RetainedId) -> Result<Object, CoreError> {
         match self.value(id)? {
-            Variant::Object(closure) => match closure.object {
-                Some(object) => Ok((object, closure.objthis)),
-                None => Err(CoreError::Retained(RetainError::NullObject(id))),
-            },
+            Variant::Object(closure) => {
+                let Some(object) = closure.object() else {
+                    return Err(CoreError::Retained(RetainError::NullObject(id)));
+                };
+                Ok((Rc::clone(object), closure.objthis().cloned()))
+            }
             _ => Err(CoreError::Retained(RetainError::NotAnObject(id))),
         }
     }
@@ -434,10 +438,13 @@ impl EngineCore {
             Variant::Object(closure) => closure,
             _ => return Err(not_callable()),
         };
-        let Some(object) = closure.object else {
+        let Some(object) = closure.object().cloned() else {
             return Err(not_callable());
         };
-        let receiver = closure.objthis.or_else(|| Some(Rc::clone(&object)));
+        let receiver = closure
+            .objthis()
+            .cloned()
+            .or_else(|| Some(Rc::clone(&object)));
         if let Some(context) = object.context() {
             // a property's context is not callable: its call is the member the
             // property stands for, and the object model serves that
@@ -472,7 +479,7 @@ impl EngineCore {
             return Ok(self.retain(answer));
         }
         let answer = object.create_new(&TjsString::new(), Some(args), objthis.as_deref())?;
-        let is_object = matches!(&answer, Variant::Object(closure) if closure.object.is_some());
+        let is_object = matches!(&answer, Variant::Object(closure) if closure.object().is_some());
         if !is_object {
             return Err(CoreError::NoObject);
         }

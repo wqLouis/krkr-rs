@@ -145,10 +145,7 @@ impl RetainedTable {
     /// it takes: the object answers its own members and is its own receiver,
     /// which is what a construction and a call need.
     pub fn retain_object(&mut self, object: &Rc<dyn Dispatch>) -> RetainedId {
-        self.retain(Variant::Object(Closure {
-            object: Some(Rc::clone(object)),
-            objthis: Some(Rc::clone(object)),
-        }))
+        self.retain(Variant::Object(Closure::bound(Rc::clone(object))))
     }
 
     /// Makes a second id for a value that is already held.

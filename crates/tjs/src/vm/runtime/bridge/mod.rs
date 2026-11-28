@@ -13,9 +13,12 @@
 //! taken from the object itself — [`Dispatch::engine_id`] — never from its
 //! address, and a duplicate of it is made for the call because the engine
 //! consumes the retention it is handed. An object the Rust object model owns
-//! answers no engine id, so the engine cannot hold it and it stays in the store
-//! of the scope its object belongs to (see [`unaddressable`]); a context
-//! object's store is keyed by the context's retained id in the scope's store.
+//! answers no engine id, so the bridge publishes it as an engine value
+//! ([`retain_host_object`]): a callable becomes a native function object the
+//! engine can call, and every other object becomes a dictionary anchor. The
+//! store of the scope its object belongs to keys the value to the Rust object
+//! behind it. A context object's store is keyed by the context's retained id
+//! in the scope's store.
 //!
 //! An answer crosses **out** of the engine as a [`Variant`]: an object the
 //! call retained becomes a [`CHandle`], so the next entry reaches the same
@@ -27,11 +30,14 @@
 //! The object a script's top-level scope is — its `this`, and the object a
 //! `var` or a `function` at the top level is declared on — is the scope's
 //! [`GlobalObject`], not a handle over the engine's global object. That object
-//! owns the scope's members and class objects and asks the engine's global
-//! object as one source for a name it does not hold; the resolution order is
-//! written once, there. A handle's store is then only what its own object
-//! cannot give the engine, and [`scope_global`] is where the scope's object is
-//! read from.
+//! owns the scope's members and class objects, projects the members it owns
+//! onto the engine's global object so the engine's own code reads them, and
+//! asks the engine's global object as one source for a name it does not hold;
+//! the resolution order is written once, there. A handle's store keys the Rust
+//! objects the scope published to the engine anchors that stand for them and
+//! counts the scope's entries into the engine, which is how the global object
+//! knows a member it projected may have been overwritten there.
+//! [`scope_global`] is where the scope's object is read from.
 //!
 //! # What remains limited
 //!
@@ -40,37 +46,75 @@
 //! flags. A call carries the receiver the executor computed when it is an
 //! engine object; a receiver the Rust object model owns has no retained id,
 //! so the call is refused rather than run on another object.
+//!
+//! A callable is published as a native function object, so the engine's own
+//! call entry runs the Rust object's code. A non-callable is an anchor: a
+//! dictionary whose members mirror the Rust object's, so the engine's own code
+//! reads them, and whose hidden token lets a handle find the object behind it.
+//!
+//! The anchor carries the hidden token member from the moment it is made, so a
+//! handle made from any retention of it is known to be an anchor. A member read
+//! through such a handle is a lookup: the dictionary only mirrors the Rust
+//! object's members, so a key it does not hold is a missing member and not the
+//! empty value a script's own dictionary would answer. A frame's `this` view
+//! stops its member walk on a missing member and on nothing else, so a name the
+//! receiver does not hold has to reach the object behind it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
+use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::global::GlobalObject;
 use crate::vm::runtime::number::Number;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
+use host_function::{HostFunction, dispatch_host_function, release_host_function};
+
+mod host_function;
 use crate::{CallAnswer, DetachedValue, MemberShape, Tjs2Engine, Tjs2ValueId, TjsValue};
 
-/// The values one scope keeps for the objects the engine cannot hold them on.
+/// The Rust objects one scope published through engine anchors.
 ///
-/// The engine cannot hold a value of the Rust object model, so an object's
-/// store keeps those values here. Scalars and engine objects still cross to the
-/// engine; only an object the engine cannot address stays in a store. The root
-/// store of a scope also owns the scope's [`GlobalObject`] and the table that
-/// gives a Rust object a stable token, so a later answer for the same engine
-/// object finds the Rust object it stands for.
+/// The engine cannot hold an object of the Rust object model as itself, so the
+/// bridge gives it an engine dictionary anchor and keys the Rust object here by
+/// the anchor's retained id. The root store of a scope also owns the scope's
+/// [`GlobalObject`], the table that gives a Rust object a stable token — so a
+/// later answer for the same engine object finds the Rust object it stands for
+/// — and the scope's clock, which says when the engine was last entered.
 pub struct GlobalMembers {
-    members: RefCell<BTreeMap<TjsString, Variant>>,
     log: Option<LogSink>,
     parent: Option<Weak<GlobalMembers>>,
     children: RefCell<HashMap<Tjs2ValueId, SharedGlobals>>,
     host: RefCell<Option<Rc<dyn Dispatch>>>,
     hosts: RefCell<HashMap<i64, Rc<dyn Dispatch>>>,
     next_host: Cell<i64>,
+    /// The engine anchor each Rust object already has in this scope.
+    ///
+    /// A construction runs the native base class with the new object as its
+    /// receiver; the anchor that call writes to is the one every later call on
+    /// the same object must use, or the native instance the base attached is
+    /// lost. The key is the object's address, because a Rust object has no
+    /// script-visible identity of its own.
+    anchors: RefCell<HashMap<*const (), Rc<DetachedValue>>>,
+    /// The engine function value each callable Rust object already has in
+    /// this scope.
+    ///
+    /// A callable is published as a native function object, not as a
+    /// dictionary anchor; the key is its address, like `anchors`.
+    functions: RefCell<HashMap<*const (), Rc<DetachedValue>>>,
     /// The global object of this scope, once its first script call made it.
     global: RefCell<Option<Rc<GlobalObject>>>,
+    /// The number of times this scope entered the engine.
+    ///
+    /// Every entry may have run engine code that wrote a global member, so the
+    /// scope's global object asks the engine again for a member it projected
+    /// before this count last stood where it does now. A store that is not a
+    /// scope's root keeps the count its own root reads.
+    crossings: Cell<u64>,
 }
 
 /// What a refused engine call reports to.
@@ -80,33 +124,48 @@ pub type LogSink = Rc<dyn Fn(&str)>;
 /// object finds the Rust object it stands for.
 const HOST_TOKEN: &str = "__krkr_rust_host";
 
+/// The token an anchor carries before any Rust object is published on it.
+///
+/// The member is what makes the dictionary an anchor rather than a dictionary a
+/// script made, so it is written as soon as the anchor is made.
+const NO_HOST: i64 = 0;
+
 impl GlobalMembers {
     /// An empty store with no log sink.
     pub fn new() -> Self {
         Self {
-            members: RefCell::new(BTreeMap::new()),
             log: None,
             parent: None,
             children: RefCell::new(HashMap::new()),
             host: RefCell::new(None),
             hosts: RefCell::new(HashMap::new()),
             next_host: Cell::new(1),
+            anchors: RefCell::new(HashMap::new()),
+            functions: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
+            crossings: Cell::new(0),
         }
     }
 
     /// A store for one object in `root`'s scope, published through the root.
     fn detached_to(root: &SharedGlobals) -> Self {
         Self {
-            members: RefCell::new(BTreeMap::new()),
             log: root.log.clone(),
             parent: Some(Rc::downgrade(root)),
             children: RefCell::new(HashMap::new()),
             host: RefCell::new(None),
             hosts: RefCell::new(HashMap::new()),
             next_host: Cell::new(1),
+            anchors: RefCell::new(HashMap::new()),
+            functions: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
+            crossings: Cell::new(0),
         }
+    }
+
+    /// Counts one entry into the engine through an object of this scope.
+    fn entered(&self) {
+        self.crossings.set(self.crossings.get().wrapping_add(1));
     }
 
     /// The same store, reporting a refused engine call to `log`.
@@ -154,28 +213,29 @@ impl GlobalMembers {
         !self.hosts.borrow().is_empty()
     }
 
-    /// The member the store holds, if any.
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        self.members.borrow().get(name).cloned()
+    /// The anchor a Rust object already has in this scope, when it has one.
+    fn cached_anchor(&self, key: *const ()) -> Option<Rc<DetachedValue>> {
+        self.anchors.borrow().get(&key).cloned()
     }
 
-    /// Stores a member the engine cannot hold.
-    fn insert(&self, name: TjsString, value: Variant) {
-        self.members.borrow_mut().insert(name, value);
+    /// Remembers the anchor a Rust object published in this scope.
+    fn cache_anchor(&self, key: *const (), anchor: Rc<DetachedValue>) {
+        self.anchors.borrow_mut().insert(key, anchor);
     }
 
-    /// Removes a stored member.
-    fn remove(&self, name: &TjsString) -> Option<Variant> {
-        self.members.borrow_mut().remove(name)
+    /// The function value a callable Rust object already has, when it has one.
+    fn cached_function(&self, key: *const ()) -> Option<Rc<DetachedValue>> {
+        self.functions.borrow().get(&key).cloned()
     }
 
-    /// The stored members, in name order.
-    fn entries(&self) -> Vec<(TjsString, Variant)> {
-        self.members
-            .borrow()
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
+    /// Remembers the function value a callable Rust object published.
+    fn cache_function(&self, key: *const (), function: Rc<DetachedValue>) {
+        self.functions.borrow_mut().insert(key, function);
+    }
+
+    /// The numbers of times the scope entered the engine.
+    fn crossings(&self) -> u64 {
+        self.crossings.get()
     }
 }
 
@@ -188,7 +248,7 @@ impl Default for GlobalMembers {
 /// The shared store a global handle uses.
 pub type SharedGlobals = Rc<GlobalMembers>;
 
-/// A fresh global-member store.
+/// A fresh store for a scope's published objects.
 pub fn global_members() -> SharedGlobals {
     Rc::new(GlobalMembers::new())
 }
@@ -236,6 +296,25 @@ pub fn scope_global(scope: &SharedGlobals) -> Option<Rc<GlobalObject>> {
     root.global.borrow().clone()
 }
 
+/// Gives the engine every global member the scope has changed but not written
+/// through, so the engine's own code reads what the scope wrote.
+///
+/// The flush belongs before anything can read a global in the engine — an
+/// engine call, an engine script, the end of the script that wrote it — and not
+/// at the write, because a loop over a script's own globals would then pay a
+/// crossing per assignment.
+///
+/// # Errors
+///
+/// A projection the engine refused. A name that was refused stays pending, so
+/// the next flush offers it again.
+pub fn flush_globals(scope: &SharedGlobals) -> Result<(), ObjectError> {
+    match scope_global(scope) {
+        Some(global) => global.flush(),
+        None => Ok(()),
+    }
+}
+
 /// Makes `value`, the engine's global object, the one source behind the scope's
 /// global object, and answers that object.
 ///
@@ -265,28 +344,6 @@ pub fn global_object(
     Ok(global)
 }
 
-/// Whether a value has to stay on the Rust side of the crossing.
-///
-/// The engine addresses a value it can hold: the scalar kinds, the byte
-/// strings, the null object, and an object that carries an engine handle. An
-/// object of the Rust object model carries none, and an engine anchor's value
-/// is the Rust object behind it, so the engine cannot be handed such a value and
-/// the scope that owns the object keeps it instead. This is the one rule a write
-/// follows, whichever object the write is made on.
-pub fn unaddressable(value: &Variant) -> bool {
-    match value {
-        Variant::Object(closure) => match &closure.object {
-            None => false,
-            Some(object) => object.engine_id().is_none() || object.is_host_proxy(),
-        },
-        Variant::Void
-        | Variant::Integer(_)
-        | Variant::Real(_)
-        | Variant::String(_)
-        | Variant::Octet(_) => false,
-    }
-}
-
 /// An engine object, reached through its retained id.
 ///
 /// The handle owns one retention, shared by its clones and released when the
@@ -304,8 +361,6 @@ pub struct CHandle {
     class_names: Rc<RefCell<Vec<TjsString>>>,
     /// Whether the object was usable, from the last interface answer.
     valid: Rc<Cell<bool>>,
-    /// The members the engine cannot hold for this object.
-    globals: RefCell<SharedGlobals>,
     /// The scope the object belongs to; the stores of its objects are keyed
     /// there.
     ///
@@ -316,6 +371,9 @@ pub struct CHandle {
     /// The Rust object this handle stands in front of, when it is a proxy for
     /// one that crossed into the engine.
     host: Option<Rc<dyn Dispatch>>,
+    /// Whether the engine object is an anchor, whose dictionary members only
+    /// mirror the Rust object's.
+    mirror: bool,
     /// The sink a refused engine call reports to.
     log: Option<LogSink>,
 }
@@ -401,7 +459,7 @@ impl CHandle {
     fn with_store(
         engine: Rc<Tjs2Engine>,
         value: DetachedValue,
-        mut globals: SharedGlobals,
+        globals: SharedGlobals,
         root: &SharedGlobals,
         anchor: bool,
     ) -> Result<Self, ObjectError> {
@@ -414,13 +472,23 @@ impl CHandle {
             .is_valid(id)
             .map_err(|_| ObjectError::InvalidObject)?;
         let mut host = globals.host();
+        // A native function is a fresh retained id on every read but the same
+        // engine object the scope published, so its host is found through the
+        // id the scope already holds. Every other object is found by its store
+        // or by the token an anchor carries.
+        if host.is_none()
+            && class_names.is_empty()
+            && let Some(canonical) = engine.find_retained_id(id)
+            && canonical != id
+        {
+            host = store_for(root, canonical).and_then(|store| store.host());
+        }
         // A retained id names one value, and the same engine object can be
-        // retained under a different id. An anchor carries its Rust object's
-        // token, so the later handle finds the same object instead of an
-        // empty dictionary.
+        // retained under a different id. An anchor carries a token member, so a
+        // handle made from any retention of it finds the same object instead of
+        // an empty dictionary.
         let token = if host.is_none()
             && anchor
-            && root.has_hosts()
             && class_names
                 .iter()
                 .any(|name| name.to_string() == "Dictionary")
@@ -432,21 +500,21 @@ impl CHandle {
         if let Some(token) = token
             && let Some(object) = root.host_by_token(token)
         {
-            if store_for(root, id).is_none() {
-                globals = child_of(root, id);
-            }
-            globals.set_host(Rc::clone(&object));
             host = Some(object);
         }
+        // An anchor is a mirror even when its Rust object is known: a name the
+        // object does not hold is looked for on the anchor, whose dictionary
+        // members are only the copy the object published.
+        let mirror = token.is_some();
         let log = globals.log().or_else(|| root.log());
         Ok(Self {
             retained: Rc::new(value),
             engine,
             class_names: Rc::new(RefCell::new(class_names)),
             valid: Rc::new(Cell::new(valid)),
-            globals: RefCell::new(globals),
             root: Rc::downgrade(root),
             host,
+            mirror,
             log,
         })
     }
@@ -456,45 +524,41 @@ impl CHandle {
     /// # Errors
     ///
     /// [`ObjectError::InvalidObject`] when the scope is gone: an object that
-    /// outlives the scope it was read in has nowhere to keep a value the engine
-    /// cannot hold, and no store to publish a child object's members in.
+    /// outlives the scope it was read in has nowhere to publish a Rust object
+    /// and no store keying an anchor to it.
     fn root(&self) -> Result<SharedGlobals, ObjectError> {
         self.root.upgrade().ok_or(ObjectError::InvalidObject)
     }
 
-    /// This object's store.
-    fn store(&self) -> SharedGlobals {
-        self.globals.borrow().clone()
-    }
-
-    /// This object's store, preferring the one its scope already published.
-    fn entry_store(&self) -> Result<SharedGlobals, ObjectError> {
-        let root = self.root()?;
-        let current = self.store();
-        if Rc::ptr_eq(&current, &root) {
-            return Ok(current);
+    /// The anchored Rust object the engine member `name` holds, when it holds
+    /// one.
+    ///
+    /// A write publishes an object the engine cannot hold behind an anchor
+    /// ([`retain_host_object`]), and the engine member names that anchor. The
+    /// member is read with its property left alone and required to exist, so a
+    /// property is not invoked here and an absent name answers nothing; every
+    /// other member is the engine's to call. The value carries no receiver of
+    /// its own, so the call entry hands the caller's receiver to a function it
+    /// answers.
+    pub(super) fn anchored_member(&self, name: &TjsString) -> Option<Variant> {
+        let root = self.root().ok()?;
+        if !root.has_hosts() {
+            return None;
         }
-        Ok(store_for(&root, self.id()).unwrap_or(current))
-    }
-
-    /// This object's store, publishing a store that was only local to this
-    /// handle before its first Rust-owned member.
-    fn member_store(&self) -> Result<SharedGlobals, ObjectError> {
-        let root = self.root()?;
-        let current = self.store();
-        if Rc::ptr_eq(&current, &root) {
-            return Ok(current);
-        }
-        let id = self.id();
-        if let Some(existing) = store_for(&root, id) {
-            if !Rc::ptr_eq(&existing, &current) {
-                *self.globals.borrow_mut() = Rc::clone(&existing);
-                return Ok(existing);
-            }
-            return Ok(current);
-        }
-        root.children.borrow_mut().insert(id, Rc::clone(&current));
-        Ok(current)
+        let shape = self
+            .engine
+            .member_read_exact(
+                self.id(),
+                &name.to_string(),
+                crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
+            )
+            .ok()?;
+        let MemberShape::Object(object) = shape else {
+            return None;
+        };
+        let handle = CHandle::with_root(self.engine.clone(), object, root).ok()?;
+        handle.host.as_ref()?;
+        Some(object_value(handle))
     }
 
     /// The engine the object belongs to.
@@ -513,6 +577,144 @@ impl CHandle {
             Ok(())
         } else {
             Err(ObjectError::InvalidObject)
+        }
+    }
+
+    /// Counts this entry into the engine, and gives the engine the global
+    /// members the scope has changed but not written through.
+    ///
+    /// The entry may run engine code that reads a global and one that writes
+    /// one, so the scope's own values are written first, and every member the
+    /// scope projected before the call is asked of the engine again before it
+    /// is answered.
+    fn enter(&self) -> Result<(), ObjectError> {
+        let Some(root) = self.root.upgrade() else {
+            return Ok(());
+        };
+        root.entered();
+        flush_globals(&root)
+    }
+
+    /// Reports a failure this entry cannot answer with.
+    fn report(&self, error: &ObjectError) {
+        if let Some(log) = &self.log {
+            log(&error.to_string());
+        }
+    }
+
+    /// The moment the engine was last entered for this object's scope.
+    ///
+    /// It is the scope's count of entries plus the scripts the engine itself
+    /// evaluated, which is the other way engine code can run; it never goes
+    /// backwards, so a member stamped with an earlier moment is one the engine
+    /// may have overwritten since.
+    pub fn epoch(&self) -> u64 {
+        let crossings = self
+            .root
+            .upgrade()
+            .map(|root| root.crossings())
+            .unwrap_or(0);
+        crossings.wrapping_add(self.engine.script_evaluation_count())
+    }
+
+    /// Writes a member the scope owns onto the engine object this handle
+    /// stands for.
+    ///
+    /// It is the write a global member's projection makes, so it is not an
+    /// entry into the engine: the scope's own write runs no script of the
+    /// engine's, and a member stamped before it is still the value the engine
+    /// holds. A write of a name the engine object does not hold creates it.
+    ///
+    /// # Errors
+    ///
+    /// The value cannot cross into the engine, or the engine refused the
+    /// write.
+    pub fn project_member(&self, name: &TjsString, value: &Variant) -> Result<(), ObjectError> {
+        self.live()?;
+        if self.host.is_some() {
+            return Err(ObjectError::CallNotServed);
+        }
+        self.store_member(name, MemberFlags::ENSURE, value)
+    }
+
+    /// Reads a member the scope owns back from the engine object this handle
+    /// stands for.
+    ///
+    /// It is the read a global member's projection is confirmed with, so it is
+    /// not an entry into the engine: a member stamped before it is still
+    /// current afterwards, and confirming one member does not make the next
+    /// one ask again.
+    ///
+    /// # Errors
+    ///
+    /// The engine answered no member, or refused the read.
+    pub fn read_projection(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.read_through(name, flags, objthis)
+    }
+
+    /// Reads one member from the engine object this handle stands for.
+    fn read_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.live()?;
+        // An anchor is a mirror: the dictionary the engine holds for a Rust
+        // object does not own the object's members, so a key it does not hold is
+        // no member at all and not an empty one that happens to be stored there.
+        let flags = if self.mirror {
+            flags | MemberFlags::MUST_EXIST
+        } else {
+            flags
+        };
+        if let Some(host) = &self.host {
+            match host.prop_get(name, flags, objthis) {
+                Ok(value) => return Ok(value),
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+            let root = self.root()?;
+            return read_member(&self.engine, self.id(), &name.to_string(), flags, &root);
+        }
+        let root = self.root()?;
+        read_member(&self.engine, self.id(), &name.to_string(), flags, &root)
+    }
+
+    /// Stores one member on the engine object, with the flags the write
+    /// carries.
+    fn store_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+    ) -> Result<(), ObjectError> {
+        let root = self.root()?;
+        let mut keep = Vec::new();
+        let crossing = to_value(&self.engine, value, &root, &mut keep)?;
+        let member = name.to_string();
+        // The write carries the instruction's own flags. A write with no flag
+        // is the plain assignment rule: an absent member is created, which is
+        // also what lets a class member a patch deleted be assigned again. A
+        // write with a flag asks for that flag's rule.
+        let flags = if flags.bits() == 0 {
+            MemberFlags::ENSURE
+        } else {
+            flags
+        };
+        let answer = self
+            .engine
+            .set_member_with_flags(self.id(), &member, flags.bits(), &crossing);
+        drop(keep);
+        match answer {
+            Ok(()) => Ok(()),
+            Err(error) if crate::is_missing_member(&error) => Err(ObjectError::MemberMustExist),
+            Err(_) => Err(ObjectError::CallNotServed),
         }
     }
 }
@@ -556,7 +758,9 @@ fn names_of(engine: &Tjs2Engine, array: DetachedValue) -> Result<Vec<TjsString>,
 /// Scalar kinds cross as themselves; an octet's bytes are copied into the
 /// owned value. An object crosses as a duplicate of its retained id, because
 /// the engine consumes the retention it is handed; a `null` object crosses as
-/// a retained `null`. An object with no engine id is refused.
+/// a retained `null`. An object the engine cannot hold is published as an
+/// engine value ([`retain_host_object`]) and crosses as that value, so a
+/// member write stores the same function or anchor an argument hands over.
 ///
 /// The retentions the crossing takes are pushed onto `keep`: the engine
 /// consumes them when it copies the value, so they must outlive the call, not
@@ -564,6 +768,7 @@ fn names_of(engine: &Tjs2Engine, array: DetachedValue) -> Result<Vec<TjsString>,
 fn to_value(
     engine: &Tjs2Engine,
     variant: &Variant,
+    globals: &SharedGlobals,
     keep: &mut Vec<DetachedValue>,
 ) -> Result<TjsValue, ObjectError> {
     match variant {
@@ -572,28 +777,33 @@ fn to_value(
         Variant::Real(value) => Ok(TjsValue::Real(*value)),
         Variant::String(text) => Ok(TjsValue::String(text.to_string())),
         Variant::Octet(octet) => Ok(TjsValue::Octet(octet.as_slice().to_vec())),
-        Variant::Object(closure) => object_to_value(engine, closure, keep),
+        Variant::Object(closure) => object_to_value(engine, closure, globals, keep),
     }
 }
 
 /// The engine value a script object marshals to.
+///
+/// An object with an engine id crosses as a duplicate of that id. An object the
+/// Rust object model owns is published behind an anchor with the scope's
+/// `globals`, so the engine holds the same value a member write stores.
 fn object_to_value(
     engine: &Tjs2Engine,
     closure: &Closure,
+    globals: &SharedGlobals,
     keep: &mut Vec<DetachedValue>,
 ) -> Result<TjsValue, ObjectError> {
-    let retained = match &closure.object {
+    let retained = match closure.object() {
         // `null` is an object with no handle; the engine has a retained form
         // for it, so it crosses as itself.
         None => engine
             .retain_null()
             .map_err(|_| ObjectError::CallNotServed)?,
-        Some(object) => {
-            let id = object.engine_id().ok_or(ObjectError::CallNotServed)?;
-            engine
+        Some(object) => match object.engine_id() {
+            Some(id) => engine
                 .duplicate_retained(id)
-                .map_err(|_| ObjectError::CallNotServed)?
-        }
+                .map_err(|_| ObjectError::CallNotServed)?,
+            None => retain_host_object(engine, object, globals)?,
+        },
     };
     let value = retained_value(&retained);
     keep.push(retained);
@@ -627,15 +837,20 @@ fn to_variant(answer: TjsValue) -> Result<Variant, ObjectError> {
 }
 
 /// The argument list a dispatch call crosses with.
+///
+/// Each argument crosses by the same rule a member write uses: an object the
+/// engine cannot hold is published behind an anchor ([`to_value`]), so a
+/// function value handed to an engine call is the engine's value too.
 fn arguments(
     engine: &Tjs2Engine,
     argv: Option<&[Variant]>,
+    globals: &SharedGlobals,
     keep: &mut Vec<DetachedValue>,
 ) -> Result<Vec<TjsValue>, ObjectError> {
     match argv {
         Some(argv) => argv
             .iter()
-            .map(|value| to_value(engine, value, keep))
+            .map(|value| to_value(engine, value, globals, keep))
             .collect(),
         None => Ok(Vec::new()),
     }
@@ -645,14 +860,20 @@ fn arguments(
 ///
 /// `None` is no fallback receiver: the engine then uses the value's own
 /// receiver, or the value itself. A receiver the Rust object model owns has no
-/// retained id, so it cannot cross.
-fn receiver_id(objthis: Option<&dyn Dispatch>) -> Result<Option<Tjs2ValueId>, ObjectError> {
+/// retained id of its own, so it crosses as the engine anchor it published
+/// ([`anchor_object`]); that anchor is where a native base class keeps the
+/// instance state it attaches.
+fn receiver_id(
+    engine: &Tjs2Engine,
+    root: &SharedGlobals,
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Option<Tjs2ValueId>, ObjectError> {
     match objthis {
         None => Ok(None),
-        Some(receiver) => receiver
-            .engine_id()
-            .map(Some)
-            .ok_or(ObjectError::CallNotServed),
+        Some(receiver) => match receiver.engine_id() {
+            Some(id) => Ok(Some(id)),
+            None => Ok(Some(anchor_for_receiver(engine, receiver, root)?)),
+        },
     }
 }
 
@@ -674,12 +895,32 @@ fn call_answer(
 }
 
 /// The object value a handle becomes.
+///
+/// A value whose call runs code — a function or a class — carries no receiver,
+/// so a call uses the receiver the caller computed. Every other object is its
+/// own receiver, which is how a member call on a container reaches the
+/// container.
+///
+/// A handle that stands in front of a Rust object answers **that object**: an
+/// anchor is the engine's copy of a value the Rust object model owns, so the
+/// value read back is the one that was written, and two reads of one member are
+/// one object. The handle's retention goes with it — the engine member the
+/// anchor was written to is what keeps the anchor alive.
 fn object_value(handle: CHandle) -> Variant {
-    let object: Rc<dyn Dispatch> = Rc::new(handle);
-    Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object),
-    })
+    // A class object and a function carry no class names. They must not bind
+    // themselves as the receiver: `super.Native(...)` and a method copied onto
+    // an instance run on the frame's `this`, which is the instance. Every
+    // other engine object is its own receiver.
+    let own_receiver = handle.context().is_none() && !handle.class_names().is_empty();
+    let object: Rc<dyn Dispatch> = match handle.host.clone() {
+        Some(host) => host,
+        None => Rc::new(handle),
+    };
+    if own_receiver {
+        Variant::Object(Closure::bound(object))
+    } else {
+        Variant::Object(Closure::new(object))
+    }
 }
 
 /// The member a read answered, as a variant.
@@ -706,40 +947,215 @@ fn read_member(
 
 /// Retain `object` as a value the engine can hold.
 ///
-/// The object is Rust-owned, so it is given an engine dictionary as its anchor
-/// and the object itself becomes the dictionary's store host. The dictionary's
-/// members are a mirror for the engine; code that reaches the anchor through
-/// the Rust bridge sees the object itself, so a class, a function or a
-/// dictionary keeps its identity after the call that produced it.
+/// The object is Rust-owned, so it is published as an engine value. A callable
+/// becomes a native function object whose callback runs the Rust code; every
+/// other object becomes a dictionary anchor whose members mirror the Rust
+/// object's, and the object itself is the store host. Code that reaches either
+/// value through the Rust bridge sees the object itself, so a class, a function
+/// or a dictionary keeps its identity after the call that produced it. A member
+/// write publishes an object this way too, so a value a Rust-executed script
+/// writes is on the engine object the write named.
 pub fn retain_host_object(
     engine: &Tjs2Engine,
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
+    anchor_object(engine, object, globals, &mut Vec::new())
+}
+
+/// The address that names a Rust object in its scope's anchor table.
+///
+/// The address is not script-visible: it only allows a later call that reaches
+/// the same object to find the engine object that object already published,
+/// so a native base class keeps the instance state it attached to it.
+fn object_key(object: &Rc<dyn Dispatch>) -> *const () {
+    Rc::as_ptr(object) as *const ()
+}
+
+/// The address that names a borrowed Rust object in its scope's anchor table.
+fn dispatch_key(object: &dyn Dispatch) -> *const () {
+    let pointer: *const dyn Dispatch = object;
+    pointer as *const ()
+}
+
+/// The anchor a borrowed Rust receiver already has, or a fresh one it can be
+/// handed to an engine call as.
+///
+/// The class's own code runs in a Rust object, but the `extends` call hands
+/// the native base class that object as its receiver. The anchor is the
+/// engine's stand-in for it; a later crossing fills in the host and the
+/// members the Rust object has by then.
+fn anchor_for_receiver(
+    engine: &Tjs2Engine,
+    receiver: &dyn Dispatch,
+    globals: &SharedGlobals,
+) -> Result<Tjs2ValueId, ObjectError> {
+    let root = root_of(globals);
+    let key = dispatch_key(receiver);
+    if let Some(anchor) = root.cached_anchor(key) {
+        return Ok(anchor.raw_id());
+    }
     let anchor = engine
         .new_dictionary()
         .map_err(|_| ObjectError::CallNotServed)?;
     let id = anchor.raw_id();
-    child_of(globals, id).set_host(Rc::clone(object));
-    mirror_object(engine, id, object, globals, &mut Vec::new())?;
-    let token = root_of(globals).register_host(Rc::clone(object));
+    root.cache_anchor(key, Rc::new(anchor));
+    write_anchor_token(engine, id, NO_HOST)?;
+    Ok(id)
+}
+
+/// Writes the hidden token member that makes a dictionary an anchor.
+///
+/// The member carries the host's token once a Rust object is published on the
+/// anchor, and [`NO_HOST`] before that: what the member marks is the dictionary
+/// itself, so any handle made from any retention of the object reads it.
+fn write_anchor_token(
+    engine: &Tjs2Engine,
+    anchor: Tjs2ValueId,
+    token: i64,
+) -> Result<(), ObjectError> {
     engine
         .set_member_with_flags(
-            id,
+            anchor,
             HOST_TOKEN,
             (MemberFlags::HIDDEN | MemberFlags::ENSURE).bits(),
             &TjsValue::Integer(token),
         )
+        .map_err(|_| ObjectError::CallNotServed)
+}
+
+/// Publishes `object` behind an engine value in `globals`'s scope.
+///
+/// A callable object is published as a native function object, so the engine
+/// can call it. Every other object is published behind an engine dictionary
+/// anchor. `stack` carries the objects the enclosing anchors already mirror, so
+/// an object that reaches itself gets an anchor without a second walk of the
+/// same members.
+fn anchor_object(
+    engine: &Tjs2Engine,
+    object: &Rc<dyn Dispatch>,
+    globals: &SharedGlobals,
+    stack: &mut Vec<*const ()>,
+) -> Result<DetachedValue, ObjectError> {
+    let root = root_of(globals);
+    if is_callable(object)? {
+        return function_object(engine, object, globals);
+    }
+    let key = object_key(object);
+    if let Some(anchor) = root.cached_anchor(key) {
+        let id = anchor.raw_id();
+        child_of(globals, id).set_host(Rc::clone(object));
+        // The anchor may have been made for a native base class call, before
+        // the Rust object had members to mirror onto it. Its token names no
+        // host in that case, and a later handle for the same engine object
+        // would find an empty dictionary instead of this object.
+        let published = match host_token(engine, id)? {
+            Some(token) => root.host_by_token(token).is_some(),
+            None => false,
+        };
+        if !published {
+            let token = root.register_host(Rc::clone(object));
+            write_anchor_token(engine, id, token)?;
+        }
+        // A native base class attached its members to this anchor, and a
+        // property member is a live object there. The Rust object may hold a
+        // snapshot of that property's value from construction, and writing it
+        // back would replace the property with the value it once answered.
+        mirror_object(engine, id, object, globals, stack, true)?;
+        return engine
+            .duplicate_retained(id)
+            .map_err(|_| ObjectError::CallNotServed);
+    }
+    let anchor = engine
+        .new_dictionary()
         .map_err(|_| ObjectError::CallNotServed)?;
-    Ok(anchor)
+    let id = anchor.raw_id();
+    root.cache_anchor(key, Rc::new(anchor));
+    child_of(globals, id).set_host(Rc::clone(object));
+    mirror_object(engine, id, object, globals, stack, false)?;
+    let token = root.register_host(Rc::clone(object));
+    write_anchor_token(engine, id, token)?;
+    engine
+        .duplicate_retained(id)
+        .map_err(|_| ObjectError::CallNotServed)
+}
+
+/// Whether a Rust object is a function value the engine can call.
+///
+/// A context is code, so its call needs a machine and the object cannot be
+/// held as a member table. A native function value has no context and reports
+/// itself as a `Function`; the member-table objects answer neither and keep
+/// the dictionary anchor. The question itself is a member-surface read, so a
+/// refusal is reported instead of silently choosing the dictionary.
+fn is_callable(object: &Rc<dyn Dispatch>) -> Result<bool, ObjectError> {
+    if let Some(context) = object.context() {
+        return Ok(context.kind() != ContextType::Property);
+    }
+    object.is_instance_of(&TjsString::from("Function"), None)
+}
+
+/// Whether a Rust value's call runs code.
+fn is_rust_callable(value: &Variant) -> bool {
+    match value {
+        Variant::Object(closure) => closure
+            .object()
+            .is_some_and(|object| object.context().is_some()),
+        _ => false,
+    }
+}
+
+/// Publishes a callable Rust object as a native function value.
+///
+/// The value is a real TJS function object, so both a call and a construction
+/// reach the Rust object instead of the dictionary anchor that cannot be
+/// called. The function value is cached per object, like a dictionary anchor,
+/// so the native instance a construction attaches to the same object stays
+/// reachable.
+fn function_object(
+    engine: &Tjs2Engine,
+    object: &Rc<dyn Dispatch>,
+    globals: &SharedGlobals,
+) -> Result<DetachedValue, ObjectError> {
+    let root = root_of(globals);
+    let key = object_key(object);
+    if let Some(function) = root.cached_function(key) {
+        let id = function.raw_id();
+        child_of(globals, id).set_host(Rc::clone(object));
+        return engine
+            .duplicate_retained(id)
+            .map_err(|_| ObjectError::CallNotServed);
+    }
+    let host = Box::new(HostFunction::new(
+        Rc::clone(object),
+        engine.weak_handle(),
+        Rc::downgrade(&root),
+    ));
+    let function = engine
+        .make_native_function(
+            Box::into_raw(host) as *mut c_void,
+            dispatch_host_function,
+            release_host_function,
+        )
+        .map_err(|_| ObjectError::CallNotServed)?;
+    let id = function.raw_id();
+    root.cache_function(key, Rc::new(function));
+    child_of(globals, id).set_host(Rc::clone(object));
+    engine
+        .duplicate_retained(id)
+        .map_err(|_| ObjectError::CallNotServed)
 }
 
 /// The Rust object token an engine anchor carries, when it carries one.
 fn host_token(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Option<i64>, ObjectError> {
-    match engine
-        .member_ignore_prop(id, HOST_TOKEN)
-        .map_err(|_refused| ObjectError::InvalidObject)?
-    {
+    let value = match engine.member_ignore_prop(id, HOST_TOKEN) {
+        Ok(value) => value,
+        // An anchor made for a native base call carries no token until the
+        // Rust object crosses back into the engine. A dictionary reports the
+        // absent member as missing, which is exactly that state.
+        Err(error) if crate::is_missing_member(&error) => return Ok(None),
+        Err(_) => return Err(ObjectError::InvalidObject),
+    };
+    match value {
         TjsValue::Integer(token) => Ok(Some(token)),
         TjsValue::Void
         | TjsValue::Real(_)
@@ -751,12 +1167,17 @@ fn host_token(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Option<i64>, Objec
 }
 
 /// Copies a Rust object's members onto its engine anchor.
+///
+/// With `preserve_properties`, a name the anchor already holds as a native
+/// property keeps that property: the Rust member is the value the property
+/// last answered, not the property itself.
 fn mirror_object(
     engine: &Tjs2Engine,
     anchor: Tjs2ValueId,
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
     stack: &mut Vec<*const ()>,
+    preserve_properties: bool,
 ) -> Result<(), ObjectError> {
     let pointer = Rc::as_ptr(object) as *const ();
     if stack.contains(&pointer) {
@@ -771,9 +1192,97 @@ fn mirror_object(
         })
         .map_err(|_| ObjectError::CallNotServed)?;
     for (name, value) in members {
+        if preserve_properties
+            && anchor_member_is_property(engine, anchor, &name, is_rust_callable(&value))?
+        {
+            continue;
+        }
         mirror_member(engine, anchor, &name, &value, globals, stack)?;
     }
     stack.pop();
+    Ok(())
+}
+
+/// Whether the anchor's member is a native class property rather than a value.
+fn anchor_member_is_property(
+    engine: &Tjs2Engine,
+    anchor: Tjs2ValueId,
+    name: &TjsString,
+    callable: bool,
+) -> Result<bool, ObjectError> {
+    match engine.member_read_exact(
+        anchor,
+        &name.to_string(),
+        crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
+    ) {
+        Ok(MemberShape::Object(object)) => match engine.is_instance_of(object.raw_id(), "Property")
+        {
+            Ok(answer) => Ok(answer),
+            // A native function does not implement the class question. It is
+            // code and not a property, so the answer is false rather than a
+            // refusal of the mirror.
+            Err(_) if callable => Ok(false),
+            Err(_) => Err(ObjectError::CallNotServed),
+        },
+        Ok(
+            MemberShape::Absent
+            | MemberShape::Void
+            | MemberShape::Null
+            | MemberShape::Octet(_)
+            | MemberShape::Scalar(_),
+        ) => Ok(false),
+        // The read requires the member to exist, so absence is the missing
+        // member; any other refusal is the engine's and travels.
+        Err(error) if crate::is_missing_member(&error) => Ok(false),
+        Err(_) => Err(ObjectError::CallNotServed),
+    }
+}
+
+/// Copies the engine's class names for an anchor onto the Rust object behind
+/// it.
+fn sync_anchor_classes(
+    engine: &Tjs2Engine,
+    anchor: Tjs2ValueId,
+    host: &dyn Dispatch,
+) -> Result<(), ObjectError> {
+    let names = engine
+        .class_names(anchor)
+        .map_err(|_| ObjectError::CallNotServed)?;
+    let names = names_of(engine, names)?;
+    let present = host.class_names();
+    for name in names {
+        if name.to_string() == "Dictionary" || present.contains(&name) {
+            continue;
+        }
+        host.add_class_name(&name)?;
+    }
+    Ok(())
+}
+
+/// Makes the anchor the object a Rust receiver falls through to.
+///
+/// The engine object a native base class attached is the home of its own
+/// members; the Rust object is the home of the class body's. A name the Rust
+/// object does not hold is answered and written on the engine object, so a
+/// native property stays live rather than becoming a value snapshot taken
+/// before the constructor ran.
+fn set_anchor_fallback(
+    engine: &Rc<Tjs2Engine>,
+    anchor: Tjs2ValueId,
+    host: &dyn Dispatch,
+    root: &SharedGlobals,
+) -> Result<(), ObjectError> {
+    let mut proxy = CHandle::with_root(
+        engine.clone(),
+        engine
+            .duplicate_retained(anchor)
+            .map_err(|_| ObjectError::CallNotServed)?,
+        Rc::clone(root),
+    )?;
+    // The fallback is the engine side; if it stood in front of the same Rust
+    // object a member the object does not hold would come back to it forever.
+    proxy.host = None;
+    host.set_fallback(Some(Rc::new(proxy)));
     Ok(())
 }
 
@@ -788,7 +1297,7 @@ fn mirror_member(
 ) -> Result<(), ObjectError> {
     let member = name.to_string();
     match value {
-        Variant::Object(closure) => match &closure.object {
+        Variant::Object(closure) => match closure.object() {
             None => {
                 let null = engine
                     .retain_null()
@@ -802,19 +1311,14 @@ fn mirror_member(
                         .map_err(|_| ObjectError::CallNotServed)?;
                     set_retained_member(engine, anchor, &member, duplicate)
                 } else {
-                    let nested = engine
-                        .new_dictionary()
-                        .map_err(|_| ObjectError::CallNotServed)?;
-                    let nested_id = nested.raw_id();
-                    child_of(globals, nested_id).set_host(Rc::clone(object));
-                    mirror_object(engine, nested_id, object, globals, stack)?;
+                    let nested = anchor_object(engine, object, globals, stack)?;
                     set_retained_member(engine, anchor, &member, nested)
                 }
             }
         },
         _ => {
             let mut keep = Vec::new();
-            let crossing = to_value(engine, value, &mut keep)?;
+            let crossing = to_value(engine, value, globals, &mut keep)?;
             let answer = engine.set_member(anchor, &member, &crossing);
             drop(keep);
             answer.map_err(|_| ObjectError::CallNotServed)
@@ -843,16 +1347,8 @@ impl Dispatch for CHandle {
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        self.live()?;
-        if let Some(host) = &self.host {
-            return host.prop_get(name, flags, objthis);
-        }
-        let globals = self.entry_store()?;
-        if let Some(value) = globals.get(name) {
-            return Ok(value);
-        }
-        let root = self.root()?;
-        read_member(&self.engine, self.id(), &name.to_string(), flags, &root)
+        self.enter()?;
+        self.read_through(name, flags, objthis)
     }
 
     fn prop_set(
@@ -869,29 +1365,8 @@ impl Dispatch for CHandle {
             mirror_member(&self.engine, self.id(), name, value, &root, &mut Vec::new())?;
             return Ok(());
         }
-        // A value the engine cannot address lives in the handle's own store.
-        if unaddressable(value) {
-            self.member_store()?.insert(name.clone(), value.clone());
-            return Ok(());
-        }
-        let mut keep = Vec::new();
-        let crossing = to_value(&self.engine, value, &mut keep)?;
-        let member = name.to_string();
-        // The write carries the instruction's own flags: a write with no flag
-        // is the plain assignment rule, which refuses a name the object does
-        // not hold, and a write with a flag asks for that flag's rule.
-        let answer = self
-            .engine
-            .set_member_with_flags(self.id(), &member, flags.bits(), &crossing);
-        drop(keep);
-        match answer {
-            Ok(()) => {
-                self.store().remove(name);
-                Ok(())
-            }
-            Err(error) if crate::is_missing_member(&error) => Err(ObjectError::MemberMustExist),
-            Err(_) => Err(ObjectError::CallNotServed),
-        }
+        self.enter()?;
+        self.store_member(name, flags, value)
     }
 
     fn delete_member(
@@ -903,6 +1378,7 @@ impl Dispatch for CHandle {
         self.live()?;
         if let Some(host) = &self.host {
             let answer = host.delete_member(name, _flags, _objthis);
+            self.enter()?;
             match self.engine.delete_member(self.id(), &name.to_string()) {
                 Ok(()) => {}
                 Err(error) if crate::is_missing_member(&error) => {}
@@ -910,15 +1386,7 @@ impl Dispatch for CHandle {
             }
             return answer;
         }
-        let store = self.member_store()?;
-        let stored = store.remove(name).is_some();
-        if stored {
-            match self.engine.delete_member(self.id(), &name.to_string()) {
-                Ok(()) => return Ok(()),
-                Err(error) if crate::is_missing_member(&error) => return Ok(()),
-                Err(_) => return Err(ObjectError::CallNotServed),
-            }
-        }
+        self.enter()?;
         match self.engine.delete_member(self.id(), &name.to_string()) {
             Ok(()) => Ok(()),
             Err(error) if crate::is_missing_member(&error) => Err(ObjectError::MemberNotFound),
@@ -938,6 +1406,7 @@ impl Dispatch for CHandle {
         // The safe wrapper sorts and de-duplicates the names, so this walk is
         // not the object's own order, and the interface publishes no member
         // flags: the callback receives zero for every member.
+        self.enter()?;
         let names = self
             .engine
             .enum_members(self.id())
@@ -948,14 +1417,10 @@ impl Dispatch for CHandle {
             MemberFlags::NONE
         };
         let values = !flags.contains(MemberFlags::ENUM_NO_VALUE);
-        let globals = self.entry_store()?;
         let root = self.root()?;
-        let mut extra: BTreeMap<TjsString, Variant> = globals.entries().into_iter().collect();
         for name in names {
             let name = TjsString::from(name);
-            let value = if let Some(value) = extra.remove(&name) {
-                value
-            } else if values {
+            let value = if values {
                 read_member(
                     &self.engine,
                     self.id(),
@@ -970,11 +1435,6 @@ impl Dispatch for CHandle {
                 return Ok(());
             }
         }
-        for (name, value) in extra {
-            if !callback(&name, 0, &value) {
-                break;
-            }
-        }
         Ok(())
     }
 
@@ -986,6 +1446,7 @@ impl Dispatch for CHandle {
         if let Some(host) = &self.host {
             return host.is_instance_of(class, objthis);
         }
+        self.enter()?;
         self.engine
             .is_instance_of(self.id(), &class.to_string())
             .map_err(|_| ObjectError::CallNotServed)
@@ -1003,6 +1464,7 @@ impl Dispatch for CHandle {
         if let Some(host) = &self.host {
             return host.add_class_name(name);
         }
+        self.enter()?;
         self.engine
             .add_class_name(self.id(), &name.to_string())
             .map_err(|_| ObjectError::CallNotServed)?;
@@ -1018,16 +1480,33 @@ impl Dispatch for CHandle {
         self.host.is_some()
     }
 
+    /// The member a named call reaches: the Rust object's own member when this
+    /// is its anchor, and otherwise the anchored Rust object the engine member
+    /// names.
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
-        if let Some(host) = &self.host {
-            return host.rust_member(name);
+        if let Some(host) = &self.host
+            && let Some(member) = host.rust_member(name)
+        {
+            return Some(member);
         }
-        // A handle whose scope is gone has no store left to read; the object's
-        // own call entry reports the refusal it finds.
-        let Ok(globals) = self.entry_store() else {
-            return None;
-        };
-        globals.get(name)
+        self.anchored_member(name)
+    }
+
+    /// The member a named call reaches on the Rust object this handle stands
+    /// in front of.
+    ///
+    /// The object's own member surface is the one that answers a named call for
+    /// a class instance or a container, and a value whose call runs code is run
+    /// by the machine that asked. An engine object's members stay the engine's
+    /// to call.
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.host
+            .as_ref()
+            .and_then(|host| host.func_member(name, objthis))
     }
 
     fn is_valid(&self) -> bool {
@@ -1052,6 +1531,12 @@ impl Dispatch for CHandle {
         // can call.
         self.valid.set(false);
         let host_changed = self.host.as_ref().is_some_and(|host| host.invalidate());
+        // this entry answers whether the object changed, not a member failure;
+        // a projection the engine refused is reported and left for the next
+        // flush to offer again
+        if let Err(error) = self.enter() {
+            self.report(&error);
+        }
         let engine_changed = self.engine.invalidate_retained(self.id()).is_ok();
         host_changed || engine_changed
     }
@@ -1070,12 +1555,14 @@ impl Dispatch for CHandle {
         if let Some(host) = &self.host {
             return host.func_call(name, argv, objthis);
         }
-        let receiver = receiver_id(objthis)?;
+        let root = self.root()?;
+        let receiver = receiver_id(&self.engine, &root, objthis)?;
         let mut keep = Vec::new();
-        let args = arguments(&self.engine, argv, &mut keep)?;
+        let args = arguments(&self.engine, argv, &root, &mut keep)?;
         // A named call goes through the object's class chain; the value's own
         // call is its default member. The computed receiver crosses as its
         // retained id, so the engine's own receiver preference still wins.
+        self.enter()?;
         let answer = if name.is_empty() {
             self.engine.call_value_answer(self.id(), &args, receiver)
         } else {
@@ -1092,7 +1579,31 @@ impl Dispatch for CHandle {
                 return Err(ObjectError::CallNotServed);
             }
         };
-        call_answer(&self.engine, answer, &self.root()?)
+        if let Some(receiver) = objthis {
+            // The engine attached the native class to the receiver's anchor,
+            // not to the class object this call was made on. The class's own
+            // code runs in the Rust object, which falls through to that anchor
+            // for a member it does not hold.
+            match receiver.engine_id() {
+                Some(id) => {
+                    if let Some(host) = child_of(&root, id).host() {
+                        sync_anchor_classes(&self.engine, id, host.as_ref())?;
+                        set_anchor_fallback(&self.engine, id, host.as_ref(), &root)?;
+                    }
+                }
+                None => {
+                    // Only an object a class body already published has an
+                    // anchor to fall through to. A method call does not give a
+                    // plain Rust receiver one.
+                    if let Some(anchor) = root.cached_anchor(dispatch_key(receiver)) {
+                        let id = anchor.raw_id();
+                        sync_anchor_classes(&self.engine, id, receiver)?;
+                        set_anchor_fallback(&self.engine, id, receiver, &root)?;
+                    }
+                }
+            }
+        }
+        call_answer(&self.engine, answer, &root)
     }
 
     fn create_new(
@@ -1105,9 +1616,11 @@ impl Dispatch for CHandle {
         if let Some(host) = &self.host {
             return host.create_new(name, argv, objthis);
         }
-        let receiver = receiver_id(objthis)?;
+        let root = self.root()?;
+        let receiver = receiver_id(&self.engine, &root, objthis)?;
         let mut keep = Vec::new();
-        let args = arguments(&self.engine, argv, &mut keep)?;
+        let args = arguments(&self.engine, argv, &root, &mut keep)?;
+        self.enter()?;
         let answer = self
             .engine
             .create_new_answer(self.id(), &name.to_string(), &args, receiver);
@@ -1116,7 +1629,7 @@ impl Dispatch for CHandle {
             CallAnswer::Object(object) => Ok(object_value(CHandle::with_root(
                 self.engine.clone(),
                 object,
-                self.root()?,
+                root,
             )?)),
             CallAnswer::Null | CallAnswer::Scalar(_) => Err(ObjectError::CallNotServed),
         }

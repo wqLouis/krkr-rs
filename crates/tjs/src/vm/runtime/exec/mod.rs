@@ -6,12 +6,13 @@
 //!
 //! # What this part executes
 //!
-//! Every one of the 128 opcodes. The stream a context runs is decoded once, when
-//! the block is built ([`instruction`]), so an instruction names the slot, the
-//! constant, the jump target or the argument list its arm works on and the loop
-//! does no arithmetic per operand. A word that is not an opcode, an operand that
-//! is outside the frame's window or a jump outside the stream refuses the block
-//! there, before any instruction of it runs.
+//! Every one of the 128 opcodes. The stream a context runs is encoded once, when
+//! the block is built ([`instruction`]): a tag byte, then the operands the tag
+//! names — a slot of the frame's block, a constant-area index, a jump distance in
+//! decoded bytes, a range of the argument table — so the loop does no arithmetic
+//! per operand and no operand is proved in range per instruction. A word that is
+//! not an opcode, an operand that is outside the frame's window or a jump outside
+//! the stream refuses the block there, before any instruction of it runs.
 //!
 //! # The member seam
 //!
@@ -42,19 +43,23 @@ use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
 
 pub mod build;
+pub mod bytecode;
 pub mod call;
 pub mod context;
+#[cfg(feature = "op-count")]
+pub mod counters;
 pub mod decode;
 pub mod frame;
 pub mod instruction;
 pub mod member;
 pub mod op;
+pub(crate) mod source;
 pub mod throw;
 
 pub use context::ContextObject;
 pub use decode::{Operator, PropertyForm};
-pub use frame::{BlockStack, Code, Frame, ObjThisContext};
-pub use instruction::{Instruction, Name, Op, Slot, Stream};
+pub use frame::{Argv, BlockStack, Code, Frame, ObjThisContext};
+pub use instruction::{Form, Name, Protected, Slot, Stream, tag};
 
 /// The reason a raise names.
 ///
@@ -194,7 +199,7 @@ impl std::fmt::Display for Fault {
                     "the register address {address} is outside the frame"
                 )
             }
-            Self::Object(_) => formatter.write_str("the object refused the call"),
+            Self::Object(error) => write!(formatter, "the object surface failed: {error}"),
             Self::Thrown => formatter.write_str("the script threw a value"),
             Self::Silent => formatter.write_str("the code cancelled silently"),
         }
@@ -258,6 +263,93 @@ impl std::fmt::Debug for Machine {
     }
 }
 
+/// What the run loop does after one instruction.
+enum Step {
+    /// The loop runs the next instruction.
+    Continue,
+    /// The code returns the result the loop has kept.
+    Return,
+}
+
+/// Leaves the dispatch block with an instruction's failure.
+macro_rules! attempt {
+    ($target:lifetime, $result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(unwind) => break $target Err(unwind),
+        }
+    };
+}
+
+/// The slot an instruction's operand names.
+///
+/// The operand is two bytes at a fixed offset of the instruction, and the
+/// decoder wrote the block index there: a stream whose operand is not a slot
+/// the frame holds never becomes one, so the read is the decoder's own value.
+#[inline]
+fn slot(bytes: &[u8], at: usize) -> Slot {
+    Slot::of(index(bytes, at))
+}
+
+/// The two-byte index an instruction's operand names.
+#[inline]
+fn index(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// The four-byte word an instruction's operand names.
+#[inline]
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// The jump distance an instruction's operand names, in decoded bytes from the
+/// end of the instruction.
+#[inline]
+fn distance(bytes: &[u8], at: usize) -> isize {
+    isize::from(i16::from_le_bytes([bytes[at], bytes[at + 1]]))
+}
+
+/// The wide jump distance an instruction's operand names.
+#[inline]
+fn far_distance(bytes: &[u8], at: usize) -> isize {
+    i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as isize
+}
+
+/// The stream position a jump from `end` by `distance` lands on.
+///
+/// The decoder proved the position is one the stream holds, so the sum is never
+/// negative and the conversion cannot lose a bit.
+#[inline]
+fn landed(end: usize, distance: isize) -> usize {
+    (end as isize + distance) as usize
+}
+
+/// The operator a decoded operand byte names.
+#[inline]
+fn operator_of(code: u8) -> Result<Operator, throw::Unwind> {
+    Operator::from_code(code).ok_or_else(|| Fault::Broken("an operator is not one").into())
+}
+
+/// The member's name, in the four bytes every member instruction spends on it.
+#[inline]
+fn form_name(bytes: &[u8], at: usize, form: Form) -> Name {
+    match form {
+        Form::Direct => Name::Constant(word(bytes, at)),
+        Form::Indirect => Name::Register(slot(bytes, at)),
+    }
+}
+
+/// The member's name, for the two instructions whose form may name none.
+#[inline]
+fn member_name(bytes: &[u8], at: usize, form: PropertyForm) -> Name {
+    match form {
+        PropertyForm::Direct => Name::Constant(word(bytes, at)),
+        PropertyForm::Indirect => Name::Register(slot(bytes, at)),
+        PropertyForm::Plain | PropertyForm::Closure => Name::None,
+    }
+}
+
 impl Machine {
     /// A machine with no global object.
     pub fn new() -> Self {
@@ -305,7 +397,7 @@ impl Machine {
         receiver: Option<Rc<dyn Dispatch>>,
         argv: &[Variant],
     ) -> Result<Variant, throw::Unwind> {
-        self.run_frame(code, None, receiver, argv)
+        self.run_frame(code, None, receiver, Argv::values(argv))
     }
 
     /// Runs one call of a context object's own code.
@@ -321,7 +413,7 @@ impl Machine {
         receiver: Option<Rc<dyn Dispatch>>,
         argv: &[Variant],
     ) -> Result<Variant, throw::Unwind> {
-        self.call_context(context, receiver, argv)
+        self.call_context(context, receiver, Argv::values(argv))
     }
 
     /// Runs one call of a context object's own code, keeping the trace.
@@ -335,7 +427,7 @@ impl Machine {
         receiver: Option<Rc<dyn Dispatch>>,
         argv: &[Variant],
     ) -> Result<Variant, throw::Unwind> {
-        self.run_frame(context.code(), Some(context), receiver, argv)
+        self.run_frame(context.code(), Some(context), receiver, Argv::values(argv))
     }
 
     /// Runs one call of a context object's code from inside this machine,
@@ -348,7 +440,7 @@ impl Machine {
         &self,
         context: &ContextObject,
         receiver: Option<Rc<dyn Dispatch>>,
-        argv: &[Variant],
+        argv: Argv<'_>,
     ) -> Result<Variant, throw::Unwind> {
         self.run_frame(context.code(), Some(context), receiver, argv)
     }
@@ -361,7 +453,7 @@ impl Machine {
         &self,
         context: &ContextObject,
         receiver: Option<Rc<dyn Dispatch>>,
-        argv: &[Variant],
+        argv: Argv<'_>,
     ) -> Result<Variant, throw::Unwind> {
         self.call_context_traced(context, receiver, argv)
     }
@@ -377,7 +469,7 @@ impl Machine {
         code: &Code,
         context: Option<&ContextObject>,
         receiver: Option<Rc<dyn Dispatch>>,
-        argv: &[Variant],
+        argv: Argv<'_>,
     ) -> Result<Variant, throw::Unwind> {
         // the scope a context's own code runs in: the receiver the call hands it,
         // and the global object when a top-level context is handed none
@@ -388,281 +480,579 @@ impl Machine {
         };
         let block = self.blocks.borrow_mut().allocate(code.block_len()?);
         let mut frame = Frame::new(block, code, receiver, self.global.clone(), argv)?;
-        let answer = self.execute(code, &mut frame, argv, context, 0);
+        let answer = self.execute(code, &mut frame, argv, context);
         self.blocks.borrow_mut().release(frame.into_block());
         answer
     }
 
-    /// Executes the code stream from `start` to its return.
+    /// Runs the code stream to its return.
     ///
-    /// A protected region re-enters here, which is what makes a `try` a host call
-    /// and not a handler stack: the failure of the body surfaces in the entry's
-    /// own frame, and the entry decides whether the catch runs.
+    /// The stream is the decoder's byte encoding, so one step of the loop reads
+    /// the tag at the position and advances past the instruction it names. A
+    /// protected region is an entry the loop records, not a nested run: the body
+    /// keeps running, and a failure that unwinds out of it is delivered to the
+    /// innermost entry still open in this frame, which resumes the loop at the
+    /// entry's target. A call is the one nested run, and its failure reaches this
+    /// loop like any other.
     pub(super) fn execute(
         &self,
         code: &Code,
         frame: &mut Frame,
-        argv: &[Variant],
+        argv: Argv<'_>,
         context: Option<&ContextObject>,
-        start: usize,
     ) -> Result<Variant, throw::Unwind> {
-        let instructions = code.stream.instructions();
-        let mut pc = start;
+        let bytes = code.stream.bytes();
+        let mut pc = 0;
         let mut flag = false;
         let mut result = Variant::Void;
+        let mut protected = Vec::new();
         loop {
-            let Some(instruction) = instructions.get(pc) else {
-                return Err(Fault::Truncated.into());
+            let outcome: Result<Step, throw::Unwind> = 'instruction: {
+                let Some(&tag_byte) = bytes.get(pc) else {
+                    break 'instruction Err(Fault::Truncated.into());
+                };
+                // the operands start after the tag
+                let at = pc;
+                let base = at + 1;
+                #[cfg(feature = "op-count")]
+                counters::bump(tag_byte);
+                match tag_byte {
+                    // the instructions with nothing to do
+                    tag::NOP => pc = at + tag::SIZE_NOP,
+                    tag::DEBUGGER => pc = at + tag::SIZE_DEBUGGER,
+                    // the constant area
+                    tag::CONST => {
+                        let dst = slot(bytes, base);
+                        let value = word(bytes, base + 2);
+                        pc = at + tag::SIZE_CONST;
+                        frame.store(dst, code.value(value).clone());
+                    }
+                    tag::COPY => {
+                        let dst = slot(bytes, base);
+                        let source = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_COPY;
+                        frame.store(dst, frame.slot(source).clone());
+                    }
+                    tag::CLEAR => {
+                        let dst = slot(bytes, base);
+                        pc = at + tag::SIZE_CLEAR;
+                        frame.store(dst, Variant::Void);
+                    }
+                    tag::CLEAR_RUN => {
+                        let start = slot(bytes, base);
+                        let count = word(bytes, base + 2);
+                        pc = at + tag::SIZE_CLEAR_RUN;
+                        attempt!(
+                            'instruction,
+                            frame.clear_run(start, count).map_err(throw::Unwind::from)
+                        );
+                    }
+                    // the condition flag
+                    tag::TRUTH => {
+                        let source = slot(bytes, base);
+                        pc = at + tag::SIZE_TRUTH;
+                        flag = attempt!('instruction, op::truth(frame.slot(source)));
+                    }
+                    tag::FALSITY => {
+                        let source = slot(bytes, base);
+                        pc = at + tag::SIZE_FALSITY;
+                        flag = !attempt!('instruction, op::truth(frame.slot(source)));
+                    }
+                    tag::EQUAL => {
+                        let left = slot(bytes, base);
+                        let right = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_EQUAL;
+                        flag = frame.slot(left).equals(frame.slot(right));
+                    }
+                    tag::DISCRETEQUAL => {
+                        let left = slot(bytes, base);
+                        let right = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_DISCRETEQUAL;
+                        flag = op::discern_equals(frame.slot(left), frame.slot(right));
+                    }
+                    tag::LESS => {
+                        let left = slot(bytes, base);
+                        let right = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_LESS;
+                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                    }
+                    tag::GREATER => {
+                        let left = slot(bytes, base);
+                        let right = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_GREATER;
+                        flag = attempt!('instruction, greater(frame.slot(left), frame.slot(right)));
+                    }
+                    tag::STORE_FLAG => {
+                        let dst = slot(bytes, base);
+                        pc = at + tag::SIZE_STORE_FLAG;
+                        frame.store(dst, Variant::Integer(i64::from(flag)));
+                    }
+                    tag::STORE_NOT_FLAG => {
+                        let dst = slot(bytes, base);
+                        pc = at + tag::SIZE_STORE_NOT_FLAG;
+                        frame.store(dst, Variant::Integer(i64::from(!flag)));
+                    }
+                    tag::NOT_FLAG => {
+                        pc = at + tag::SIZE_NOT_FLAG;
+                        flag = !flag;
+                    }
+                    // the single-operand operators
+                    tag::LOGICAL_NOT => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_LOGICAL_NOT;
+                        let answer = attempt!('instruction, op::logical_not(frame.slot(target)));
+                        frame.store(target, answer);
+                    }
+                    tag::COMPLEMENT => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_COMPLEMENT;
+                        let answer = attempt!('instruction, op::complement(frame.slot(target)));
+                        frame.store(target, answer);
+                    }
+                    tag::NEGATE => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_NEGATE;
+                        let answer = attempt!('instruction, op::negate(frame.slot(target)));
+                        frame.store(target, answer);
+                    }
+                    tag::TO_NUMBER => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_TO_NUMBER;
+                        let answer = attempt!('instruction, op::to_number(frame.slot(target)));
+                        frame.store(target, answer);
+                    }
+                    tag::CHARACTER_CODE => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_CHARACTER_CODE;
+                        let answer = attempt!('instruction, op::character_code(frame.slot(target)));
+                        frame.store(target, answer);
+                    }
+                    tag::CHARACTER => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_CHARACTER;
+                        let answer = attempt!('instruction, op::character_from(frame.slot(target)));
+                        frame.store(target, answer);
+                    }
+                    tag::TO_INTEGER => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_TO_INTEGER;
+                        let value = frame.slot(target);
+                        let integer = attempt!('instruction, value
+                            .to_integer()
+                            .map_err(|error| op::refused_conversion(error, value)));
+                        frame.store(target, Variant::Integer(integer));
+                    }
+                    tag::TO_REAL => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_TO_REAL;
+                        let value = frame.slot(target);
+                        let real = attempt!('instruction, value
+                            .to_real()
+                            .map_err(|error| op::refused_conversion(error, value)));
+                        frame.store(target, Variant::Real(real));
+                    }
+                    tag::TO_STRING => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_TO_STRING;
+                        let value = frame.slot(target);
+                        let text = attempt!('instruction, value
+                            .to_string()
+                            .map_err(|error| op::refused_conversion(error, value)));
+                        frame.store(target, Variant::String(text));
+                    }
+                    tag::TO_OCTET => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_TO_OCTET;
+                        let value = frame.slot(target);
+                        let octet = attempt!('instruction, value
+                            .to_octet()
+                            .map_err(|error| op::refused_conversion(error, value)));
+                        frame.store(target, Variant::Octet(octet));
+                    }
+                    tag::TYPE_OF => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_TYPE_OF;
+                        let name = TjsString::from(frame.slot(target).type_name());
+                        frame.store(target, Variant::String(name));
+                    }
+                    tag::INSTANCE_OF => {
+                        let target = slot(bytes, base);
+                        let class = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_INSTANCE_OF;
+                        let class = attempt!('instruction, op::class_name(frame.slot(class)));
+                        let belongs = attempt!(
+                            'instruction,
+                            instance_of(frame.slot(target), &class).map_err(throw::Unwind::from)
+                        );
+                        frame.store(target, Variant::Integer(i64::from(belongs)));
+                    }
+                    tag::INVALIDATE => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_INVALIDATE;
+                        let invalidated = match frame.slot(target) {
+                            Variant::Object(closure) => match closure.object() {
+                                Some(object) => object.invalidate(),
+                                None => false,
+                            },
+                            _ => false,
+                        };
+                        frame.store(target, Variant::Integer(i64::from(invalidated)));
+                    }
+                    tag::IS_VALID => {
+                        let target = slot(bytes, base);
+                        pc = at + tag::SIZE_IS_VALID;
+                        let valid = match frame.slot(target) {
+                            Variant::Object(closure) => match closure.object() {
+                                Some(object) => object.is_valid(),
+                                None => true,
+                            },
+                            _ => true,
+                        };
+                        frame.store(target, Variant::Integer(i64::from(valid)));
+                    }
+                    // the jumps: a distance is resolved against the end of the
+                    // jump instruction
+                    tag::JMP => {
+                        let distance = distance(bytes, base);
+                        pc = landed(at + tag::SIZE_JMP, distance);
+                    }
+                    tag::JMP_WIDE => {
+                        let distance = far_distance(bytes, base);
+                        pc = landed(at + tag::SIZE_JMP_WIDE, distance);
+                    }
+                    tag::JF => {
+                        let distance = distance(bytes, base);
+                        pc = at + tag::SIZE_JF;
+                        if flag {
+                            pc = landed(pc, distance);
+                        }
+                    }
+                    tag::JF_WIDE => {
+                        let distance = far_distance(bytes, base);
+                        pc = at + tag::SIZE_JF_WIDE;
+                        if flag {
+                            pc = landed(pc, distance);
+                        }
+                    }
+                    tag::JNF => {
+                        let distance = distance(bytes, base);
+                        pc = at + tag::SIZE_JNF;
+                        if !flag {
+                            pc = landed(pc, distance);
+                        }
+                    }
+                    tag::JNF_WIDE => {
+                        let distance = far_distance(bytes, base);
+                        pc = at + tag::SIZE_JNF_WIDE;
+                        if !flag {
+                            pc = landed(pc, distance);
+                        }
+                    }
+                    // the result and the return
+                    tag::RESULT => {
+                        let source = slot(bytes, base);
+                        pc = at + tag::SIZE_RESULT;
+                        result = frame.slot(source).clone();
+                    }
+                    tag::RETURN => break 'instruction Ok(Step::Return),
+                    tag::EXIT_PROTECTED => {
+                        pc = at + tag::SIZE_EXIT_PROTECTED;
+                        if protected.pop().is_none() {
+                            break 'instruction Err(Fault::Broken(
+                                "a protected region ends without an open entry",
+                            )
+                            .into());
+                        }
+                    }
+                    // the compile instructions: the text a register holds, compiled
+                    // and run as an expression of its own
+                    tag::EVALUATE | tag::EVALUATE_DISCARD => {
+                        let text = slot(bytes, base);
+                        let at_word = word(bytes, base + 2);
+                        let keep = tag_byte == tag::EVALUATE;
+                        pc = at
+                            + if keep {
+                                tag::SIZE_EVALUATE
+                            } else {
+                                tag::SIZE_EVALUATE_DISCARD
+                            };
+                        let answer = match self.evaluate(frame, frame.slot(text), keep) {
+                            Ok(answer) => answer,
+                            Err(mut unwind) => {
+                                unwind.add_frame(context, at_word as usize);
+                                break 'instruction Err(unwind);
+                            }
+                        };
+                        if let Some(answer) = answer {
+                            frame.store(text, answer);
+                        }
+                    }
+                    // the step instructions
+                    tag::STEPREG_UP | tag::STEPREG_DOWN => {
+                        let target = slot(bytes, base);
+                        let up = tag_byte == tag::STEPREG_UP;
+                        pc = at
+                            + if up {
+                                tag::SIZE_STEPREG_UP
+                            } else {
+                                tag::SIZE_STEPREG_DOWN
+                            };
+                        let value = frame.slot(target);
+                        let answer = if up {
+                            attempt!('instruction, op::step_up(value))
+                        } else {
+                            attempt!('instruction, op::step_down(value))
+                        };
+                        frame.store(target, answer);
+                    }
+                    tag @ (tag::STEPMEMBER_DU..=tag::STEPMEMBER_CD) => {
+                        let target = slot(bytes, base);
+                        let object = slot(bytes, base + 2);
+                        let form = tag::form_of((tag - tag::STEPMEMBER_DU) >> 1);
+                        let up = (tag - tag::STEPMEMBER_DU) & 1 != 0;
+                        let name = member_name(bytes, base + 4, form);
+                        pc = at + tag::SIZE_STEPMEMBER_DU;
+                        attempt!('instruction, self.member_operation(
+                            frame,
+                            code,
+                            MemberCall {
+                                what: MemberOperation::Step(up),
+                                form,
+                                target,
+                                object,
+                                name: &name,
+                                parameter: None,
+                            },
+                        ));
+                    }
+                    // the two-operand operators
+                    tag::OPERATEREG => {
+                        let operator = attempt!('instruction, operator_of(bytes[base]));
+                        let target = slot(bytes, base + 1);
+                        let source = slot(bytes, base + 3);
+                        pc = at + tag::SIZE_OPERATEREG;
+                        let answer = attempt!('instruction, op::apply(operator, frame.slot(target), frame.slot(source)));
+                        frame.store(target, answer);
+                    }
+                    tag @ (tag::OPERATEMEMBER_D..=tag::OPERATEMEMBER_C) => {
+                        let operator = attempt!('instruction, operator_of(bytes[base]));
+                        let target = slot(bytes, base + 1);
+                        let object = slot(bytes, base + 3);
+                        let form = tag::form_of(tag - tag::OPERATEMEMBER_D);
+                        let name = member_name(bytes, base + 5, form);
+                        let parameter = slot(bytes, base + 9);
+                        pc = at + tag::SIZE_OPERATEMEMBER_D;
+                        attempt!('instruction, self.member_operation(
+                            frame,
+                            code,
+                            MemberCall {
+                                what: MemberOperation::Operator(operator),
+                                form,
+                                target,
+                                object,
+                                name: &name,
+                                parameter: Some(parameter),
+                            },
+                        ));
+                    }
+                    // the member instructions
+                    tag @ (tag::READMEMBER_D..=tag::READMEMBER_II) => {
+                        let code_of = tag - tag::READMEMBER_D;
+                        let form = tag::read_member_form_of(code_of);
+                        let flags = tag::read_member_flags_of(code_of);
+                        let dst = slot(bytes, base);
+                        let object = slot(bytes, base + 2);
+                        let name = form_name(bytes, base + 4, form);
+                        pc = at + tag::SIZE_READMEMBER_D;
+                        attempt!('instruction, member::read(code, frame, form, flags, dst, object, &name))
+                    }
+                    tag @ (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI) => {
+                        let code_of = tag - tag::WRITEMEMBER_D;
+                        let form = tag::write_member_form_of(code_of);
+                        let flags = tag::write_member_flags_of(code_of);
+                        let object = slot(bytes, base);
+                        let value = slot(bytes, base + 6);
+                        let name = form_name(bytes, base + 2, form);
+                        pc = at + tag::SIZE_WRITEMEMBER_D;
+                        attempt!('instruction, member::write(code, frame, form, flags, object, &name, value))
+                    }
+                    (tag::DELETEMEMBER_D..=tag::DELETEMEMBER_I) => {
+                        let form = if tag_byte == tag::DELETEMEMBER_D {
+                            Form::Direct
+                        } else {
+                            Form::Indirect
+                        };
+                        let dst = slot(bytes, base);
+                        let object = slot(bytes, base + 2);
+                        let name = form_name(bytes, base + 4, form);
+                        pc = at + tag::SIZE_DELETEMEMBER_D;
+                        attempt!('instruction, member::delete(code, frame, form, dst, object, &name))
+                    }
+                    (tag::TYPEOFMEMBER_D..=tag::TYPEOFMEMBER_I) => {
+                        let form = if tag_byte == tag::TYPEOFMEMBER_D {
+                            Form::Direct
+                        } else {
+                            Form::Indirect
+                        };
+                        let dst = slot(bytes, base);
+                        let object = slot(bytes, base + 2);
+                        let name = form_name(bytes, base + 4, form);
+                        pc = at + tag::SIZE_TYPEOFMEMBER_D;
+                        attempt!('instruction, member::type_of(code, frame, form, MemberFlags::MUST_EXIST, dst, object, &name))
+                    }
+                    tag::READPROPERTY => {
+                        let dst = slot(bytes, base);
+                        let object = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_READPROPERTY;
+                        attempt!('instruction, member::read_property(frame, dst, object))
+                    }
+                    tag::WRITEPROPERTY => {
+                        let object = slot(bytes, base);
+                        let value = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_WRITEPROPERTY;
+                        attempt!('instruction, member::write_property(frame, object, value));
+                    }
+                    // the calls
+                    tag::CALL => {
+                        let index = index(bytes, base);
+                        pc = at + tag::SIZE_CALL;
+                        let call = attempt!('instruction, code
+                            .stream
+                            .call(index)
+                            .map_err(throw::Unwind::from));
+                        match call::execute(self, code, frame, argv, call) {
+                            Ok(()) => {}
+                            Err(mut unwind) => {
+                                unwind.add_frame(context, call.at as usize);
+                                break 'instruction Err(unwind);
+                            }
+                        }
+                    }
+                    // the context instructions
+                    tag::GLOBAL => {
+                        let dst = slot(bytes, base);
+                        pc = at + tag::SIZE_GLOBAL;
+                        attempt!('instruction, context::global(frame, self.global.as_ref(), dst))
+                    }
+                    tag::CHANGE_THIS => {
+                        let target = slot(bytes, base);
+                        let receiver = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_CHANGE_THIS;
+                        attempt!('instruction, context::change_this(frame, target, receiver));
+                    }
+                    tag::PUBLISH_MEMBERS => {
+                        pc = at + tag::SIZE_PUBLISH_MEMBERS;
+                        attempt!('instruction, context::publish_members(context, frame))
+                    }
+                    tag::ADD_CLASS_NAME => {
+                        let target = slot(bytes, base);
+                        let name = slot(bytes, base + 2);
+                        pc = at + tag::SIZE_ADD_CLASS_NAME;
+                        attempt!('instruction, context::add_class_name(frame, target, name));
+                    }
+                    // the exception instructions
+                    tag::ENTER | tag::ENTER_WIDE => {
+                        let wide = tag_byte == tag::ENTER_WIDE;
+                        let distance = if wide {
+                            far_distance(bytes, base)
+                        } else {
+                            distance(bytes, base)
+                        };
+                        let width = if wide { 4 } else { 2 };
+                        let register = slot(bytes, base + width);
+                        pc = at
+                            + if wide {
+                                tag::SIZE_ENTER_WIDE
+                            } else {
+                                tag::SIZE_ENTER
+                            };
+                        protected.push(Protected {
+                            target: landed(pc, distance),
+                            register,
+                        });
+                    }
+                    tag::THROW => {
+                        let value = slot(bytes, base);
+                        let at_word = word(bytes, base + 2);
+                        pc = at + tag::SIZE_THROW;
+                        break 'instruction Err(throw::raise(
+                            frame,
+                            context,
+                            value,
+                            at_word as usize,
+                        ));
+                    }
+                    // the fused pairs
+                    tag::COPY_OPERATEREG => {
+                        let dst = slot(bytes, base);
+                        let source = slot(bytes, base + 2);
+                        let operator = attempt!('instruction, operator_of(bytes[base + 4]));
+                        let operand = slot(bytes, base + 5);
+                        pc = at + tag::SIZE_COPY_OPERATEREG;
+                        let value = frame.slot(source).clone();
+                        frame.store(dst, value);
+                        let answer = attempt!('instruction, op::apply(operator, frame.slot(dst), frame.slot(operand)));
+                        frame.store(dst, answer);
+                    }
+                    tag::LESS_JNF | tag::LESS_JNF_WIDE => {
+                        let left = slot(bytes, base);
+                        let right = slot(bytes, base + 2);
+                        let wide = tag_byte == tag::LESS_JNF_WIDE;
+                        let distance = if wide {
+                            far_distance(bytes, base + 4)
+                        } else {
+                            distance(bytes, base + 4)
+                        };
+                        pc = at
+                            + if wide {
+                                tag::SIZE_LESS_JNF_WIDE
+                            } else {
+                                tag::SIZE_LESS_JNF
+                            };
+                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                        if !flag {
+                            pc = landed(pc, distance);
+                        }
+                    }
+                    tag::CONST_LESS => {
+                        let dst = slot(bytes, base);
+                        let value = word(bytes, base + 2);
+                        let right = slot(bytes, base + 6);
+                        pc = at + tag::SIZE_CONST_LESS;
+                        frame.store(dst, code.value(value).clone());
+                        flag = attempt!('instruction, less(frame.slot(dst), frame.slot(right)));
+                    }
+                    _ => {
+                        break 'instruction Err(Fault::Broken(
+                            "the decoded stream holds no such instruction",
+                        )
+                        .into());
+                    }
+                }
+                Ok(Step::Continue)
             };
-            pc += 1;
-            match &instruction.op {
-                // the instructions with nothing to do
-                Op::Nop | Op::Debugger => {}
-                // the constant area
-                Op::Const { dst, value } => frame.store(*dst, code.value(*value).clone()),
-                Op::Copy { dst, source } => frame.store(*dst, frame.slot(*source).clone()),
-                Op::Clear { dst } => frame.store(*dst, Variant::Void),
-                Op::ClearRun { start, count } => frame.clear_run(*start, *count)?,
-                // the condition flag
-                Op::Truth { source } => flag = op::truth(frame.slot(*source))?,
-                Op::Falsity { source } => flag = !op::truth(frame.slot(*source))?,
-                Op::Equal { left, right } => {
-                    flag = frame.slot(*left).equals(frame.slot(*right));
-                }
-                Op::DiscernEqual { left, right } => {
-                    flag = op::discern_equals(frame.slot(*left), frame.slot(*right));
-                }
-                Op::Less { left, right } => flag = less(frame.slot(*left), frame.slot(*right))?,
-                Op::Greater { left, right } => {
-                    flag = greater(frame.slot(*left), frame.slot(*right))?
-                }
-                Op::StoreFlag { dst } => frame.store(*dst, Variant::Integer(i64::from(flag))),
-                Op::StoreNotFlag { dst } => {
-                    frame.store(*dst, Variant::Integer(i64::from(!flag)));
-                }
-                Op::NotFlag => flag = !flag,
-                // the single-operand operators
-                Op::LogicalNot { target } => {
-                    let answer = op::logical_not(frame.slot(*target))?;
-                    frame.store(*target, answer);
-                }
-                Op::Complement { target } => {
-                    let answer = op::complement(frame.slot(*target))?;
-                    frame.store(*target, answer);
-                }
-                Op::Negate { target } => {
-                    let answer = op::negate(frame.slot(*target))?;
-                    frame.store(*target, answer);
-                }
-                Op::ToNumber { target } => {
-                    let answer = op::to_number(frame.slot(*target))?;
-                    frame.store(*target, answer);
-                }
-                Op::CharacterCode { target } => {
-                    let answer = op::character_code(frame.slot(*target))?;
-                    frame.store(*target, answer);
-                }
-                Op::Character { target } => {
-                    let answer = op::character_from(frame.slot(*target))?;
-                    frame.store(*target, answer);
-                }
-                Op::ToInteger { target } => {
-                    let value = frame.slot(*target);
-                    let integer = value
-                        .to_integer()
-                        .map_err(|error| op::refused_conversion(error, value))?;
-                    frame.store(*target, Variant::Integer(integer));
-                }
-                Op::ToReal { target } => {
-                    let value = frame.slot(*target);
-                    let real = value
-                        .to_real()
-                        .map_err(|error| op::refused_conversion(error, value))?;
-                    frame.store(*target, Variant::Real(real));
-                }
-                Op::ToString { target } => {
-                    let value = frame.slot(*target);
-                    let text = value
-                        .to_string()
-                        .map_err(|error| op::refused_conversion(error, value))?;
-                    frame.store(*target, Variant::String(text));
-                }
-                Op::ToOctet { target } => {
-                    let value = frame.slot(*target);
-                    let octet = value
-                        .to_octet()
-                        .map_err(|error| op::refused_conversion(error, value))?;
-                    frame.store(*target, Variant::Octet(octet));
-                }
-                Op::TypeOf { target } => {
-                    let name = TjsString::from(frame.slot(*target).type_name());
-                    frame.store(*target, Variant::String(name));
-                }
-                Op::InstanceOf { target, class } => {
-                    let class = op::class_name(frame.slot(*class))?;
-                    let belongs = instance_of(frame.slot(*target), &class)?;
-                    frame.store(*target, Variant::Integer(i64::from(belongs)));
-                }
-                Op::Invalidate { target } => {
-                    let invalidated = match frame.slot(*target) {
-                        Variant::Object(closure) => match &closure.object {
-                            Some(object) => object.invalidate(),
-                            None => false,
-                        },
-                        _ => false,
-                    };
-                    frame.store(*target, Variant::Integer(i64::from(invalidated)));
-                }
-                Op::IsValid { target } => {
-                    let valid = match frame.slot(*target) {
-                        Variant::Object(closure) => match &closure.object {
-                            Some(object) => object.is_valid(),
-                            None => true,
-                        },
-                        _ => true,
-                    };
-                    frame.store(*target, Variant::Integer(i64::from(valid)));
-                }
-                // the jumps: a distance is resolved to an instruction of the stream
-                Op::Jump { target } => pc = *target,
-                Op::JumpIfFlag { target } => {
-                    if flag {
-                        pc = *target;
-                    }
-                }
-                Op::JumpIfNotFlag { target } => {
-                    if !flag {
-                        pc = *target;
-                    }
-                }
-                // the result and the return
-                Op::Result { source } => result = frame.slot(*source).clone(),
-                Op::Return | Op::ExitProtected => return Ok(result),
-                // the compile instructions: the text a register holds, compiled
-                // and run as an expression of its own
-                Op::Evaluate { text, keep, at } => {
-                    let answer = match self.evaluate(frame, frame.slot(*text), *keep) {
-                        Ok(answer) => answer,
-                        Err(mut unwind) => {
-                            unwind.add_frame(context, *at as usize);
+            match outcome {
+                Ok(Step::Continue) => {}
+                Ok(Step::Return) => return Ok(result),
+                Err(mut unwind) => {
+                    loop {
+                        // a cancellation is not a value a handler may inspect
+                        if unwind.is_silent() {
                             return Err(unwind);
                         }
-                    };
-                    if let Some(answer) = answer {
-                        frame.store(*text, answer);
+                        let Some(entry) = protected.pop() else {
+                            return Err(unwind);
+                        };
+                        match throw::deliver(&unwind, frame, entry.register) {
+                            Ok(()) => {
+                                pc = entry.target;
+                                break;
+                            }
+                            // the failure that took the delivery's place seeks
+                            // the next entry out
+                            Err(next) => unwind = next,
+                        }
                     }
-                }
-                // the step instructions
-                Op::StepReg { up, target } => {
-                    let value = frame.slot(*target);
-                    let answer = if *up {
-                        op::step_up(value)?
-                    } else {
-                        op::step_down(value)?
-                    };
-                    frame.store(*target, answer);
-                }
-                Op::StepMember {
-                    up,
-                    form,
-                    target,
-                    object,
-                    name,
-                } => self.member_operation(
-                    frame,
-                    code,
-                    MemberCall {
-                        what: MemberOperation::Step(*up),
-                        form: *form,
-                        target: *target,
-                        object: *object,
-                        name,
-                        parameter: None,
-                    },
-                )?,
-                // the two-operand operators
-                Op::OperateReg {
-                    operator,
-                    target,
-                    source,
-                } => {
-                    let answer = op::apply(*operator, frame.slot(*target), frame.slot(*source))?;
-                    frame.store(*target, answer);
-                }
-                Op::OperateMember {
-                    operator,
-                    form,
-                    target,
-                    object,
-                    name,
-                    parameter,
-                } => self.member_operation(
-                    frame,
-                    code,
-                    MemberCall {
-                        what: MemberOperation::Operator(*operator),
-                        form: *form,
-                        target: *target,
-                        object: *object,
-                        name,
-                        parameter: Some(*parameter),
-                    },
-                )?,
-                // the member instructions
-                Op::ReadMember {
-                    form,
-                    flags,
-                    dst,
-                    object,
-                    name,
-                } => member::read(code, frame, *form, *flags, *dst, *object, name)?,
-                Op::WriteMember {
-                    form,
-                    flags,
-                    object,
-                    name,
-                    value,
-                } => member::write(code, frame, *form, *flags, *object, name, *value)?,
-                Op::DeleteMember {
-                    form,
-                    dst,
-                    object,
-                    name,
-                } => member::delete(code, frame, *form, *dst, *object, name)?,
-                Op::TypeOfMember {
-                    form,
-                    flags,
-                    dst,
-                    object,
-                    name,
-                } => member::type_of(code, frame, *form, *flags, *dst, *object, name)?,
-                Op::ReadProperty { dst, object } => member::read_property(frame, *dst, *object)?,
-                Op::WriteProperty { object, value } => {
-                    member::write_property(frame, *object, *value)?;
-                }
-                // the calls
-                Op::Call(call) => match call::execute(self, code, frame, argv, call) {
-                    Ok(()) => {}
-                    Err(mut unwind) => {
-                        unwind.add_frame(context, call.at as usize);
-                        return Err(unwind);
-                    }
-                },
-                // the context instructions
-                Op::Global { dst } => context::global(frame, self.global.as_ref(), *dst)?,
-                Op::ChangeThis { target, receiver } => {
-                    context::change_this(frame, *target, *receiver)?;
-                }
-                Op::PublishMembers => context::publish_members(context, frame)?,
-                Op::AddClassName { target, name } => {
-                    context::add_class_name(frame, *target, *name)?;
-                }
-                // the exception instructions
-                Op::Enter(entry) => {
-                    return throw::enter(self, code, frame, argv, context, pc, entry);
-                }
-                Op::Throw { value, at } => {
-                    return Err(throw::raise(frame, context, *value, *at as usize));
                 }
             }
         }
@@ -699,7 +1089,7 @@ impl Machine {
             top.object().code(),
             Some(top.object()),
             frame.receiver(),
-            &[],
+            Argv::values(&[]),
         )?;
         Ok(result_needed.then_some(answer))
     }
@@ -743,13 +1133,13 @@ impl Machine {
                 .into());
             }
         };
-        let holder = match &closure.object {
+        let holder = match closure.object() {
             Some(holder) => holder.clone(),
             None => {
                 return Err(Fault::Broken("a property operation names a null object").into());
             }
         };
-        let objthis = closure.objthis.as_deref();
+        let objthis = closure.objthis().map(|handle| &**handle);
         let parameter = match parameter {
             Some(slot) => frame.slot(slot).clone(),
             None => Variant::Void,
@@ -904,9 +1294,9 @@ fn instance_of(value: &Variant, class: &TjsString) -> Result<bool, Fault> {
         Variant::Integer(_) | Variant::Real(_) => Ok(class.eq_str("Number")),
         Variant::String(_) => Ok(class.eq_str("String")),
         Variant::Octet(_) => Ok(class.eq_str("Octet")),
-        Variant::Object(closure) => match &closure.object {
+        Variant::Object(closure) => match closure.object() {
             Some(handle) => handle
-                .is_instance_of(class, closure.objthis.as_deref())
+                .is_instance_of(class, closure.objthis().map(|handle| &**handle))
                 .map_err(Fault::from),
             None => Ok(false),
         },
@@ -1014,6 +1404,113 @@ mod tests {
         assert!(
             op::discern_equals(&answer, &Variant::Integer(2)),
             "the taken branch stores the first constant"
+        );
+    }
+
+    /// A copy and the operator it feeds run as one instruction, and the copy is
+    /// what the operator reads: `%3 = %1` then `%3 += %2` answers the sum
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:869-880` for the
+    /// copy and `:1010-1043` for the operator).
+    #[test]
+    fn a_fused_copy_and_operator_answers_the_sum() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CP,
+                register(3),
+                register(1),
+                vm::ADD,
+                register(3),
+                register(2),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            &[Variant::Integer(2), Variant::Integer(3)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(5)),
+            "the copy put two in the register the operator added three to"
+        );
+    }
+
+    /// A fused copy and operator read the copied value even when the operator's
+    /// right operand is the register the copy wrote.
+    #[test]
+    fn a_fused_copy_and_operator_reads_the_copied_value() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CP,
+                register(3),
+                register(1),
+                vm::ADD,
+                register(3),
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            &[Variant::Integer(4)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(8)),
+            "the operator read the register the copy had just written"
+        );
+    }
+
+    /// A constant the comparison reads, and the comparison-and-jump the loop
+    /// head runs, both keep the answer the separate instructions gave
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970`).
+    #[test]
+    fn a_fused_constant_comparison_keeps_the_branch() {
+        // if (9 < 2) %2 = #9 else %2 = #2, then answer %2. The comparison and
+        // the jump after it are one instruction, and the jump lands on the
+        // else branch's constant, so the answer is the second constant.
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CLT,
+                register(1),
+                register(2),
+                vm::JNF,
+                crate::vm::codegen::opcode::vm_code_addr(8),
+                vm::CONST,
+                register(2),
+                register(0),
+                vm::SRV,
+                register(2),
+                vm::RET,
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::SRV,
+                register(2),
+                vm::RET,
+            ],
+            &[Variant::Integer(9), Variant::Integer(2)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(2)),
+            "9 < 2 is false, so the jump is taken and the second constant stays"
         );
     }
 
@@ -1478,10 +1975,7 @@ mod tests {
                 vm::RET,
             ],
             data: vec![
-                Variant::Object(crate::vm::runtime::variant::Closure {
-                    object: Some(object.clone()),
-                    objthis: Some(object),
-                }),
+                Variant::Object(crate::vm::runtime::variant::Closure::bound(object)),
                 Variant::Integer(5),
                 Variant::String(TjsString::from("m")),
             ],
@@ -1546,7 +2040,7 @@ mod tests {
         let Variant::Object(closure) = answer else {
             panic!("the answer is not an object");
         };
-        let answer = closure.object.expect("an object");
+        let answer = closure.object().cloned().expect("an object");
         assert!(Rc::ptr_eq(&answer, &this));
     }
 

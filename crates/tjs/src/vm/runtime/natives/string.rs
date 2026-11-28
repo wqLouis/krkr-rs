@@ -211,10 +211,7 @@ impl OctetMember {
                 let array = Rc::new(ArrayObject::new());
                 array.push(&values)?;
                 let object: Rc<dyn Dispatch> = array;
-                Ok(Variant::Object(Closure {
-                    object: Some(object.clone()),
-                    objthis: Some(object),
-                }))
+                Ok(Variant::Object(Closure::bound(object)))
             }
         }
     }
@@ -471,12 +468,19 @@ fn index_of(
 }
 
 /// The position of the first `needle` in `haystack` at or after `start`.
+///
+/// A position is a candidate by its first unit, and only a candidate reads the
+/// rest of the needle, so the units a needle cannot start at cost one
+/// comparison each.
 fn find_from(haystack: &[u16], needle: &[u16], start: usize) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    let (&first, rest) = needle.split_first()?;
+    if needle.len() > haystack.len() {
         return None;
     }
     let last = haystack.len() - needle.len();
-    (start..=last).find(|&position| haystack[position..position + needle.len()] == *needle)
+    (start..=last).find(|&position| {
+        haystack[position] == first && haystack[position + 1..position + needle.len()] == *rest
+    })
 }
 
 /// `substring` and `substr`: the text from a position, or from it for a count.
@@ -588,14 +592,14 @@ fn replace(target: &TjsString, parameters: &[Variant]) -> Result<Variant, String
             0,
         ));
     };
-    let Some(object) = closure.object.as_deref() else {
+    let Some(object) = closure.object() else {
         return Ok(Variant::Void);
     };
     let arguments = [Variant::String(target.clone()), parameters[1].clone()];
     match object.func_call(
         &TjsString::from("replace"),
         Some(&arguments),
-        closure.objthis.as_deref(),
+        closure.objthis().map(|handle| &**handle),
     ) {
         Ok(answer) => Ok(answer),
         Err(_refused) => Ok(Variant::Void),
@@ -610,10 +614,7 @@ fn replace(target: &TjsString, parameters: &[Variant]) -> Result<Variant, String
 fn split(target: &TjsString, parameters: &[Variant]) -> Result<Variant, StringError> {
     let array = Rc::new(ArrayObject::new());
     let object: Rc<dyn Dispatch> = array;
-    let value = Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object.clone()),
-    });
+    let value = Variant::Object(Closure::bound(object.clone()));
     let mut arguments = Vec::with_capacity(4);
     arguments.push(parameters[0].clone());
     arguments.push(Variant::String(target.clone()));
@@ -1428,7 +1429,7 @@ mod tests {
         let Variant::Object(closure) = answer else {
             panic!("the answer is not an object");
         };
-        let object = closure.object.expect("the answer is an array");
+        let object = closure.object().cloned().expect("the answer is an array");
         assert!(
             object
                 .class_names()
@@ -1451,7 +1452,7 @@ mod tests {
         let Variant::Object(closure) = answer else {
             panic!("the answer is not an object");
         };
-        let object = closure.object.expect("the answer is an array");
+        let object = closure.object().cloned().expect("the answer is an array");
         let count = object
             .prop_get(
                 &text("count"),

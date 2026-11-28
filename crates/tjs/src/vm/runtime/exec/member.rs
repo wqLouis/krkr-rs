@@ -139,13 +139,13 @@ pub fn delete(
     let name = value_of(code, frame, name);
     let value = frame.slot(holder);
     let closure = as_closure(value)?;
-    let object = closure.object.as_deref().ok_or_else(null_object)?;
+    let object = closure.object().ok_or_else(null_object)?;
     let text = text_of(&name)?;
     // the direct form hands the delete the frame's own receiver and the
     // indirect one the closure's
     let receiver = match form {
         Form::Direct => frame.receiver(),
-        Form::Indirect => closure.objthis.clone().or_else(|| frame.receiver()),
+        Form::Indirect => closure.objthis().cloned().or_else(|| frame.receiver()),
     };
     let answer = match object.delete_member(&text, MemberFlags::NONE, receiver.as_deref()) {
         Ok(()) => Variant::Integer(1),
@@ -206,8 +206,8 @@ fn object_get(
     flags: MemberFlags,
 ) -> Result<Variant, Unwind> {
     let closure = as_closure(value)?;
-    let object = closure.object.as_deref().ok_or_else(null_object)?;
-    let objthis = closure.objthis.as_deref();
+    let object = closure.object().ok_or_else(null_object)?;
+    let objthis = closure.objthis().map(|handle| &**handle);
     match (form, name) {
         // the indirect form takes an integer subscript to the by-number entry
         (Form::Indirect, Variant::Integer(index)) => object
@@ -232,8 +232,8 @@ fn object_set(
     flags: MemberFlags,
 ) -> Result<(), Unwind> {
     let closure = as_closure(value)?;
-    let object = closure.object.as_deref().ok_or_else(null_object)?;
-    let objthis = closure.objthis.as_deref();
+    let object = closure.object().ok_or_else(null_object)?;
+    let objthis = closure.objthis().map(|handle| &**handle);
     match (form, name) {
         (Form::Indirect, Variant::Integer(index)) => object
             .prop_set_by_num(*index, flags, written, objthis)
@@ -433,7 +433,7 @@ fn member_fault(error: ObjectError, name: &TjsString) -> Unwind {
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => {
             Unwind::raised(Raise::MemberNotFound).with_text(name.clone())
         }
-        other => Unwind::from(other),
+        other => Unwind::from(other).with_text(name.clone()),
     }
 }
 
@@ -641,10 +641,7 @@ mod tests {
     fn a_property_object_is_read_and_written_by_its_default_member() {
         let object: std::rc::Rc<dyn Dispatch> =
             std::rc::Rc::new(CustomObject::new(vec![TjsString::from("Object")]));
-        let target = Variant::Object(Closure {
-            object: Some(object),
-            objthis: None,
-        });
+        let target = Variant::Object(Closure::new(object));
         let name = text("");
         // nothing answers the default member yet, so the read refuses
         assert!(refused(
@@ -672,10 +669,7 @@ mod tests {
             Raise::Convert { to: "Object" }
         ));
         let object: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
-        let closure = Closure {
-            object: Some(object),
-            objthis: None,
-        };
+        let closure = Closure::new(object);
         assert!(as_closure(&Variant::Object(closure)).is_ok());
     }
 }

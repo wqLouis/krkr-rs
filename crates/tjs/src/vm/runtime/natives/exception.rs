@@ -148,10 +148,7 @@ impl Exception {
                 Some(object.as_ref()),
             )?;
         }
-        Ok(Variant::Object(Closure {
-            object: Some(object.clone()),
-            objthis: Some(object),
-        }))
+        Ok(Variant::Object(Closure::bound(object)))
     }
 
     /// The members an instance carries.
@@ -164,10 +161,7 @@ impl Exception {
         match member {
             ExceptionMember::Finalize => {
                 let finalize: Rc<dyn Dispatch> = Rc::new(Finalizer);
-                Variant::Object(Closure {
-                    object: Some(finalize),
-                    objthis: Some(object.clone()),
-                })
+                Variant::Object(Closure::with(Some(finalize), Some(object.clone())))
             }
             ExceptionMember::Message => self.message.clone(),
             ExceptionMember::Trace => self.trace.clone(),
@@ -276,7 +270,7 @@ mod tests {
         let Variant::Object(closure) = exception.object().expect("the object builds") else {
             panic!("the exception is not an object");
         };
-        let object = closure.object.expect("the object is there");
+        let object = closure.object().cloned().expect("the object is there");
         object
             .prop_get(&TjsString::from(member.name()), MemberFlags::NONE, None)
             .expect("the member reads")
@@ -323,7 +317,7 @@ mod tests {
         let Variant::Object(closure) = exception.object().expect("the object builds") else {
             panic!("the exception is not an object");
         };
-        let object = closure.object.expect("the object is there");
+        let object = closure.object().cloned().expect("the object is there");
         assert_eq!(object.class_names(), vec![TjsString::from(CLASS_NAME)]);
         assert_eq!(
             object.is_instance_of(&TjsString::from(CLASS_NAME), None),
@@ -352,7 +346,7 @@ mod tests {
         let Variant::Object(closure) = member(&exception, ExceptionMember::Finalize) else {
             panic!("the finalizer is not an object");
         };
-        let finalize = closure.object.expect("the finalizer is there");
+        let finalize = closure.object().cloned().expect("the finalizer is there");
         assert_eq!(
             finalize.is_instance_of(&TjsString::from("Function"), None),
             Ok(true)

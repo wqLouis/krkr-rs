@@ -770,6 +770,169 @@ tjs_error tjs2_dispatch_native_method(tjs2_native_method_dispatch *self,
 }
 
 // ---------------------------------------------------------------------------
+// native function dispatch
+// ---------------------------------------------------------------------------
+
+class tjs2_native_function_dispatch;
+
+// Forward declaration: the dispatch class below calls this from its FuncCall
+// and CreateNew bodies (compiled as if right after the class).
+tjs_error tjs2_dispatch_native_function(tjs2_native_function_dispatch *self,
+                                        bool construct,
+                                        TJS::tTJSVariant *result,
+                                        tjs_int numparams,
+                                        TJS::tTJSVariant **param,
+                                        TJS::iTJSDispatch2 *objthis);
+
+// A callable TJS value backed by a Rust callback. It is a native function
+// object, not a class member: the VM calls it with no member name, and `new`
+// reaches CreateNew on the value itself. The owner handle is released exactly
+// once, when the object is destroyed (including an incomplete creation).
+class tjs2_native_function_dispatch : public TJS::tTJSNativeFunction {
+    typedef TJS::tTJSNativeFunction inherited;
+
+public:
+    tjs2_engine *engine;
+    void *host;
+    tjs2_native_function_fn fn;
+    tjs2_native_function_release_fn release;
+
+    tjs2_native_function_dispatch(tjs2_engine *e, void *h,
+                                  tjs2_native_function_fn f,
+                                  tjs2_native_function_release_fn r)
+        : inherited(TJS_W("(native function)")), engine(e), host(h), fn(f),
+          release(r) {}
+
+    ~tjs2_native_function_dispatch() override {
+        if(release && host)
+            release(host);
+        host = nullptr;
+    }
+
+protected:
+    // tTJSNativeFunction calls this for a call with no member name. FuncCall
+    // below is the same path; Process is required because the base declares it
+    // pure and keeps the inherited member-name dispatch.
+    tjs_error Process(tTJSVariant *result, tjs_int numparams,
+                      tTJSVariant **param,
+                      iTJSDispatch2 *objthis) override {
+        return tjs2_dispatch_native_function(this, false, result, numparams,
+                                             param, objthis);
+    }
+
+public:
+    tjs_error FuncCall(tjs_uint32 flag, const tjs_char *membername,
+                       tjs_uint32 *hint, tTJSVariant *result,
+                       tjs_int numparams, tTJSVariant **param,
+                       iTJSDispatch2 *objthis) override {
+        if(membername)
+            return inherited::FuncCall(flag, membername, hint, result,
+                                       numparams, param, objthis);
+        return tjs2_dispatch_native_function(this, false, result, numparams,
+                                             param, objthis);
+    }
+
+    tjs_error CreateNew(tjs_uint32 flag, const tjs_char *membername,
+                        tjs_uint32 *hint, iTJSDispatch2 **result,
+                        tjs_int numparams, tTJSVariant **param,
+                        iTJSDispatch2 *objthis) override {
+        if(membername)
+            return inherited::CreateNew(flag, membername, hint, result,
+                                        numparams, param, objthis);
+        try {
+            if(!result)
+                throw TJS::eTJSError(
+                    ttstr(TJS_W("native function construction has no result")));
+            TJS::tTJSVariant value;
+            tjs_error hr = tjs2_dispatch_native_function(
+                this, true, &value, numparams, param, objthis);
+            if(TJS_FAILED(hr))
+                return hr;
+            TJS::iTJSDispatch2 *object =
+                value.Type() == TJS::tvtObject ? value.AsObjectNoAddRef()
+                                                : nullptr;
+            if(!object)
+                throw TJS::eTJSError(ttstr(TJS_W(
+                    "native function construction did not return an object")));
+            object->AddRef();
+            *result = object;
+            return TJS_S_OK;
+        }
+        TJS_CONVERT_TO_TJS_EXCEPTION
+    }
+};
+
+// Dispatch a call or construction to the Rust callback and convert the result
+// back into a tTJSVariant. Throws a TJS exception (catchable from scripts)
+// when the callback reports an error or the answer cannot be marshaled.
+tjs_error tjs2_dispatch_native_function(tjs2_native_function_dispatch *self,
+                                        bool construct,
+                                        TJS::tTJSVariant *result,
+                                        tjs_int numparams,
+                                        TJS::tTJSVariant **param,
+                                        TJS::iTJSDispatch2 *objthis) {
+    tjs2_engine *e = self->engine;
+    try {
+        if(result)
+            result->Clear();
+
+        std::vector<tjs2_value> argv;
+        std::vector<std::string> arg_storage;
+        args_to_values(e, numparams, param, argv, arg_storage);
+
+        tjs2_value out;
+        out.type = TJS2_VAL_VOID;
+        out.integer = 0;
+        out.real = 0.0;
+        out.string = nullptr;
+        out.array = nullptr;
+        out.array_count = 0;
+        out.retained = nullptr;
+
+        char *out_error = nullptr;
+        // Expose the caller's by-reference argument slots to Rust for the
+        // duration of the callback (tjs2_set_arg).
+        tjs2_param_frame_guard param_guard(e, param, numparams);
+        tjs2_result_needed_guard result_guard(e, result != nullptr);
+        // The closure rule already chose the receiver: a bound ObjThis, the
+        // caller's, or the function object itself when there is no other.
+        void *receiver = objthis;
+        // FFI handoff: `fn` is Rust code that must follow the ABI contract
+        // (argv/out valid only during the call, out_error malloc'd).
+        int rc = self->fn(e, self->host, construct ? 1 : 0, receiver,
+                          (int)numparams,
+                          argv.empty() ? nullptr : argv.data(), &out,
+                          &out_error);
+
+        if(rc != 0) {
+            std::string msg = out_error ? out_error
+                                        : "native function reported an error";
+            if(out_error)
+                tjs2_free_string(out_error);
+            throw TJS::eTJSError(ttstr(utf8_to_u16(msg.c_str()).c_str()));
+        }
+
+        if(construct) {
+            TJS::tTJSVariant value;
+            value_to_variant(e, &out, &value);
+            if(value.Type() != TJS::tvtObject || !value.AsObjectNoAddRef())
+                throw TJS::eTJSError(ttstr(TJS_W(
+                    "native function construction did not return an object")));
+            if(result)
+                *result = value;
+        } else if(result) {
+            value_to_variant(e, &out, result);
+        } else {
+            // The VM discarded the result (bare statement): release any
+            // retained value instead of leaking the map entry.
+            consume_retained_if_discarded(e, out);
+        }
+        return TJS_S_OK;
+    }
+    TJS_CONVERT_TO_TJS_EXCEPTION
+}
+
+// ---------------------------------------------------------------------------
 // native property dispatch
 // ---------------------------------------------------------------------------
 
@@ -2612,6 +2775,84 @@ void *tjs2_malloc(size_t size) {
     return malloc(size);
 }
 
+int tjs2_make_native_function(tjs2_engine *e, void *host,
+                              tjs2_native_function_fn fn,
+                              tjs2_native_function_release_fn release,
+                              tjs2_value *out, char **out_error) {
+    if(out) {
+        out->type = TJS2_VAL_VOID;
+        out->integer = 0;
+        out->real = 0.0;
+        out->string = nullptr;
+        out->array = nullptr;
+        out->array_count = 0;
+        out->retained = nullptr;
+    }
+    if(out_error)
+        *out_error = nullptr;
+    if(!e || !fn || !out) {
+        if(release && host)
+            release(host);
+        if(out_error)
+            *out_error = make_error_string("invalid native function arguments");
+        return 1;
+    }
+
+    tjs2_native_function_dispatch *dsp = nullptr;
+    try {
+        dsp = new (std::nothrow)
+            tjs2_native_function_dispatch(e, host, fn, release);
+    } catch(...) {
+        // A throwing constructor never runs the object's destructor, so the
+        // owner handle is still this entry's to release.
+        if(release && host)
+            release(host);
+        if(out_error)
+            *out_error = make_error_string("cannot create a native function");
+        return 1;
+    }
+    if(!dsp) {
+        if(release && host)
+            release(host);
+        if(out_error)
+            *out_error = make_error_string("cannot allocate a native function");
+        return 1;
+    }
+
+    // The dispatch starts with one reference. A variant copy takes its own,
+    // so the creation reference is released either after the copy or by the
+    // catch block when the copy itself failed.
+    bool owned = true;
+    try {
+        TJS::tTJSVariant value(static_cast<TJS::iTJSDispatch2 *>(dsp));
+        dsp->Release();
+        owned = false;
+        out->type = TJS2_VAL_RETAINED;
+        out->retained = retain_variant(e, value);
+        return 0;
+    } catch(const TJS::eTJS &err) {
+        if(owned)
+            dsp->Release();
+        if(out_error)
+            *out_error = make_error_message(err);
+        return 1;
+    } catch(const std::exception &err) {
+        if(owned)
+            dsp->Release();
+        if(out_error) {
+            std::string msg = std::string("C++ exception: ") + err.what();
+            *out_error = make_error_string(msg.c_str());
+        }
+        return 1;
+    } catch(...) {
+        if(owned)
+            dsp->Release();
+        if(out_error)
+            *out_error = make_error_string("cannot create a native function");
+        return 1;
+    }
+}
+
 int tjs2_register_native_class_ex(tjs2_engine *e, const char *class_name_utf8,
                                   const tjs2_native_method *methods, int count,
                                   const tjs2_native_property *properties,
@@ -3092,6 +3333,33 @@ static bool tjs2_same_value(const TJS::tTJSVariant &a,
         }
         default:
             return false;
+    }
+}
+
+// The id the engine's retained map already holds for the same script value as
+// `id`. Reads the entry directly instead of resolving a tjs2_value: the
+// RETAINED case of value_to_variant consumes its entry, which a lookup must
+// not do.
+tjs2_value_id tjs2_canonical_retained_id(void *engine, tjs2_value_id id) {
+    tjs2_engine *e = (tjs2_engine *)engine;
+    if(!e || !id)
+        return nullptr;
+    try {
+        auto it = e->retained.find((uintptr_t)id);
+        if(it == e->retained.end())
+            return nullptr;
+        const TJS::tTJSVariant &value = it->second;
+        // The lowest id is the one the publishing scope cached first; a later
+        // duplicate of the same value has no store of its own.
+        uintptr_t best = 0;
+        for(auto &kv : e->retained) {
+            if(tjs2_same_value(kv.second, value) &&
+               (best == 0 || kv.first < best))
+                best = kv.first;
+        }
+        return best ? (tjs2_value_id)best : nullptr;
+    } catch(...) {
+        return nullptr;
     }
 }
 

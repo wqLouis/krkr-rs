@@ -1,12 +1,12 @@
 //! The exception machinery: the protected region, the throw, and the raise.
 //!
-//! A `try` in this language is **not** a handler stack. The protected region is
-//! a *recursive* run of the interpreter: `ENTRY` runs the body and answers what
-//! the body answered, so the entry's own frame is where a failure of the body
-//! surfaces — the innermost entry sees it first, and each entry outward adds its
-//! own frame to the trace. That is why the catch's destination is an ordinary
-//! register: once the entry has handed the value over, nothing about the catch's
-//! body is special.
+//! A `try` in this language is **a jump**, not a handler stack and not a nested
+//! run of the interpreter. `ENTRY` records the catch's target and the register
+//! a failure is handed to; the body keeps running in the same loop. When the
+//! body fails, the innermost entry still open in that frame receives the value
+//! and the loop resumes at the catch's target. That is why the catch's
+//! destination is an ordinary register: once the entry has handed the value
+//! over, nothing about the catch's body is special.
 //!
 //! # The two failures
 //!
@@ -57,8 +57,9 @@ use crate::vm::runtime::object::ObjectError;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
 
-use super::frame::{Code, Frame};
-use super::instruction::{Protected, Slot};
+use super::frame::Frame;
+use super::instruction::Slot;
+use super::source::{FrameSource, PlacedFrame};
 use super::{ContextObject, Fault, Raise};
 
 /// One line of a trace: the frame a failure passed and the place in it.
@@ -68,6 +69,11 @@ pub struct FrameTrace {
     pub name: String,
     /// The code position the failure was at inside it.
     pub position: usize,
+    /// The script the frame's code belongs to, when its block has one.
+    ///
+    /// The source travels with the frame, so a frame of a function another
+    /// script declared is placed in that script instead of the caller's.
+    source: Option<FrameSource>,
 }
 
 impl FrameTrace {
@@ -79,9 +85,15 @@ impl FrameTrace {
             format!("{} at code position {}", self.name, self.position)
         }
     }
+
+    /// The script and line this frame names, when its code can be placed in the
+    /// text it came from.
+    pub(crate) fn placement(&self) -> Option<PlacedFrame> {
+        self.source.as_ref()?.place(self.position)
+    }
 }
 
-/// What a failure carries beside the reason it names.
+/// The payload a failure names beside its reason.
 ///
 /// The reason is static, so the data its text names lives here: it is made only
 /// when the failure is raised, and it is owned only for as long as the failure
@@ -99,20 +111,39 @@ enum Detail {
     Thrown(Box<Variant>),
 }
 
+/// What a failure carries beside its reason: the payload a message names, and
+/// the frames it passed on the way out.
+///
+/// An instruction answers the loop with a reason and the loop answers a catch
+/// with the same reason, so neither part is read on the way between them: both
+/// are read only where the failure is reported. They therefore travel together
+/// behind one pointer, made at the first part a failure carries, so a failure an
+/// instruction hands back is its reason and one word.
+#[derive(Clone, Debug, Default)]
+struct Carried {
+    /// What the failure names beside its reason.
+    detail: Detail,
+    /// The frames it passed, innermost first.
+    trace: Vec<FrameTrace>,
+}
+
 /// A failure on its way out of the code, and the frames it has passed.
 ///
 /// This is what the run loop and the machine boundary answer with, so that a
 /// failure can carry a value and a trace across the frames of the code it
 /// unwinds. The reason it names is static; everything the reason's message or a
-/// catch needs travels beside it, so nothing is built until the failure happens.
+/// catch needs travels beside it in `Carried`, so nothing is built until the
+/// failure happens.
 #[derive(Clone, Debug)]
 pub struct Unwind {
     /// What failed.
     failure: Fault,
-    /// What the failure names beside its reason.
-    detail: Detail,
-    /// The frames it passed, innermost first.
-    trace: Vec<FrameTrace>,
+    /// What the failure carries, or nothing.
+    ///
+    /// A failure that carries nothing holds no allocation: the box is made by
+    /// the first payload or the first frame, so a failure an instruction hands
+    /// the loop is the reason alone.
+    carried: Option<Box<Carried>>,
 }
 
 impl Unwind {
@@ -120,8 +151,7 @@ impl Unwind {
     pub fn new(failure: Fault) -> Self {
         Self {
             failure,
-            detail: Detail::None,
-            trace: Vec::new(),
+            carried: None,
         }
     }
 
@@ -143,17 +173,15 @@ impl Unwind {
     /// A throw is a failure a handler can reach into, so the value travels as
     /// itself rather than as a message.
     pub fn thrown(value: Variant) -> Self {
-        Self {
-            failure: Fault::Thrown,
-            detail: Detail::Thrown(Box::new(value)),
-            trace: Vec::new(),
-        }
+        let mut unwind = Self::new(Fault::Thrown);
+        *unwind.detail_mut() = Detail::Thrown(Box::new(value));
+        unwind
     }
 
     /// The failure with the value its raise names.
     #[must_use]
     pub fn with_value(mut self, value: &Variant) -> Self {
-        self.detail = Detail::Value(Box::new(value.clone()));
+        *self.detail_mut() = Detail::Value(Box::new(value.clone()));
         self
     }
 
@@ -161,7 +189,7 @@ impl Unwind {
     /// end's own message.
     #[must_use]
     pub fn with_text(mut self, text: TjsString) -> Self {
-        self.detail = Detail::Text(text);
+        *self.detail_mut() = Detail::Text(text);
         self
     }
 
@@ -172,14 +200,22 @@ impl Unwind {
 
     /// The frames the failure has passed.
     pub fn trace(&self) -> &[FrameTrace] {
-        &self.trace
+        match &self.carried {
+            Some(carried) => &carried.trace,
+            None => &[],
+        }
+    }
+
+    /// What the failure names beside its reason, when it names anything.
+    fn detail(&self) -> Option<&Detail> {
+        self.carried.as_deref().map(|carried| &carried.detail)
     }
 
     /// The value the failure names, when it names one: the operand a conversion
     /// was asked of.
     pub fn value(&self) -> Option<&Variant> {
-        match &self.detail {
-            Detail::Value(value) => Some(value),
+        match self.detail() {
+            Some(Detail::Value(value)) => Some(value),
             _ => None,
         }
     }
@@ -187,16 +223,16 @@ impl Unwind {
     /// The text the failure names, when it names one: the member an instruction
     /// named, or the front end's own message.
     pub fn text(&self) -> Option<&TjsString> {
-        match &self.detail {
-            Detail::Text(text) => Some(text),
+        match self.detail() {
+            Some(Detail::Text(text)) => Some(text),
             _ => None,
         }
     }
 
     /// The value a script threw, when the failure is a throw.
     pub fn thrown_value(&self) -> Option<&Variant> {
-        match &self.detail {
-            Detail::Thrown(value) => Some(value),
+        match self.detail() {
+            Some(Detail::Thrown(value)) => Some(value),
             _ => None,
         }
     }
@@ -211,11 +247,21 @@ impl Unwind {
 
     /// Adds a frame the failure passed.
     fn push(&mut self, frame: FrameTrace) {
-        self.trace.push(frame);
+        self.carried_mut().trace.push(frame);
+    }
+
+    /// What the failure names beside its reason, to be replaced.
+    fn detail_mut(&mut self) -> &mut Detail {
+        &mut self.carried_mut().detail
+    }
+
+    /// What the failure carries, made by the first part it carries.
+    fn carried_mut(&mut self) -> &mut Carried {
+        self.carried.get_or_insert_default()
     }
 
     /// Whether the failure must pass a protected region by.
-    fn is_silent(&self) -> bool {
+    pub(super) fn is_silent(&self) -> bool {
         matches!(self.failure, Fault::Silent)
     }
 }
@@ -246,34 +292,6 @@ impl From<ObjectError> for Unwind {
     }
 }
 
-/// Runs a protected region and answers for it.
-///
-/// The body runs from the instruction after the entry. A failure of the body
-/// crosses out of this entry: unless it is the silent kind, the catch's register
-/// receives it and the catch's body runs from the entry's own instruction. The
-/// entry adds no line of its own, because the body's frame already recorded the
-/// position the failure was at.
-pub fn enter(
-    machine: &super::Machine,
-    code: &Code,
-    frame: &mut Frame,
-    argv: &[Variant],
-    context: Option<&ContextObject>,
-    body: usize,
-    entry: &Protected,
-) -> Result<Variant, Unwind> {
-    match machine.execute(code, frame, argv, context, body) {
-        Ok(answer) => Ok(answer),
-        Err(unwind) => {
-            if unwind.is_silent() {
-                return Err(unwind);
-            }
-            deliver(&unwind, frame, entry.register)?;
-            machine.execute(code, frame, argv, context, entry.target)
-        }
-    }
-}
-
 /// The failure a throw instruction raises.
 pub fn raise(frame: &Frame, context: Option<&ContextObject>, value: Slot, at: usize) -> Unwind {
     let mut unwind = Unwind::thrown(frame.slot(value).clone());
@@ -287,7 +305,7 @@ pub fn raise(frame: &Frame, context: Option<&ContextObject>, value: Slot, at: us
 /// an exception object carrying the message and the trace, because that is what a
 /// handler reads. A failure that is neither — a defective code stream, say —
 /// leaves the register empty, which is what the engine's own catch-all does.
-fn deliver(unwind: &Unwind, frame: &mut Frame, register: Slot) -> Result<(), Unwind> {
+pub(super) fn deliver(unwind: &Unwind, frame: &mut Frame, register: Slot) -> Result<(), Unwind> {
     let value = match unwind.thrown_value() {
         Some(value) => value.clone(),
         None => match unwind.fault() {
@@ -391,11 +409,16 @@ fn line_of(context: Option<&ContextObject>, ip: usize) -> FrameTrace {
         Some(context) => context.name().to_string(),
         None => String::new(),
     };
-    FrameTrace { name, position: ip }
+    FrameTrace {
+        name,
+        position: ip,
+        source: context.and_then(ContextObject::frame_source),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::frame::Code;
     use super::*;
     use crate::vm::codegen::opcode::vm;
     use std::rc::Rc;
@@ -461,10 +484,7 @@ mod tests {
                 vm::RET,
             ],
             vec![
-                Variant::Object(Closure {
-                    object: Some(thrown.clone()),
-                    objthis: None,
-                }),
+                Variant::Object(Closure::new(thrown.clone())),
                 Variant::Integer(7),
             ],
         );
@@ -526,14 +546,16 @@ mod tests {
         );
     }
 
-    /// An exit ends the context, exactly as a return does
-    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1263-1265`).
+    /// Leaving a protected region keeps the result and continues after the
+    /// handler, which the ordinary shape jumps past
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:3521-3553`: the
+    /// `EXTRY` and the `JMP` that skips the handler).
     #[test]
-    fn an_exit_ends_the_context() {
+    fn an_exit_leaves_the_protected_region() {
         let code = code_of(
             vec![
                 vm::ENTRY,
-                crate::vm::codegen::opcode::vm_code_addr(15),
+                crate::vm::codegen::opcode::vm_code_addr(17),
                 register(1),
                 vm::CONST,
                 register(2),
@@ -541,6 +563,8 @@ mod tests {
                 vm::SRV,
                 register(2),
                 vm::EXTRY,
+                vm::JMP,
+                crate::vm::codegen::opcode::vm_code_addr(13),
                 vm::CONST,
                 register(2),
                 register(1),
@@ -587,10 +611,12 @@ mod tests {
         unwind.push(FrameTrace {
             name: String::from("inner"),
             position: 3,
+            source: None,
         });
         unwind.push(FrameTrace {
             name: String::from("outer"),
             position: 9,
+            source: None,
         });
         let names: Vec<&str> = unwind
             .trace()
@@ -631,17 +657,19 @@ mod tests {
             FrameTrace {
                 name: String::from("inner"),
                 position: 1,
+                source: None,
             },
             FrameTrace {
                 name: String::from("outer"),
                 position: 2,
+                source: None,
             },
         ];
         let value = exception_object("boom", &trace).expect("the object builds");
         let Variant::Object(closure) = value else {
             panic!("the exception is not an object");
         };
-        let object = closure.object.expect("an object");
+        let object = closure.object().cloned().expect("an object");
         // reference/cpp/core/tjs2/tjsNative.cpp:318-325 - a native construction
         // adds the class name, so the text "Exception" names the instance; the
         // class *object* does not, because the operator compares texts

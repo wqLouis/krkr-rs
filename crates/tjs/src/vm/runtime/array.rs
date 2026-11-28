@@ -25,19 +25,21 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 use super::dictionary::{
     ClassNames, Container, StructError, container_kind, copy_value, member_error,
     read_struct_stream, structure_binary, structure_text,
 };
 use super::number::Number;
-use super::object::Dispatch as ObjectHandle;
-use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use super::object::Dispatch;
+use super::object::{CustomObject, MemberFlags, ObjectError};
 use super::octet_pack::{self, PackError};
 use super::stream;
 use super::string::TjsString;
 use super::variant::{Closure, Variant, VariantError};
+
+/// The class name an array answers to.
+pub const CLASS_NAME: &str = "Array";
 
 /// The line break a text save writes after every element.
 const LINE_BREAK: &str = "\r\n";
@@ -229,11 +231,15 @@ const CLASS_MEMBERS: &[ClassMember] = &[
 impl ArrayMember {
     /// The member `name` denotes, or `None` when it names no class member.
     pub fn lookup(name: &TjsString) -> Option<Self> {
-        let units = name.as_utf16();
         CLASS_MEMBERS
             .iter()
-            .find(|spec| units.iter().copied().eq(spec.name.encode_utf16()))
+            .find(|spec| name.len() == spec.name.len() && name.eq_str(spec.name))
             .map(|spec| spec.member)
+    }
+
+    /// The names the class publishes, in the order it registers them.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        CLASS_MEMBERS.iter().map(|spec| spec.name)
     }
 
     /// The fewest parameters a call to the member accepts.
@@ -487,7 +493,7 @@ impl ArrayObject {
     pub fn new() -> Self {
         Self {
             elements: RefCell::new(Vec::new()),
-            members: CustomObject::new([TjsString::from("Array")]),
+            members: CustomObject::new([TjsString::from(CLASS_NAME)]),
         }
     }
 
@@ -861,10 +867,10 @@ impl ArrayObject {
         let Variant::Object(closure) = value else {
             return Ok(());
         };
-        let Some(object) = closure.object else {
+        let Some(object) = closure.object() else {
             return Ok(());
         };
-        match container_kind(&*object) {
+        match container_kind(&**object) {
             Some(Container::Array) => {
                 let count = object
                     .prop_get(&TjsString::from("count"), MemberFlags::NONE, None)
@@ -907,10 +913,10 @@ impl ArrayObject {
         let Variant::Object(closure) = source else {
             return Err(StructError::NullAccess);
         };
-        let Some(object) = closure.object.as_deref() else {
+        let Some(object) = closure.object() else {
             return Err(StructError::NullAccess);
         };
-        if container_kind(object) != Some(Container::Array) {
+        if container_kind(&**object) != Some(Container::Array) {
             return Err(StructError::NotAContainer);
         }
         self.clear().map_err(|_| StructError::InvalidObject)?;
@@ -924,7 +930,7 @@ impl ArrayObject {
             return Err(StructError::Members(ObjectError::CallNotServed));
         }
         let count = usize::try_from(count).map_err(|_| StructError::LengthOutOfRange)?;
-        let mut stack = vec![super::dictionary::identity(object)];
+        let mut stack = vec![super::dictionary::identity(&**object)];
         for index in 0..count {
             let name = TjsString::from(index.to_string());
             let value = object
@@ -1258,6 +1264,36 @@ impl Dispatch for ArrayObject {
             None => self.members.func_call(name, argv, objthis),
         }
     }
+
+    /// Reads the element a number subscript names.
+    ///
+    /// The index space answers directly: the position is resolved against the
+    /// sequence, with no member name built and no member map walked, so a
+    /// subscript costs a bounds check. `objthis` is the array's own surface
+    /// and takes no receiver.
+    fn prop_get_by_num(
+        &self,
+        index: i64,
+        flags: MemberFlags,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        ArrayObject::prop_get_by_num(self, index, flags)
+    }
+
+    /// Writes the element a number subscript names.
+    ///
+    /// The write resolves the position against the sequence and stores there,
+    /// with no member name built and no member map walked. A write with the
+    /// ensuring flag, or past the end, grows the sequence.
+    fn prop_set_by_num(
+        &self,
+        index: i64,
+        flags: MemberFlags,
+        value: &Variant,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        ArrayObject::prop_set_by_num(self, index, flags, value)
+    }
 }
 
 /// Maps an array operation's failure onto the dispatch surface.
@@ -1339,12 +1375,15 @@ fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError>
     let Variant::Object(closure) = source else {
         return Err(ObjectError::CallNotServed);
     };
-    let Some(object) = &closure.object else {
+    let Some(object) = closure.object() else {
         return Err(ObjectError::CallNotServed);
     };
     array.clear().map_err(object_error)?;
-    let receiver = closure.objthis.as_deref().or(Some(object.as_ref()));
-    let array_class = TjsString::from("Array");
+    let receiver = closure
+        .objthis()
+        .map(|handle| &**handle)
+        .or(Some(&**object));
+    let array_class = TjsString::from(CLASS_NAME);
     if object.class_names().iter().any(|name| name == &array_class) {
         let count = object.prop_get(&TjsString::from("count"), MemberFlags::NONE, receiver)?;
         let count = count.to_integer().map_err(|_| ObjectError::CallNotServed)?;
@@ -1533,21 +1572,7 @@ fn discern_compare(left: &Variant, right: &Variant) -> bool {
         (Variant::Real(left), Variant::Real(right)) => left == right,
         (Variant::String(left), Variant::String(right)) => left == right,
         (Variant::Octet(left), Variant::Octet(right)) => left == right,
-        (Variant::Object(left), Variant::Object(right)) => closure_identity(left, right),
-        _ => false,
-    }
-}
-
-/// Whether two object values are the same object with the same receiver.
-fn closure_identity(left: &Closure, right: &Closure) -> bool {
-    same_handle(&left.object, &right.object) && same_handle(&left.objthis, &right.objthis)
-}
-
-/// Whether two object handles name the same object; two absent handles match.
-fn same_handle(left: &Option<Rc<dyn ObjectHandle>>, right: &Option<Rc<dyn ObjectHandle>>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
-        (None, None) => true,
+        (Variant::Object(left), Variant::Object(right)) => left.same(right),
         _ => false,
     }
 }

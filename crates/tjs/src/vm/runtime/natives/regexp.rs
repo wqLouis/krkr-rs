@@ -625,11 +625,11 @@ impl RegExp {
                         return Ok(Variant::String(TjsString::from(output)));
                     };
                     let array = result_array_units(units, cursor, Some(&region))?;
-                    let Some(object) = &closure.object else {
+                    let Some(object) = closure.object() else {
                         return Ok(Variant::String(TjsString::from(output)));
                     };
                     let arguments = [array];
-                    let call_receiver = closure.objthis.as_deref().or(receiver);
+                    let call_receiver = closure.objthis().map(|handle| &**handle).or(receiver);
                     let answer = match object.func_call(
                         &TjsString::new(),
                         Some(&arguments),
@@ -830,10 +830,7 @@ impl Dispatch for RegExpObject {
                 member,
             });
             let objthis = self.this.upgrade().map(|object| object as Rc<dyn Dispatch>);
-            return Ok(Variant::Object(Closure {
-                object: Some(method),
-                objthis,
-            }));
+            return Ok(Variant::Object(Closure::with(Some(method), objthis)));
         }
         let state = self.state.borrow();
         member.get(&state).map_err(|_| ObjectError::CallNotServed)
@@ -1199,10 +1196,7 @@ fn result_array_units(
 /// The object value an object handle stands for.
 fn object_value(object: Rc<ArrayObject>) -> Variant {
     let object: Rc<dyn Dispatch> = object;
-    Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object),
-    })
+    Variant::Object(Closure::bound(object))
 }
 
 /// The truth of a value, as the purge flag reads it.

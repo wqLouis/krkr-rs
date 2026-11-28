@@ -40,13 +40,13 @@
 //!
 //! # What the object does not hold
 //!
-//! A context's property setter and getter, its super-class proxy, the places
-//! the super class is evaluated at, and the labels belong to the context and
-//! not to its object: [`ContextObject`] has no entry for them. The block holds
-//! them, so that they cross the seam with the code: [`Relations`] answers the
-//! relations, [`ContextRecord::super_class_code`] the places, and
-//! [`Block::source_position`] the place in the script a code position came
-//! from.
+//! A context's property setter and getter, its super-class proxy, and the
+//! places the super class is evaluated at belong to the context and not to its
+//! object: [`ContextObject`] has no entry for them. The block holds them, so
+//! that they cross the seam with the code: [`Relations`] answers the relations
+//! and [`ContextRecord::super_class_code`] the places. The source positions and
+//! the script text stay on the context object, because a declared function can
+//! outlive the block that made it.
 
 use std::rc::Rc;
 
@@ -63,6 +63,7 @@ use crate::vm::{Generator, Lexer, Parser};
 
 use super::context::ContextObject;
 use super::frame::Code;
+use super::source::{ScriptText, source_position};
 
 /// A compiled script block: every context of the image, the relations a
 /// context has, and the line table.
@@ -88,9 +89,6 @@ pub struct ContextRecord {
     /// The places in the super-class proxy's own code where the super class is
     /// evaluated.
     super_class_code: Vec<i32>,
-    /// The place in the script each code position came from, sorted by code
-    /// position.
-    source_positions: Vec<SourcePos>,
 }
 
 /// The contexts a context is related to.
@@ -357,7 +355,14 @@ impl Block {
             let context = generated[index];
             let code = code_of(context, shape_of(image, index)?, &objects, index)?;
             let name = context.name.clone().unwrap_or_default();
-            objects[index] = Some(Rc::new(ContextObject::new(code, context.kind, name)));
+            let positions = context.source_positions();
+            if !positions.is_sorted_by(|left, right| left.code_pos <= right.code_pos) {
+                return Err(BuildError::UnsortedLabels { context: index });
+            }
+            objects[index] = Some(Rc::new(
+                ContextObject::new(code, context.kind, name)
+                    .with_source_positions(positions.to_vec()),
+            ));
         }
 
         // the members each context contributes to its parent object
@@ -398,10 +403,6 @@ impl Block {
                 .take()
                 .ok_or(BuildError::MissingContext { context: index })?;
             let shape = shape_of(image, index)?;
-            let positions = context.source_positions();
-            if !positions.is_sorted_by(|left, right| left.code_pos <= right.code_pos) {
-                return Err(BuildError::UnsortedLabels { context: index });
-            }
             let places = count_of(
                 shape.super_class_getter_pointer_count,
                 "the super-class places",
@@ -431,7 +432,6 @@ impl Block {
                 object,
                 relations,
                 super_class_code: context.super_class_getter_pointer.clone(),
-                source_positions: positions.to_vec(),
             });
         }
 
@@ -507,20 +507,55 @@ impl Block {
     /// the context holds no label.
     pub fn source_position(&self, context: usize, position: usize) -> Option<i32> {
         let record = self.contexts.get(context)?;
-        let labels = &record.source_positions;
-        let after = match i32::try_from(position) {
-            Ok(position) => labels.partition_point(|entry| entry.code_pos <= position),
-            // past every code position an instruction can have, so the last
-            // label answers
-            Err(_) => labels.len(),
-        };
-        labels
-            .get(after.saturating_sub(1))
-            .map(|entry| entry.source_pos)
+        source_position(record.object.source_positions(), position)
+    }
+
+    /// Binds the script `source` the block was compiled from to every context,
+    /// so a frame can name the line and statement it came from.
+    ///
+    /// The text stays on the contexts rather than on the block: a declared
+    /// function is a value the global object keeps after the block is gone.
+    pub(crate) fn bind_text(&self, name: &str, source: &str, lineofs: i32) {
+        let text = Rc::new(ScriptText::new(name, source, self.lines.clone(), lineofs));
+        for record in &self.contexts {
+            record.object.bind_text(Rc::clone(&text));
+        }
+    }
+}
+
+impl Block {
+    /// A block from the parts a compiled container carries.
+    ///
+    /// A loader makes the objects, their code and their members itself; this
+    /// is what they are assembled into, so a loaded block and a compiled one
+    /// are one type.
+    pub(crate) fn from_parts(
+        contexts: Vec<ContextRecord>,
+        top_level: Option<usize>,
+        lines: Vec<Line>,
+    ) -> Self {
+        Self {
+            contexts,
+            top_level,
+            lines,
+        }
     }
 }
 
 impl ContextRecord {
+    /// The record of one context a compiled container describes.
+    pub(crate) fn new(
+        object: Rc<ContextObject>,
+        relations: Relations,
+        super_class_code: Vec<i32>,
+    ) -> Self {
+        Self {
+            object,
+            relations,
+            super_class_code,
+        }
+    }
+
     /// The object the context is.
     pub fn object(&self) -> &Rc<ContextObject> {
         &self.object
@@ -540,7 +575,7 @@ impl ContextRecord {
     /// The place in the script each code position came from, sorted by code
     /// position.
     pub fn source_positions(&self) -> &[SourcePos] {
-        &self.source_positions
+        self.object.source_positions()
     }
 }
 
@@ -641,10 +676,7 @@ fn constant_of(
                 array.append(constant_of(element, built, context)?)?;
             }
             let object: Rc<dyn Dispatch> = Rc::new(array);
-            Ok(Variant::Object(Closure {
-                object: Some(object.clone()),
-                objthis: Some(object),
-            }))
+            Ok(Variant::Object(Closure::bound(object)))
         }
         Value::ConstDictionary { entries, .. } => {
             let dictionary = Dictionary::new();
@@ -657,10 +689,7 @@ fn constant_of(
                 dictionary.prop_set(&name, MemberFlags::ENSURE, &item, None)?;
             }
             let object: Rc<dyn Dispatch> = Rc::new(dictionary);
-            Ok(Variant::Object(Closure {
-                object: Some(object.clone()),
-                objthis: Some(object),
-            }))
+            Ok(Variant::Object(Closure::bound(object)))
         }
     }
 }
@@ -671,10 +700,7 @@ fn constant_of(
 /// which is what a function value and a member that holds one both do.
 fn function_value(object: &Rc<ContextObject>) -> Variant {
     let object: Rc<dyn Dispatch> = object.clone();
-    Variant::Object(Closure {
-        object: Some(object),
-        objthis: None,
-    })
+    Variant::Object(Closure::new(object))
 }
 
 /// The object at `index`, or the failure that says the build left it out.
@@ -747,7 +773,7 @@ mod tests {
     /// The object a value names.
     fn object_of(value: &Variant) -> &Rc<dyn Dispatch> {
         match value {
-            Variant::Object(closure) => match &closure.object {
+            Variant::Object(closure) => match closure.object() {
                 Some(object) => object,
                 None => panic!("the value names no object"),
             },
@@ -760,7 +786,7 @@ mod tests {
         let Variant::Object(closure) = value else {
             return false;
         };
-        let Some(object) = &closure.object else {
+        let Some(object) = closure.object() else {
             return false;
         };
         std::ptr::eq(
@@ -771,15 +797,8 @@ mod tests {
 
     /// Whether the two values are one object.
     fn same_object(left: &Variant, right: &Variant) -> bool {
-        let (Variant::Object(left), Variant::Object(right)) = (left, right) else {
-            return false;
-        };
-        match (&left.object, &right.object) {
-            (Some(left), Some(right)) => std::ptr::eq(
-                Rc::as_ptr(left) as *const (),
-                Rc::as_ptr(right) as *const (),
-            ),
-            (None, None) => true,
+        match (left, right) {
+            (Variant::Object(left), Variant::Object(right)) => left.same_object(right),
             _ => false,
         }
     }

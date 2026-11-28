@@ -66,13 +66,13 @@ use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::natives::string::{OctetError, OctetMember, StringError, StringMember};
-use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{CallerFrame, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::octet_pack::PackError;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 
-use super::frame::{Code, Frame};
+use super::frame::{Argv, Code, Frame};
 use super::instruction::{Argument, Arguments, Call, Name, Slot};
 use super::member::member_not_found;
 use super::throw::Unwind;
@@ -125,25 +125,73 @@ pub fn execute(
     machine: &Machine,
     code: &Code,
     frame: &mut Frame,
-    argv: &[Variant],
+    argv: Argv<'_>,
     call: &Call,
 ) -> Result<(), Unwind> {
-    let mut written = machine.take_argument_list();
-    let answer = dispatch(machine, code, frame, argv, call, &mut written);
-    machine.give_argument_list(written);
-    answer
+    // The writes a native member made to its caller's arguments, in the order it
+    // made them. The frame they belong to is the instruction's own to change, so
+    // the member is handed the call's arguments instead of the frame and the
+    // writes land when the call returns; a list holds no allocation until one of
+    // them does.
+    let mut writes = Vec::new();
+    // the caller's registers are read here and written after the call: the
+    // instruction holds the frame, and the callee is handed the arguments
+    let caller_frame: &Frame = frame;
+    let answer = match call.arguments {
+        // the caller's own list, unchanged; the call this frame is running was
+        // handed values, not its caller's registers, so none is addressable here
+        Arguments::Caller => dispatch(machine, code, caller_frame, argv, call, &mut writes),
+        // a written list of registers, read where they lie in the caller's frame:
+        // the callee's window takes each value from there, so nothing is gathered
+        Arguments::Listed { start, count } => {
+            let entries = code.stream.entries(start, count)?;
+            let argv = Argv::listed(caller_frame, entries);
+            dispatch(machine, code, caller_frame, argv, call, &mut writes)
+        }
+        // a list that splices: its values are gathered, because an array's
+        // elements and this frame's surplus arguments do not lie in one place
+        Arguments::Expanded { start, count } => {
+            let mut values = machine.take_argument_list();
+            let mut origins = Vec::new();
+            let spliced = splice(
+                code,
+                caller_frame,
+                argv,
+                start,
+                count,
+                &mut values,
+                &mut origins,
+            );
+            let answer = match spliced {
+                Ok(()) => {
+                    let argv = Argv::spliced(&values, &origins);
+                    dispatch(machine, code, caller_frame, argv, call, &mut writes)
+                }
+                Err(unwind) => Err(unwind),
+            };
+            machine.give_argument_list(values);
+            answer
+        }
+    };
+    // the writes land before the answer is stored, so a write to the register the
+    // answer goes to loses to the answer
+    for (slot, value) in writes {
+        frame.store(slot, value);
+    }
+    frame.store(call.result, answer?);
+    Ok(())
 }
 
-/// Executes one call, with `written` as the list a written argument list is
-/// built in.
+/// Executes one call, with `writes` collecting what a native member wrote to the
+/// caller's arguments.
 fn dispatch(
     machine: &Machine,
     code: &Code,
-    frame: &mut Frame,
-    argv: &[Variant],
+    frame: &Frame,
+    argv: Argv<'_>,
     call: &Call,
-    written: &mut Vec<Variant>,
-) -> Result<(), Unwind> {
+    writes: &mut Vec<(Slot, Variant)>,
+) -> Result<Variant, Unwind> {
     // the member's name comes before the argument list, and a name that does not
     // read as text is the conversion's failure rather than the callee's
     let name = match call.named {
@@ -151,29 +199,66 @@ fn dispatch(
         Name::Constant(index) => Some(text_of(code.value(index))?),
         Name::Register(slot) => Some(text_of(frame.slot(slot))?),
     };
-    let arguments = arguments_of(code, frame, argv, call.arguments, written)?;
-    let value = frame.slot(call.callee);
+    let value = frame.slot(call.callee).clone();
     // a form that names no member passes the empty name
     let named = name.as_ref().unwrap_or(machine.empty_name());
     // the two member forms divert a text and a byte string to their own surface
-    let diverted = match (&name, value) {
-        (Some(_), Variant::String(text)) => Some(string_call(text, named, arguments)?),
-        (Some(_), Variant::Octet(octet)) => Some(octet_call(octet, named, arguments)?),
+    let diverted = match (&name, &value) {
+        (Some(_), Variant::String(text)) => Some(string_call(machine, text, named, argv)?),
+        (Some(_), Variant::Octet(octet)) => Some(octet_call(machine, octet, named, argv)?),
         _ => None,
     };
-    let answer = match diverted {
-        Some(answer) => answer,
+    let receiver = frame.receiver();
+    let mut caller = Caller {
+        argv,
+        result_needed: call.result != Slot::DISCARD,
+        writes,
+    };
+    match diverted {
+        Some(answer) => Ok(answer),
         None => call_value(
             machine,
-            value,
+            &value,
             named,
-            arguments,
-            frame.receiver(),
+            argv,
+            receiver,
             call.construct,
-        )?,
-    };
-    frame.store(call.result, answer);
-    Ok(())
+            &mut caller,
+        ),
+    }
+}
+
+/// The caller's side of a call: the arguments the callee was handed, whether the
+/// caller keeps the answer, and the writes the callee made to those arguments.
+///
+/// A native member writes an argument back through [`CallerFrame`], and what it
+/// writes is a register of the frame the call instruction runs in — a frame the
+/// instruction itself is changing, and not one the member is handed. So the
+/// writes are gathered here and laid down when the call returns; a member cannot
+/// read back its own write, which is what makes the two orderings the same.
+struct Caller<'a, 'w> {
+    /// The arguments the call handed over, which is also where each one's
+    /// register is.
+    argv: Argv<'a>,
+    /// Whether the caller keeps the call's answer.
+    result_needed: bool,
+    /// The writes the callee made, in the order it made them.
+    writes: &'w mut Vec<(Slot, Variant)>,
+}
+
+impl CallerFrame for Caller<'_, '_> {
+    fn result_needed(&self) -> bool {
+        self.result_needed
+    }
+
+    fn set_arg(&mut self, index: usize, value: &Variant) -> Result<(), ObjectError> {
+        let slot = self
+            .argv
+            .origin(index)
+            .ok_or(ObjectError::ArgumentOutOfRange)?;
+        self.writes.push((slot, value.clone()));
+        Ok(())
+    }
 }
 
 /// The answer a value gives a call, with `receiver` handed over when the value
@@ -182,21 +267,20 @@ fn call_value(
     machine: &Machine,
     value: &Variant,
     named: &TjsString,
-    arguments: &[Variant],
+    argv: Argv<'_>,
     receiver: Option<Rc<dyn Dispatch>>,
     construct: bool,
+    caller: &mut Caller<'_, '_>,
 ) -> Result<Variant, Unwind> {
     let closure = as_closure(value)?;
-    let object = closure.object.clone();
     // the receiver the callee is handed: the value's own, else the one the call
     // hands over
-    let receiver = match &closure.objthis {
+    let receiver = match closure.objthis() {
         Some(objthis) => Some(objthis.clone()),
         None => receiver,
     };
-    let holder = match &object {
-        Some(holder) => holder.clone(),
-        None => return Err(not_callable()),
+    let Some(holder) = closure.object().cloned() else {
+        return Err(not_callable());
     };
     // a member the engine cannot hold lives on the handle itself, and a named
     // call reaches it before the engine's own member surface
@@ -204,7 +288,7 @@ fn call_value(
         && let Some(member) = holder.rust_member(named)
     {
         let none = machine.empty_name();
-        return call_value(machine, &member, none, arguments, receiver, construct);
+        return call_value(machine, &member, none, argv, receiver, construct, caller);
     }
     // a value whose call is code is run by the machine, which is the only part
     // that has a frame to run it in
@@ -212,9 +296,9 @@ fn call_value(
         if construct {
             // a construction makes an object and runs the class's code in it,
             // which is not a call of the code
-            return context.construct(machine, arguments);
+            return context.construct_from(machine, argv);
         }
-        return script_call(machine, context, &holder, named, arguments, receiver);
+        return script_call(machine, context, &holder, named, argv, receiver, caller);
     }
     // an object that answers a named call from its members hands the member
     // value over here, because a call that reaches code needs this machine
@@ -227,14 +311,33 @@ fn call_value(
             return Err(not_callable());
         }
         let none = machine.empty_name();
-        return call_value(machine, &member, none, arguments, receiver, construct);
+        return call_value(machine, &member, none, argv, receiver, construct, caller);
     }
-    let called = if construct {
-        holder.create_new(named, Some(arguments), receiver.as_deref())
-    } else {
-        holder.func_call(named, Some(arguments), receiver.as_deref())
-    };
-    called.map_err(|error| call_fault(error, Some(named), value))
+    // from here the member surface takes the values themselves and not a view of
+    // a frame, so a register list is gathered into the list the machine keeps
+    gather_with(machine, argv, |arguments| {
+        let with_caller = if construct {
+            None
+        } else {
+            holder.func_call_with_caller(named, Some(arguments), receiver.as_deref(), caller)
+        };
+        let called = match with_caller {
+            Some(answer) => answer,
+            None if construct => holder.create_new(named, Some(arguments), receiver.as_deref()),
+            None => holder.func_call(named, Some(arguments), receiver.as_deref()),
+        };
+        match called {
+            Ok(answer) => Ok(answer),
+            Err(error) if !construct && !named.is_empty() => Err(named_call_fault(
+                &*holder,
+                named,
+                receiver.as_deref(),
+                error,
+                value,
+            )),
+            Err(error) => Err(call_fault(error, Some(named), value)),
+        }
+    })
 }
 
 /// The answer a value whose call is code gives.
@@ -248,15 +351,16 @@ fn script_call(
     context: &ContextObject,
     holder: &Rc<dyn Dispatch>,
     named: &TjsString,
-    arguments: &[Variant],
+    argv: Argv<'_>,
     receiver: Option<Rc<dyn Dispatch>>,
+    caller: &mut Caller<'_, '_>,
 ) -> Result<Variant, Unwind> {
     // a property's context is not callable: the engine answers the invalid type
     if context.kind() == ContextType::Property {
         return Err(not_callable());
     }
     if named.is_empty() {
-        return machine.call_context_traced(context, receiver, arguments);
+        return machine.call_context_traced(context, receiver, argv);
     }
     // the receiver a named call works on: the one the call hands over, and the
     // object the call was made on when it hands over none
@@ -270,7 +374,7 @@ fn script_call(
     // the member is called with no name of its own, which is what the engine's
     // base object does once the lookup has answered
     let none = machine.empty_name();
-    call_value(machine, &member, none, arguments, receiver, false)
+    call_value(machine, &member, none, argv, receiver, false, caller)
 }
 
 /// The answer a text gives a member call.
@@ -278,14 +382,17 @@ fn script_call(
 /// A name the text's table does not hold is a missing member, which is the same
 /// failure a member read of that name raises.
 fn string_call(
+    machine: &Machine,
     text: &TjsString,
     name: &TjsString,
-    arguments: &[Variant],
+    argv: Argv<'_>,
 ) -> Result<Variant, Unwind> {
     let member = StringMember::lookup(name).ok_or_else(|| member_not_found(name))?;
-    member
-        .call(text, arguments)
-        .map_err(|error| string_fault(error, arguments))
+    gather_with(machine, argv, |arguments| {
+        member
+            .call(text, arguments)
+            .map_err(|error| string_fault(error, arguments))
+    })
 }
 
 /// The raise a text member's failure becomes.
@@ -306,11 +413,18 @@ fn string_fault(error: StringError, arguments: &[Variant]) -> Unwind {
 }
 
 /// The answer a byte string gives a member call.
-fn octet_call(octet: &Octet, name: &TjsString, arguments: &[Variant]) -> Result<Variant, Unwind> {
+fn octet_call(
+    machine: &Machine,
+    octet: &Octet,
+    name: &TjsString,
+    argv: Argv<'_>,
+) -> Result<Variant, Unwind> {
     let member = OctetMember::lookup(name).ok_or_else(|| member_not_found(name))?;
-    member
-        .call(octet, arguments)
-        .map_err(|error| octet_fault(error, arguments))
+    gather_with(machine, argv, |arguments| {
+        member
+            .call(octet, arguments)
+            .map_err(|error| octet_fault(error, arguments))
+    })
 }
 
 /// The raise a byte-string member's failure becomes.
@@ -333,37 +447,59 @@ fn octet_fault(error: OctetError, arguments: &[Variant]) -> Unwind {
     }
 }
 
-/// The arguments a call hands its callee, in the order the instruction writes
-/// them.
+/// The arguments a list that splices hands over, in the order the instruction
+/// writes them, with the caller register each of them was read from.
 ///
-/// A call that passes its caller's list through reads that list where it lies,
-/// so nothing is copied; a written list is built in `written`, which the call
-/// gives back when it returns.
-fn arguments_of<'a>(
+/// A list that splices is the one form whose values do not lie in one place: an
+/// array's elements are read from the array, and the caller's surplus arguments
+/// from the list this frame was handed. The values are gathered in `values`,
+/// which the call gives back when it returns, and `origins` records, per
+/// argument, the caller register it came from — a value a splice expanded came
+/// from none.
+fn splice(
     code: &Code,
     frame: &Frame,
-    argv: &'a [Variant],
-    list: Arguments,
-    written: &'a mut Vec<Variant>,
-) -> Result<&'a [Variant], Unwind> {
-    let (start, count, spliced) = match list {
-        // the caller's own list, unchanged
-        Arguments::Caller => return Ok(argv),
-        Arguments::Listed { start, count } => (start, count, false),
-        Arguments::Expanded { start, count } => (start, count, true),
-    };
+    argv: Argv<'_>,
+    start: u32,
+    count: u32,
+    values: &mut Vec<Variant>,
+    origins: &mut Vec<Option<Slot>>,
+) -> Result<(), Unwind> {
     let entries = code.stream.entries(start, count)?;
-    written.reserve(entries.len());
+    values.reserve(entries.len());
+    origins.clear();
     for entry in entries {
-        match (spliced, *entry) {
-            (_, Argument::Value(slot)) => written.push(frame.slot(slot).clone()),
-            (true, Argument::Expand(slot)) => splice_array(written, frame, slot)?,
-            (true, Argument::ExpandCaller) => splice_caller(written, argv, code),
-            // a listed list is a list of registers and nothing else
-            (false, _) => return Err(Fault::Broken("a listed argument is not a register").into()),
+        match *entry {
+            Argument::Value(slot) => {
+                values.push(frame.slot(slot).clone());
+                origins.push(Some(slot));
+            }
+            Argument::Expand(slot) => splice_array(values, frame, slot)?,
+            Argument::ExpandCaller => splice_caller(values, argv, code)?,
         }
+        origins.resize(values.len(), None);
     }
-    Ok(written)
+    Ok(())
+}
+
+/// Calls `surface` with the argument values as a slice, gathering a register
+/// list into the list the machine keeps between calls.
+///
+/// The object surfaces take the values themselves and not a view of a frame, so
+/// a call that reaches one gathers its register list; the list a splice built,
+/// and the caller's own list, are handed over where they lie.
+fn gather_with<T>(
+    machine: &Machine,
+    argv: Argv<'_>,
+    surface: impl FnOnce(&[Variant]) -> Result<T, Unwind>,
+) -> Result<T, Unwind> {
+    let mut gathered = machine.take_argument_list();
+    let answer = match argv.gathered(&mut gathered) {
+        Ok(values) => surface(values),
+        Err(fault) => Err(fault.into()),
+    };
+    machine.give_argument_list(gathered);
+    answer
 }
 
 /// Splices the elements of the array a register holds.
@@ -371,20 +507,17 @@ fn arguments_of<'a>(
 /// A value that is not an array is refused, because the expansion names the
 /// array it expands rather than answering an empty list.
 fn splice_array(arguments: &mut Vec<Variant>, frame: &Frame, slot: Slot) -> Result<(), Unwind> {
-    let value = frame.slot(slot).clone();
-    let closure = as_closure(&value)?;
-    let object = closure
-        .object
-        .as_deref()
-        .ok_or_else(|| not_an_array(&value))?;
+    let value = frame.slot(slot);
+    let closure = as_closure(value)?;
+    let object = closure.object().ok_or_else(|| not_an_array(value))?;
     let names = object.class_names();
     if !names
         .iter()
         .any(|name| name == &TjsString::from(ARRAY_CLASS))
     {
-        return Err(not_an_array(&value));
+        return Err(not_an_array(value));
     }
-    let objthis = closure.objthis.as_deref();
+    let objthis = closure.objthis().map(|handle| &**handle);
     let count = object.prop_get(&TjsString::from(ARRAY_COUNT), MemberFlags::NONE, objthis)?;
     let count = count
         .to_integer()
@@ -404,17 +537,17 @@ fn splice_array(arguments: &mut Vec<Variant>, frame: &Frame, slot: Slot) -> Resu
 /// The surplus starts at the signature's spread base and runs to the end of the
 /// list the caller was given. This is the form that proves there is no capture:
 /// what is spliced is the caller's own list, read now.
-fn splice_caller(arguments: &mut Vec<Variant>, argv: &[Variant], code: &Code) {
+fn splice_caller(arguments: &mut Vec<Variant>, argv: Argv<'_>, code: &Code) -> Result<(), Unwind> {
     let base = code.func_decl_unnamed_arg_array_base;
     if base < 0 {
-        return;
+        return Ok(());
     }
-    let base = usize::try_from(base).ok();
-    if let Some(base) = base {
-        for value in argv.iter().skip(base) {
-            arguments.push(value.clone());
-        }
+    let base =
+        usize::try_from(base).map_err(|_| Fault::Broken("a spread base is outside the list"))?;
+    for index in base..argv.len() {
+        arguments.push(argv.at(index)?.clone());
     }
+    Ok(())
 }
 
 /// The name a member call names, as text.
@@ -429,6 +562,37 @@ fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
     match value {
         Variant::Object(closure) => Ok(closure),
         _ => Err(Unwind::raised(Raise::Convert { to: "Object" }).with_value(value)),
+    }
+}
+
+/// The raise a named call's failure becomes.
+///
+/// A call surface that refuses a name may be looking at a name the object does
+/// not hold or at a member whose value cannot be invoked. The member lookup
+/// tells the two apart: an absent name is the member failure, and a present
+/// member is the call's own not-callable failure.
+fn named_call_fault(
+    holder: &dyn Dispatch,
+    name: &TjsString,
+    receiver: Option<&dyn Dispatch>,
+    error: ObjectError,
+    callee: &Variant,
+) -> Unwind {
+    if !matches!(error, ObjectError::CallNotServed) {
+        return call_fault(error, Some(name), callee);
+    }
+    let absent = matches!(
+        holder.prop_get(
+            name,
+            MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
+            receiver,
+        ),
+        Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist)
+    );
+    if absent {
+        member_not_found(name)
+    } else {
+        not_callable()
     }
 }
 
@@ -451,6 +615,8 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) ->
         ObjectError::InvalidObject => {
             Unwind::raised(Raise::Convert { to: "Object" }).with_value(callee)
         }
+        ObjectError::ArgumentOutOfRange => Unwind::raised(Raise::ScriptError)
+            .with_text(TjsString::from(ObjectError::ArgumentOutOfRange.to_string())),
     }
 }
 
@@ -466,7 +632,7 @@ fn not_callable() -> Unwind {
 /// is the object's own.
 fn lookup_fault(error: ObjectError, name: &TjsString) -> Unwind {
     match error {
-        ObjectError::MemberNotFound => member_not_found(name),
+        ObjectError::MemberNotFound | ObjectError::MemberMustExist => member_not_found(name),
         // a name the object declares as a property has no call implementation,
         // which the engine raises rather than failing the machine
         ObjectError::NotImplemented => {
@@ -554,6 +720,112 @@ mod tests {
                 seen.arguments.clone(),
             )
         }
+    }
+
+    /// A native member with an out-parameter: it writes one of the caller's
+    /// argument slots and answers a value, which is the shape the frame bridge's
+    /// natives have.
+    struct Out {
+        /// The index it writes, and the value it writes there.
+        write: (usize, Variant),
+        /// The answer it gives.
+        answer: Variant,
+        /// The arguments the call handed it.
+        seen: RefCell<Vec<Variant>>,
+    }
+
+    impl Out {
+        fn new(write: (usize, Variant), answer: Variant) -> Rc<Self> {
+            Rc::new(Self {
+                write,
+                answer,
+                seen: RefCell::new(Vec::new()),
+            })
+        }
+
+        fn handed(&self) -> Vec<Variant> {
+            self.seen.borrow().clone()
+        }
+    }
+
+    impl Dispatch for Out {
+        fn prop_get(
+            &self,
+            _name: &TjsString,
+            _flags: MemberFlags,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<Variant, ObjectError> {
+            Err(ObjectError::MemberNotFound)
+        }
+
+        fn prop_set(
+            &self,
+            _name: &TjsString,
+            _flags: MemberFlags,
+            _value: &Variant,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<(), ObjectError> {
+            Err(ObjectError::MemberNotFound)
+        }
+
+        fn delete_member(
+            &self,
+            _name: &TjsString,
+            _flags: MemberFlags,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<(), ObjectError> {
+            Err(ObjectError::MemberNotFound)
+        }
+
+        fn enum_members(
+            &self,
+            _flags: MemberFlags,
+            _callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+        ) -> Result<(), ObjectError> {
+            Err(ObjectError::CallNotServed)
+        }
+
+        fn is_instance_of(
+            &self,
+            _class: &TjsString,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<bool, ObjectError> {
+            Ok(false)
+        }
+
+        fn class_names(&self) -> Vec<TjsString> {
+            vec![TjsString::from("out")]
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+
+        fn invalidate(&self) -> bool {
+            false
+        }
+
+        fn add_class_name(&self, _name: &TjsString) -> Result<(), ObjectError> {
+            Ok(())
+        }
+
+        fn func_call_with_caller(
+            &self,
+            _name: &TjsString,
+            argv: Option<&[Variant]>,
+            _objthis: Option<&dyn Dispatch>,
+            caller: &mut dyn CallerFrame,
+        ) -> Option<Result<Variant, ObjectError>> {
+            *self.seen.borrow_mut() = argv.unwrap_or(&[]).to_vec();
+            let (index, value) = &self.write;
+            Some(caller.set_arg(*index, value).map(|()| self.answer.clone()))
+        }
+    }
+
+    /// The value a call reaches for a native member with an out-parameter.
+    fn out_value(callee: &Rc<Out>) -> Variant {
+        let object: Rc<dyn Dispatch> = callee.clone();
+        Variant::Object(Closure::with(Some(object), None))
     }
 
     impl Dispatch for Callee {
@@ -644,10 +916,7 @@ mod tests {
     /// The value a call reaches: the callee, and the receiver it carries.
     fn value(callee: &Rc<Callee>, objthis: Option<Rc<dyn Dispatch>>) -> Variant {
         let object: Rc<dyn Dispatch> = callee.clone();
-        Variant::Object(Closure {
-            object: Some(object),
-            objthis,
-        })
+        Variant::Object(Closure::with(Some(object), objthis))
     }
 
     fn register(number: i32) -> i32 {
@@ -904,10 +1173,7 @@ mod tests {
             data: vec![
                 value(&callee, None),
                 Variant::Integer(5),
-                Variant::Object(Closure {
-                    object: Some(expanded.clone()),
-                    objthis: Some(expanded),
-                }),
+                Variant::Object(Closure::bound(expanded)),
             ],
             variable_reserve_count: 2,
             max_frame_count: 8,
@@ -957,13 +1223,7 @@ mod tests {
                 register(4),
                 vm::RET,
             ],
-            data: vec![
-                value(&callee, None),
-                Variant::Object(Closure {
-                    object: Some(plain.clone()),
-                    objthis: Some(plain),
-                }),
-            ],
+            data: vec![value(&callee, None), Variant::Object(Closure::bound(plain))],
             variable_reserve_count: 2,
             max_frame_count: 8,
             ..Code::default()
@@ -983,8 +1243,60 @@ mod tests {
     fn a_value_that_is_not_callable_raises() {
         let callee = Callee::silent();
         let code = one_call(
+            &[vm::CALL, register(2), register(1), 0],
+            vec![value(&callee, None)],
+        );
+        let answer = run(&code, None, &[]);
+        assert!(matches!(
+            answer,
+            Err(unwind) if unwind.fault() == Fault::Raised(Raise::NotCallable)
+        ));
+    }
+
+    /// A named call of a name the object does not hold is the member failure,
+    /// not the call's not-callable failure
+    /// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1214-1229`,
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2189-2191`).
+    #[test]
+    fn a_named_call_of_an_absent_member_raises_the_member_failure() {
+        let object: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let code = one_call(
             &[vm::CALLD, register(2), register(1), register(1), 0],
-            vec![value(&callee, None), Variant::String(TjsString::from("m"))],
+            vec![
+                Variant::Object(Closure::new(Rc::clone(&object))),
+                Variant::String(TjsString::from("absent")),
+            ],
+        );
+        let Err(unwind) = run(&code, None, &[]) else {
+            panic!("a named call of an absent member answered");
+        };
+        assert_eq!(unwind.fault(), Fault::Raised(Raise::MemberNotFound));
+        assert!(
+            crate::vm::runtime::exec::throw::message_of(&unwind).contains("absent"),
+            "the member failure names the member"
+        );
+    }
+
+    /// A named call of a member whose value cannot be invoked is the call's
+    /// own failure (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1170-1197`).
+    #[test]
+    fn a_named_call_of_a_present_noncallable_member_raises_not_callable() {
+        let object = Rc::new(CustomObject::new(Vec::new()));
+        object
+            .prop_set(
+                &TjsString::from("value"),
+                MemberFlags::ENSURE,
+                &Variant::from(1i64),
+                None,
+            )
+            .expect("the member is stored");
+        let object: Rc<dyn Dispatch> = object;
+        let code = one_call(
+            &[vm::CALLD, register(2), register(1), register(1), 0],
+            vec![
+                Variant::Object(Closure::new(object)),
+                Variant::String(TjsString::from("value")),
+            ],
         );
         let answer = run(&code, None, &[]);
         assert!(matches!(
@@ -1069,7 +1381,7 @@ mod tests {
         let Variant::Object(closure) = answer else {
             panic!("the answer is not an object");
         };
-        let object = closure.object.expect("the answer is an array");
+        let object = closure.object().cloned().expect("the answer is an array");
         let count = object
             .prop_get(&TjsString::from("count"), MemberFlags::NONE, None)
             .expect("the array has a count");
@@ -1180,13 +1492,7 @@ mod tests {
                 register(2),
                 vm::RET,
             ],
-            vec![
-                Variant::Object(Closure {
-                    object: Some(callee),
-                    objthis: None,
-                }),
-                Variant::Integer(41),
-            ],
+            vec![Variant::Object(Closure::new(callee)), Variant::Integer(41)],
         );
         let answer = run(&code, Some(this), &[]).expect("the call runs");
         assert!(
@@ -1222,13 +1528,7 @@ mod tests {
         let holder = Rc::new(ContextObject::new(Code::default(), ContextType::Class, "C"));
         let member: Rc<dyn Dispatch> = member;
         holder
-            .define(
-                &TjsString::from("m"),
-                Variant::Object(Closure {
-                    object: Some(member),
-                    objthis: None,
-                }),
-            )
+            .define(&TjsString::from("m"), Variant::Object(Closure::new(member)))
             .expect("the member is stored");
         let callee: Rc<dyn Dispatch> = holder;
         let code = code_of(
@@ -1246,10 +1546,7 @@ mod tests {
                 vm::RET,
             ],
             vec![
-                Variant::Object(Closure {
-                    object: Some(callee),
-                    objthis: None,
-                }),
+                Variant::Object(Closure::new(callee)),
                 Variant::String(TjsString::from("m")),
             ],
         );
@@ -1279,10 +1576,7 @@ mod tests {
                 vm::RET,
             ],
             vec![
-                Variant::Object(Closure {
-                    object: Some(callee),
-                    objthis: None,
-                }),
+                Variant::Object(Closure::new(callee)),
                 Variant::String(TjsString::from("nope")),
             ],
         );
@@ -1307,10 +1601,7 @@ mod tests {
         ));
         let code = one_call(
             &[vm::CALL, register(2), register(1), 0],
-            vec![Variant::Object(Closure {
-                object: Some(callee),
-                objthis: None,
-            })],
+            vec![Variant::Object(Closure::new(callee))],
         );
         assert!(
             matches!(
@@ -1360,10 +1651,7 @@ mod tests {
                 vm::RET,
             ],
             vec![
-                Variant::Object(Closure {
-                    object: Some(view),
-                    objthis: None,
-                }),
+                Variant::Object(Closure::new(view)),
                 Variant::String(TjsString::from("f")),
             ],
         );
@@ -1375,5 +1663,131 @@ mod tests {
         let (called, name, _, _) = callee.seen();
         assert_eq!(called, 1, "the member value was called once");
         assert_eq!(name, "", "a member is called with no name of its own");
+    }
+
+    /// A native member's out-parameter lands in the caller's own register, and
+    /// the argument list the call handed it keeps the values the call was made
+    /// with: what a write reaches is the caller's register, which is the cell a
+    /// by-reference parameter names
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2076-2078`).
+    #[test]
+    fn an_out_parameter_reaches_the_caller_register() {
+        let callee = Out::new((0, Variant::Integer(9)), Variant::Void);
+        // %1 is the callee and %3 is the one argument; the answer the stream
+        // reports is %3 itself, read after the call returned
+        let code = code_of(
+            vec![
+                vm::CONST,
+                register(1),
+                0,
+                vm::CONST,
+                register(3),
+                register(1),
+                vm::CALL,
+                register(2),
+                register(1),
+                1,
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            vec![out_value(&callee), Variant::Integer(1)],
+        );
+        let answer = run(&code, None, &[]).expect("the call runs");
+        assert!(
+            super::super::op::discern_equals(&answer, &Variant::Integer(9)),
+            "the write reached the caller's argument register"
+        );
+        let handed = callee.handed();
+        assert_eq!(handed.len(), 1);
+        assert!(
+            super::super::op::discern_equals(&handed[0], &Variant::Integer(1)),
+            "the callee was handed the value the call was made with"
+        );
+    }
+
+    /// The instruction lays the writes down before it stores the answer, so a
+    /// write to the register the answer goes to loses to the answer.
+    #[test]
+    fn the_answer_wins_over_a_write_to_its_own_register() {
+        let callee = Out::new((0, Variant::Integer(9)), Variant::Integer(5));
+        // the call's result register is %3, the register the argument is in
+        let code = code_of(
+            vec![
+                vm::CONST,
+                register(1),
+                0,
+                vm::CONST,
+                register(3),
+                register(1),
+                vm::CALL,
+                register(3),
+                register(1),
+                1,
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            vec![out_value(&callee), Variant::Integer(1)],
+        );
+        let answer = run(&code, None, &[]).expect("the call runs");
+        assert!(
+            super::super::op::discern_equals(&answer, &Variant::Integer(5)),
+            "the answer is stored after the write"
+        );
+    }
+
+    /// A write past the arguments the call hands over is the out-of-range
+    /// failure, which the call raises rather than storing an answer.
+    #[test]
+    fn an_out_parameter_past_the_list_is_out_of_range() {
+        let callee = Out::new((1, Variant::Integer(9)), Variant::Void);
+        let code = code_of(
+            vec![
+                vm::CONST,
+                register(1),
+                0,
+                vm::CONST,
+                register(3),
+                register(1),
+                vm::CALL,
+                register(2),
+                register(1),
+                1,
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            vec![out_value(&callee), Variant::Integer(1)],
+        );
+        let failure = match run(&code, None, &[]) {
+            Err(unwind) => unwind,
+            Ok(value) => panic!("a write past the list answered {value:?}"),
+        };
+        assert_eq!(failure.fault(), Fault::Raised(Raise::ScriptError));
+        assert_eq!(
+            failure.text().map(|text| text.to_string()).as_deref(),
+            Some("out-param index out of range")
+        );
+    }
+
+    /// A list the call passes through names no register the callee may write, so
+    /// a write to it is the same out-of-range failure.
+    #[test]
+    fn a_pass_through_list_names_no_register_to_write() {
+        let callee = Out::new((0, Variant::Integer(9)), Variant::Void);
+        let code = one_call(
+            &[vm::CALL, register(2), register(1), -1],
+            vec![out_value(&callee)],
+        );
+        let argv = [Variant::Integer(11)];
+        let failure = match run(&code, None, &argv) {
+            Err(unwind) => unwind,
+            Ok(value) => panic!("a write through a passed list answered {value:?}"),
+        };
+        assert_eq!(failure.fault(), Fault::Raised(Raise::ScriptError));
     }
 }

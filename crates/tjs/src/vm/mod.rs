@@ -51,6 +51,7 @@ pub use stats::{CompileStats, compile_stats, compile_stats_enabled, set_compile_
 // The compile entry: the script text in, the image of the script block out
 // ---------------------------------------------------------------------------
 
+use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -60,6 +61,27 @@ use crate::vm::codegen::ffi::{
 use crate::vm::runtime::natives::date::DateError;
 use crate::vm::runtime::natives::date_parse;
 use crate::vm::runtime::number;
+
+thread_local! {
+    /// The conditional-compilation values one VM carries from script to
+    /// script.
+    ///
+    /// The analyser takes them when a compile starts and returns them when it
+    /// ends, so there is one set at a time and a compile never resets it. The
+    /// C entry keeps its own explicit set, which the caller owns across its
+    /// compiles.
+    static PP_VALUES: RefCell<PpValues> = RefCell::new(PpValues::new());
+}
+
+/// Takes the current VM's conditional-compilation values for one compile.
+pub(crate) fn take_pp_values() -> PpValues {
+    PP_VALUES.with(|values| std::mem::take(&mut *values.borrow_mut()))
+}
+
+/// Returns one compile's conditional-compilation values to the current VM.
+pub(crate) fn store_pp_values(values: PpValues) {
+    PP_VALUES.with(|slot| *slot.borrow_mut() = values);
+}
 
 /// The compile succeeded.
 pub const TJS2_SCRIPT_OK: c_int = 0;
@@ -150,7 +172,7 @@ fn failed(message: &str) -> *mut tjs2_script {
 /// text.
 pub fn compile(script: &str, name: &str) -> Result<Image, ParseError> {
     let units: Vec<u16> = script.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, false, false, &[], Some(name)))
+    let compiled = guard(|| compile_units(&units, false, false, None, Some(name)))
         .map_err(|message| ParseError::Generator { message })?;
     compiled.into_image()
 }
@@ -173,7 +195,7 @@ pub(crate) fn compile_expression_result(
     result_needed: bool,
 ) -> Result<Image, ParseError> {
     let units: Vec<u16> = expression.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, true, result_needed, &[], Some(name)))
+    let compiled = guard(|| compile_units(&units, true, result_needed, None, Some(name)))
         .map_err(|message| ParseError::Generator { message })?;
     compiled.into_image()
 }
@@ -270,21 +292,19 @@ fn compile_units(
     units: &[u16],
     expression: bool,
     result_needed: bool,
-    given: &[(String, i32)],
+    initial: Option<PpValues>,
     name: Option<&str>,
 ) -> Compiled {
     // The front end's own measurement: it is off by default, and a compile
     // that is not measured keeps no clock.
     let measurement = stats::Measurement::start();
 
-    let mut lexer = if expression {
-        Lexer::expression(units, result_needed)
-    } else {
-        Lexer::new(units)
+    let mut lexer = match (expression, initial) {
+        (false, Some(values)) => Lexer::with_values(units, values),
+        (true, Some(values)) => Lexer::expression_with_values(units, result_needed, values),
+        (false, None) => Lexer::new(units),
+        (true, None) => Lexer::expression(units, result_needed),
     };
-    for (name, value) in given {
-        lexer.conditional_values_mut().set(name, *value);
-    }
 
     let mut generator = Generator::new();
     // The parse window holds the lexer, the parser and the generator: the two
@@ -400,7 +420,18 @@ pub unsafe extern "C" fn tjs2_script_compile(
             // at are readable.
             unsafe { given_values(&*values) }
         };
-        compile_units(units, expression != 0, result_needed != 0, &given, None).into_handle()
+        let mut initial = PpValues::new();
+        for (name, value) in given {
+            initial.set(&name, value);
+        }
+        compile_units(
+            units,
+            expression != 0,
+            result_needed != 0,
+            Some(initial),
+            None,
+        )
+        .into_handle()
     }) {
         Ok(handle) => handle,
         // the front end panicked: the handle carries the failure, so the

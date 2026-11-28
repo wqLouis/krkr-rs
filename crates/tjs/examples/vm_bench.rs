@@ -115,7 +115,7 @@ struct Corpus {
 }
 
 /// The eight scripts the interpreter is measured on.
-const CORPUS: [Corpus; 8] = [
+const CORPUS: [Corpus; 13] = [
     Corpus {
         name: "arith+native",
         // An integer accumulator, a real one and one native call (`Math.floor`).
@@ -224,6 +224,74 @@ function vmTarget() {
     for (var i = 0; i < 10000; i++) {
         node.value = i;
         total = total + node.value;
+    }
+    return total;
+}"#,
+    },
+    Corpus {
+        name: "locals",
+        // The same arithmetic the globals row does, in registers: this is the
+        // pair that separates a register access from a global one.
+        source: r#"function vmTarget() {
+    var sum = 0;
+    var step = 3;
+    for (var i = 0; i < 10000; i++) {
+        sum = sum + step;
+    }
+    return sum;
+}"#,
+    },
+    Corpus {
+        name: "globals",
+        // The locals row's arithmetic on globals, which is where a game's state
+        // lives and where a read may leave the interpreter.
+        source: r#"var globalSum = 0;
+var globalStep = 3;
+function vmTarget() {
+    for (var i = 0; i < 10000; i++) {
+        globalSum = globalSum + globalStep;
+    }
+    return globalSum;
+}"#,
+    },
+    Corpus {
+        name: "indexof",
+        // A scan that never matches: every position is tested, which is the
+        // shape a search for a word that is not there has.
+        source: r#"function vmTarget() {
+    var text = "the quick brown fox jumps over the lazy dog and keeps running";
+    var missed = 0;
+    for (var i = 0; i < 2000; i++) {
+        if (text.indexOf("zzz") < 0) {
+            missed = missed + 1;
+        }
+    }
+    return missed;
+}"#,
+    },
+    Corpus {
+        name: "indexof-long",
+        // The same scan over a KB of text, so the per-call cost that the short
+        // row hides is outnumbered by the positions the scan tests.
+        source: r#"function vmTarget() {
+    var text = "the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jumps over the lazy dog and keeps running through the field while the sun sets slowly behind the hills the quick brown fox jump";
+    var missed = 0;
+    for (var i = 0; i < 200; i++) {
+        if (text.indexOf("zzz") < 0) {
+            missed = missed + 1;
+        }
+    }
+    return missed;
+}"#,
+    },
+    Corpus {
+        name: "parsenum",
+        // A conversion per iteration through an operand the compiler cannot fold.
+        source: r#"function vmTarget() {
+    var s = "12345";
+    var total = 0;
+    for (var i = 0; i < 20000; i++) {
+        total = total + s * 1;
     }
     return total;
 }"#,

@@ -15,21 +15,24 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub struct Octet {
     /// The bytes, shared between the values that hold them.
-    bytes: Rc<[u8]>,
+    bytes: Rc<Bytes>,
 }
+
+/// The bytes a value shares, behind one handle.
+struct Bytes(Box<[u8]>);
 
 impl Octet {
     /// The empty octet.
     pub fn new() -> Self {
         Self {
-            bytes: Rc::from(Vec::new()),
+            bytes: Rc::new(Bytes(Vec::new().into_boxed_slice())),
         }
     }
 
     /// The octet of one span of bytes.
     pub fn from_slice(bytes: &[u8]) -> Self {
         Self {
-            bytes: Rc::from(bytes),
+            bytes: Rc::new(Bytes(bytes.to_vec().into_boxed_slice())),
         }
     }
 
@@ -45,30 +48,30 @@ impl Octet {
         bytes.extend_from_slice(first);
         bytes.extend_from_slice(second);
         Self {
-            bytes: Rc::from(bytes),
+            bytes: Rc::new(Bytes(bytes.into_boxed_slice())),
         }
     }
 
     /// The octet of the bytes a vector owns.
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self {
-            bytes: Rc::from(bytes),
+            bytes: Rc::new(Bytes(bytes.into_boxed_slice())),
         }
     }
 
     /// The bytes.
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes.0
     }
 
     /// The number of bytes.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.bytes.0.len()
     }
 
     /// Whether the octet holds no byte.
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.bytes.0.is_empty()
     }
 }
 
@@ -92,7 +95,7 @@ impl From<Vec<u8>> for Octet {
 
 impl PartialEq for Octet {
     fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
+        self.bytes.0 == other.bytes.0
     }
 }
 
@@ -106,7 +109,7 @@ impl PartialOrd for Octet {
 
 impl Ord for Octet {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.bytes.cmp(&other.bytes)
+        self.bytes.0.cmp(&other.bytes.0)
     }
 }
 
@@ -115,8 +118,8 @@ impl fmt::Display for Octet {
     /// separated by one space, and nothing for an empty octet.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         const DIGITS: [u8; 16] = *b"0123456789ABCDEF";
-        let mut text = String::with_capacity(self.bytes.len() * 3);
-        for (index, byte) in self.bytes.iter().enumerate() {
+        let mut text = String::with_capacity(self.bytes.0.len() * 3);
+        for (index, byte) in self.bytes.0.iter().enumerate() {
             if index != 0 {
                 text.push(' ');
             }

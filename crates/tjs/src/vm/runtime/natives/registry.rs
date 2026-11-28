@@ -29,10 +29,12 @@ use super::exception::{CLASS_NAME as EXCEPTION, Exception, ExceptionMember};
 use super::math::MathMember;
 use super::random::{RandomGenerator, RandomGeneratorMember, Seed, Xorshift};
 use super::regexp::{CLASS_NAME as REGEXP, RegExpMember, RegExpObject};
+use crate::vm::runtime::array::{ArrayMember, ArrayObject, CLASS_NAME as ARRAY};
 use crate::vm::runtime::bridge::CHandle;
 use crate::vm::runtime::dictionary::{
     CLASS_NAME as DICTIONARY, Dictionary, DictionaryMember, DictionaryReceiver, identity,
 };
+use crate::vm::runtime::member::MemberMap;
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -68,6 +70,7 @@ impl NativeRegistry {
     /// does not publish, so a member the host attached to the engine's class
     /// stays reachable when the Rust class answers the name first.
     pub fn over(fallback: Option<Rc<CHandle>>) -> Self {
+        let engine_backed = fallback.is_some();
         let last = Rc::new(LastRegExp::default());
         let random_generator: Rc<dyn Dispatch> =
             class_object(RandomGeneratorClass, fallback.clone());
@@ -101,6 +104,22 @@ impl NativeRegistry {
                 fallback,
             ),
         );
+        // An engine-backed global keeps the engine's array class: the array a
+        // script builds is the array a native reads, so both are one object.
+        // A global with no engine behind it publishes the Rust class, because
+        // an array literal is compiled as `new Array()` and nothing else would
+        // answer that construction.
+        if !engine_backed {
+            classes.insert(
+                ARRAY,
+                class_object(
+                    ArrayClass {
+                        instances: Rc::new(RefCell::new(Vec::new())),
+                    },
+                    None,
+                ),
+            );
+        }
         Self { classes }
     }
 
@@ -146,6 +165,12 @@ struct ClassObject {
     name: TjsString,
     /// The class's own rules.
     class: Box<dyn Class>,
+    /// The names the class publishes, read from the class once.
+    ///
+    /// A member read asks whether the class object publishes a name, and a
+    /// member walk lists the names; the class answers them from a table it
+    /// derives, so the answer is fixed and is asked once rather than per read.
+    names: MemberMap<()>,
     /// Members a script added to the class object, and the object's class
     /// names.
     members: CustomObject,
@@ -183,8 +208,13 @@ trait Class {
 /// A class object over one class's rules.
 fn class_object<T: Class + 'static>(class: T, fallback: Option<Rc<CHandle>>) -> Rc<dyn Dispatch> {
     let name = TjsString::from(class.name());
+    let mut names = MemberMap::new();
+    for member in class.members() {
+        names.insert(TjsString::from(member), ());
+    }
     Rc::new(ClassObject {
         name: name.clone(),
+        names,
         class: Box::new(class),
         members: CustomObject::new([name]),
         fallback,
@@ -205,8 +235,8 @@ impl ClassObject {
             return Ok(None);
         };
         let engine = match fallback.prop_get(&self.name, MemberFlags::NONE, None) {
-            Ok(Variant::Object(closure)) => match closure.object {
-                Some(engine) => engine,
+            Ok(Variant::Object(closure)) => match closure.object() {
+                Some(engine) => Rc::clone(engine),
                 None => return Ok(None),
             },
             Ok(
@@ -225,12 +255,7 @@ impl ClassObject {
 
     /// Whether the Rust class object itself publishes `name`.
     fn publishes(&self, name: &TjsString) -> bool {
-        name == &self.name
-            || self
-                .class
-                .members()
-                .iter()
-                .any(|member| name.len() == member.len() && name.eq_str(member))
+        name == &self.name || self.names.get(name).is_some()
     }
 
     /// Whether a script has already written `name` onto this class object.
@@ -313,11 +338,11 @@ impl Dispatch for ClassObject {
         flags: MemberFlags,
         callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
     ) -> Result<(), ObjectError> {
-        let mut seen: Vec<TjsString> = Vec::new();
+        let mut seen: MemberMap<()> = MemberMap::new();
         let mut stopped = false;
         self.members
             .enum_members(flags, &mut |name, member_flags, value| {
-                seen.push(name.clone());
+                seen.insert(name.clone(), ());
                 let keep = callback(name, member_flags, value);
                 stopped = !keep;
                 keep
@@ -325,17 +350,16 @@ impl Dispatch for ClassObject {
         if stopped {
             return Ok(());
         }
-        for name in self.class.members() {
-            let name = TjsString::from(name);
-            if seen.contains(&name) {
+        for (name, ()) in self.names.iter() {
+            if seen.get(name).is_some() {
                 continue;
             }
             let value = if flags.contains(MemberFlags::ENUM_NO_VALUE) {
                 Variant::Void
             } else {
-                self.class.get(&name).unwrap_or(Variant::Void)
+                self.class.get(name).unwrap_or(Variant::Void)
             };
-            if !callback(&name, 0, &value) {
+            if !callback(name, 0, &value) {
                 return Ok(());
             }
         }
@@ -343,7 +367,7 @@ impl Dispatch for ClassObject {
         // member walk publishes it even though the module's table does not
         // list it.
         let class_name = &self.name;
-        if !seen.contains(class_name) {
+        if seen.get(class_name).is_none() {
             let value = if flags.contains(MemberFlags::ENUM_NO_VALUE) {
                 Variant::Void
             } else {
@@ -352,14 +376,14 @@ impl Dispatch for ClassObject {
             if !callback(class_name, 0, &value) {
                 return Ok(());
             }
-            seen.push(class_name.clone());
+            seen.insert(class_name.clone(), ());
         }
         if let Some(engine) = self.engine_class()? {
             engine.enum_members(flags, &mut |name, member_flags, value| {
-                if seen.contains(name) {
+                if seen.get(name).is_some() {
                     return true;
                 }
-                seen.push(name.clone());
+                seen.insert(name.clone(), ());
                 callback(name, member_flags, value)
             })?;
         }
@@ -787,12 +811,88 @@ fn dictionary_receiver<'a>(
             return None;
         }
         let handle: Rc<dyn Dispatch> = dictionary;
-        Some(Variant::Object(Closure {
-            object: Some(Rc::clone(&handle)),
-            objthis: Some(handle),
-        }))
+        Some(Variant::Object(Closure::bound(handle)))
     });
     Some(DictionaryReceiver::new(object, handle))
+}
+
+/// The array class object.
+///
+/// The members are the array module's own table, so the class object and an
+/// instance publish one set of names. A member call runs on the array the
+/// receiver is, when this class made it: the class holds its instances weakly,
+/// by identity, which is the rule the dictionary class follows.
+struct ArrayClass {
+    /// The instances the class made, held weakly so the class does not keep
+    /// them alive.
+    instances: Rc<RefCell<Vec<Weak<ArrayObject>>>>,
+}
+
+impl Class for ArrayClass {
+    fn name(&self) -> &'static str {
+        ARRAY
+    }
+
+    fn members(&self) -> Vec<&'static str> {
+        ArrayMember::names().collect()
+    }
+
+    fn get(&self, name: &TjsString) -> Option<Variant> {
+        let member = ArrayMember::lookup(name)?;
+        // the class object is no instance, so a property has no value there;
+        // the engine's class object cannot answer one either
+        member.min_params()?;
+        let instances = Rc::clone(&self.instances);
+        Some(method(move |arguments, objthis| {
+            let array = array_receiver(&instances, objthis).ok_or(ObjectError::CallNotServed)?;
+            member.call(&array, arguments)
+        }))
+    }
+
+    fn call(
+        &self,
+        name: &TjsString,
+        arguments: &[Variant],
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        let Some(member) = ArrayMember::lookup(name) else {
+            return Err(ObjectError::CallNotServed);
+        };
+        let array = array_receiver(&self.instances, objthis).ok_or(ObjectError::CallNotServed)?;
+        member.call(&array, arguments)
+    }
+
+    fn construct(&self, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
+        let array = Rc::new(ArrayObject::new());
+        {
+            let mut instances = self.instances.borrow_mut();
+            instances.retain(|weak| weak.strong_count() > 0);
+            instances.push(Rc::downgrade(&array));
+        }
+        let object: Rc<dyn Dispatch> = array;
+        Ok(object_value(object))
+    }
+}
+
+/// The array the receiver is, when this class made it.
+///
+/// The receiver and the instance are one object: the same sequence behind the
+/// dispatch value, whatever route reached it. A receiver the class did not make
+/// has no array to run a member on.
+fn array_receiver(
+    instances: &RefCell<Vec<Weak<ArrayObject>>>,
+    objthis: Option<&dyn Dispatch>,
+) -> Option<Rc<ArrayObject>> {
+    let object = objthis?;
+    let mut instances = instances.borrow_mut();
+    instances.retain(|weak| weak.strong_count() > 0);
+    instances.iter().find_map(|weak| {
+        let array = weak.upgrade()?;
+        if identity(object) != identity(&*array) {
+            return None;
+        }
+        Some(array)
+    })
 }
 
 /// The value the last `test` or `exec` recorded for the class object.
@@ -1320,10 +1420,7 @@ fn refused_method() -> Variant {
 
 /// The object value a dispatch object becomes.
 fn object_value(object: Rc<dyn Dispatch>) -> Variant {
-    Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object),
-    })
+    Variant::Object(Closure::bound(object))
 }
 
 /// The instance value a construction makes.
@@ -1353,10 +1450,7 @@ fn record_last(last: &Weak<LastRegExp>, this: &Weak<TrackedRegExp>) {
         return;
     };
     let object: Rc<dyn Dispatch> = this;
-    last.record(Variant::Object(Closure {
-        object: Some(object.clone()),
-        objthis: Some(object),
-    }));
+    last.record(Variant::Object(Closure::bound(object)));
 }
 
 /// Calls a method value with the receiver it carries.
@@ -1368,11 +1462,12 @@ fn call_value(
     let Variant::Object(closure) = value else {
         return Err(ObjectError::CallNotServed);
     };
-    let object = closure
-        .object
-        .as_deref()
-        .ok_or(ObjectError::CallNotServed)?;
-    object.func_call(name, Some(arguments), closure.objthis.as_deref())
+    let object = closure.object().ok_or(ObjectError::CallNotServed)?;
+    object.func_call(
+        name,
+        Some(arguments),
+        closure.objthis().map(|handle| &**handle),
+    )
 }
 
 /// The low word of the wall clock's seconds, the seed the generators use.

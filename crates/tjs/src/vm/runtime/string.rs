@@ -26,21 +26,30 @@
 //! escape, and [`TjsString::as_utf16`] hands the units back unchanged, so no
 //! caller has to lose one.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use super::number::{self, Number, NumberError};
 
 /// A script string: an immutable sequence of UTF-16 code units.
 #[derive(Clone)]
 pub struct TjsString {
-    /// The code units, shared between the values that hold the same text.
-    units: Arc<[u16]>,
-    /// The member hash of the units, computed with them: the units are
-    /// immutable, so the value is a property of the text and every value that
-    /// shares the units shares the hash.
-    hash: u32,
+    /// The text, shared between the values that hold the same text.
+    text: Rc<TjsText>,
+}
+
+/// The storage a text value shares: its code units and their member hash.
+struct TjsText {
+    /// The code units.
+    units: Box<[u16]>,
+    /// The member hash of the units, computed the first time a table files the
+    /// value under it. The units are immutable, so the hash is a property of
+    /// the text. Zero means it has not been computed, which is unambiguous
+    /// because the empty value's hash is zero and no other value's is: a
+    /// computed hash of zero is answered as the greatest word.
+    hash: Cell<u32>,
 }
 
 impl TjsString {
@@ -50,48 +59,46 @@ impl TjsString {
     }
 
     /// The string of the given code units, cut at the first zero.
-    ///
-    /// The units are written once, straight into the shared allocation: no
-    /// buffer stands between the caller's text and the value.
     fn from_units(units: &[u16]) -> Self {
         let end = units
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(units.len());
-        Self::from_shared(Arc::from_iter(units[..end].iter().copied()))
+        Self::from_shared(units[..end].to_vec().into_boxed_slice())
     }
 
     /// The string of the given code units, cut at the first zero, taking the
     /// buffer the caller already owns.
-    ///
-    /// The buffer is the caller's, so the only allocation left is the shared
-    /// allocation the value needs, and the units are copied into it once.
     fn from_vec(mut units: Vec<u16>) -> Self {
         if let Some(end) = units.iter().position(|&unit| unit == 0) {
             units.truncate(end);
         }
-        Self::from_shared(Arc::from(units))
+        Self::from_shared(units.into_boxed_slice())
     }
 
     /// The value of units the caller already owns.
-    fn from_shared(units: Arc<[u16]>) -> Self {
-        let hash = hash_units(&units);
-        Self { units, hash }
+    fn from_shared(units: Box<[u16]>) -> Self {
+        Self {
+            text: Rc::new(TjsText {
+                units,
+                hash: Cell::new(0),
+            }),
+        }
     }
 
     /// The number of code units.
     pub fn len(&self) -> usize {
-        self.units.len()
+        self.text.units.len()
     }
 
     /// Whether the value holds no code units.
     pub fn is_empty(&self) -> bool {
-        self.units.is_empty()
+        self.text.units.is_empty()
     }
 
     /// The code units.
     pub fn as_utf16(&self) -> &[u16] {
-        &self.units
+        &self.text.units
     }
 
     /// Whether the value is the text `text`, compared by code unit.
@@ -100,15 +107,15 @@ impl TjsString {
     /// directly, so a member lookup does not encode the constant again.
     pub fn eq_str(&self, text: &str) -> bool {
         let bytes = text.as_bytes();
+        let value = self.as_utf16();
         if text.is_ascii() {
-            return self.units.len() == bytes.len()
-                && self
-                    .units
+            return value.len() == bytes.len()
+                && value
                     .iter()
                     .zip(bytes)
                     .all(|(&unit, &byte)| unit == u16::from(byte));
         }
-        let mut units = self.units.iter().copied();
+        let mut units = value.iter().copied();
         for character in text.chars() {
             let mut encoded = [0u16; 2];
             for &unit in character.encode_utf16(&mut encoded).iter() {
@@ -130,18 +137,27 @@ impl TjsString {
         }
         // neither text holds a zero, so the joined text does not either, and
         // the length is known: the joined text is written once
-        Self::from_shared(Arc::from_iter(
-            self.units.iter().chain(other.units.iter()).copied(),
-        ))
+        let mut units = Vec::with_capacity(self.len() + other.len());
+        units.extend(self.text.units.iter().copied());
+        units.extend(other.text.units.iter().copied());
+        Self::from_shared(units.into_boxed_slice())
     }
 
     /// The hash an object's member table buckets this text by.
     ///
     /// The value is the one an object's member lookup computes: a hash over
-    /// the code units, and zero for the empty value.
+    /// the code units, and zero for the empty value. It is computed the first
+    /// time the value is asked for it and kept from then on, so a text that no
+    /// table files under a key never pays for it.
     #[inline]
     pub fn member_hash(&self) -> u32 {
-        self.hash
+        let cached = self.text.hash.get();
+        if cached != 0 {
+            return cached;
+        }
+        let hash = hash_units(&self.text.units);
+        self.text.hash.set(hash);
+        hash
     }
 
     /// The decimal text of an integer, written into a stack buffer.
@@ -175,7 +191,7 @@ impl TjsString {
     pub fn escape_c(&self) -> Self {
         let mut units: Vec<u16> = Vec::with_capacity(self.len());
         let mut hexadecimal = false;
-        for &unit in self.units.iter() {
+        for &unit in self.text.units.iter() {
             if let Some(escape) = control_escape(unit) {
                 units.extend(escape.encode_utf16());
                 hexadecimal = false;
@@ -259,9 +275,9 @@ impl From<&str> for TjsString {
             .position(|&byte| byte == 0 || !byte.is_ascii())
             .unwrap_or(text.len());
         if end == text.len() || text.as_bytes()[end] == 0 {
-            return Self::from_shared(Arc::from_iter(
-                text.as_bytes()[..end].iter().copied().map(u16::from),
-            ));
+            let mut units = Vec::with_capacity(end);
+            units.extend(text.as_bytes()[..end].iter().copied().map(u16::from));
+            return Self::from_shared(units.into_boxed_slice());
         }
         // a character of four bytes is two code units and every other
         // character is no wider than the bytes it takes, so the byte length
@@ -272,7 +288,7 @@ impl From<&str> for TjsString {
         };
         let mut units: Vec<u16> = Vec::with_capacity(text.len());
         units.extend(text.encode_utf16());
-        Self::from_shared(Arc::from_iter(units.iter().copied()))
+        Self::from_shared(units.into_boxed_slice())
     }
 }
 
@@ -332,14 +348,14 @@ impl Ord for TjsString {
 
 impl fmt::Display for TjsString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&String::from_utf16_lossy(&self.units))
+        formatter.write_str(&String::from_utf16_lossy(&self.text.units))
     }
 }
 
 impl fmt::Debug for TjsString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("\"")?;
-        for unit in char::decode_utf16(self.units.iter().copied()) {
+        for unit in char::decode_utf16(self.text.units.iter().copied()) {
             match unit {
                 Ok(character) => {
                     for escaped in character.escape_debug() {
