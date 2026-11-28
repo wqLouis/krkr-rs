@@ -1,0 +1,1060 @@
+{
+  "capabilities": {
+    "binary_struct": [
+      "reference/cpp/core/tjs2/tjsBinarySerializer.cpp:19"
+    ],
+    "bytecode_script": [
+      "reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:18",
+      "reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:30"
+    ],
+    "class_definition": [
+      "reference/cpp/core/tjs2/bison/tjs.y:457",
+      "reference/cpp/core/tjs2/tjsInterCodeExec.cpp:2795"
+    ],
+    "context_object": [
+      "reference/cpp/core/tjs2/tjsInterCodeGen.cpp:1178",
+      "reference/cpp/core/tjs2/tjsInterCodeExec.cpp:1272"
+    ],
+    "date": [
+      "reference/cpp/core/tjs2/tjsDate.cpp:45",
+      "reference/cpp/core/tjs2/tjsDateParser.cpp:59"
+    ],
+    "disassemble": [
+      "reference/cpp/core/tjs2/tjsDisassemble.cpp:30"
+    ],
+    "encodings": [
+      "reference/cpp/core/base/TextStream.cpp:19",
+      "reference/cpp/core/base/TextStream.cpp:83"
+    ],
+    "eval_expression": [
+      "reference/cpp/core/tjs2/tjs.cpp:464",
+      "reference/cpp/core/tjs2/tjsScriptBlock.cpp:199"
+    ],
+    "exception_trace": [
+      "reference/cpp/core/tjs2/tjsError.cpp:95",
+      "reference/cpp/core/tjs2/tjsException.cpp:43"
+    ],
+    "message_table": [
+      "reference/cpp/core/tjs2/tjsMessage.cpp:21"
+    ],
+    "octet_pack": [
+      "reference/cpp/core/tjs2/tjsOctPack.cpp:1002",
+      "reference/cpp/core/tjs2/tjsOctPack.cpp:1024"
+    ],
+    "random": [
+      "reference/cpp/core/tjs2/tjsRandomGenerator.cpp:244"
+    ],
+    "regexp": [
+      "reference/cpp/core/tjs2/tjsRegExp.cpp:225",
+      "reference/cpp/core/tjs2/tjsRegExp.cpp:113"
+    ],
+    "text_script": [
+      "reference/cpp/core/tjs2/tjsLex.cpp:992",
+      "reference/cpp/core/tjs2/tjsScriptBlock.cpp:594"
+    ],
+    "text_struct": [
+      "reference/cpp/core/tjs2/tjsDictionary.cpp:171",
+      "reference/cpp/core/tjs2/tjsArray.cpp:469"
+    ]
+  },
+  "classes": {
+    "Array": [
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 239,
+        "name": "load",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 341,
+        "name": "loadStruct",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 388,
+        "name": "save",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 434,
+        "name": "saveStruct",
+        "static": false
+      },
+      {
+        "arity": 2,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 484,
+        "name": "split",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 556,
+        "name": "join",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 596,
+        "name": "sort",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 720,
+        "name": "reverse",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 731,
+        "name": "assign",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 752,
+        "name": "assignStruct",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 774,
+        "name": "clear",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 784,
+        "name": "erase",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 801,
+        "name": "remove",
+        "static": false
+      },
+      {
+        "arity": 2,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 829,
+        "name": "insert",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 846,
+        "name": "add",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 864,
+        "name": "push",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 880,
+        "name": "pop",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 900,
+        "name": "shift",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 919,
+        "name": "unshift",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 934,
+        "name": "find",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "method",
+        "line": 973,
+        "name": "pack",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "property",
+        "line": 988,
+        "name": "count",
+        "readable": true,
+        "static": false,
+        "writable": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "property",
+        "line": 1008,
+        "name": "length",
+        "readable": true,
+        "static": false,
+        "writable": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsArray.cpp",
+        "kind": "constructor",
+        "line": 231,
+        "name": "Array",
+        "static": false
+      }
+    ],
+    "Date": [
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 95,
+        "name": "setYear",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 114,
+        "name": "setMonth",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 133,
+        "name": "setDate",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 152,
+        "name": "setHours",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 171,
+        "name": "setMinutes",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 190,
+        "name": "setSeconds",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 209,
+        "name": "setTime",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 222,
+        "name": "getDate",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 235,
+        "name": "getDay",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 248,
+        "name": "getHours",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 261,
+        "name": "getMinutes",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 274,
+        "name": "getMonth",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 287,
+        "name": "getSeconds",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 300,
+        "name": "getTime",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 311,
+        "name": "getTimezoneOffset",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 321,
+        "name": "getYear",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 334,
+        "name": "parse",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "constructor",
+        "line": 53,
+        "name": "Date",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDate.cpp",
+        "kind": "method",
+        "line": 51,
+        "name": "finalize",
+        "static": false
+      }
+    ],
+    "Dictionary": [
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 41,
+        "name": "load",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 52,
+        "name": "loadStruct",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 122,
+        "name": "save",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 133,
+        "name": "saveStruct",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 186,
+        "name": "assign",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 211,
+        "name": "assignStruct",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "method",
+        "line": 235,
+        "name": "clear",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsDictionary.cpp",
+        "kind": "constructor",
+        "line": 32,
+        "name": "Dictionary",
+        "static": true
+      }
+    ],
+    "Exception": [
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsException.cpp",
+        "kind": "constructor",
+        "line": 28,
+        "name": "Exception",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsException.cpp",
+        "kind": "method",
+        "line": 26,
+        "name": "finalize",
+        "static": false
+      }
+    ],
+    "Math": [
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 108,
+        "name": "abs",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 121,
+        "name": "acos",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 134,
+        "name": "asin",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 147,
+        "name": "atan",
+        "static": true
+      },
+      {
+        "arity": 2,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 160,
+        "name": "atan2",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 173,
+        "name": "ceil",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 186,
+        "name": "exp",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 199,
+        "name": "floor",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 212,
+        "name": "log",
+        "static": true
+      },
+      {
+        "arity": 2,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 225,
+        "name": "pow",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 238,
+        "name": "max",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 273,
+        "name": "min",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 310,
+        "name": "random",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 318,
+        "name": "round",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 331,
+        "name": "sin",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 344,
+        "name": "cos",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 357,
+        "name": "sqrt",
+        "static": true
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 370,
+        "name": "tan",
+        "static": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 383,
+        "name": "E",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 393,
+        "name": "LOG2E",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 403,
+        "name": "LOG10E",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 413,
+        "name": "LN10",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 423,
+        "name": "LN2",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 432,
+        "name": "PI",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 441,
+        "name": "SQRT1_2",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "property",
+        "line": 451,
+        "name": "SQRT2",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "constructor",
+        "line": 102,
+        "name": "Math",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "method",
+        "line": 100,
+        "name": "finalize",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsMath.cpp",
+        "kind": "class",
+        "line": 174,
+        "name": "RandomGenerator",
+        "static": true
+      }
+    ],
+    "Math.RandomGenerator": [
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 262,
+        "name": "randomize",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 272,
+        "name": "random",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 287,
+        "name": "random32",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 303,
+        "name": "random63",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 319,
+        "name": "random64",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 335,
+        "name": "serialize",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "constructor",
+        "line": 252,
+        "name": "RandomGenerator",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRandomGenerator.cpp",
+        "kind": "method",
+        "line": 250,
+        "name": "finalize",
+        "static": false
+      }
+    ],
+    "RegExp": [
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 249,
+        "name": "compile",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 266,
+        "name": "_compile",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 323,
+        "name": "test",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 351,
+        "name": "match",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 381,
+        "name": "exec",
+        "static": false
+      },
+      {
+        "arity": 2,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 413,
+        "name": "replace",
+        "static": false
+      },
+      {
+        "arity": 1,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 449,
+        "name": "split",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 493,
+        "name": "matches",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 505,
+        "name": "start",
+        "readable": true,
+        "static": false,
+        "writable": true
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 523,
+        "name": "index",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 535,
+        "name": "lastIndex",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 547,
+        "name": "input",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 559,
+        "name": "lastMatch",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 571,
+        "name": "lastParen",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 583,
+        "name": "leftContext",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 595,
+        "name": "rightContext",
+        "readable": true,
+        "static": false,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "property",
+        "line": 607,
+        "name": "last",
+        "readable": true,
+        "static": true,
+        "writable": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "constructor",
+        "line": 233,
+        "name": "RegExp",
+        "static": false
+      },
+      {
+        "arity": 0,
+        "file": "reference/cpp/core/tjs2/tjsRegExp.cpp",
+        "kind": "method",
+        "line": 231,
+        "name": "finalize",
+        "static": false
+      }
+    ]
+  },
+  "messages": {
+    "TJSAccessDenyed": "Invalid operation for Read-only or Write-only property",
+    "TJSBadParamCount": "Invalid argument count",
+    "TJSByteCodeBroken": "Bytecode read error. File is broken or it's not bytecode file.",
+    "TJSCallHistoryIsFromOutOfTJS2Script": "[out of TJS2 script]",
+    "TJSCannotGetResult": "Cannot get the value of this expression",
+    "TJSCannotGetSuper": "Super class does not exist or cannot specify the super class",
+    "TJSCannotModifyLHS": "This expression cannot be used as a lvalue",
+    "TJSCannotOmit": "\"...\" is used out of functions",
+    "TJSCannotParseDate": "Invalid date format",
+    "TJSCurruptedObjectHashMapLog": "Currupted Object Hash Map log",
+    "TJSDivideByZero": "Division by zero",
+    "TJSDuplicatedPropHandler": "Duplicated \"setter\" or \"getter\"",
+    "TJSExceptionNotFound": "Cannot convert exception because \"Exception\" does not exist",
+    "TJSExpected": "Expected %1",
+    "TJSGroupByObjectType": "Group by object type",
+    "TJSGroupByObjectTypeAndHistory": "Group by object type and location where the object was created",
+    "TJSIDExpected": "Specify an ID",
+    "TJSInsufficientMem": "Insufficient memory",
+    "TJSInternalError": "Internal error",
+    "TJSInvalidChar": "Invalid character '%1'",
+    "TJSInvalidFormatString": "Invalid format string",
+    "TJSInvalidObject": "The object is already invalidated",
+    "TJSInvalidOpecode": "Invalid VM code",
+    "TJSInvalidParam": "Invalid argument",
+    "TJSInvalidType": "Not a function or invalid method/property type",
+    "TJSInvalidValueForTimestamp": "Invalid value for date/time",
+    "TJSMemberNotFound": "Member \"%1\" does not exist",
+    "TJSMemberNotFoundNoNameGiven": "Member does not exist",
+    "TJSMisplacedBreakContinue": "Cannot place \"break\" or \"continue\" here",
+    "TJSMisplacedCase": "Cannot place \"case\" here",
+    "TJSMisplacedReturn": "Cannot place \"return\" here",
+    "TJSNObjectsWasNotFreed": "Total %1 Object(s) was not freed",
+    "TJSNarrowToWideConversionError": "Cannot convert given narrow string to wide string",
+    "TJSNativeClassCrash": "Invalid object context",
+    "TJSNotImplemented": "Called method is not implemented",
+    "TJSNotReconstructiveRandomizeData": "Cannot reconstruct random seeds",
+    "TJSNotSupportedBER": "Not supported BER",
+    "TJSNotSupportedUnpackLP": "Not supported unpack 'lp'",
+    "TJSNotSupportedUnpackP": "Not supported unpack 'p'",
+    "TJSNotSupportedUuencode": "Not supported uuencode",
+    "TJSNullAccess": "Accessing to nullptr object",
+    "TJSNumberError": "Cannot be parsed as a number",
+    "TJSObjectCountingMessageGroupByObjectTypeAndHistory": "%1 time(s) : [%2] %3",
+    "TJSObjectCountingMessageTJSGroupByObjectType": "%1 time(s) : [%2]",
+    "TJSObjectCreationHistoryDelimiter": " <-- ",
+    "TJSObjectHashMapLogVersionMismatch": "Object Hash Map log version mismatch",
+    "TJSObjectWasNotFreed": "Object %1 [%2] wes not freed / The object was created at : %2",
+    "TJSPPError": "Error in conditional compiling expression",
+    "TJSRangeError": "The value is out of the range",
+    "TJSReadError": "Read error",
+    "TJSSeekError": "Seek error",
+    "TJSSpecifyArray": "Specify an Array object",
+    "TJSSpecifyDicOrArray": "Specify a Dictionary object or an Array object",
+    "TJSStringAllocError": "Cannot allocate the string memory block",
+    "TJSStringDeallocError": "Cannot free the string memory block",
+    "TJSStringParseError": "Un-terminated string/regexp/octet literal",
+    "TJSSubstitutionInBooleanContext": "Substitution in boolean context (use form of '(A=B)!=0' to compare to zero)",
+    "TJSSymbol": "ID",
+    "TJSSyntaxError": "Syntax error (%1)",
+    "TJSUnclosedComment": "Un-terminated comment",
+    "TJSUnknownBitStringCharacter": "Unknown bit string charcter",
+    "TJSUnknownFailure": "Unknown failure : %08X",
+    "TJSUnknownHexStringCharacter": "Unknown Hex string charcter",
+    "TJSUnknownPackUnpackTemplateCharcter": "Unknown pack/unpack TEMPLATE charcter",
+    "TJSVariantConvertError": "Cannot convert the variable type (%1 to %2)",
+    "TJSVariantConvertErrorToObject": "Cannot convert the variable type (%1 to Object)",
+    "TJSWarnEvalOperator": "Non-global post-! operator is used (note that the post-! operator behavior is changed on TJS2 version 2.4.1)",
+    "TJSWarnRunningCodeOnDeletingObject": "%4: Running code on deleting-in-progress object %1[%2] / The object was created at : %3",
+    "TJSWarning": "Warning: ",
+    "TJSWriteError": "Write error"
+  }
+}

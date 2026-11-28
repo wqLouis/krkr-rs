@@ -1,0 +1,28 @@
+{
+  "classes": 2,
+  "members": 8,
+  "messages": 2,
+  "capabilities": [
+    "bytecode_script",
+    "disassemble",
+    "message_table",
+    "text_script"
+  ],
+  "nested_class": "Holder.Inner",
+  "bad_rules": [
+    "l4-capability-citation",
+    "l4-capability-incomplete",
+    "l4-capability-refusal-stale",
+    "l4-capability-test-ignored",
+    "l4-capability-test-missing",
+    "l4-capability-unknown",
+    "l4-capability-unrecorded",
+    "l4-capability-unsupported",
+    "l4-class-missing",
+    "l4-member-missing",
+    "l4-message-differs",
+    "l4-message-missing",
+    "l4-message-unreadable",
+    "l4-reference-drift"
+  ]
+}

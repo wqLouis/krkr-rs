@@ -28,8 +28,10 @@ task seems to need.**
   disk. Nothing else: not a scratch directory, not a copy of the tree, not a
   report, not a build directory.
 * **`cargo` writes to the disk** — the target directory, the registry, the
-  incremental caches — so: no `cargo build`, `cargo check`, `cargo clippy`,
-  `cargo test`, `cargo run` or `rustc`. The main agent runs the builds and
+  incremental caches — so: no `cargo build`, `cargo clippy`,
+  `cargo test`, `cargo run` or `rustc`. `cargo check` is the exception: it
+  answers syntax and borrow questions without code generation, so a worker may
+  run it, with the lock, to hand over code that compiles. The main agent runs the builds and
   the test suites, one at a time, in the project's own `target/`, under the
   shared lock `flock /tmp/cargo.lock`. **If the lock is held, another cargo
   is running: do not start a second one.** Look at the holder — if it is a
@@ -56,8 +58,9 @@ change is made the way it is; these say *what* you owe the next person.
    touched, what changed in each, and what you need from the main agent. A
    change without a status is invisible, and an invisible change is an
    unreviewed change.
-3. **Do not run cargo.** Not `cargo build`, `cargo check`, `cargo clippy`,
-   `cargo test`, `cargo run` or `rustc`: concurrent builds in one target
+3. **Do not build, test or lint — `cargo check` excepted.** Not
+   `cargo build`, `cargo clippy`, `cargo test`, `cargo run` or `rustc`:
+   concurrent builds in one target
    directory have livelocked this machine, and the main agent runs the builds
    and the suites, one at a time, in the project's own `target/`, under the
    shared lock `flock /tmp/cargo.lock`. If the lock is held, another cargo is
@@ -668,8 +671,10 @@ It elaborates this section; if they disagree, this file wins.
   default (freeze only the intended contract).
 - `unsafe` is forbidden in pure crates (`api`, `fs`, `engine`, `testkit` and
   the pure modules) and `deny`ed at the crate root elsewhere, with a
-  file-level `#![allow(unsafe_code)]` only where the FFI/Vulkan truly lives.
-  Every `unsafe` block carries a `// SAFETY:` note.
+  file-level `#![allow(unsafe_code)]` only where the FFI/Vulkan truly lives or
+  in the interpreter's register access, whose bounds check repeats a slot the
+  decoder already proved against the frame window. Every `unsafe` block
+  carries a `// SAFETY:` note.
 - No new workspace dependency without a reason in the change description
   (performance work is encouraged only where a reference test still holds;
   D30).

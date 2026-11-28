@@ -112,27 +112,70 @@ error — never one it mis-reads.
 #### The decoded stream
 
 The table is applied **once per code area**, not once per instruction. When a
-context is built, its words are decoded into a `Stream` of `Instruction` values
-(`runtime/exec/instruction.rs`), and each instruction carries exactly what its
-arm needs:
+context is built, its words are encoded into a `Stream` of bytes
+(`runtime/exec/instruction.rs`): one **tag** byte, then the operands that tag
+names, the instructions a compiled loop spends its time in first. Every operand
+is what its arm needs, already resolved:
 
-| operand in the stream | in the instruction |
+| operand in the stream | in the encoding |
 |---|---|
-| a register address — a byte offset, scaled by 20 | a **slot** of the frame's block: `base + address / 20`, resolved once |
-| a constant-area address | an index into the constant area |
-| a code address — a distance in words | an index into the instruction stream |
+| a register address — a byte offset, scaled by 20 | a `u16` **slot** of the frame's block: `base + address / 20`, resolved once |
+| a constant-area address | a `u32` index into the constant area |
+| a code address — a distance in words | an `i16`/`i32` distance in decoded bytes, from the end of the jump |
 | a register tail — a count, `-1`, or `-2` and pairs | a range of one argument table |
 
-The run loop then walks that slice with a position: no address is scaled, no
-alignment is checked and no operand is proved in range per instruction, which is
-where the interpreter's time went (`docs/perf.md`). A register outside the
-frame's window, a constant outside the constant area, a jump that lands between
-two instructions, an argument flag that is not one, and a stream that ends inside
-an instruction are all refused **when the block is built**, with the typed
-failure the encoding names for each; nothing of such a stream runs, so the loop
-carries no panic path and no fallback. The word stream itself stays on the
-`Code` for the disassembler (`decode::mnemonic`, `decode::length`) and for the
-trace positions a failure reports.
+| instruction | bytes | of which |
+|---|---|---|
+| `Copy` | 5 | tag, two slots |
+| `OperateReg` | 6 | tag, operator byte, two slots |
+| `Const` | 7 | tag, slot, constant index |
+| `JumpIfNotFlag` / `JumpIfFlag` / `Jump` | 3 | tag, `i16` distance |
+| `Less` / `Equal` / `Greater` / `DiscernEqual` | 5 | tag, two slots |
+| `StepRegUp` / `StepRegDown` | 3 | tag, slot |
+| `Return` / `NotFlag` / `Nop` | 1 | tag |
+| a member read/write/delete/type/step | 9 | tag, two slots, four name bytes |
+| a compound assignment on a member | 12 | tag, operator, three slots, four name bytes |
+| `Call` | 3 | tag, `u16` index into the stream's call table |
+| `CopyOperateReg` | 8 | the copy and the operator it feeds, one instruction |
+| `LessJumpIfNotFlag` | 7 | the comparison and the flag jump it feeds |
+| `ConstLess` | 9 | the constant load and the comparison it feeds |
+
+A call's operands (its name, its callee, its argument range and its code
+position) are the one thing wider than the stream should carry, so they live in
+a table beside it. The member families spend their tag's low bits on the form
+and the flags, so the arm reads them out of the tag instead of out of the
+stream. A jump whose distance does not fit the narrow operand is written wide
+(`JMP_WIDE`, ...): the decoder lays the stream out, widens the jumps that do not
+reach, and repeats until the widths stop changing.
+
+Three pairs a compiled loop head runs on every iteration are written as one
+instruction each, because the second half only reads what the first wrote and
+nothing can run between them: a copy into the register a compound assignment
+reads, a comparison the jump after it reads the flag of, and a constant load the
+comparison after it reads. A pair is fused only when its second half is not the
+target of a jump or of a `Enter` — that position has to stay one the stream can
+start at — and each fused arm runs the first half before it reads what the first
+half wrote, so operands that alias behave as they did apart.
+
+A frame is at most 65 535 values, because a slot is a `u16` and the largest one
+names the discard register; a stream whose window is larger is refused. A
+register outside the frame's window, a constant outside the constant area, a
+jump that lands between two instructions, an argument flag that is not one, a
+member write whose flags the encoding does not carry, an instruction whose
+length is not the one its tag names, and a stream that ends inside an
+instruction are all refused **when the block is built**, with the typed failure
+the encoding names for each; nothing of such a stream runs, so the loop carries
+no panic path and no fallback. The word stream itself stays on the `Code` for
+the disassembler (`decode::mnemonic`, `decode::length`) and for the trace
+positions a failure reports.
+
+The decoder's window proof is what lets the loop read and write the frame's
+block without a bounds check per access (`runtime/exec/frame.rs`): the window a
+slot was proved against is the block the frame holds, so `slot`/`slot_mut` read
+it with `get_unchecked` and keep the check in the debug build. The density is
+the other half of the same argument (`docs/perf.md`): a decoded step reads a few
+bytes of one cache line, where a structure per instruction was 48 bytes and put
+the next instruction's tag in a different line three times in four.
 
 ### 2.2 The table
 
@@ -563,41 +606,40 @@ leaving.
 
 ### 4.2 How the unwinding actually works
 
-`ENTRY` does not push a handler record on a stack. It **calls** — the executor
-re-enters itself for the protected range and treats a return as the answer
-(`tjsInterCodeExec.cpp:1253-1262`, `:1336-1395`):
+The engine's `ENTRY` does not push a handler record: it **calls**, and its
+executor re-enters itself for the protected range (`tjsInterCodeExec.cpp:1253-1262`,
+`:1336-1395`), so N nested `try` blocks in one function are N recursive entries
+into the executor, each with its own host frame.
+
+This tree models the same handler as a stack of records over **one** interpreter
+loop (`crates/tjs/src/vm/runtime/exec/mod.rs`, `Run`):
 
 ```text
-VM_ENTRY  →  ExecuteCodeInTryBlock(ra, startip, …, catchip, exobjreg)
-             ├─ ExecuteCode(…, tryCatch = true)
-             │    └─ any failure inside is converted to a script error carrying the ip
-             ├─ eTJSScriptException  → the thrown *value* goes to ra[exobjreg]
-             ├─ eTJSScriptError      → an Exception object carrying the message and the trace
-             ├─ eTJS                  → an Exception object carrying the message
-             └─ std::exception       → an Exception object carrying the text
-             and in every case the answer is `catchip`, i.e. where to resume
+Op::Enter(entry)  ->  run.protected.push(entry), and the body keeps running
+a failure         ->  silent passes out; otherwise pop the innermost open entry,
+                      deliver the value to its register, resume at its target
+Op::ExitProtected ->  run.protected.pop()
+no open entry     ->  the failure leaves the run as an error
 ```
 
-Three consequences follow, and each one is load-bearing:
+A script call is the one nested run, and its failure arrives at this loop like
+any other failure. The engine's recursion is observable only in its own frame
+count, so the difference is an implementation one; three behaviours are what the
+swap has to keep, and each is pinned:
 
-1. **A `try` costs a host call frame.** N nested `try` blocks inside one
-   function are N recursive entries into the executor, each with its own C++
-   frame and its own `catch`. A port that models the handler as a stack of
-   records over one interpreter loop is *faster* and must prove it is
-   observationally the same.
-2. **The catch's register is in the same frame.** `ENTRY`'s `%r` is the
-   current `FrameBase` (`tjsInterCodeGen.cpp:3511-3517`), i.e. an ordinary
-   frame register. The `catch` clears the frame down to `FrameBase + 1` and
-   stops, keeping it (`:3536-3539`), then binds the caught name to that same
-   register (`:3546-3549`), so the exception object is a normal local variable
-   and `catch (e)` hands `e` a register in the ordinary way. There is no
-   separate handler scope.
-3. **An already-script-level error is re-thrown, not re-wrapped.** The inner
-   `ExecuteCode` catches `eTJSSilent` and `eTJSScriptError`, adds this context to
-   the trace, and re-throws (`:1304-1308`), so the trace accumulates the call
-   chain as the exception leaves each executing context. Only the outer handler
-   converts it to an object. `eTJSSilent` passes through everything untouched
-   and is never reported (`:1304-1305`, `:1359-1360`) — it is the cancel signal.
+1. The catch register is an ordinary frame register — cleared down to the frame
+   base and reused as the caught name's — so `catch (e)` binds a local in the
+   ordinary way (`interpreter_throw`, 20 rows).
+2. An already-script-level error is not re-wrapped: the trace accumulates as the
+   failure leaves each context, and only the frame that handles it turns it into
+   an exception object (`throw_trace`, 6 rows).
+3. `eTJSSilent` passes every region untouched and is never reported
+   (`:1304-1305`, `:1359-1360`).
+
+The flat form is also where the throw cost goes: 10 000 throw/catch iterations
+cost the engine 83.6 ms and this tree 1.66 ms (ratio 0.020, measured by
+`crates/tjs/examples/vm_bench.rs`), and the same loop overflowed the stack while
+the region was a nested run.
 
 ### 4.3 A `throw` across a native call
 

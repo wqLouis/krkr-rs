@@ -1,0 +1,16 @@
+{
+  "classes": {
+    "Holder": [
+      "Holder",
+      "Inner",
+      "finalize",
+      "private_note",
+      "run",
+      "stamp",
+      "value"
+    ],
+    "Holder.Inner": [
+      "next"
+    ]
+  }
+}

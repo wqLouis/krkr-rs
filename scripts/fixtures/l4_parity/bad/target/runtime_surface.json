@@ -1,0 +1,11 @@
+{
+  "classes": {
+    "Holder": [
+      "Holder",
+      "Inner",
+      "finalize",
+      "stamp",
+      "value"
+    ]
+  }
+}

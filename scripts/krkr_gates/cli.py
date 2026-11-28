@@ -6,8 +6,9 @@ Usage::
 
 ``<check>`` is one of ``stateless``, ``error-handling``, ``house-style``,
 ``layering``, ``host-facts``, ``android-target``, ``ci``, ``surface-lock``,
-``native-parity``, ``plugin-parity``, ``callback-objthis``, ``native-arity``,
-``void-getter``, ``native-instance-lookup``, or the ``extract-xp3`` helper.
+``l4-parity``, ``native-parity``, ``plugin-parity``, ``callback-objthis``,
+``native-arity``, ``void-getter``, ``native-instance-lookup``, or the
+``extract-xp3`` helper.
 ``gate`` runs the full ordered sequence; its ``cargo`` steps are for the main
 agent.
 """
@@ -32,6 +33,7 @@ from .checks import (
     extract_xp3,
     host_facts,
     house_style,
+    l4_parity,
     layering,
     log_format,
     lifecycle_order,
@@ -69,6 +71,7 @@ CHECKS: dict[str, Callable[[list[str]], int]] = {
     "apk-surface": apk_surface.main,
     "ci": ci.main,
     "surface-lock": surface_lock.main,
+    "l4-parity": l4_parity.main,
     "native-parity": native_parity.main,
     "plugin-parity": plugin_parity.main,
     "doc-lists": doc_lists.main,
@@ -126,6 +129,7 @@ GATE_SEQUENCE: list[tuple[str, str, str, list[str]]] = [
     ("android-target", "check", "android-target", []),
     ("apk-surface", "check", "apk-surface", []),
     ("surface-lock", "check", "surface-lock", []),
+    ("l4-parity", "check", "l4-parity", ["--no-doc"]),
     ("native-parity", "check", "native-parity", ["--no-doc"]),
     ("plugin-parity", "check", "plugin-parity", ["--no-doc"]),
     ("host-facts", "check", "host-facts", []),
@@ -168,6 +172,7 @@ Checks:
   android-target   per-target backend-feature resolution
   ci               the release workflow: v* -> gate -> Linux + Android -> one release
   surface-lock     VM dispatch surface vs the committed baseline
+  l4-parity        the VM surface and the VM capabilities vs the reference
   native-parity    native class surface vs the reference
   plugin-parity    plugin surface vs the reference
   doc-lists        the doc pages list the gate's steps as the gate runs them

@@ -419,6 +419,7 @@ page states in §2–§8 and in [`arch_rules.md`](arch_rules.md).
 | `android-target` | no backend-feature leak into the Android target, and the two backends are never enabled together |
 | `apk-surface` | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script resolves |
 | `surface-lock` | the script-visible surface is the committed baseline |
+| `l4-parity` | the TJS2 class surface, the message table and every VM capability against the reference; a capability recorded unsupported is a finding, and a capability row's test must exist and not be `#[ignore]`d |
 | `native-parity`, `plugin-parity` | reports: what the reference has that the port does not |
 | `host-facts` | every host-fact seam is installed by production code |
 | `ci` | the release workflow contract: a `v*` tag, independent Linux and Android jobs, one release |

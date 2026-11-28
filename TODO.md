@@ -739,6 +739,21 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
 
 ## 6. Core natives
 
+* **The two recorded gaps that gate `cargo test -p tjs`.** Both fixtures are
+  in the tree with the engine's answers recorded, and both tests are
+  `#[ignore]`d with the reason, so the suite stays green while the evidence
+  stays visible:
+  * `crates/tjs/tests/split_regexp.rs` — `Array.split` with a `RegExp`
+    pattern. The model stringifies the pattern, so 26 of the 33 recorded rows
+    differ (`"a|b|c"` against `"a,|,|"`). The regexp column owns this: the
+    engine's split reads `tTJSNI_RegExp` directly, and the Rust side has no
+    exchange yet.
+  * `crates/tjs/tests/trace_live.rs` — `Scripts.getTraceString` while a
+    call is running. A frame reads `"inner at code position 3"` where the
+    engine names its block, line, context kind and member. The trace column
+    owns this; the failed-call trace (`FrameTrace` with a placed frame) now
+    names the script and line, and the live form needs the same data at the
+    moment a native asks.
 * **C6/C11** `Font.rasterizer = n` raises for `n != 0` (`font.rs`
   `font_rasterizer_set`) where the reference ignores an out-of-range value
   (`TVPSetFontRasterizer`, `LayerBitmapImpl.cpp:94-101`), and
@@ -1820,6 +1835,68 @@ deletion is checked against. Its **speed** is proven by the A/B harness of
 `docs/perf.md` §6.5: the same inputs, the same work, the same optimisation
 level, the load average reported with the numbers. A part merely as fast as the
 original is not done.
+
+### 12.2 The approximations the Rust executor records
+
+An approximation here is a place where the reference's semantics and this
+tree's differ in a way no script and no native in this tree can observe today,
+recorded with the evidence that makes that true — never because a difference is
+inconvenient.
+
+**An out-parameter write is applied when the native returns.** A native that
+writes its caller's argument *i* and then reads its own argument *i* back in the
+same call reads the reference's written value there and the call-time value
+here: `call::execute` lays the writes a `CallerFrame` made into the caller's
+registers after the call, before the answer is stored, because the instruction
+holds the frame mutably while the callee is handed the arguments
+(`crates/tjs/src/vm/runtime/exec/call.rs`; the reference passes
+`tTJSVariant**` into the caller's own registers,
+`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2076-2078`).
+
+Unreachable in this tree, on three facts that were each checked. (1) The Rust
+runtime's only out-parameter channel is `Dispatch::func_call_with_caller`
+(`object.rs:424`), and the only implementation of it in the tree is a test
+probe (`crates/tjs/tests/frame_bridge.rs:324`) — nothing in `crates/compat`,
+`runtime/natives` or `runtime/bridge` implements it, and a script cannot ask a
+native to write one. (2) The one production out-parameter, `Window.getMouseVelocity`,
+goes through `Tjs2Engine::set_arg` to the vendored engine's own slots
+(`crates/compat/src/natives/visual/window.rs:2145`), where the semantics are the
+reference's, and it never reads its own `argv`. (3) No test probe writes an
+index and then reads that index, so no recorded fixture can distinguish the two
+orderings. Folding this into the entry: the aliasing chain is not modelled —
+each frame lays its arguments down as copies, so a grandcallee does not write a
+grandcaller's cell, only its immediate caller's register when the call returns.
+
+**The argument registers are copies, not pointers.** `Frame::new` copies each
+declared argument once into the callee's block (`exec/frame.rs`), and the pool
+the guard-free path gathers into is likewise a copy, where the reference hands
+the callee pointers into the caller's registers. What a script can observe is
+unchanged — the value a callee reads is the call-time value in both, and a
+by-reference write reaches the immediate caller on return — so this is the same
+approximation as the one above, recorded once rather than twice.
+
+### 12.3 Two executor gaps the opcode container test records
+
+`crates/compat/tests/scripts.rs` compiles a script for every opcode the table
+names, loads the container through the Rust loader, and runs both forms to
+compare answers. Two scripts cannot be run yet, and the list
+(`EXECUTOR_UNRUNNABLE`) names them so the suite stays honest:
+
+- **the property object's read and write** (`p_propass`, `p_propvariant`). A
+  script `property` with a getter or a setter builds a property object, and the
+  operator that reads or writes through it does not run in this executor: a read
+  answers the property context object instead of invoking the getter. This is
+  the same gap the script-diff rows reach from the other side.
+- **`invalidate` on a dictionary or class instance under `Scripts.execStorage`**.
+  The array form invalidates; the dictionary and class-instance forms fail, so
+  the opcode's container loads but its body does not run.
+
+Both are executor defects, not loader ones: the container is written and read
+correctly, and every other script in the table runs both forms and answers the
+same. The opcode table is `crates/compat/tests/scripts.rs`
+(`EXECUTOR_UNRUNNABLE`, line 769); the reference behaviour for the property
+object is `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp` and for
+`invalidate` `reference/krkr2/cpp/core/tjs2/tjsObject.cpp`.
 
 ## 13. GPU memory
 

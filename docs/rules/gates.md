@@ -43,20 +43,21 @@ It runs the steps below in this order and stops at the first failure:
 | 17 | `android-target` | check | no desktop-only backend leaks into the Android graph, or vice versa |
 | 18 | `apk-surface` | check | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script it cannot run resolves |
 | 19 | `surface-lock` | check | the live VM dispatch dump matches the committed baseline (D29) |
-| 20 | `native-parity --no-doc` | check | the native class surface vs the reference |
-| 21 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
-| 22 | `host-facts` | check | every host seam has a production installer |
-| 23 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
-| 24 | `doc-lists` | check | the pages that list the gate's steps match the gate |
+| 20 | `l4-parity --no-doc` | check | the TJS2 class surface, the message table and the VM capabilities vs the reference |
+| 21 | `native-parity --no-doc` | check | the native class surface vs the reference |
+| 22 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
+| 23 | `host-facts` | check | every host seam has a production installer |
+| 24 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
+| 25 | `doc-lists` | check | the pages that list the gate's steps match the gate |
 
 The `cargo` steps are the integrator's, and a worker may not run cargo at all,
 so a worker may run a compiler-free check but never the build gate.
 `gate --no-cargo` runs the checks only, and `gate --keep-going` reports every
 failure instead of stopping at the first one.
 
-Steps 10, 12, 19 and 20 — `storage-media`, `native-arity`, `native-parity` and
-`plugin-parity` — read the reference checkout, which is not part of this
-repository. It is `<repo>/reference` unless the run names another one:
+Steps 10, 12, 20, 21 and 22 — `storage-media`, `native-arity`, `l4-parity`,
+`native-parity` and `plugin-parity` — read the reference checkout, which is not
+part of this repository. It is `<repo>/reference` unless the run names another one:
 `krkr-gate --reference PATH <check>` sets `KRKR_REFERENCE` for the run, and
 `krkr-gate --reference PATH gate` hands it to every step. Those four checks
 fail with the paths they tried rather than scanning nothing, so a clone kept
@@ -115,6 +116,7 @@ uv run --project scripts krkr-gate host-facts
 uv run --project scripts krkr-gate android-target
 uv run --project scripts krkr-gate ci
 uv run --project scripts krkr-gate surface-lock --no-regen
+uv run --project scripts krkr-gate l4-parity
 uv run --project scripts krkr-gate native-parity
 uv run --project scripts krkr-gate plugin-parity --no-doc
 ```
@@ -124,8 +126,22 @@ and exits. A check that cannot fail is not a check: the self-test is what keeps
 a regex from silently matching nothing.
 
 `surface-lock --update` is **main-agent only** and is only for a reviewed
-surface change. The `ci` check is described in §4 and validates the workflow
-without running it.
+surface change; `l4-parity --update` and `l4-parity --update-allow` are the same
+kind of action (`docs/vm/reference_surface.json`, the member allowlist). The
+`ci` check is described in §4 and validates the workflow without running it.
+
+`l4-parity` is the VM's own denominator. `surface-lock` locks what we
+registered; `l4-parity` derives from the reference what the TJS2 VM must offer
+— the `TJS_BEGIN_NATIVE_MEMBERS` class blocks with their members' kind, arity
+and static flag, the `TJS_MSG_DECL` message table, and the capabilities the
+reference's modules provide — and fails when a class, a member, a message or a
+capability is absent here. Its capability manifest
+`docs/vm/capabilities.toml` is hand-written: every row names the entry this tree
+serves the capability through and the `#[test] fn capability_<id>` that drives
+it, and a row recorded `supported = false` is the gap the check counts, citing
+the entry that blocks it. A row whose test is missing or `#[ignore]`d fails. The
+report is `docs/vm/l4_parity.md`; the extracted reference surface is committed
+as `docs/vm/reference_surface.json` and moves only with `--update`.
 
 `native-instance-lookup` guards the native-instance ABI seam in
 `crates/tjs/cpp/tjs2_abi.cpp`: `tjs2_get_native_instance` must resolve a

@@ -69,7 +69,7 @@ with `strlen` (`:507-516`).
 | the coercions `to_number`/`to_integer`/`to_real` | `tjsVariantString.cpp:481-493`, `:457-478` |
 
 A text is built in **one allocation**: an ASCII text — every member name the
-engine builds — fills an `Arc<[u16]>` in place, a text that is not stays at
+engine builds — fills an `Rc<[u16]>` in place, a text that is not stays at
 two, and a concatenation is one because the chain of two slice iterators is
 trusted-length. That matters because a member name is built on every lookup
 by the front end and by the compatibility surface.
@@ -99,7 +99,7 @@ zero digits dropped.
 
 ### 2.3 The member table
 
-`HashTable<K, V>` files a key into 64 buckets by the key's own 32-bit hash,
+`HashTable<K, V>` files a key into a bucket by the key's own 32-bit hash,
 chains an overflow entry, and threads an **order list** through the entries so
 enumeration follows the order they were last written in
 (`tjsHashSearch.h:20`, `:243`, `:507-518`, `:542-555`, `:530-539`): a write
@@ -115,9 +115,12 @@ arena dense — which is what makes a chain step one array read and one compare.
 A key supplies its own hash through `TableKey`, so a string is filed under the
 member hash above and nothing in the table needs to know what a string is.
 
-**The fixed bucket count is the original's, not a policy.** The table does not
-grow or rehash, because the original does not, and a structural change nobody
-measured is not part of a port.
+**The bucket array grows.** It starts at 64 and doubles when the entry count
+reaches half the bucket count, so a chain holds about two entries at most; the
+stored hashes never change, and growth rewrites only the chain links, so the
+order list — the one thing enumeration observes — cannot move. The vendored
+table keeps 64 buckets for every size, which is why the primitive rows in
+`bench.rs` compare two tables that do unequal work past a few hundred keys.
 
 ### 2.4 The member map is not this table
 

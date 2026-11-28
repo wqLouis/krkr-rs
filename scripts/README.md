@@ -25,7 +25,7 @@ The static gate sequence is `cargo fmt` → `stateless` → `error-handling` →
 `callback-objthis` → `native-arity` → `void-getter` →
 `native-instance-lookup` → `cargo clippy` →
 `cargo clippy platform-android` → `android-target` → `apk-surface` →
-`surface-lock` →
+`surface-lock` → `l4-parity --no-doc` →
 `native-parity --no-doc` → `plugin-parity --no-doc` → `host-facts` → `ci` →
 `doc-lists`. The ordered gate, the test suites and the CI release pipeline
 are documented in [`../docs/rules/gates.md`](../docs/rules/gates.md).
@@ -113,8 +113,8 @@ Deleting one makes that check's self-test fail.
 `storage-boundary`, `native-construction`, `lifecycle-order`, `storage-media`,
 `callback-objthis`, `native-arity`, `void-getter`, `native-instance-lookup`,
 `host-facts`, `android-target`, `apk-surface`, `ci`, `surface-lock`,
-`native-parity`, `plugin-parity`, `doc-lists`, the `extract-xp3` helper, and
-`gate`.
+`l4-parity`, `native-parity`, `plugin-parity`, `doc-lists`, the `extract-xp3`
+helper, and `gate`.
 
 `stateless` fails a process-global mutable state in the bottom-core crates
 (`static mut`, `thread_local!`, `lazy_static!`, `LazyLock`, `OnceLock`,
@@ -222,12 +222,17 @@ fire.
 ## Notes
 
 - No third-party runtime dependencies; the build backend is hatchling.
-- `native-parity` and `plugin-parity` regenerate their reports under `docs/`
-  unless `--no-doc` is given; the gate passes `--no-doc` to both, so a gate
-  run never rewrites a report — regenerate one deliberately. The reports cite
+- `native-parity`, `plugin-parity` and `l4-parity` regenerate their reports
+  under `docs/` unless `--no-doc` is given; the gate passes `--no-doc` to all
+  three, so a gate run never rewrites a report — regenerate one deliberately. The reports cite
   reference files as `reference/cpp/...` whatever path the checkout actually
   lives at.
 - `surface-lock` regenerates the VM dispatch dump by running the compat
   surface test unless `--no-regen` is given; the gate compares that dump with
   the committed baseline and fails on a change, and `--update` rewrites the
   committed baseline and is the integrator's separate, reviewed action.
+- `l4-parity` reads that dump (`target/runtime_surface.json`), so it runs after
+  `surface-lock`; its committed record `docs/vm/reference_surface.json` moves
+  only with `--update`, and its capability manifest
+  `docs/vm/capabilities.toml` is hand-written because a capability row is a
+  reviewed claim about this tree, not a derived value.

@@ -53,6 +53,24 @@ observation of one build on one host; it is not a property of the engine.
   sample (the conversion, §3.5) and where the *inclusive* time is the
   answer.
 
+**Comparing the two executors (`vm_bench`).** The harness measures the
+same script on the Rust executor and on the vendored one and prints
+`cpp_ns`, `rust_ns` and their ratio. Three things make a difference that a
+single run cannot see:
+
+* **Pin the run to one core.** Unpinned runs of the same binary spread
+  30% on this host, because the two executors are timed back to back and
+  whatever else is running lands on one of them.
+  `taskset -c <core> target/release/examples/vm_bench`.
+* **Take the minimum of five runs per row.** With the pin the spread is
+  ±2%, but only the minimum is comparable across commits: a higher run is
+  a busier machine, not a slower executor.
+* **Only at load under 2, and never while another build runs.** The
+  harness prints the load average before and after; a number taken above
+  2 is not a result, and a measurement running beside `cargo` is not one
+  either. The governor is `powersave` on this host and the frequency
+  sits near its maximum, so the load, not the scaling, is what moves.
+
 **What the profiles can and cannot say.** `perf` answers both the self
 time and the call chain; the addresses outside the binary are the C
 library — almost all of them `malloc`/`free` — and are reported as
@@ -1176,9 +1194,13 @@ ratio within a few percent of 1.0 is a wash and not a win.
 | table remove, 512 keys | 44.9 | 25.6 | 0.571 |
 
 **What each row is.** The table's two sizes are the two shapes it is used in: a
-big class's member map (512 keys, chains of about 8) and a dictionary (16 384
-keys, chains of about 256 — the original's fixed 64 buckets, reproduced as they
-are, so the walk dominates both sides equally). Concatenation and construction
+big class's member map (512 keys) and a dictionary (16 384 keys). The two sides
+no longer do equal work at those sizes: the vendored table keeps 64 buckets for
+every size, while this one doubles its array at a load of one half, so past a
+few hundred keys the vendored side walks chains of about 256 and this side walks
+chains of about 5. The row measures the cost each table pays at that size — the
+16 384 rows are therefore not a like-for-like comparison and their numbers below
+predate the growth. Concatenation and construction
 are one allocation each now: the original's short string comes out of a pool
 slot, which is the one place it has a structural advantage and the port still
 wins. Comparison lowers to a vectorised slice compare where the original walks

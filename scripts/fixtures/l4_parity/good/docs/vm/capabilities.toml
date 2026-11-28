@@ -1,0 +1,37 @@
+# The fixture tree's capability manifest.
+
+[[capability]]
+id = "text_script"
+supported = true
+entry = "the fixture entry for text_script"
+test = "capability_text_script"
+file = "crates/tjs/tests/capabilities.rs"
+evidence = "the fixture asserts text_script"
+reference = ["reference/cpp/core/tjs2/tjsLex.cpp:1"]
+
+[[capability]]
+id = "bytecode_script"
+supported = true
+entry = "the fixture entry for bytecode_script"
+test = "capability_bytecode_script"
+file = "crates/tjs/tests/capabilities.rs"
+evidence = "the fixture asserts bytecode_script"
+reference = ["reference/cpp/core/tjs2/tjsLex.cpp:1"]
+
+[[capability]]
+id = "message_table"
+supported = true
+entry = "the fixture entry for message_table"
+test = "capability_message_table"
+file = "crates/tjs/tests/capabilities.rs"
+evidence = "the fixture asserts message_table"
+reference = ["reference/cpp/core/tjs2/tjsLex.cpp:1"]
+
+[[capability]]
+id = "disassemble"
+supported = true
+entry = "the fixture entry for disassemble"
+test = "capability_disassemble"
+file = "crates/tjs/tests/capabilities.rs"
+evidence = "the fixture asserts disassemble"
+reference = ["reference/cpp/core/tjs2/tjsLex.cpp:1"]
