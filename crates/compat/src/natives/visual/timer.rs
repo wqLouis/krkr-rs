@@ -1117,6 +1117,7 @@ pub(crate) fn timer_posts_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
         let mut queue = services.state::<TimerPosts>();
         queue.take_pending()
     };
+    eprintln!("DEBUG timer_posts_poll posts={}", posts.len());
     if posts.is_empty() {
         return Ok(false);
     }
@@ -1125,7 +1126,9 @@ pub(crate) fn timer_posts_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
         if !timer_post_is_live(services, post.id, post.generation) {
             continue;
         }
+        eprintln!("DEBUG timer dispatch id={:?} live={}", post.id, timer_post_is_live(services, post.id, post.generation));
         dispatch_on_timer(host, services, post.id);
+        eprintln!("DEBUG after timer dispatch fires={:?}", host.eval("fires", "debug"));
     }
     Ok(true)
 }

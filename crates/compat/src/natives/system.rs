@@ -202,6 +202,11 @@ pub fn continuous_handler_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
     let engine = unsafe { ctx.engine() };
     let services = services(ctx);
     let tick = tick_count_ms(services).map_err(CompatError::Engine)?;
+    {
+        use tjs::vm::runtime::object::Dispatch;
+        let g = tjs::vm::runtime::bridge::scope_global(&services.script_globals()).expect("global");
+        eprintln!("DEBUG global ticks={:?} fires={:?} name={:?}", g.prop_get(&tjs::vm::runtime::string::TjsString::from("ticks"), tjs::vm::runtime::object::MemberFlags::NONE, None), g.prop_get(&tjs::vm::runtime::string::TjsString::from("fires"), tjs::vm::runtime::object::MemberFlags::NONE, None), g.name());
+    }
     let mut index = 0usize;
     loop {
         // Root the handler for the call, leaving a tombstone in its slot.
@@ -219,6 +224,7 @@ pub fn continuous_handler_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
                 state.remove_current_continuous = false;
             }
             let callback = engine.call_detached(&handler.value, &[TjsValue::Integer(tick)]);
+            eprintln!("DEBUG continuous callback result={callback:?}");
             if let Err(e) = &callback {
                 log::warn!(
                     "System.addContinuousHandler: handler raised an error and was removed: {e}"

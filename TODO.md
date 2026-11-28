@@ -1867,6 +1867,19 @@ orderings. Folding this into the entry: the aliasing chain is not modelled —
 each frame lays its arguments down as copies, so a grandcallee does not write a
 grandcaller's cell, only its immediate caller's register when the call returns.
 
+**A published Rust object answers `"Dictionary"` as one of its class names.** An
+object the Rust executor hands to the engine is published behind an engine
+dictionary anchor, so the anchor carries the object's own class names (mirrored
+by `mirror_class_names`) *after* the names the anchor itself has — `Dictionary`
+from the anchor, the native bases from the base calls — and `Scripts.getClassNames`
+lists them in that order rather than the engine's descendant-first one. The
+divergence is name *ordering* and one extra base name; `instanceof` is
+order-insensitive, so every `instanceof` answer is the engine's, which is what
+`crates/compat/tests/oop.rs` pins in both directions. Removing it means either
+the anchor stops being a dictionary — load-bearing: the host-token lookup keys on
+it, and `tests/async_trigger.rs` relies on it — or an ABI entry that replaces the
+anchor's class-name list instead of adding to it.
+
 **The argument registers are copies, not pointers.** `Frame::new` copies each
 declared argument once into the callee's block (`exec/frame.rs`), and the pool
 the guard-free path gathers into is likewise a copy, where the reference hands

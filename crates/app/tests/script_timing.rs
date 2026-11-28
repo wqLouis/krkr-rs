@@ -40,7 +40,8 @@ var ticks = 0;
 var timer = new Timer(function() { fires = fires + 1; }, '');
 timer.interval = 10;
 timer.enabled = true;
-System.addContinuousHandler(function(tick) { ticks = ticks + 1; });
+function h(tick) { ticks = ticks + 1; }
+System.addContinuousHandler(h);
 "#;
 
 /// The number of frames the test steps.

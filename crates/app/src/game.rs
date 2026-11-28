@@ -841,6 +841,7 @@ impl GameFrame for VmHook<'_> {
     // the attached clock, so this hook takes only the delta its audio pump
     // needs.
     fn before_render(&mut self, _now_ms: u64, dt_ms: f64) -> Result<(), String> {
+        eprintln!("DEBUG VmHook::before_render now={_now_ms} dt={dt_ms}");
         let hook_started = Instant::now();
         // A movie's picture advances by the same bound the audio pump puts on
         // one frame's playback, so a long frame leaves the picture and the
@@ -883,6 +884,7 @@ impl GameFrame for VmHook<'_> {
     }
 
     fn after_project(&mut self, drawn_layers: &[u32]) -> Result<(), String> {
+        eprintln!("DEBUG VmHook::after_project drawn={drawn_layers:?}");
         let ctx = self.vm.compat().ctx().map_err(|error| error.to_string())?;
         compat::advance_self_updating_transitions(&ctx, drawn_layers)?;
         compat::refresh_cached_layers(&ctx)?;

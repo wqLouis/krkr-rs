@@ -645,6 +645,29 @@ fn instanceof_walks_the_script_to_native_chain() {
         0,
         "an object operand is not a class-name string"
     );
+
+    // The name is answered by the object, not by the scope the class was
+    // declared in: a separate execution builds an instance through the class
+    // object it reads from `global`, and the instance answers the whole chain
+    // (`tTJSCustomObject::ClassInstanceInfo` records the names the class's
+    // code and its extends-calls add — tjsObject.cpp:2233, tjsInterCodeExec.cpp
+    // :2252, tjsNative.cpp:421).
+    env.run("var alias = new global.SubTimer(function() {});");
+    assert_eq!(
+        env.eval_int("alias instanceof \"SubTimer\""),
+        1,
+        "a class read from global constructs an instance that answers its name"
+    );
+    assert_eq!(
+        env.eval_int("alias instanceof \"MidTimer\""),
+        1,
+        "and the name of the script base class"
+    );
+    assert_eq!(
+        env.eval_int("alias instanceof \"Timer\""),
+        1,
+        "and the name of the native base class"
+    );
 }
 
 #[test]
@@ -655,7 +678,14 @@ fn exec_storage_class_is_reachable_through_global() {
         "class StoredTimer extends Timer { \
              function StoredTimer(cb) { super.Timer(cb, ''); } \
              function onTimer() { } \
-         }",
+         } \
+         class StoredChild extends StoredTimer { \
+             function StoredChild(cb) { super.StoredTimer(cb); } \
+         } \
+         var inner = new StoredChild(function() {}); \
+         var innerOwn = inner instanceof 'StoredChild'; \
+         var innerBase = inner instanceof 'StoredTimer'; \
+         var innerNative = inner instanceof 'Timer';",
     );
 
     env.run("Scripts.execStorage('oop_stored_class.tjs');");
@@ -668,20 +698,72 @@ fn exec_storage_class_is_reachable_through_global() {
         1,
         "the class must land on the global object"
     );
+    // The storage's own code runs before any of the engine's reads below.
+    assert_eq!(env.eval_int("innerOwn"), 1, "own name, read in the storage");
+    assert_eq!(
+        env.eval_int("innerBase"),
+        1,
+        "base name, read in the storage"
+    );
+    assert_eq!(
+        env.eval_int("innerNative"),
+        1,
+        "native name, read in the storage"
+    );
     env.run(
         "var SC = global.StoredTimer; \
          var stored = new SC(function() {}); \
          var stored2 = new StoredTimer(function() {});",
     );
+    // The recorded answers of the same questions asked of a class the engine
+    // itself declared, which is the rule a storage-defined class has to
+    // answer by too (`instanceof_walks_the_script_to_native_chain` records
+    // them): an instance answers its own class's name, its script base
+    // class's name, and the native base class's name — whichever name the
+    // instance is reached by, and however long ago the class was declared.
     assert_eq!(
         env.eval_int("stored instanceof \"StoredTimer\""),
         1,
         "global.X from execStorage yields a constructible class"
     );
     assert_eq!(
+        env.eval_int("stored instanceof \"StoredChild\""),
+        0,
+        "the subclass's name is not the base class's"
+    );
+    assert_eq!(
         env.eval_int("stored2 instanceof \"Timer\""),
         1,
         "the storage-defined subclass extends the native Timer"
+    );
+    env.run("var stored3 = new global.StoredChild(function() {});");
+    assert_eq!(
+        env.eval_int("stored3 instanceof \"StoredTimer\""),
+        1,
+        "a script base class's name crosses with the instance"
+    );
+    assert_eq!(
+        env.eval_int("stored3 instanceof \"StoredChild\""),
+        1,
+        "and so does the class the instance was made from"
+    );
+    assert_eq!(
+        env.eval_int("stored3 instanceof global.StoredTimer"),
+        0,
+        "an object operand is still not a class-name string"
+    );
+    // A crossed instance is published behind an engine dictionary that mirrors
+    // the Rust object, so its name list starts with the dictionary's own name
+    // and `Scripts.getClassNames` on a crossed instance is not the engine's
+    // descendant-first list; the engine's own instance carries only the names
+    // its class body and its extends-calls added, most derived first
+    // (ScriptMgnIntf.cpp:1497, tjsObject.cpp:2233, tjsInterCodeExec.cpp:2252).
+    // A class question walks the whole list, so the extra name changes none of
+    // the answers above — the record below keeps the divergence visible.
+    assert_eq!(
+        env.eval_int("stored3 instanceof \"Dictionary\""),
+        1,
+        "the anchor's own name is on the same list"
     );
 }
 

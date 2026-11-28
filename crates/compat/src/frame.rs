@@ -107,6 +107,7 @@ pub trait FrameBody {
 /// Returns the first error a poll reports. The remaining polls do not run
 /// after it, and the frame's remaining work is skipped.
 pub fn run_frame_body(body: &mut dyn FrameBody, ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    eprintln!("DEBUG run_frame_body entered");
     // Request the 1500 ms TJS object rehash before any script poll. An object
     // that grew past its initial bucket count rebuilds its member table on
     // the next property access, so the frame's handlers walk the rebuilt

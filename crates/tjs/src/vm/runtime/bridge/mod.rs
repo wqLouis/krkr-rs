@@ -1166,7 +1166,7 @@ fn host_token(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Option<i64>, Objec
     }
 }
 
-/// Copies a Rust object's members onto its engine anchor.
+/// Copies a Rust object's class names and members onto its engine anchor.
 ///
 /// With `preserve_properties`, a name the anchor already holds as a native
 /// property keeps that property: the Rust member is the value the property
@@ -1184,6 +1184,7 @@ fn mirror_object(
         return Ok(());
     }
     stack.push(pointer);
+    mirror_class_names(engine, anchor, &**object)?;
     let mut members = Vec::new();
     object
         .enum_members(MemberFlags::NONE, &mut |name, _flags, value| {
@@ -1203,6 +1204,40 @@ fn mirror_object(
     Ok(())
 }
 
+/// Copies a Rust object's class names onto its engine anchor.
+///
+/// The Rust object is where a name is recorded: a class's own code adds the
+/// class's name to the object it makes, and the names of the classes it extends
+/// reach the object the same way. The engine answers a class question from the
+/// names its own object carries, and the anchor is the engine's copy of that
+/// object, so the names are mirrored onto it as the members are. A name the
+/// anchor already carries is not added a second time: the same object is
+/// published again on every crossing.
+fn mirror_class_names(
+    engine: &Tjs2Engine,
+    anchor: Tjs2ValueId,
+    object: &dyn Dispatch,
+) -> Result<(), ObjectError> {
+    let names = object.class_names();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let present = engine
+        .class_names(anchor)
+        .map_err(|_| ObjectError::CallNotServed)?;
+    let mut present = names_of(engine, present)?;
+    for name in names {
+        if present.contains(&name) {
+            continue;
+        }
+        engine
+            .add_class_name(anchor, &name.to_string())
+            .map_err(|_| ObjectError::CallNotServed)?;
+        present.push(name);
+    }
+    Ok(())
+}
+
 /// Whether the anchor's member is a native class property rather than a value.
 fn anchor_member_is_property(
     engine: &Tjs2Engine,
@@ -1215,13 +1250,13 @@ fn anchor_member_is_property(
         &name.to_string(),
         crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
     ) {
+        // A native function does not implement the class question: it is code,
+        // not a property, so the mirror records the member as a function without
+        // asking the engine a question it refuses.
+        Ok(MemberShape::Object(_)) if callable => Ok(false),
         Ok(MemberShape::Object(object)) => match engine.is_instance_of(object.raw_id(), "Property")
         {
             Ok(answer) => Ok(answer),
-            // A native function does not implement the class question. It is
-            // code and not a property, so the answer is false rather than a
-            // refusal of the mirror.
-            Err(_) if callable => Ok(false),
             Err(_) => Err(ObjectError::CallNotServed),
         },
         Ok(
