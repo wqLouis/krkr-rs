@@ -1148,8 +1148,7 @@ impl Engine {
     ) -> Result<FrameReport, EngineError> {
         self.last_now_ms = Some(now_ms);
         self.sync_presentation();
-        let debug_fired = deliver_due(&mut self.timer, now_ms);
-        eprintln!("DEBUG run_frame now={now_ms} dt={dt_ms} fired={debug_fired}");
+        deliver_due(&mut self.timer, now_ms);
         // The storage barrier: the reads the previous frame scheduled are
         // published before the hook runs, so a read the script makes now
         // finds its result ready.

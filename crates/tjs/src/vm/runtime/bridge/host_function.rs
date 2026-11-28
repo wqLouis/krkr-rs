@@ -280,11 +280,6 @@ pub(super) extern "C" fn dispatch_host_function(
             "the script scope of this native function is gone",
         );
     };
-    eprintln!(
-        "DEBUG HostFunction root={:p} global={}",
-        Rc::as_ptr(&root),
-        scope_global(&root).is_some()
-    );
 
     let count = match usize::try_from(argc) {
         Ok(count) => count,

@@ -345,12 +345,18 @@ impl Dispatch for ObjThisContext {
             .primary
             .prop_set(name, flags, value, self.receiver(objthis));
         match answer {
-            Err(ObjectError::MemberNotFound) => match self.second() {
-                Some(second) => {
-                    second.prop_set(name, flags, value, self.second_receiver(objthis, second))
+            // A write the front object refuses because it must already hold the
+            // name is one the scope chain still answers: the name lives on the
+            // object behind it, and a bare assignment in a receiver's scope
+            // reaches that object's member, not the receiver's.
+            Err(error @ (ObjectError::MemberNotFound | ObjectError::MemberMustExist)) => {
+                match self.second() {
+                    Some(second) => {
+                        second.prop_set(name, flags, value, self.second_receiver(objthis, second))
+                    }
+                    None => Err(error),
                 }
-                None => Err(ObjectError::MemberNotFound),
-            },
+            }
             other => other,
         }
     }
