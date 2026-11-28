@@ -36,10 +36,14 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 use tjs::vm::runtime::array::ArrayObject;
+use tjs::vm::runtime::bridge::global_members;
 use tjs::vm::runtime::dictionary::{
     BINARY_HEADER, ClassNames, read_structure, structure_binary, structure_text,
 };
-use tjs::vm::runtime::engine::{EngineError, eval, run};
+use tjs::vm::runtime::engine::{
+    EngineError, ScriptOptions, eval, run, run_loaded_with_members_options,
+};
+use tjs::vm::runtime::exec::bytecode;
 use tjs::vm::runtime::exec::throw::{Unwind, message_of};
 use tjs::vm::runtime::message::{TJS_DIVIDE_BY_ZERO, default_text};
 use tjs::vm::runtime::object::{Dispatch, MemberFlags};
@@ -141,15 +145,20 @@ fn capability_text_script() {
 /// compiled text block runs through. The storage path the game uses reaches
 /// that loader (`crates/compat/src/natives/scripts.rs`, `execute_bytecode`).
 ///
-/// The loader's reader exists in this tree
-/// (`crates/tjs/src/vm/runtime/exec/bytecode.rs`) but the `tjs` crate does not
-/// export it yet, so the entry the row's test has to call is not there. This
-/// function is where the call goes: `bytecode::load(container)`, then
-/// `run_loaded_with_members_options` on the block it answers.
-fn run_compiled(_engine: &Rc<Tjs2Engine>, _container: &[u8]) -> Result<String, String> {
-    Err("the tjs crate does not export the TJS2100 loader: \
-         `tjs::vm::runtime::exec::bytecode::load` is not a public entry yet"
-        .to_string())
+/// The loader reads the container back into the block its writer exported
+/// (`crates/tjs/src/vm/runtime/exec/bytecode.rs`), and that block runs through
+/// the same entry a compiled text block runs through.
+fn run_compiled(engine: &Rc<Tjs2Engine>, container: &[u8]) -> Result<String, String> {
+    let block = bytecode::load(container).map_err(|error| format!("{error}"))?;
+    run_loaded_with_members_options(
+        Rc::clone(engine),
+        block,
+        global_members(),
+        "capability",
+        ScriptOptions::default(),
+    )
+    .map(|value| text(&value))
+    .map_err(|error| format!("{error:?}"))
 }
 
 // reference/krkr2/cpp/core/tjs2/tjsByteCodeLoader.cpp:18-30 — a compiled
