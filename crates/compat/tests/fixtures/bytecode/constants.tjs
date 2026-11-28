@@ -1,0 +1,5 @@
+var small = -128 + 127;
+var narrow = 30000 - 60000;
+var integer = 1000000000 + 1000000000;
+var floating = 1.5 * 4.0 - 0.25;
+var result = small;

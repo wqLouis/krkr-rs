@@ -49,7 +49,7 @@ fn text(value: &Variant) -> String {
 /// The object an answer holds, kept for the engine's later calls.
 fn retain_object(core: &EngineCore, value: &Variant) -> RetainedId {
     match value {
-        Variant::Object(closure) if closure.object.is_some() => core.retain(value.clone()),
+        Variant::Object(closure) if closure.object().is_some() => core.retain(value.clone()),
         other => panic!("the answer is not an object: {other:?}"),
     }
 }

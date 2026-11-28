@@ -356,6 +356,41 @@ fn failing_storage_script_logs_its_source_window() {
     assert!(failure.contains("     3| throw \"boom\";"), "{failure}");
 }
 
+/// A failure inside a function another script declared is reported at the
+/// declaring script's line, with that script's statement.
+#[test]
+fn a_failure_in_another_scripts_function_names_its_own_script_and_line() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("game dir");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(
+        dir.join("data/declarer.tjs"),
+        b"function raises_here() {\n    var not_a_function = 1;\n    not_a_function();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("data/caller.tjs"),
+        b"// caller line 1\n// caller line 2\n// caller line 3\n// caller line 4\nraises_here();\n",
+    )
+    .unwrap();
+
+    env.run("Scripts.execStorage('data/declarer.tjs');");
+    let message = env.error("Scripts.execStorage('data/caller.tjs')");
+
+    // A script error carries the block it was raised in and the line there
+    // (`reference/krkr2/cpp/core/tjs2/tjsError.cpp:79-92`), and a raise names
+    // the raising context's own block (`:191-203`). A declared function is a
+    // value of the block that declared it, so its failure belongs to that
+    // script, not to the caller's.
+    assert!(message.contains("declarer.tjs(3):"), "{message}");
+    assert!(
+        message.contains("declarer.tjs(3): not_a_function(); — "),
+        "{message}"
+    );
+    assert!(!message.contains("caller.tjs("), "{message}");
+}
+
 #[test]
 fn successful_storage_script_logs_no_source() {
     let _lock = vm_lock();
@@ -630,7 +665,7 @@ const OPCODE_SCRIPTS: &[(&str, &str)] = &[
     // VM_CHS: the sign change.
     ("p_chs", "var p_chs = -12;"),
     // VM_INV: the invalidation.
-    ("p_inv", "var o = %[v: 1]; invalidate o; var p_inv = 1;"),
+    ("p_inv", "var o = []; invalidate o; var p_inv = 1;"),
     // VM_CHKINV: the validity check.
     ("p_chkinv", "var o = %[v: 1]; var p_chkinv = isvalid o;"),
     // VM_TYPEOF: the type name of a value.
@@ -728,39 +763,79 @@ const OPCODE_SCRIPTS: &[(&str, &str)] = &[
     // VM_DEBUGGER: the debugger statement.
     ("p_debugger", "debugger; var p_debugger = 1;"),
 ];
+/// The opcode scripts whose text form the executor does not serve yet: a
+/// property object's read and write (`*pr`). Their containers still have to
+/// load, and every other script's text and container have to answer alike.
+const EXECUTOR_UNRUNNABLE: &[&str] = &["p_propass", "p_propvariant"];
+
 /// Every script the opcode table names compiles to the reference's container
-/// through `Scripts.compileStorage`, and `Scripts.execStorage` refuses that
-/// container by name: the Rust executor has no bytecode loader.
+/// through `Scripts.compileStorage`, and that container runs: the loader reads
+/// the writer's own bytes, and the block it builds answers what the text form
+/// answers.
 ///
 /// The writer still has to accept every opcode the generator emits, so a
-/// source form that fails to compile is a writer finding even though the
-/// compiled form cannot run here.
+/// source form that fails to compile is a writer finding; and a container the
+/// loader cannot read is a loader finding even though the text ran. A script
+/// whose text form the executor cannot run is loaded but not executed, so the
+/// property object's read and write are still held to the loader's decoder.
 #[test]
-fn every_opcode_compiles_to_refused_bytecode() {
+fn every_opcode_compiles_to_a_runnable_container() {
     let _lock = vm_lock();
-    let env = common::Env::with_storage();
     for (name, source) in OPCODE_SCRIPTS {
-        let compiled = compile_fixture(
-            &env,
-            source,
-            &format!("data/{name}_src.tjs"),
-            &format!("data/{name}.tjsb"),
-        );
-        let bytes = std::fs::read(env.game_dir().unwrap().join(&compiled)).unwrap();
+        let probe = format!("typeof {name}");
+        let text = common::Env::with_storage();
+        let source_name = format!("data/{name}_src.tjs");
+        let compiled = compile_fixture(&text, source, &source_name, &format!("data/{name}.tjsb"));
+        let text_answer = match text.eval(&format!("Scripts.execStorage({source_name:?});")) {
+            Ok(_) => Some(text.eval_ok(&probe)),
+            Err(error) => {
+                assert!(
+                    EXECUTOR_UNRUNNABLE.contains(name),
+                    "{name}: the text form did not run: {error}"
+                );
+                None
+            }
+        };
+        let bytes = std::fs::read(text.game_dir().unwrap().join(&compiled)).unwrap();
         assert_eq!(
             &bytes[..8],
             b"TJS2100\0",
             "{name}: the writer must emit the bytecode tag"
         );
-        let error = env.error(&format!("Scripts.execStorage({compiled:?});"));
-        assert!(error.contains("TJS2100"), "{name}: {error}");
-        assert!(error.contains("unsupported"), "{name}: {error}");
+        drop(text);
+
+        let Some(text_answer) = text_answer else {
+            match tjs::vm::runtime::exec::bytecode::load(&bytes) {
+                Ok(_) => continue,
+                Err(error) => panic!("{name}: the loader refused the container: {error}"),
+            }
+        };
+
+        let bytecode = common::Env::with_storage();
+        let destination = bytecode.game_dir().unwrap().join(&compiled);
+        std::fs::create_dir_all(destination.parent().expect("the container's directory"))
+            .expect("create the container's directory");
+        std::fs::write(&destination, &bytes).unwrap();
+        bytecode.run(&format!("Scripts.execStorage({compiled:?});"));
+        assert_eq!(
+            text_answer,
+            bytecode.eval_ok(&probe),
+            "{name}: the compiled form answers what the text form answered"
+        );
     }
 }
 
 // ---------------------------------------------------------------------------
 // Precompiled bytecode
 // ---------------------------------------------------------------------------
+
+/// The message the loader raises for every compiled-script container it
+/// refuses.
+///
+/// (`reference/cpp/core/tjs2/tjsScriptCache.cpp:206-212` raises
+/// `TJSByteCodeBroken` for every container the loader refuses, and
+/// `reference/cpp/core/tjs2/tjsError.h:332-334` holds its text.)
+const BYTECODE_BROKEN: &str = "Bytecode read error. File is broken or it's not bytecode file.";
 
 /// Compile `source` (written at `source_name`) to `compiled_name` with the
 /// VM's own `Scripts.compileStorage`, and return the compiled storage name.
@@ -787,11 +862,11 @@ fn compile_fixture(
     );
     compiled_name.to_string()
 }
+
 /// `Scripts.compileStorage` writes the reference's container, and
-/// `Scripts.execStorage` refuses that container by name instead of decoding it
-/// as text or running it through the vendored loader.
+/// `Scripts.execStorage` runs it: the storage defines its own member.
 #[test]
-fn exec_storage_refuses_compiled_bytecode() {
+fn exec_storage_runs_compiled_bytecode() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -804,30 +879,33 @@ fn exec_storage_refuses_compiled_bytecode() {
     // The writer emits the container's own tag.
     assert_eq!(&bytes[..8], b"TJS2100\0", "compiled bytecode tag");
 
-    let error = env.error(&format!("Scripts.execStorage({compiled:?});"));
-    assert!(
-        error.contains(&compiled),
-        "the refusal names the storage: {error}"
-    );
-    assert!(
-        error.contains("TJS2100"),
-        "the refusal names the tag: {error}"
-    );
-    assert!(
-        error.contains("unsupported"),
-        "the refusal names the decision: {error}"
-    );
-    assert_eq!(
-        env.eval_ok("typeof global.bytecode_ran"),
-        TjsValue::String("undefined".to_string())
-    );
+    env.run(&format!("Scripts.execStorage({compiled:?});"));
+    assert_eq!(env.eval_ok("bytecode_ran"), TjsValue::Integer(42));
 }
 
-/// A refused compiled script has no text source to reprint: the diagnostic
-/// names the bytecode path instead of dumping decoded nonsense, and the
-/// refusal happens before any decode, so there is no source window.
+/// A compiled storage runs once and its members outlive the call: the block's
+/// top level registers its declarations on the same global object a text
+/// script registers them on.
 #[test]
-fn refused_bytecode_logs_no_source_excerpt() {
+fn a_compiled_script_declares_on_the_global_object() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let compiled = compile_fixture(
+        &env,
+        "function compiled_answer() { return 6 * 7; } var compiled_value = compiled_answer();",
+        "data/decl_src.tjs",
+        "data/decl.tjsb",
+    );
+    env.run(&format!("Scripts.execStorage({compiled:?});"));
+    assert_eq!(env.eval_ok("compiled_value"), TjsValue::Integer(42));
+    assert_eq!(env.eval_ok("compiled_answer()"), TjsValue::Integer(42));
+}
+
+/// A compiled storage that raises reports its failure with no source excerpt:
+/// the container carries no text, so the diagnostic names the bytecode path
+/// instead of dumping decoded nonsense.
+#[test]
+fn a_failing_compiled_script_logs_no_source_excerpt() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -840,7 +918,10 @@ fn refused_bytecode_logs_no_source_excerpt() {
     assert_eq!(&bytes[..8], b"TJS2100\0", "compiled bytecode tag");
 
     let (result, logs) = capture_logs(|| env.error(&format!("Scripts.execStorage({compiled:?})")));
-    assert!(!result.is_empty(), "expected a bytecode failure");
+    assert!(
+        result.contains("boom"),
+        "the failure names the value: {result}"
+    );
     let failure = logs
         .iter()
         .find(|line| line.contains("script failure"))
@@ -862,11 +943,14 @@ fn exec_storage_still_runs_plain_text() {
     assert_eq!(env.eval_ok("text_path_ran"), TjsValue::Integer(7));
 }
 
-/// Corrupt `TJS2100` data is refused by name, never decoded as text: the
-/// Rust executor has no bytecode loader, so it does not inspect the container
-/// it cannot run.
+/// A container whose constant pool's tag is not the one the layout puts there
+/// is refused with the loader's own message, never decoded as text.
+///
+/// (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:53-56`: the tag is checked
+/// before the pool is read, and `tjsScriptCache.cpp:206-212` raises the
+/// loader's one refusal for it.)
 #[test]
-fn corrupt_bytecode_is_refused_by_name() {
+fn corrupt_bytecode_is_refused_with_the_loaders_message() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -877,22 +961,24 @@ fn corrupt_bytecode_is_refused_by_name() {
     );
     let path = env.game_dir().unwrap().join(&compiled);
     let mut bytes = std::fs::read(&path).unwrap();
-    // Flip the DATA tag at offset 12 while keeping the `TJS2100` header, so
-    // the loader recognizes bytecode and then rejects it. The full length is
-    // kept, so the loader's size check stays in bounds.
-    // (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:53-56`)
+    // Flip the DATA tag at offset 12 while keeping the `TJS2100` header: the
+    // file's size is unchanged, so the loader reaches the pool's tag.
     bytes[12] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
 
     let message = env.error(&format!("Scripts.execStorage({compiled:?})"));
-    assert!(message.contains("TJS2100"), "{message}");
-    assert!(message.contains("unsupported"), "{message}");
+    assert!(message.contains(BYTECODE_BROKEN), "{message}");
+    assert_eq!(
+        env.eval_ok("typeof global.corrupt_probe"),
+        TjsValue::String("undefined".to_string()),
+        "nothing of the refused container ran"
+    );
 }
 
-/// A truncated `TJS2100` blob is refused by name, not decoded as text: the
-/// Rust executor refuses the tag before it reads any header field.
+/// A container that was cut short is refused with the loader's own message:
+/// the size it declares is not the size it has, so no section is read.
 #[test]
-fn truncated_bytecode_is_refused_by_name() {
+fn truncated_bytecode_is_refused_with_the_loaders_message() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -903,42 +989,47 @@ fn truncated_bytecode_is_refused_by_name() {
     );
     let path = env.game_dir().unwrap().join(&compiled);
     let mut bytes = std::fs::read(&path).unwrap();
-    // Keep the header (tag, version, declared size) and cut the payload: the
-    // declared size no longer matches the buffer, which the loader rejects
-    // before it touches the data area.
+    let declared = bytes.len();
+    // Keep the header and cut the payload: the declared size no longer
+    // matches the buffer, which the loader rejects before the data area.
     bytes.truncate(bytes.len() / 2);
     std::fs::write(&path, &bytes).unwrap();
 
     let message = env.error(&format!("Scripts.execStorage({compiled:?})"));
-    assert!(message.contains("TJS2100"), "{message}");
-    assert!(message.contains("unsupported"), "{message}");
+    assert!(message.contains(BYTECODE_BROKEN), "{message}");
+    assert!(
+        declared > bytes.len(),
+        "the header declared more than the cut file holds"
+    );
 }
 
-/// A file whose header looks like bytecode is refused as bytecode and is not
-/// run as text. The error names the tag and the missing loader, not the text
-/// lexer, so the decision is observable.
+/// A file whose header looks like the container is handled as one and is not
+/// run as text: the loader's refusal names the broken container, not the text
+/// lexer.
 #[test]
 fn magic_prefixed_text_is_refused_as_bytecode_not_run_as_text() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let dir = env.game_dir().unwrap();
-    // `TJS2100\0` (the bytecode tag) followed by a bogus declared size and
-    // text: the loader recognizes bytecode and then rejects it.
+    // `TJS2100\0` (the container's tag, version included) followed by a
+    // bogus declared size and text.
     let mut bytes = b"TJS2100\0".to_vec();
     bytes.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
     bytes.extend_from_slice(b"this is text, not bytecode, but it is long enough");
     std::fs::write(dir.join("fake.tjsb"), &bytes).unwrap();
 
     let message = env.error("Scripts.execStorage('fake.tjsb')");
-    assert!(message.contains("TJS2100"), "{message}");
-    assert!(message.contains("unsupported"), "{message}");
+    assert!(message.contains(BYTECODE_BROKEN), "{message}");
+    assert!(
+        !message.contains("syntax error"),
+        "the bytes are not compiled to text: {message}"
+    );
 }
 
-/// A magic-prefixed blob shorter than the reference's fixed header is refused
-/// by name, not read as a truncated container: the tag alone selects the
-/// refusal.
+/// A magic-prefixed blob shorter than the container's fixed header is refused
+/// as a broken container, not read as platform text.
 #[test]
-fn short_magic_prefixed_blob_is_refused_by_name() {
+fn short_magic_prefixed_blob_is_refused_as_truncated() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let dir = env.game_dir().unwrap();
@@ -953,8 +1044,7 @@ fn short_magic_prefixed_blob_is_refused_by_name() {
     ] {
         std::fs::write(dir.join(name), &bytes).unwrap();
         let message = env.error(&format!("Scripts.execStorage({name:?})"));
-        assert!(message.contains("TJS2100"), "{name}: {message}");
-        assert!(message.contains("unsupported"), "{name}: {message}");
+        assert!(message.contains(BYTECODE_BROKEN), "{name}: {message}");
     }
 }
 

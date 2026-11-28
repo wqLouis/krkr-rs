@@ -206,7 +206,7 @@ fn unpack(bytes: &[u8], parameters: &[Variant]) -> Result<Variant, Refused> {
 /// The answer below an array the member answered.
 fn array(answer: Result<Variant, Refused>) -> Result<Rc<dyn Dispatch>, Refused> {
     match answer? {
-        Variant::Object(closure) => closure.object.ok_or(Refused),
+        Variant::Object(closure) => closure.object().cloned().ok_or(Refused),
         _ => Err(Refused),
     }
 }
@@ -339,10 +339,7 @@ fn replay(probe: &str) -> Result<Variant, Refused> {
         "replace_regex" => {
             let regexp = RegExpObject::new(&[Variant::from("1")]).map_err(|_refused| Refused)?;
             let object: Rc<dyn Dispatch> = regexp;
-            let pattern = Variant::Object(Closure {
-                object: Some(object.clone()),
-                objthis: Some(object),
-            });
+            let pattern = Variant::Object(Closure::bound(object));
             call(StringMember::Replace, "a1b", &[pattern, Variant::from("X")])
         }
         "replace_text_pattern" => call(

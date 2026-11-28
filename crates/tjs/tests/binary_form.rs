@@ -283,10 +283,7 @@ fn frame(cell: &Cell) -> Rc<ArrayObject> {
 /// holds one.
 fn object_value<T: Dispatch + 'static>(container: Rc<T>) -> Variant {
     let handle: Rc<dyn Dispatch> = container;
-    Variant::Object(Closure {
-        object: Some(Rc::clone(&handle)),
-        objthis: Some(handle),
-    })
+    Variant::Object(Closure::bound(handle))
 }
 
 /// The structured text of the value the reader answered.
@@ -295,10 +292,9 @@ fn text_of(value: &Variant) -> String {
         panic!("the recorded file describes an object: {value:?}");
     };
     let object = closure
-        .object
-        .as_deref()
+        .object()
         .expect("the recorded file describes an object");
-    let text = structure_text(object, &ClassNames).expect("the value has a text form");
+    let text = structure_text(&**object, &ClassNames).expect("the value has a text form");
     String::from_utf16(text.as_utf16()).expect("the save text is valid UTF-16")
 }
 

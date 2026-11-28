@@ -116,7 +116,7 @@ impl Dictionaries {
 
 impl StructObjects for Dictionaries {
     fn dictionary(&self, value: &Closure) -> Option<&Dictionary> {
-        value.object.as_ref().and_then(|object| {
+        value.object().and_then(|object| {
             self.entries
                 .iter()
                 .find(|(handle, _)| Rc::ptr_eq(handle, object))
@@ -394,30 +394,13 @@ fn saved_dictionary(objects: &mut Dictionaries) -> Rc<Dictionary> {
     let deep = Rc::new(Dictionary::new());
     let deep_handle = objects.register(&deep);
     write(&deep, "x", Variant::from("y"));
-    write(
-        &nested,
-        "deep",
-        Variant::Object(Closure {
-            object: Some(deep_handle),
-            objthis: None,
-        }),
-    );
+    write(&nested, "deep", Variant::Object(Closure::new(deep_handle)));
     write(
         &dictionary,
         "nested",
-        Variant::Object(Closure {
-            object: Some(nested_handle),
-            objthis: None,
-        }),
+        Variant::Object(Closure::new(nested_handle)),
     );
-    write(
-        &dictionary,
-        "self",
-        Variant::Object(Closure {
-            object: Some(handle),
-            objthis: None,
-        }),
-    );
+    write(&dictionary, "self", Variant::Object(Closure::new(handle)));
     dictionary
 }
 

@@ -1,0 +1,12 @@
+var result = 0;
+try {
+  try {
+    throw "boom";
+  } catch (inner) {
+    result = result + 1;
+    throw inner;
+  }
+} catch (outer) {
+  result = result + (outer == "boom" ? 10 : 100);
+}
+result = result + 7;

@@ -376,10 +376,13 @@ const FAILURE_SOURCE_BYTES: usize = 8 * 1024;
 /// Lines printed from the head when an error names no line.
 const FAILURE_HEAD_LINES: usize = 40;
 
-/// The source line a script error names, from the `<block>(<line>): <message>`
-/// form the VM's error conversion produces (`tjs2_abi.cpp`
-/// `make_error_message`). Returns `None` when no such prefix is present.
-fn error_source_line(error: &str) -> Option<usize> {
+/// A script error's reported position, split from the message after it.
+///
+/// The error text spells the position as `<block>(<line>): <message>`. The
+/// parts are the line, the prefix up to and including the colon, and the
+/// message with the space after the colon removed. `None` when the text
+/// carries no such position.
+fn error_position(error: &str) -> Option<(usize, &str, &str)> {
     let bytes = error.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -393,12 +396,50 @@ fn error_source_line(error: &str) -> Option<usize> {
                 end += 1;
             }
             if end > i + 1 && bytes.get(end) == Some(&b')') && bytes.get(end + 1) == Some(&b':') {
-                return Some(value);
+                let colon = end + 1;
+                let rest = if bytes.get(colon + 1) == Some(&b' ') {
+                    &error[colon + 2..]
+                } else {
+                    &error[colon + 1..]
+                };
+                return Some((value, &error[..=colon], rest));
             }
         }
         i += 1;
     }
     None
+}
+
+/// The source line a script error names.
+///
+/// Returns `None` when no position is present.
+fn error_source_line(error: &str) -> Option<usize> {
+    error_position(error).map(|(line, _, _)| line)
+}
+
+/// The failure text with the statement it names, when the source holds it.
+///
+/// The reported position stays where it is and the message after it is kept
+/// verbatim; the statement is shown between them, so a reader sees which line
+/// the failure is about without opening the game's storage:
+/// `Initialize.tjs(13): if(...){ — Cannot convert the variable type (() to
+/// Object)`.
+fn describe_failure(source: &str, error: &str) -> String {
+    let Some((line, prefix, rest)) = error_position(error) else {
+        return error.to_owned();
+    };
+    let Some(text) = source
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .nth(line.saturating_sub(1))
+    else {
+        return error.to_owned();
+    };
+    let statement = text.trim();
+    if statement.is_empty() {
+        return error.to_owned();
+    }
+    format!("{prefix} {statement} — {rest}")
 }
 
 /// The longest prefix of `text` that is at most `max_bytes` long and ends on
@@ -415,11 +456,11 @@ fn clip_to_bytes(text: &str, max_bytes: usize) -> &str {
 }
 
 /// Build the `debug` diagnostic for a script whose execution failed: the
-/// error, then a numbered excerpt of the decoded source. When the error names
-/// a line, the excerpt always contains that line and grows outward on both
-/// sides until the byte cap is reached; when it names none, the excerpt is the
-/// head of the script. The excerpt is bounded by [`FAILURE_SOURCE_BYTES`] and
-/// states what was left out.
+/// error, then a numbered excerpt of the source the reported line belongs to.
+/// When the error names a line, the excerpt always contains that line and grows
+/// outward on both sides until the byte cap is reached; when it names none, the
+/// excerpt is the head of the script. The excerpt is bounded by
+/// [`FAILURE_SOURCE_BYTES`] and states what was left out.
 fn script_failure_message(name: &str, source: &str, error: &str) -> String {
     let lines: Vec<&str> = source
         .split('\n')
@@ -553,20 +594,12 @@ fn load_storage_text(
     decode_storage_text(name, &bytes, encoding)
 }
 
-/// The tag of a compiled TJS2 script file.
-const BYTECODE_TAG: &[u8] = b"TJS2100\0";
-
-/// Whether `bytes` are the compiled-script container's magic.
+/// Whether `bytes` are a compiled script's container.
+///
+/// The tag is the loader's own: a file that starts with it is a compiled
+/// script, whatever its extension says, and every other file is text.
 fn is_bytecode(bytes: &[u8]) -> bool {
-    bytes.starts_with(BYTECODE_TAG)
-}
-
-/// The error a compiled storage raises until the Rust executor has a loader.
-fn unsupported_bytecode(name: &str) -> String {
-    format!(
-        "Scripts: '{name}': precompiled TJS2 bytecode (TJS2100) is unsupported: \
-         the Rust executor has no bytecode loader"
-    )
+    tjs::vm::runtime::exec::bytecode::is_bytecode(bytes)
 }
 
 /// The globals the script entries share.
@@ -656,9 +689,10 @@ pub(crate) fn run_text(
 /// `TVPExtractStorageName` of the placed path) and runs with `context` as its
 /// `this` (`nullptr` for the global object).
 ///
-/// A compiled `TJS2100` storage is refused by name: the Rust executor has no
-/// bytecode loader, and the vendored loader dies with the inter-code bridge.
-/// Every other storage is decoded as text and run through the Rust entry.
+/// A storage that holds the compiled-script container runs as a block: the
+/// loader makes the block, and the block runs through the same entry a
+/// compiled text runs through. Every other storage is decoded as text and run
+/// through the Rust entry.
 struct StorageScript<'a> {
     storage: &'a Storage,
     name: &'a str,
@@ -668,6 +702,46 @@ struct StorageScript<'a> {
     expression: bool,
     encoding: Option<&'a str>,
     services: Option<&'a CompatServices>,
+}
+
+/// Runs a storage that holds the compiled-script container.
+///
+/// The bytes become a block, and the block runs with the global object and
+/// the `this` a text script gets, so the two paths reach the engine one way.
+/// The `expression` flag is not consulted: the block carries the code the
+/// compiler produced, so a storage compiled as an expression answers its
+/// value and a storage compiled as a script runs its top level.
+fn execute_bytecode(
+    engine: &Tjs2Engine,
+    bytes: &[u8],
+    name: &str,
+    block_name: &str,
+    context: *mut c_void,
+    services: Option<&CompatServices>,
+) -> Result<RetainedValue, String> {
+    let block = match tjs::vm::runtime::exec::bytecode::load(bytes) {
+        Ok(block) => block,
+        Err(error) => {
+            let error = format!("Scripts: '{name}': {error}");
+            log_bytecode_failure(name, &error);
+            return Err(error);
+        }
+    };
+    let globals = script_globals(services);
+    let shared = std::rc::Rc::new(engine.share());
+    let answer = runtime_engine::run_loaded_with_members_options(
+        shared,
+        block,
+        std::rc::Rc::clone(&globals),
+        block_name,
+        script_options(context, 0, true),
+    );
+    let result = match answer {
+        Ok(answer) => runtime_engine::retained_value_with_members(engine, answer, &globals)
+            .map_err(|error| error.to_string()),
+        Err(failure) => Err(failure.diagnostic()),
+    };
+    result.inspect_err(|error| log_bytecode_failure(name, error))
 }
 
 fn execute_storage(
@@ -690,9 +764,7 @@ fn execute_storage(
         if log::log_enabled!(log::Level::Debug) {
             log_script_read(name, &bytes, Some("precompiled bytecode"));
         }
-        let error = unsupported_bytecode(name);
-        log_bytecode_failure(name, &error);
-        return Err(error);
+        return execute_bytecode(engine, &bytes, name, block_name, context, services);
     }
     let decoded = decode_storage_script(name, &bytes, encoding)?;
     let source = decoded.text();
@@ -708,10 +780,24 @@ fn execute_storage(
             script_options(context, 0, true),
             &globals,
         )
-        .map_err(|error| error.to_string())
     };
-    result.inspect_err(|error| {
-        log_script_failure(name, &source, error);
+    result.map_err(|error| {
+        let message = error.to_string();
+        match &error {
+            TextScriptError::Run(failure) => {
+                // A frame of a function another script declared carries that
+                // script's text, so the excerpt and the statement it shows are
+                // the ones the reported line belongs to.
+                let failure_source = failure.source_text().unwrap_or(&source);
+                let described = describe_failure(failure_source, &message);
+                log_script_failure(name, failure_source, &described);
+                described
+            }
+            TextScriptError::Answer(_) => {
+                log_script_failure(name, &source, &message);
+                message
+            }
+        }
     })
 }
 
@@ -740,7 +826,7 @@ fn evaluate_storage(
     block_name: &str,
     context: *mut c_void,
     globals: &SharedGlobals,
-) -> Result<RetainedValue, String> {
+) -> Result<RetainedValue, TextScriptError> {
     match run_text(
         engine,
         source,
@@ -769,9 +855,8 @@ fn evaluate_storage(
                 script_options(context, 0, true),
                 globals,
             )
-            .map_err(|error| error.to_string())
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1345,7 +1430,7 @@ mod tests {
 
     use tjs::Tjs2Engine;
 
-    use super::{error_source_line, script_failure_message};
+    use super::{describe_failure, error_source_line, script_failure_message};
 
     use crate::CompatHost;
     use crate::native_util::test_vm_lock;
@@ -1419,6 +1504,34 @@ mod tests {
         assert_eq!(error_source_line("TJS error: (12): boom"), Some(12));
         assert_eq!(error_source_line("TJS error: boom"), None);
         assert_eq!(error_source_line("TJS error: blocked"), None);
+    }
+
+    /// The reported failure carries the statement it names, keeps the
+    /// position, and keeps the message after it verbatim.
+    #[test]
+    fn a_failure_shows_the_statement_it_names() {
+        let source = "// header\r\nif(!System.createAppLock(\"x\")){\r\n}\r\n";
+        assert_eq!(
+            describe_failure(
+                source,
+                "Initialize.tjs(2): Cannot convert the variable type (() to Object)"
+            ),
+            "Initialize.tjs(2): if(!System.createAppLock(\"x\")){ — Cannot convert the variable type (() to Object)"
+        );
+        // no position, a line past the text, and a text that holds no statement
+        // are reported as the failure already words itself
+        assert_eq!(
+            describe_failure(source, "script exception"),
+            "script exception"
+        );
+        assert_eq!(
+            describe_failure(source, "Initialize.tjs(9): boom"),
+            "Initialize.tjs(9): boom"
+        );
+        assert_eq!(
+            describe_failure("a\n\n", "Initialize.tjs(2): boom"),
+            "Initialize.tjs(2): boom"
+        );
     }
 
     /// An error with no reported line falls back to a bounded head of the

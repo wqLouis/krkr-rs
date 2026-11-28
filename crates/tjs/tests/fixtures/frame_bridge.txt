@@ -1,0 +1,18 @@
+# the engine's answers, recorded by `crates/tjs/examples/frame_bridge_oracle.rs`; regenerate with the command in the example's docs
+outside_call	-	false	ok	1
+set_arg_without_call	-	false	ok	no native method call is active on this engine
+needed_expression	Bridge.needed()	true	ok	1
+needed_assignment	var kept = Bridge.needed();	false	ok	1
+needed_argument	function take(value) { return value; } var kept = take(Bridge.needed());	false	ok	1
+needed_condition	if (Bridge.needed() == 1) { var kept = 1; }	false	ok	1
+needed_member_write	neededAsMemberWrite();	false	ok	1
+needed_array_element	var kept = [Bridge.needed()];	false	ok	1
+needed_statement	Bridge.needed();	false	ok	0
+needed_in_function_statement	function callIt() { Bridge.needed(); } callIt();	false	ok	0
+needed_void	void Bridge.needed();	false	!compile	Syntax error (syntax error)
+stamp_variable	var result = stampVariable();	false	ok	0
+stamp_parameter	var result = stampParameter();	false	ok	0
+stamp_three_variables	var result = stampThree();	false	ok	012
+stamp_member_value	var result = stampMember();	false	ok	5
+stamp_no_arguments	var result = stampNone();	false	ok	no-write
+stamp_out_of_range	var result = outOfRange();	false	ok	out-param index out of range

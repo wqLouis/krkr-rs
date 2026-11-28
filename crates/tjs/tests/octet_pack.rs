@@ -1456,7 +1456,8 @@ fn unpack_member(octet: &Octet, format: &str) -> Vec<Variant> {
     let Variant::Object(closure) = answer else {
         panic!("the answer is not an object");
     };
-    let object: std::rc::Rc<dyn Dispatch> = closure.object.expect("the answer is an array");
+    let object: std::rc::Rc<dyn Dispatch> =
+        closure.object().cloned().expect("the answer is an array");
     let count = object
         .prop_get(&TjsString::from("count"), MemberFlags::NONE, None)
         .expect("the array has a count");

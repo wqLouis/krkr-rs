@@ -615,7 +615,7 @@ fn missing_state(seed: i64, which: usize) -> Result<Variant, RandomError> {
     };
     let object = state_dictionary(&state, None, &[]);
     if let Variant::Object(closure) = &object
-        && let Some(dictionary) = &closure.object
+        && let Some(dictionary) = closure.object()
     {
         dictionary
             .delete_member(&TjsString::from(name), MemberFlags::NONE, None)
@@ -628,10 +628,7 @@ fn missing_state(seed: i64, which: usize) -> Result<Variant, RandomError> {
 /// A dictionary object value.
 fn dictionary() -> Variant {
     let dictionary = Rc::new(Dictionary::new());
-    Variant::Object(Closure {
-        object: Some(dictionary.clone()),
-        objthis: Some(dictionary),
-    })
+    Variant::Object(Closure::bound(dictionary))
 }
 
 /// A state dictionary, with the three members the generator reads.
@@ -660,10 +657,7 @@ fn state_dictionary(
             .prop_set(&TjsString::from(*name), MemberFlags::ENSURE, value, None)
             .expect("the state dictionary takes a member");
     }
-    Variant::Object(Closure {
-        object: Some(dictionary.clone()),
-        objthis: Some(dictionary),
-    })
+    Variant::Object(Closure::bound(dictionary))
 }
 
 /// The object value the state is.

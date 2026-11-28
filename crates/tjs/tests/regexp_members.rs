@@ -705,7 +705,7 @@ fn match_array_field(re: &RegExp, name: &str) -> Result<String, Refused> {
     let Variant::Object(closure) = re.matches() else {
         return Err(Refused::empty());
     };
-    let array = closure.object.as_ref().ok_or_else(Refused::empty)?;
+    let array = closure.object().ok_or_else(Refused::empty)?;
     let value = array
         .prop_get(&TjsString::from(name), MemberFlags::NONE, None)
         .map_err(|_| Refused::empty())?;
@@ -717,7 +717,7 @@ fn match_array_element(re: &RegExp, index: i64) -> Result<Variant, Refused> {
     let Variant::Object(closure) = re.matches() else {
         return Err(Refused::empty());
     };
-    let array = closure.object.as_ref().ok_or_else(Refused::empty)?;
+    let array = closure.object().ok_or_else(Refused::empty)?;
     array
         .prop_get_by_num(index, MemberFlags::NONE, None)
         .map_err(|_| Refused::empty())
@@ -728,7 +728,7 @@ fn array_field(answer: &Variant, name: &str) -> Result<String, Refused> {
     let Variant::Object(closure) = answer else {
         return Err(Refused::empty());
     };
-    let array = closure.object.as_ref().ok_or_else(Refused::empty)?;
+    let array = closure.object().ok_or_else(Refused::empty)?;
     let value = array
         .prop_get(&TjsString::from(name), MemberFlags::NONE, None)
         .map_err(|_| Refused::empty())?;
@@ -740,7 +740,7 @@ fn array_element(answer: &Variant, index: i64) -> Result<String, Refused> {
     let Variant::Object(closure) = answer else {
         return Err(Refused::empty());
     };
-    let array = closure.object.as_ref().ok_or_else(Refused::empty)?;
+    let array = closure.object().ok_or_else(Refused::empty)?;
     let value = array
         .prop_get_by_num(index, MemberFlags::NONE, None)
         .map_err(|_| Refused::empty())?;
@@ -773,7 +773,7 @@ fn split_fields(
     let Variant::Object(closure) = &answer else {
         return Err(Refused::empty());
     };
-    let array = closure.object.as_ref().ok_or_else(Refused::empty)?;
+    let array = closure.object().ok_or_else(Refused::empty)?;
     let count_number: usize = count.parse().map_err(|_| Refused::empty())?;
     let mut fields = Vec::with_capacity(count_number);
     for index in 0..count_number {
@@ -830,10 +830,7 @@ enum Callback {
 /// The object value a callback stands for.
 fn callback(callback: Callback) -> Variant {
     let object: Rc<dyn Dispatch> = Rc::new(Replacement { callback });
-    Variant::Object(Closure {
-        object: Some(object),
-        objthis: None,
-    })
+    Variant::Object(Closure::new(object))
 }
 
 /// A replacement function as an object.
@@ -916,7 +913,7 @@ impl Dispatch for Replacement {
                 let Some(Variant::Object(closure)) = argv.and_then(|values| values.first()) else {
                     return Err(ObjectError::CallNotServed);
                 };
-                let array = closure.object.as_ref().ok_or(ObjectError::CallNotServed)?;
+                let array = closure.object().ok_or(ObjectError::CallNotServed)?;
                 let first = array.prop_get_by_num(0, MemberFlags::NONE, None)?;
                 let second = array.prop_get_by_num(1, MemberFlags::NONE, None)?;
                 let first = first.to_string().map_err(|_| ObjectError::CallNotServed)?;

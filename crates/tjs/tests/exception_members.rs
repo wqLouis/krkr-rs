@@ -421,7 +421,7 @@ fn object_handle(exception: &Exception) -> Rc<dyn Dispatch> {
     let Variant::Object(closure) = object_of(exception) else {
         panic!("the exception is not an object");
     };
-    closure.object.expect("the object is there")
+    closure.object().cloned().expect("the object is there")
 }
 
 /// One member of a constructed exception.
@@ -436,7 +436,7 @@ fn call_finalize(exception: &Exception) -> Variant {
     let Variant::Object(closure) = read(exception, ExceptionMember::Finalize) else {
         panic!("the finalizer is not an object");
     };
-    let finalize = closure.object.expect("the finalizer is there");
+    let finalize = closure.object().cloned().expect("the finalizer is there");
     finalize
         .func_call(&TjsString::new(), Some(&[]), None)
         .expect("the finalizer is callable")
@@ -445,10 +445,7 @@ fn call_finalize(exception: &Exception) -> Variant {
 /// A dictionary value, which is not an exception.
 fn dictionary() -> Variant {
     let dictionary = Rc::new(Dictionary::new());
-    Variant::Object(Closure {
-        object: Some(dictionary.clone()),
-        objthis: Some(dictionary),
-    })
+    Variant::Object(Closure::bound(dictionary))
 }
 
 /// One recorded answer.

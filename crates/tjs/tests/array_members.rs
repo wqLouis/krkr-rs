@@ -8,17 +8,25 @@
 //! model's index space and member operations are the engine's and not only
 //! their own idea of them.
 //!
+//! The index rule has a second check: the probes that pin the write past the
+//! end, the far write, the fractional index, the negative index and the named
+//! key run against a live engine and against the model, so the answers are the
+//! engine's own and not this check's idea of them.
+//!
 //! A record that holds only the header is a failure, not a pass: the table
 //! must be recorded before the check means anything.
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
-use tjs::vm::runtime::array::{ArrayError, ArrayObject, SortOrder};
+use tjs::vm::runtime::array::{ArrayError, ArrayMember, ArrayObject, SortOrder};
+use tjs::vm::runtime::engine_core::EngineCore;
 use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::octet::Octet;
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
+use tjs::{Tjs2Engine, TjsValue};
 
 /// The text a class object has on the right of `instanceof`: its handle, never
 /// its class name (`reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-213`).
@@ -1167,4 +1175,335 @@ fn recorded_answers() -> Vec<Record> {
          `cargo run -p tjs --example array_oracle`"
     );
     records
+}
+
+/// The C++ TJS2 VM is single-threaded; serialise the check that boots it.
+static VM_LOCK: Mutex<()> = Mutex::new(());
+
+/// The guard the check that boots the engine holds.
+fn vm_lock() -> MutexGuard<'static, ()> {
+    VM_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The script that gives the engine its probe function and the array the index
+/// probes act on.
+const INDEX_SETUP: &str = r#"function arrayProbe(value) {
+    return (typeof (value)) + ":" + ("" + value);
+}
+var b = new Array();
+"#;
+
+/// The index probes: the id the check names the rule by, and the expression the
+/// engine evaluates against its own array `b`.
+///
+/// The probes run in this order and share the one array, so an expression that
+/// writes is a change the probes after it see.
+const INDEX_PROBES: &[(&str, &str)] = &[
+    // a write past the end grows the array, and the positions it skips are
+    // holes, not values
+    ("extend_write", "(b[5] = 7)"),
+    ("extend_count", "b.count"),
+    ("extend_hole", "b[3]"),
+    ("extend_hole_typeof", "typeof (b[3])"),
+    ("extend_element", "b[5]"),
+    // a read past the end answers the empty value and does not grow anything
+    ("extend_past_read", "b[99]"),
+    ("extend_past_typeof", "typeof (b[99])"),
+    // an in-range write replaces the element and leaves the count alone
+    ("in_range_write", "(b[1] = 9)"),
+    ("in_range_read", "b[1]"),
+    ("in_range_count", "b.count"),
+    // a far write grows to the position it names, not by one
+    ("far_write", "(b[100] = 1)"),
+    ("far_count", "b.count"),
+    ("far_hole", "b[50]"),
+    ("far_end_hole", "b[99]"),
+    ("far_element", "b[100]"),
+    // a negative index counts from the end, and one below the start is refused
+    ("negative_write", "(b[-1] = 8)"),
+    ("negative_read", "b[100]"),
+    ("negative_beyond_write", "(b[-102] = 8)"),
+    ("negative_beyond_count", "b.count"),
+    // a fractional index is the integer its text names before the point
+    ("fractional_write", "(b[1.5] = 4)"),
+    ("fractional_read", "b[1]"),
+    // a text subscript names an index by the class's own rule, so it grows too
+    ("string_index_write", "(b[\"7\"] = 3)"),
+    ("string_index_read", "b[\"7\"]"),
+    ("shrink", "(b.length = 8)"),
+    ("string_grow_write", "(b[\"12\"] = 5)"),
+    ("string_grow_count", "b.count"),
+    ("string_grow_hole", "b[11]"),
+    ("string_grow_read", "b[\"12\"]"),
+    // a key that names no index is a named member and leaves the count alone
+    ("named_write", "(b[\"text\"] = 1)"),
+    ("named_read", "b[\"text\"]"),
+    ("named_typeof", "typeof (b[\"text\"])"),
+    ("named_count", "b.count"),
+    // a delete shifts the tail down and answers a boolean
+    ("delete_index", "(delete b[1])"),
+    ("delete_read", "b[1]"),
+    ("delete_tail", "b[4]"),
+    ("delete_count", "b.count"),
+    ("delete_past", "(delete b[99])"),
+    ("delete_negative", "(delete b[-1])"),
+    ("delete_negative_count", "b.count"),
+    ("delete_too_negative", "(delete b[-99])"),
+    ("named_delete", "(delete b[\"text\"])"),
+    ("named_delete_typeof", "typeof (b[\"text\"])"),
+    ("named_delete_again", "(delete b[\"text\"])"),
+];
+
+/// The index rule on a live engine and on the model, one probe at a time.
+///
+/// The two sides hold one array each and run the same probes in the same order,
+/// so the state a probe sees is the state the probe before it left. Every
+/// answer — the kind `typeof` names and the text — must be the same, which is
+/// what makes the model's index space the engine's.
+///
+/// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1612-1638 — `PropSetByNum`
+/// resolves a negative index against the count, refuses a write below the
+/// start, and otherwise resizes the sequence to the position plus one before it
+/// stores; reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1377-1392 — a read at a
+/// position the sequence does not reach answers the empty value, the count is
+/// the sequence's size, and `count`/`length` resizes it;
+/// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1652-1684 — a delete shifts the
+/// tail down and a position outside the sequence is a missing member.
+#[test]
+fn the_index_rule_is_the_engines_on_a_live_script_and_on_the_model() {
+    let _lock = vm_lock();
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    engine
+        .exec_script_discard(INDEX_SETUP, "array_members")
+        .expect("the setup runs");
+    let array = ArrayObject::new();
+    for &(probe, expression) in INDEX_PROBES {
+        let call = format!("arrayProbe({expression})");
+        let recorded = match engine.eval(&call, "array_members") {
+            Ok(TjsValue::String(answer)) => split_engine_answer(&answer, probe),
+            Ok(other) => panic!("probe {probe}: the engine answered {other:?}"),
+            Err(_raised) => (String::from("!raise"), String::new()),
+        };
+        let replayed = answer(run_index_probe(&array, probe));
+        assert_eq!(recorded, replayed, "probe {probe}: `{expression}`");
+    }
+}
+
+/// The kind and the text an engine answer holds, unescaped and escaped the way
+/// the record writes it.
+fn split_engine_answer(answer: &str, probe: &str) -> (String, String) {
+    match answer.split_once(':') {
+        Some((kind, text)) => (kind.to_owned(), escaped(text)),
+        None => panic!("probe {probe}: the answer has no kind and text: {answer:?}"),
+    }
+}
+
+/// One index probe's answer on the model's array.
+fn run_index_probe(array: &ArrayObject, probe: &str) -> Result<Variant, ()> {
+    match probe {
+        "extend_write" => {
+            write_num(array, 5, &Variant::from(7i64));
+            Ok(Variant::from(7i64))
+        }
+        "extend_count" => Ok(count(array)),
+        "extend_hole" => read_at(array, 3),
+        "extend_hole_typeof" => typeof_at(array, 3),
+        "extend_element" => read_at(array, 5),
+        "extend_past_read" => read_at(array, 99),
+        "extend_past_typeof" => typeof_at(array, 99),
+        "in_range_write" => {
+            write_num(array, 1, &Variant::from(9i64));
+            Ok(Variant::from(9i64))
+        }
+        "in_range_read" => read_at(array, 1),
+        "in_range_count" => Ok(count(array)),
+        "far_write" => {
+            write_num(array, 100, &Variant::from(1i64));
+            Ok(Variant::from(1i64))
+        }
+        "far_count" => Ok(count(array)),
+        "far_hole" => read_at(array, 50),
+        "far_end_hole" => read_at(array, 99),
+        "far_element" => read_at(array, 100),
+        "negative_write" => {
+            write_num(array, -1, &Variant::from(8i64));
+            Ok(Variant::from(8i64))
+        }
+        "negative_read" => read_at(array, 100),
+        "negative_beyond_write" => {
+            let error = array
+                .prop_set_by_num(-102, MemberFlags::ENSURE, &Variant::from(8i64))
+                .expect_err("the write below the start is refused");
+            assert_eq!(error, ObjectError::MemberNotFound);
+            Err(())
+        }
+        "negative_beyond_count" => Ok(count(array)),
+        "fractional_write" => {
+            write(array, "1.5", &Variant::from(4i64));
+            Ok(Variant::from(4i64))
+        }
+        "fractional_read" => read_at(array, 1),
+        "string_index_write" => {
+            write(array, "7", &Variant::from(3i64));
+            Ok(Variant::from(3i64))
+        }
+        "string_index_read" => read_name(array, "7"),
+        "shrink" => {
+            write(array, "length", &Variant::from(8i64));
+            Ok(Variant::from(8i64))
+        }
+        "string_grow_write" => {
+            write(array, "12", &Variant::from(5i64));
+            Ok(Variant::from(5i64))
+        }
+        "string_grow_count" => Ok(count(array)),
+        "string_grow_hole" => read_at(array, 11),
+        "string_grow_read" => read_name(array, "12"),
+        "named_write" => {
+            write(array, "text", &Variant::from(1i64));
+            Ok(Variant::from(1i64))
+        }
+        "named_read" => read_name(array, "text"),
+        "named_typeof" => typeof_name(array, "text"),
+        "named_count" => Ok(count(array)),
+        "delete_index" => delete_at(array, 1),
+        "delete_read" => read_at(array, 1),
+        "delete_tail" => read_at(array, 4),
+        "delete_count" => Ok(count(array)),
+        "delete_past" => delete_at(array, 99),
+        "delete_negative" => delete_at(array, -1),
+        "delete_negative_count" => Ok(count(array)),
+        "delete_too_negative" => delete_at(array, -99),
+        "named_delete" => delete_name(array, "text"),
+        "named_delete_typeof" => typeof_name(array, "text"),
+        "named_delete_again" => delete_name(array, "text"),
+        other => panic!("the check has no index replay for {other}"),
+    }
+}
+
+/// Writes `value` at `index` the way a subscript write does.
+fn write_num(array: &ArrayObject, index: i64, value: &Variant) {
+    array
+        .prop_set_by_num(index, MemberFlags::ENSURE, value)
+        .expect("the write is served");
+}
+
+/// The same rule through a script: an integer subscript reaches the array's
+/// number entry and any other name reaches its name entry, and both grow the
+/// array the same way.
+///
+/// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1539-1601 — the indirect
+/// write sends an integer subscript to `PropSetByNum` and every other subscript
+/// to `PropSetByVS`, which the array answers through its member-name rule;
+/// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1602-1609 — `PropSet` sends a
+/// name that is a number to the same `PropSetByNum`.
+#[test]
+fn a_script_subscript_extends_the_array_the_same_way() {
+    let core = EngineCore::new();
+    core.run(
+        "var a = (const) [1, 2];\nvar i = 5;\na[i] = 7;\n",
+        "extend_number",
+    )
+    .expect("the script runs");
+    assert_eq!(evaluated(&core, "a.count"), "Integer:6");
+    assert_eq!(evaluated(&core, "a[3]"), "void:");
+    assert_eq!(evaluated(&core, "typeof (a[3])"), "String:void");
+    assert_eq!(evaluated(&core, "a[5]"), "Integer:7");
+    assert_eq!(evaluated(&core, "a[99]"), "void:");
+    assert_eq!(evaluated(&core, "typeof (a[99])"), "String:undefined");
+
+    core.run(
+        "var b = (const) [1, 2];\nb[\"7\"] = 3;\nb[1.5] = 4;\nb[-1] = 8;\nb[100] = 1;\n",
+        "extend_name",
+    )
+    .expect("the script runs");
+    assert_eq!(evaluated(&core, "b.count"), "Integer:101");
+    assert_eq!(evaluated(&core, "b[1]"), "Integer:4");
+    assert_eq!(evaluated(&core, "b[\"7\"]"), "Integer:8");
+    assert_eq!(evaluated(&core, "b[50]"), "void:");
+    assert_eq!(evaluated(&core, "b[99]"), "void:");
+    assert_eq!(evaluated(&core, "b[100]"), "Integer:1");
+    assert_eq!(evaluated(&core, "typeof (b[50])"), "String:void");
+    assert_eq!(evaluated(&core, "typeof (b[101])"), "String:undefined");
+}
+
+/// The `kind:text` one expression answers, the way the record writes an answer.
+fn evaluated(core: &EngineCore, expression: &str) -> String {
+    let value = core.eval(expression, "probe").expect("the expression runs");
+    let (kind, text) = answer(Ok(value));
+    format!("{kind}:{text}")
+}
+
+/// The class's lookup answers one member per name, and a name is the whole
+/// name.
+///
+/// The table's rule is the whole name, not a prefix of it: the members whose
+/// names are prefixes of another member (`load`/`loadStruct`,
+/// `save`/`saveStruct`, `assign`/`assignStruct`) must stay apart, and no
+/// shorter or longer name may reach a member. The recorded rows exercise every
+/// member the table publishes by the name the fixture spells.
+#[test]
+fn a_member_name_is_the_whole_name() {
+    let mut resolved = Vec::new();
+    for name in ArrayMember::names() {
+        let member = ArrayMember::lookup(&text(name));
+        assert!(
+            member.is_some(),
+            "the published name {name:?} names no member"
+        );
+        resolved.push(member.expect("the name resolves"));
+    }
+    // no two published names share a member, so every name maps to its own row
+    for (index, member) in resolved.iter().enumerate() {
+        assert!(
+            !resolved[..index].contains(member),
+            "two published names resolve to one member"
+        );
+    }
+
+    // the pairs whose names are prefixes of one another stay apart
+    assert_eq!(ArrayMember::lookup(&text("load")), Some(ArrayMember::Load));
+    assert_eq!(
+        ArrayMember::lookup(&text("loadStruct")),
+        Some(ArrayMember::LoadStruct)
+    );
+    assert_eq!(ArrayMember::lookup(&text("save")), Some(ArrayMember::Save));
+    assert_eq!(
+        ArrayMember::lookup(&text("saveStruct")),
+        Some(ArrayMember::SaveStruct)
+    );
+    assert_eq!(
+        ArrayMember::lookup(&text("assign")),
+        Some(ArrayMember::Assign)
+    );
+    assert_eq!(
+        ArrayMember::lookup(&text("assignStruct")),
+        Some(ArrayMember::AssignStruct)
+    );
+    assert_eq!(
+        ArrayMember::lookup(&text("count")),
+        Some(ArrayMember::Count)
+    );
+    assert_eq!(
+        ArrayMember::lookup(&text("length")),
+        Some(ArrayMember::Length)
+    );
+
+    // a prefix, a longer name that shares one, and a name that is not there
+    for name in [
+        "",
+        "coun",
+        "counts",
+        "pus",
+        "pushes",
+        "lengt",
+        "loadStruc",
+        "Array",
+    ] {
+        assert_eq!(
+            ArrayMember::lookup(&text(name)),
+            None,
+            "{name:?} names no member"
+        );
+    }
 }

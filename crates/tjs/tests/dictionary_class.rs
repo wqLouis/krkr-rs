@@ -275,7 +275,11 @@ fn the_dictionary_class_reproduces_the_recorded_surface() {
 /// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:30-255 — every member is
 /// registered with `TJS_END_NATIVE_STATIC_METHOD_DECL`;
 /// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:323, :411 — an instance copies
-/// only the members that are not static.
+/// only the members that are not static. A named call resolves the member first
+/// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1214-1229`): a name the
+/// instance does not hold — including a class static, which it does not copy —
+/// is the member failure, and the call instruction names the member
+/// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2189-2191`).
 #[test]
 fn a_dictionary_instance_publishes_no_class_member() {
     let core = EngineCore::new();
@@ -297,6 +301,8 @@ fn a_dictionary_instance_publishes_no_class_member() {
         Ok(other) => panic!("the answer is not a text: {other:?}"),
         Err(error) => panic!("the script did not run: {error}"),
     };
+    // the same call on a dictionary literal is the recorded
+    // `dictionary_instance_call` row in `tests/fixtures/call_members.txt`
     assert_eq!(answer, "Member \"saveStruct\" does not exist");
 }
 

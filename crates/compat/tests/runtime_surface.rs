@@ -60,7 +60,7 @@ fn member_names(object: &dyn Dispatch) -> Vec<TjsString> {
 /// The object a member read resolves to, if any.
 fn member_object(object: &dyn Dispatch, name: &TjsString) -> Option<Rc<dyn Dispatch>> {
     match object.prop_get(name, MemberFlags::NONE, None) {
-        Ok(Variant::Object(closure)) => closure.object,
+        Ok(Variant::Object(closure)) => closure.object().cloned(),
         _ => None,
     }
 }
@@ -70,7 +70,7 @@ fn member_object(object: &dyn Dispatch, name: &TjsString) -> Option<Rc<dyn Dispa
 /// dump.
 fn construct(class: &Rc<dyn Dispatch>) -> Option<Rc<dyn Dispatch>> {
     match class.create_new(&TjsString::new(), Some(&[]), None) {
-        Ok(Variant::Object(closure)) => closure.object,
+        Ok(Variant::Object(closure)) => closure.object().cloned(),
         _ => None,
     }
 }

@@ -1116,10 +1116,7 @@ fn shared(streams: Arc<MemoryStreams>) -> SharedHost {
 
 /// The value that names a container.
 fn object(handle: &Rc<dyn Dispatch>) -> Variant {
-    Variant::Object(Closure {
-        object: Some(Rc::clone(handle)),
-        objthis: None,
-    })
+    Variant::Object(Closure::new(Rc::clone(handle)))
 }
 
 /// The array a dictionary is reached through, holding it as its only item.
@@ -1151,7 +1148,7 @@ fn element(array: &ArrayObject, index: i64) -> Variant {
 /// The object a value names, which a probe expects to be a container.
 fn object_of(value: &Variant) -> &Rc<dyn Dispatch> {
     match value {
-        Variant::Object(closure) => match &closure.object {
+        Variant::Object(closure) => match closure.object() {
             Some(object) => object,
             None => panic!("the value is the null object"),
         },

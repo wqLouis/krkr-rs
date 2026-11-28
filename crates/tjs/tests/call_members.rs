@@ -9,6 +9,18 @@
 //!
 //! A record that holds only the header is a failure, not a pass: the table must
 //! be recorded before the check means anything.
+//!
+//! A named call resolves the name before it invokes it. A name the object does
+//! not hold is `Member "name" does not exist`; a present member whose value
+//! cannot be invoked is `Not a function or invalid method/property type`
+//! (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1170-1197`, `:1214-1229`),
+//! and the call instruction names the member in the failure
+//! (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2189-2191`). An array
+//! and a dictionary answer through the same base rule
+//! (`reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1554-1563`,
+//! `reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:720-730`); a class static
+//! is not copied onto an instance
+//! (`reference/krkr2/cpp/core/tjs2/tjsNative.cpp:346-363`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -51,6 +63,7 @@ const PROBES: &[(&str, &str)] = &[
     ("add_wrong_count", "a.add()"),
     ("insert_wrong_count", "a.insert(0)"),
     ("array_named_call", "a.named()"),
+    // a name the array does not hold is the lookup's failure, not the call's
     ("array_named_absent", "a.missing()"),
     ("object_call", "o.f(41)"),
     ("object_not_function", "n.f()"),

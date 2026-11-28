@@ -306,3 +306,24 @@ fn an_uncaught_failure_keeps_the_whole_chain_at_the_machine_boundary() {
     assert_eq!(names(&failure.trace), ["inner", "middle", "outer", BLOCK]);
     assert_eq!(lines(&failure.trace), expected(&expected_frames));
 }
+
+/// Repeating a throw and catch does not add a run frame per iteration.
+#[test]
+fn a_try_throw_loop_keeps_one_run() {
+    let script = r#"
+function vmTarget() {
+    var caught = 0;
+    for (var i = 0; i < 10000; i++) {
+        try { throw "boom"; } catch (e) { caught = caught + 1; }
+    }
+    return caught;
+}
+return vmTarget();
+"#;
+    let block = block_of(script);
+    // reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:3521-3553 — the body
+    // leaves through `EXTRY` and the handler is jumped past, so the next
+    // iteration resumes in the same run.
+    let answer = run(&block).expect("the loop runs without unwinding");
+    assert!(matches!(answer, Variant::Integer(10000)));
+}
