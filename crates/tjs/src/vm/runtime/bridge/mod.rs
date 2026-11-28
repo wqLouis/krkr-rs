@@ -698,15 +698,11 @@ impl CHandle {
         let mut keep = Vec::new();
         let crossing = to_value(&self.engine, value, &root, &mut keep)?;
         let member = name.to_string();
-        // The write carries the instruction's own flags. A write with no flag
-        // is the plain assignment rule: an absent member is created, which is
-        // also what lets a class member a patch deleted be assigned again. A
-        // write with a flag asks for that flag's rule.
-        let flags = if flags.bits() == 0 {
-            MemberFlags::ENSURE
-        } else {
-            flags
-        };
+        // The write carries the instruction's own flags, unrewritten: a flagless
+        // assignment asks the object to set what it holds, so an object that
+        // does not hold the name refuses it, and the receiver's scope chain
+        // reaches the object behind it. Ensuring the name here would create it
+        // on the receiver instead, where the script's own scope never looks.
         let answer = self
             .engine
             .set_member_with_flags(self.id(), &member, flags.bits(), &crossing);
