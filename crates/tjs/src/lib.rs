@@ -3764,15 +3764,10 @@ fn value_to_ffi(v: &TjsValue, strings: &mut Vec<CString>) -> Result<Value, Strin
 mod tests {
     use super::*;
 
-    /// The C++ TJS2 VM (like the reference) is single-threaded by design:
-    /// concurrent engines in one process corrupt the C++ heap. These tests
-    /// are fast (31 tests ~0.1s), so serialize them with one process-wide
-    /// mutex and let every other crate keep full parallel speed.
-    static VM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn vm_lock() -> std::sync::MutexGuard<'static, ()> {
-        VM_LOCK.lock().unwrap_or_else(|p| p.into_inner())
-    }
+    /// The VM binding is process-global: concurrent engines in one process
+    /// corrupt its heap, so every test that enters it takes the crate's one
+    /// lock, wherever the test lives.
+    use crate::vm::runtime::test_support::vm_lock;
 
     #[test]
     fn engine_creates_and_destroys() {

@@ -990,6 +990,14 @@ impl Stream {
             .ok_or(Fault::Broken("a code position has no stream offset"))
     }
 
+    /// The code-area word an encoded instruction at `offset` came from.
+    ///
+    /// `None` when `offset` is not the start of an encoded instruction.
+    pub(crate) fn word_at(&self, offset: usize) -> Option<usize> {
+        let index = self.offsets.binary_search(&offset).ok()?;
+        self.words.get(index).copied()
+    }
+
     /// The entries of one argument list.
     pub fn entries(&self, start: u32, count: u32) -> Result<&[Argument], Fault> {
         let start = start as usize;

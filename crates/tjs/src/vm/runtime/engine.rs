@@ -558,7 +558,10 @@ fn run_block(
         }
         Err(unwind) => {
             let trace = unwind.trace().to_vec();
-            let placed = trace.iter().find_map(FrameTrace::placement);
+            let placed = unwind
+                .origin()
+                .and_then(FrameTrace::placement)
+                .or_else(|| trace.iter().find_map(FrameTrace::placement));
             let (name, line, lineofs, source) = match placed {
                 Some(placed) => (
                     placed.name().to_string(),

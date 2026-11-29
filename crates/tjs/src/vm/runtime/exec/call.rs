@@ -710,6 +710,9 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) ->
         }
         ObjectError::ArgumentOutOfRange => Unwind::raised(Raise::ScriptError)
             .with_text(TjsString::from(ObjectError::ArgumentOutOfRange.to_string())),
+        // The engine ran the call and reported its own failure; its message is
+        // the raise's text.
+        ObjectError::Engine(text) => Unwind::raised(Raise::ScriptError).with_text(text),
     }
 }
 

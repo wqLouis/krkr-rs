@@ -756,7 +756,9 @@ impl CHandle {
         match answer {
             Ok(()) => Ok(()),
             Err(error) if crate::is_missing_member(&error) => Err(ObjectError::MemberMustExist),
-            Err(_) => Err(ObjectError::CallNotServed),
+            // The engine ran the write and reported its own failure; the text is
+            // its message, not a refusal of the object surface.
+            Err(error) => Err(ObjectError::Engine(TjsString::from(error))),
         }
     }
 }
@@ -987,7 +989,9 @@ fn read_member(
         }
         Ok(MemberShape::Octet(bytes)) => Ok(Variant::Octet(Octet::from_vec(bytes))),
         Ok(MemberShape::Scalar(value)) => to_variant(value),
-        Err(_) => Err(ObjectError::CallNotServed),
+        // The engine ran the read and reported its own failure; the text is its
+        // message, not a refusal of the object surface.
+        Err(error) => Err(ObjectError::Engine(TjsString::from(error))),
     }
 }
 
@@ -1719,15 +1723,16 @@ impl Dispatch for CHandle {
                 .call_member_answer(self.id(), &name.to_string(), &args, receiver)
         };
         drop(keep);
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(error) => {
-                if let Some(log) = &self.log {
-                    log(&error);
-                }
-                return Err(ObjectError::CallNotServed);
+        // The engine ran the call and reported its own failure; its message is
+        // the raise the script reads, so it travels instead of becoming "this
+        // value cannot be called". The engine records a caught failure in its
+        // own log, so the same record is kept here on the way out.
+        let answer = answer.map_err(|error| {
+            if let Some(sink) = root.log() {
+                sink(&error);
             }
-        };
+            ObjectError::Engine(TjsString::from(error))
+        })?;
         if let Some(receiver) = objthis {
             // The engine attached the native class to the receiver's anchor,
             // not to the class object this call was made on. The class's own
@@ -1774,7 +1779,9 @@ impl Dispatch for CHandle {
             .engine
             .create_new_answer(self.id(), &name.to_string(), &args, receiver);
         drop(keep);
-        match answer.map_err(|_| ObjectError::CallNotServed)? {
+        // The engine ran the construction and reported its own failure; its
+        // message is the raise the script reads.
+        match answer.map_err(|error| ObjectError::Engine(TjsString::from(error)))? {
             CallAnswer::Object(object) => Ok(object_value(CHandle::with_root(
                 self.engine.clone(),
                 object,
@@ -1829,18 +1836,11 @@ impl Dispatch for CHandle {
 #[cfg(test)]
 mod mirror_receiver_tests {
     use std::rc::Rc;
-    use std::sync::{Mutex, MutexGuard};
 
     use super::*;
     use crate::vm::runtime::engine::{ScriptOptions, eval_with_members_options};
     use crate::vm::runtime::object::CustomObject;
-
-    /// The engine keeps process-global state; serialize the tests.
-    static VM_LOCK: Mutex<()> = Mutex::new(());
-
-    fn vm_lock() -> MutexGuard<'static, ()> {
-        VM_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
+    use crate::vm::runtime::test_support::vm_lock;
 
     /// A function value compiled in `globals`.
     fn function(engine: &Rc<Tjs2Engine>, globals: &SharedGlobals, body: &str) -> Variant {

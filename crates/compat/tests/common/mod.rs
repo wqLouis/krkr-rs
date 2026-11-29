@@ -295,6 +295,33 @@ impl Env {
         }
     }
 
+    /// Run one script through the Rust executor, the entry the game's own
+    /// storages run through.
+    ///
+    /// `Env::run` drives the compiled VM, so a script-visible behaviour that
+    /// only the production executor exhibits is invisible to a test that uses
+    /// it. This is the same entry a mounted storage's text takes
+    /// (`compat::exec_storage`), over the same shared globals.
+    pub fn run_rust(&self, script: &str) {
+        let engine = std::rc::Rc::new(self.engine.share());
+        let ctx = self._host.ctx().expect("bound compat context");
+        // SAFETY: the host is live and bound for this call.
+        let globals = unsafe { ctx.services() }.script_globals();
+        tjs::vm::runtime::engine::run_with_members_options(
+            engine,
+            script,
+            "compat-rust-test",
+            globals,
+            tjs::vm::runtime::engine::ScriptOptions::default(),
+        )
+        .unwrap_or_else(|failure| {
+            panic!(
+                "the Rust executor failed on {script:?}: {}",
+                failure.diagnostic()
+            )
+        });
+    }
+
     /// Evaluate an expression through the Rust executor in the shared globals.
     pub fn eval_rust_int(&self, expression: &str) -> i64 {
         let engine = std::rc::Rc::new(self.engine.share());

@@ -145,9 +145,10 @@ pub enum Raise {
 ///
 /// Every branch is a distinct outcome, because a caller has to tell them apart:
 /// the code raised, the code stream is defective, or a register or a value is
-/// outside what the instruction can use. A fault names its cause and holds no
-/// value, so it can be copied and needs no drop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// outside what the instruction can use. A fault names its cause; the reason is
+/// static and the one text a fault can carry is a shared string, so a fault is
+/// its reason and one pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Fault {
     /// The code raised: a conversion, a divisor, or an integer that did not fit.
@@ -599,12 +600,14 @@ impl Machine {
         let mut result = Variant::Void;
         let mut protected = Vec::new();
         loop {
+            // the instruction's own offset, kept outside the body so a fault
+            // can name the instruction that raised
+            let at = pc;
             let outcome: Result<Step, throw::Unwind> = 'instruction: {
                 let Some(&tag_byte) = bytes.get(pc) else {
                     break 'instruction Err(Fault::Truncated.into());
                 };
                 // the operands start after the tag
-                let at = pc;
                 let base = at + 1;
                 #[cfg(feature = "op-count")]
                 counters::bump(tag_byte);
@@ -1133,12 +1136,13 @@ impl Machine {
                         let value = slot(bytes, base);
                         let at_word = word(bytes, base + 2);
                         pc = at + tag::SIZE_THROW;
-                        break 'instruction Err(throw::raise(
-                            frame,
-                            context,
-                            value,
-                            at_word as usize,
-                        ));
+                        let mut unwind = throw::raise(frame, context, value, at_word as usize);
+                        // A script exception takes the host position of the
+                        // instruction after the throw.
+                        if let Some(position) = code.stream.word_at(pc) {
+                            unwind.thrown_at(context, position);
+                        }
+                        break 'instruction Err(unwind);
                     }
                     // the fused pairs
                     tag::COPY_OPERATEREG => {
@@ -1316,6 +1320,9 @@ impl Machine {
                 Ok(Step::Continue) => {}
                 Ok(Step::Return) => return Ok(result),
                 Err(mut unwind) => {
+                    if let Some(position) = code.stream.word_at(at) {
+                        unwind.raise_at(context, position);
+                    }
                     loop {
                         // a cancellation is not a value a handler may inspect
                         if unwind.is_silent() {

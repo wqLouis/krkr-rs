@@ -125,6 +125,8 @@ struct Carried {
     detail: Detail,
     /// The frames it passed, innermost first.
     trace: Vec<FrameTrace>,
+    /// The frame where the failure began.
+    origin: Option<FrameTrace>,
 }
 
 /// A failure on its way out of the code, and the frames it has passed.
@@ -194,8 +196,11 @@ impl Unwind {
     }
 
     /// The failure itself.
+    ///
+    /// The answer is a copy: a fault can carry the engine's own message as
+    /// owned text.
     pub fn fault(&self) -> Fault {
-        self.failure
+        self.failure.clone()
     }
 
     /// The frames the failure has passed.
@@ -234,6 +239,27 @@ impl Unwind {
         match self.detail() {
             Some(Detail::Thrown(value)) => Some(value),
             _ => None,
+        }
+    }
+
+    /// The frame where the failure began, when an instruction placed it.
+    pub(crate) fn origin(&self) -> Option<&FrameTrace> {
+        self.carried
+            .as_deref()
+            .and_then(|carried| carried.origin.as_ref())
+    }
+
+    /// Records the first instruction that raised an engine failure.
+    pub(super) fn raise_at(&mut self, context: Option<&ContextObject>, ip: usize) {
+        if matches!(self.failure, Fault::Raised(_)) && self.origin().is_none() {
+            self.carried_mut().origin = Some(line_of(context, ip));
+        }
+    }
+
+    /// Records the site of a new script exception at a throw instruction.
+    pub(super) fn thrown_at(&mut self, context: Option<&ContextObject>, ip: usize) {
+        if matches!(self.failure, Fault::Thrown) {
+            self.carried_mut().origin = Some(line_of(context, ip));
         }
     }
 
@@ -288,7 +314,13 @@ impl From<Raise> for Unwind {
 
 impl From<ObjectError> for Unwind {
     fn from(error: ObjectError) -> Self {
-        Self::new(Fault::from(error))
+        match error {
+            // The engine's own entry reported this, and its message is the one
+            // the engine's own VM raises: the script reads that text rather
+            // than a summary of the refusal.
+            ObjectError::Engine(text) => Self::raised(Raise::ScriptError).with_text(text),
+            other => Self::new(Fault::from(other)),
+        }
     }
 }
 

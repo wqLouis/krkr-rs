@@ -111,7 +111,7 @@ impl BitOr for MemberFlags {
 }
 
 /// The failure of a member surface call.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ObjectError {
     /// The name names no member.
@@ -144,6 +144,20 @@ pub enum ObjectError {
     /// The object has been invalidated.
     #[error("the object is invalid")]
     InvalidObject,
+
+    /// The engine's own entry refused the operation, and its message is the
+    /// text.
+    ///
+    /// A native member reports its own failures — a storage that is not
+    /// there, an argument it cannot use — and the message it reports is the
+    /// one its own VM raises. The text therefore travels to the script as the
+    /// raise's own text: a script that fails to reach a storage reads that,
+    /// not a summary of the refusal.
+    ///
+    /// The text is one word, so a failure that carries it is still its reason
+    /// and one pointer.
+    #[error("{0}")]
+    Engine(TjsString),
 }
 
 /// The caller's frame, as a native member call sees it.
