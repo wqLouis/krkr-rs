@@ -46,9 +46,11 @@ use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Target, Variant};
 
+use super::Machine;
 use super::frame::{Code, Frame};
 use super::instruction::{Form, Name, Slot};
 use super::op;
+use super::super_class::MemberFault;
 use super::throw::Unwind;
 use super::{Fault, Raise};
 
@@ -62,6 +64,7 @@ const LENGTH: &str = "length";
 
 /// A read: `%d = %o[@k]` or `%d = %o[%n]`.
 pub fn read(
+    machine: &Machine,
     code: &Code,
     frame: &mut Frame,
     form: Form,
@@ -75,7 +78,10 @@ pub fn read(
     let answer = match value {
         Variant::String(text) => string_get(text, &name)?,
         Variant::Octet(octet) => octet_get(octet, &name)?,
-        _ => object_get(value, form, &name, flags)?,
+        _ => match object_get(machine, value, form, &name, flags) {
+            Ok(read) => read,
+            Err(fault) => return Err(surface_fault(fault, &text_of(&name)?, value)),
+        },
     };
     frame.store(destination, answer);
     Ok(())
@@ -84,6 +90,7 @@ pub fn read(
 /// A write: `%o[@k] = %v` or `%o[%n] = %v`, and the four spellings that decide
 /// whether the member is created, hidden or written through its property.
 pub fn write(
+    machine: &Machine,
     code: &Code,
     frame: &mut Frame,
     form: Form,
@@ -99,7 +106,10 @@ pub fn write(
         // a text and a byte string cannot grow, and the refusal is an access
         // denial rather than a missing member
         Variant::String(_) | Variant::Octet(_) => Err(write_refused(&name)),
-        _ => object_set(target, form, &name, value, flags),
+        _ => match object_set(machine, target, form, &name, value, flags) {
+            Ok(()) => Ok(()),
+            Err(fault) => Err(surface_fault(fault, &text_of(&name)?, target)),
+        },
     }
 }
 
@@ -108,20 +118,41 @@ pub fn write(
 /// The member name is the null one the engine passes, which this surface
 /// spells as the empty text: an object that does not answer it refuses, and a
 /// script sees a raise either way.
-pub fn read_property(frame: &mut Frame, destination: Slot, holder: Slot) -> Result<(), Unwind> {
+pub fn read_property(
+    machine: &Machine,
+    frame: &mut Frame,
+    destination: Slot,
+    holder: Slot,
+) -> Result<(), Unwind> {
     let target = frame.slot(holder);
     let name = Variant::String(TjsString::new());
-    let answer = object_get(target, Form::Direct, &name, MemberFlags::NONE)?;
+    let answer = match object_get(machine, target, Form::Direct, &name, MemberFlags::NONE) {
+        Ok(read) => read,
+        Err(fault) => return Err(surface_fault(fault, &TjsString::new(), target)),
+    };
     frame.store(destination, answer);
     Ok(())
 }
 
 /// A write through a property object: `*%o = %v`.
-pub fn write_property(frame: &mut Frame, holder: Slot, written: Slot) -> Result<(), Unwind> {
+pub fn write_property(
+    machine: &Machine,
+    frame: &mut Frame,
+    holder: Slot,
+    written: Slot,
+) -> Result<(), Unwind> {
     let target = frame.slot(holder);
     let value = frame.slot(written);
     let name = Variant::String(TjsString::new());
-    object_set(target, Form::Direct, &name, value, MemberFlags::NONE)
+    object_set(
+        machine,
+        target,
+        Form::Direct,
+        &name,
+        value,
+        MemberFlags::NONE,
+    )
+    .map_err(|fault| surface_fault(fault, &TjsString::new(), target))
 }
 
 /// A delete: `%d = delete %o[@k]` and its indirect form.
@@ -129,6 +160,7 @@ pub fn write_property(frame: &mut Frame, holder: Slot, written: Slot) -> Result<
 /// A failure answers a false rather than raising, and the destination may be
 /// the discard register, which asks for no answer.
 pub fn delete(
+    machine: &Machine,
     code: &Code,
     frame: &mut Frame,
     form: Form,
@@ -147,10 +179,17 @@ pub fn delete(
         Form::Direct => frame.receiver(),
         Form::Indirect => closure.objthis().cloned().or_else(|| frame.receiver()),
     };
-    let answer = match object.delete_member(&text, MemberFlags::NONE, receiver.as_deref()) {
+    let answer = match machine.member_delete(
+        object.as_ref(),
+        &text,
+        MemberFlags::NONE,
+        receiver.as_deref(),
+    ) {
         Ok(()) => Variant::Integer(1),
-        // a refusal is the answer, not a failure the instruction reports
-        Err(_refused) => Variant::Integer(0),
+        // a refusal is the answer, not a failure the instruction reports; a
+        // raise out of the code that reaches a base class is the code's own
+        Err(MemberFault::Raised(unwind)) => return Err(unwind),
+        Err(MemberFault::Surface(_refused)) => Variant::Integer(0),
     };
     frame.store(destination, answer);
     Ok(())
@@ -158,6 +197,7 @@ pub fn delete(
 
 /// The type of a member: `%d = typeof %o[@k]` and its indirect form.
 pub fn type_of(
+    machine: &Machine,
     code: &Code,
     frame: &mut Frame,
     form: Form,
@@ -180,13 +220,17 @@ pub fn type_of(
         }
         // the byte string's branch applies the type in both forms
         Variant::Octet(octet) => type_of_value(&octet_get(octet, &name)?),
-        _ => match object_get(value, form, &name, flags) {
+        _ => match object_get(machine, value, form, &name, flags) {
             Ok(read) => type_of_value(&read),
             // an absent member is the text `undefined`, and no other failure is
-            Err(unwind) if unwind.fault() == Fault::Raised(Raise::MemberNotFound) => {
-                Variant::String(TjsString::from("undefined"))
+            Err(MemberFault::Surface(
+                ObjectError::MemberNotFound | ObjectError::MemberMustExist,
+            )) => Variant::String(TjsString::from("undefined")),
+            Err(MemberFault::Surface(error)) => {
+                return Err(member_fault(error, &text_of(&name)?, value));
             }
-            Err(other) => return Err(other),
+            // a raise out of the code that reaches a base class is the code's
+            Err(MemberFault::Raised(unwind)) => return Err(unwind),
         },
     };
     frame.store(destination, answer);
@@ -199,12 +243,16 @@ fn type_of_value(value: &Variant) -> Variant {
 }
 
 /// The member surface of an object, read.
+///
+/// A class object's base classes answer a name its own store does not hold, so
+/// the read goes through the machine, which is what runs their proxies.
 fn object_get(
+    machine: &Machine,
     value: &Variant,
     form: Form,
     name: &Variant,
     flags: MemberFlags,
-) -> Result<Variant, Unwind> {
+) -> Result<Variant, MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
     let objthis = closure.objthis().map(|handle| &**handle);
@@ -212,38 +260,35 @@ fn object_get(
         // the indirect form takes an integer subscript to the by-number entry
         (Form::Indirect, Variant::Integer(index)) => object
             .prop_get_by_num(*index, flags, objthis)
-            .map_err(|error| member_fault(error, &TjsString::from(index.to_string()))),
+            .map_err(MemberFault::Surface),
         _ => {
             let text = text_of(name)?;
-            match object.prop_get(&text, flags, objthis) {
-                Ok(value) => Ok(value),
-                Err(error) => Err(member_fault(error, &text)),
-            }
+            Ok(machine
+                .member_get(object.as_ref(), &text, flags, objthis)?
+                .value)
         }
     }
 }
 
 /// The member surface of an object, written.
 fn object_set(
+    machine: &Machine,
     value: &Variant,
     form: Form,
     name: &Variant,
     written: &Variant,
     flags: MemberFlags,
-) -> Result<(), Unwind> {
+) -> Result<(), MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
     let objthis = closure.objthis().map(|handle| &**handle);
     match (form, name) {
         (Form::Indirect, Variant::Integer(index)) => object
             .prop_set_by_num(*index, flags, written, objthis)
-            .map_err(|error| member_fault(error, &TjsString::from(index.to_string()))),
+            .map_err(MemberFault::Surface),
         _ => {
             let text = text_of(name)?;
-            match object.prop_set(&text, flags, written, objthis) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(member_fault(error, &text)),
-            }
+            machine.member_set(object.as_ref(), &text, flags, written, objthis)
         }
     }
 }
@@ -426,15 +471,50 @@ fn null_object() -> Unwind {
     Raise::NullAccess.into()
 }
 
+/// The raise a member surface failure becomes for the instruction.
+///
+/// A surface refusal keeps the member's name in the message; a raise out of the
+/// code that reaches a base class is the code's own failure and travels as it
+/// is, because the code that names a base class failed and the base is not
+/// thereby absent.
+pub(super) fn surface_fault(fault: MemberFault, name: &TjsString, receiver: &Variant) -> Unwind {
+    match fault {
+        MemberFault::Raised(unwind) => unwind,
+        MemberFault::Surface(error) => member_fault(error, name, receiver),
+    }
+}
+
 /// The raise a failed member call becomes, keeping the name the engine's own
-/// message carries.
-fn member_fault(error: ObjectError, name: &TjsString) -> Unwind {
+/// message carries and the class of the object the member was reached on.
+fn member_fault(error: ObjectError, name: &TjsString, receiver: &Variant) -> Unwind {
     match error {
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => {
             Unwind::raised(Raise::MemberNotFound).with_text(name.clone())
         }
-        other => Unwind::from(other).with_text(name.clone()),
+        other => {
+            let text = match receiver_class(receiver) {
+                Some(class) if name.is_empty() => {
+                    TjsString::from(format!("a member (receiver class {class})"))
+                }
+                Some(class) => TjsString::from(format!("{name} (receiver class {class})")),
+                None => name.clone(),
+            };
+            Unwind::from(other).with_text(text)
+        }
     }
+}
+
+/// The most-derived class name the object a member was reached on carries.
+fn receiver_class(receiver: &Variant) -> Option<TjsString> {
+    let closure = match receiver {
+        Variant::Object(closure) => closure,
+        _ => return None,
+    };
+    let object = closure.object()?;
+    object
+        .class_names()
+        .into_iter()
+        .find(|name| !name.is_empty())
 }
 
 /// The raise for a name that is not there.
@@ -642,13 +722,15 @@ mod tests {
         let object: std::rc::Rc<dyn Dispatch> =
             std::rc::Rc::new(CustomObject::new(vec![TjsString::from("Object")]));
         let target = Variant::Object(Closure::new(object));
+        let machine = Machine::new();
         let name = text("");
         // nothing answers the default member yet, so the read refuses
-        assert!(refused(
-            object_get(&target, Form::Direct, &name, MemberFlags::NONE),
-            Raise::MemberNotFound
+        assert!(matches!(
+            object_get(&machine, &target, Form::Direct, &name, MemberFlags::NONE),
+            Err(MemberFault::Surface(ObjectError::MemberNotFound))
         ));
         object_set(
+            &machine,
             &target,
             Form::Direct,
             &name,
@@ -656,7 +738,8 @@ mod tests {
             MemberFlags::ENSURE,
         )
         .expect("a default-member write");
-        let answer = object_get(&target, Form::Direct, &name, MemberFlags::NONE).expect("a read");
+        let answer =
+            object_get(&machine, &target, Form::Direct, &name, MemberFlags::NONE).expect("a read");
         assert!(same(&answer, &integer(7)));
     }
 

@@ -876,6 +876,10 @@ pub struct Stream {
     arguments: Vec<Argument>,
     /// Every call of the stream, in one table.
     calls: Vec<Call>,
+    /// The word of the code area each instruction was decoded from, in order.
+    words: Vec<usize>,
+    /// The offset in [`Self::bytes`] where each instruction starts, in order.
+    offsets: Vec<usize>,
 }
 
 impl Stream {
@@ -883,6 +887,31 @@ impl Stream {
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The offset in the stream where the instruction that starts at the code
+    /// area's word `word` begins.
+    ///
+    /// A caller that names a code position rather than a stream position — a
+    /// class's super-class places are the code positions the generator
+    /// recorded — translates it here, because only the decoder knows which
+    /// word each instruction starts at.
+    ///
+    /// # Errors
+    ///
+    /// The failure of a word that is no instruction's start: a place inside an
+    /// instruction cannot be entered.
+    pub(crate) fn entry(&self, word: i32) -> Result<usize, Fault> {
+        let word =
+            usize::try_from(word).map_err(|_| Fault::Broken("a code position is negative"))?;
+        let index = self
+            .words
+            .binary_search(&word)
+            .map_err(|_| Fault::Broken("a code position is not an instruction start"))?;
+        self.offsets
+            .get(index)
+            .copied()
+            .ok_or(Fault::Broken("a code position has no stream offset"))
     }
 
     /// The entries of one argument list.
@@ -934,23 +963,46 @@ impl Stream {
         }
         let mut stream = Self::default();
         let mut planned = Vec::with_capacity(starts.len());
-        for start in starts {
-            let op = stream.operation(code, start, &index_of, window, constants)?;
+        for start in &starts {
+            let op = stream.operation(code, *start, &index_of, window, constants)?;
             planned.push(Planned { op });
         }
-        let planned = fused(planned);
-        stream.write(&planned)?;
+        let (planned, reached) = fused(planned);
+        let offsets = stream.write(&planned)?;
+        stream.record_entries(&starts, &reached, &offsets);
         Ok(stream)
     }
 
-    /// Writes the encoded stream and the tables beside it.
+    /// Records the stream offset of every code area word an instruction
+    /// starts at.
+    ///
+    /// Two code area words can become one instruction: a fused pair is one
+    /// instruction in the stream and two in the code area. The first word of
+    /// the pair starts the instruction and the second one is no place to enter
+    /// the stream at, so it is left out rather than pointed at the pair's own
+    /// start, which would run the pair's first half as well.
+    fn record_entries(&mut self, words: &[usize], reached: &[usize], offsets: &[usize]) {
+        self.words.clear();
+        self.offsets.clear();
+        for (index, word) in words.iter().enumerate() {
+            let started = reached.get(index).and_then(|entry| offsets.get(*entry));
+            let fused_second = reached.get(index + 1) == reached.get(index);
+            if let (Some(offset), false) = (started, fused_second) {
+                self.words.push(*word);
+                self.offsets.push(*offset);
+            }
+        }
+    }
+
+    /// Writes the encoded stream and the tables beside it, and answers where
+    /// each written instruction starts.
     ///
     /// A jump's distance is written once the layout is known, because a jump may
     /// reach an instruction the layout has not placed yet. A jump that cannot
     /// reach its target within a `i16` distance is written wide, which makes the
     /// stream longer than the narrow layout, so the layout is computed again
     /// until every narrow jump reaches and the widths stop changing.
-    fn write(&mut self, planned: &[Planned]) -> Result<(), Fault> {
+    fn write(&mut self, planned: &[Planned]) -> Result<Vec<usize>, Fault> {
         let mut wide = vec![false; planned.len()];
         let offsets = loop {
             let mut scratch = Vec::new();
@@ -1026,7 +1078,7 @@ impl Stream {
         }
         self.bytes = out;
         self.calls = calls;
-        Ok(())
+        Ok(offsets)
     }
 
     /// The instruction at a word position, decoded.
@@ -1399,7 +1451,7 @@ impl Stream {
 /// * `Const` then `OperateReg`: the constant's register is the operator's left
 ///   operand only in a shape the generator does not emit, and the shape it does
 ///   emit — a constant the comparison reads — is the one `ConstLess` covers.
-fn fused(planned: Vec<Planned>) -> Vec<Planned> {
+fn fused(planned: Vec<Planned>) -> (Vec<Planned>, Vec<usize>) {
     let mut targeted = vec![false; planned.len()];
     for item in &planned {
         if let Some(target) = item.op.target() {
@@ -1432,7 +1484,7 @@ fn fused(planned: Vec<Planned>) -> Vec<Planned> {
     for item in &mut out {
         item.op.relink(&map);
     }
-    out
+    (out, map)
 }
 
 /// The one instruction a pair of instructions becomes, when the pair is one the

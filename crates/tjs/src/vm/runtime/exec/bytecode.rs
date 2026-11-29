@@ -81,6 +81,7 @@ use super::build::{Block, ContextRecord, Line, Relations};
 use super::context::ContextObject;
 use super::decode::{self, ArgKind, TailKind};
 use super::frame::Code;
+use super::super_class::SuperClass;
 
 /// The tag every compiled script starts with.
 pub const TAG: &[u8; 8] = b"TJS2100\0";
@@ -749,20 +750,53 @@ impl Container {
             }
         }
 
-        // the records, in the container's order
+        // the records, in the container's order, and the base classes a class
+        // answers through
         let mut records = Vec::with_capacity(contexts.len());
+        let mut proxies: Vec<Option<usize>> = vec![None; contexts.len()];
         for (index, raw) in contexts.iter().enumerate() {
             let object = object_of(&objects, index)?.clone();
+            if let Some(getter) = raw.super_class_getter {
+                proxies[index] = Some(getter);
+            }
             records.push(ContextRecord::new(
                 object,
                 Relations {
                     parent: raw.parent,
                     setter: raw.prop_setter,
                     getter: raw.prop_getter,
-                    super_class: raw.super_class_getter,
                 },
-                raw.super_class_places.clone(),
             ));
+        }
+
+        // the base classes, now that every object exists: the places are the
+        // proxy's own code positions, and only its decoded stream can translate
+        // them
+        for (index, proxy) in proxies.iter().enumerate() {
+            let Some(getter) = proxy else {
+                continue;
+            };
+            let getter_object = object_of(&objects, *getter)?;
+            let places = contexts
+                .get(*getter)
+                .ok_or(BytecodeError::ContextNotBuilt { index: *getter })?
+                .super_class_places
+                .clone();
+            let mut starts = Vec::with_capacity(places.len());
+            for place in places {
+                let start =
+                    getter_object
+                        .code()
+                        .entry(place)
+                        .map_err(|error| BytecodeError::Stream {
+                            context: *getter,
+                            error,
+                        })?;
+                starts.push(start);
+            }
+            records[index]
+                .object()
+                .set_super_class(SuperClass::new(Rc::clone(getter_object), starts));
         }
 
         Ok(Block::from_parts(

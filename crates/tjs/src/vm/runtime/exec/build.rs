@@ -40,13 +40,14 @@
 //!
 //! # What the object does not hold
 //!
-//! A context's property setter and getter, its super-class proxy, and the
-//! places the super class is evaluated at belong to the context and not to its
-//! object: [`ContextObject`] has no entry for them. The block holds them, so
-//! that they cross the seam with the code: [`Relations`] answers the relations
-//! and [`ContextRecord::super_class_code`] the places. The source positions and
-//! the script text stay on the context object, because a declared function can
-//! outlive the block that made it.
+//! A context's property setter and getter belong to the context and not to its
+//! object: [`ContextObject`] has no entry for them. The block holds them, and
+//! [`Relations`] answers them. A class's base classes are the object's: the
+//! block gives the class its proxy and the place in that proxy each base is
+//! evaluated at, and the member surface that runs the proxy reads them from the
+//! object ([`SuperClass`]). The source positions and the script text stay on
+//! the context object, because a declared function can outlive the block that
+//! made it.
 
 use std::rc::Rc;
 
@@ -64,6 +65,7 @@ use crate::vm::{Generator, Lexer, Parser};
 use super::context::ContextObject;
 use super::frame::Code;
 use super::source::{ScriptText, source_position};
+use super::super_class::SuperClass;
 
 /// A compiled script block: every context of the image, the relations a
 /// context has, and the line table.
@@ -86,15 +88,15 @@ pub struct ContextRecord {
     object: Rc<ContextObject>,
     /// The contexts this one is related to.
     relations: Relations,
-    /// The places in the super-class proxy's own code where the super class is
-    /// evaluated.
-    super_class_code: Vec<i32>,
 }
 
 /// The contexts a context is related to.
 ///
 /// Every relation is an index into [`Block::contexts`], and every one of them
-/// is the image's: a relation the image names with `-1` is `None` here.
+/// is the image's: a relation the image names with `-1` is `None` here. A
+/// class's base classes are not a relation: they are the class object's own
+/// ([`ContextObject::super_class`]), because the walk that answers them runs
+/// the proxy's code.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Relations {
     /// The context that holds this one.
@@ -103,8 +105,6 @@ pub struct Relations {
     pub setter: Option<usize>,
     /// The context of the property's getter.
     pub getter: Option<usize>,
-    /// The context of the super-class proxy.
-    pub super_class: Option<usize>,
 }
 
 /// One line of the script.
@@ -396,28 +396,19 @@ impl Block {
             object_of(&objects, index)?.set_parent(object_of(&objects, parent)?);
         }
 
-        // the records, in the image's order
+        // the records, in the image's order, and the proxy each class answers
+        // its base classes through
         let mut contexts = Vec::with_capacity(count);
+        let mut proxies: Vec<Option<usize>> = vec![None; count];
         for (index, context) in generated.iter().enumerate() {
             let object = objects[index]
                 .take()
                 .ok_or(BuildError::MissingContext { context: index })?;
             let shape = shape_of(image, index)?;
-            let places = count_of(
-                shape.super_class_getter_pointer_count,
-                "the super-class places",
-            )?;
-            if places != context.super_class_getter_pointer.len() {
-                return Err(BuildError::ContextMismatch {
-                    context: index,
-                    what: "the super-class places",
-                });
-            }
             let relations = Relations {
                 parent: relation(shape.parent, count, index, "parent")?,
                 setter: relation(shape.prop_setter, count, index, "setter")?,
                 getter: relation(shape.prop_getter, count, index, "getter")?,
-                super_class: relation(shape.super_class_getter, count, index, "super class")?,
             };
             // the image's relations are the generator's, with a context that
             // left the block's place taken out; a context's constant area is
@@ -428,11 +419,47 @@ impl Block {
                     what: "the parent relation",
                 });
             }
-            contexts.push(ContextRecord {
-                object,
-                relations,
-                super_class_code: context.super_class_getter_pointer.clone(),
-            });
+            if let Some(getter) = relation(shape.super_class_getter, count, index, "super class")? {
+                proxies[index] = Some(getter);
+            }
+            contexts.push(ContextRecord { object, relations });
+        }
+
+        // the base classes, now that every object exists: a class's proxy is a
+        // context of its own, and the places in its code belong to it, so the
+        // list of them is the proxy's own
+        for (index, proxy) in proxies.iter().enumerate() {
+            let Some(getter) = proxy else {
+                continue;
+            };
+            let record = contexts.get(*getter).ok_or(BuildError::UnknownContext {
+                context: index,
+                named: *getter,
+            })?;
+            let places = generated
+                .get(*getter)
+                .ok_or(BuildError::UnknownContext {
+                    context: index,
+                    named: *getter,
+                })?
+                .super_class_getter_pointer
+                .clone();
+            let mut starts = Vec::with_capacity(places.len());
+            for place in places {
+                let start =
+                    record
+                        .object()
+                        .code()
+                        .entry(place)
+                        .map_err(|error| BuildError::Stream {
+                            context: *getter,
+                            error,
+                        })?;
+                starts.push(start);
+            }
+            contexts[index]
+                .object()
+                .set_super_class(SuperClass::new(Rc::clone(record.object()), starts));
         }
 
         let top_level = if block.top_level < 0 {
@@ -544,16 +571,8 @@ impl Block {
 
 impl ContextRecord {
     /// The record of one context a compiled container describes.
-    pub(crate) fn new(
-        object: Rc<ContextObject>,
-        relations: Relations,
-        super_class_code: Vec<i32>,
-    ) -> Self {
-        Self {
-            object,
-            relations,
-            super_class_code,
-        }
+    pub(crate) fn new(object: Rc<ContextObject>, relations: Relations) -> Self {
+        Self { object, relations }
     }
 
     /// The object the context is.
@@ -564,12 +583,6 @@ impl ContextRecord {
     /// The contexts this one is related to.
     pub fn relations(&self) -> &Relations {
         &self.relations
-    }
-
-    /// The places in the super-class proxy's own code where the super class is
-    /// evaluated.
-    pub fn super_class_code(&self) -> &[i32] {
-        &self.super_class_code
     }
 
     /// The place in the script each code position came from, sorted by code
@@ -606,6 +619,16 @@ fn code_of(
         return Err(BuildError::ContextMismatch {
             context: index,
             what: "the labels",
+        });
+    }
+    let place_count = count_of(
+        shape.super_class_getter_pointer_count,
+        "the super-class places",
+    )?;
+    if place_count != context.super_class_getter_pointer.len() {
+        return Err(BuildError::ContextMismatch {
+            context: index,
+            what: "the super-class places",
         });
     }
     let property_count = count_of(shape.property_count, "the member count")?;

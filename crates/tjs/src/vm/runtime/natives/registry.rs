@@ -1018,6 +1018,17 @@ impl Dispatch for TrackedRegExp {
         self.inner.invalidate()
     }
 
+    /// A name the instance holds is the member a call reaches, so a function a
+    /// script stored on the instance runs when the call names it. A name the
+    /// instance does not hold is the class table's, which `func_call` answers.
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.inner.func_member(name, objthis)
+    }
+
     fn func_call(
         &self,
         name: &TjsString,
@@ -1157,6 +1168,17 @@ impl Dispatch for RandomGeneratorObject {
 
     fn invalidate(&self) -> bool {
         self.members.invalidate()
+    }
+
+    /// A name the instance holds is the member a call reaches, so a function a
+    /// script stored on the instance runs when the call names it. A name the
+    /// instance does not hold is the class table's, which `func_call` answers.
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.members.func_member(name, objthis)
     }
 
     fn func_call(
@@ -1299,6 +1321,17 @@ impl Dispatch for DateObject {
 
     fn invalidate(&self) -> bool {
         self.members.invalidate()
+    }
+
+    /// A name the instance holds is the member a call reaches, so a function a
+    /// script stored on the instance runs when the call names it. A name the
+    /// instance does not hold is the class table's, which `func_call` answers.
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.members.func_member(name, objthis)
     }
 
     fn func_call(

@@ -54,12 +54,14 @@ pub mod instruction;
 pub mod member;
 pub mod op;
 pub(crate) mod source;
+pub mod super_class;
 pub mod throw;
 
 pub use context::ContextObject;
 pub use decode::{Operator, PropertyForm};
 pub use frame::{Argv, BlockStack, Code, Frame, ObjThisContext};
 pub use instruction::{Form, Name, Protected, Slot, Stream, tag};
+pub use super_class::{MemberFault, SuperClass};
 
 /// The reason a raise names.
 ///
@@ -397,7 +399,7 @@ impl Machine {
         receiver: Option<Rc<dyn Dispatch>>,
         argv: &[Variant],
     ) -> Result<Variant, throw::Unwind> {
-        self.run_frame(code, None, receiver, Argv::values(argv))
+        self.run_frame(code, None, receiver, Argv::values(argv), 0)
     }
 
     /// Runs one call of a context object's own code.
@@ -416,6 +418,24 @@ impl Machine {
         self.call_context(context, receiver, Argv::values(argv))
     }
 
+    /// Runs one call of a context object's code from `place` in its decoded
+    /// stream.
+    ///
+    /// A context whose body has several pieces of code — the proxy that
+    /// evaluates a class's base classes has one piece per base class — is
+    /// entered where the piece starts rather than at the block's own start.
+    /// The receiver and the arguments are the call's, exactly as they are for
+    /// [`Self::run_context_traced`].
+    pub(crate) fn run_context_at(
+        &self,
+        context: &ContextObject,
+        place: usize,
+        receiver: Option<Rc<dyn Dispatch>>,
+        argv: Argv<'_>,
+    ) -> Result<Variant, throw::Unwind> {
+        self.run_frame(context.code(), Some(context), receiver, argv, place)
+    }
+
     /// Runs one call of a context object's own code, keeping the trace.
     ///
     /// The caller that reports an uncaught failure needs the frames it passed,
@@ -427,7 +447,13 @@ impl Machine {
         receiver: Option<Rc<dyn Dispatch>>,
         argv: &[Variant],
     ) -> Result<Variant, throw::Unwind> {
-        self.run_frame(context.code(), Some(context), receiver, Argv::values(argv))
+        self.run_frame(
+            context.code(),
+            Some(context),
+            receiver,
+            Argv::values(argv),
+            0,
+        )
     }
 
     /// Runs one call of a context object's code from inside this machine,
@@ -442,7 +468,7 @@ impl Machine {
         receiver: Option<Rc<dyn Dispatch>>,
         argv: Argv<'_>,
     ) -> Result<Variant, throw::Unwind> {
-        self.run_frame(context.code(), Some(context), receiver, argv)
+        self.run_frame(context.code(), Some(context), receiver, argv, 0)
     }
 
     /// Runs one call of a context object's code from inside this machine.
@@ -458,7 +484,7 @@ impl Machine {
         self.call_context_traced(context, receiver, argv)
     }
 
-    /// Runs one call of `code` in a frame of its own.
+    /// Runs one call of `code` in a frame of its own, starting at `place`.
     ///
     /// `context` is the context object the call is the code of, when it is one:
     /// it is what a member registration publishes and what a trace names. The
@@ -470,6 +496,7 @@ impl Machine {
         context: Option<&ContextObject>,
         receiver: Option<Rc<dyn Dispatch>>,
         argv: Argv<'_>,
+        place: usize,
     ) -> Result<Variant, throw::Unwind> {
         // the scope a context's own code runs in: the receiver the call hands it,
         // and the global object when a top-level context is handed none
@@ -480,7 +507,7 @@ impl Machine {
         };
         let block = self.blocks.borrow_mut().allocate(code.block_len()?);
         let mut frame = Frame::new(block, code, receiver, self.global.clone(), argv)?;
-        let answer = self.execute(code, &mut frame, argv, context);
+        let answer = self.execute(code, &mut frame, argv, context, place);
         self.blocks.borrow_mut().release(frame.into_block());
         answer
     }
@@ -500,9 +527,10 @@ impl Machine {
         frame: &mut Frame,
         argv: Argv<'_>,
         context: Option<&ContextObject>,
+        start: usize,
     ) -> Result<Variant, throw::Unwind> {
         let bytes = code.stream.bytes();
-        let mut pc = 0;
+        let mut pc = start;
         let mut flag = false;
         let mut result = Variant::Void;
         let mut protected = Vec::new();
@@ -864,7 +892,7 @@ impl Machine {
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_READMEMBER_D;
-                        attempt!('instruction, member::read(code, frame, form, flags, dst, object, &name))
+                        attempt!('instruction, member::read(self, code, frame, form, flags, dst, object, &name))
                     }
                     tag @ (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI) => {
                         let code_of = tag - tag::WRITEMEMBER_D;
@@ -874,7 +902,7 @@ impl Machine {
                         let value = slot(bytes, base + 6);
                         let name = form_name(bytes, base + 2, form);
                         pc = at + tag::SIZE_WRITEMEMBER_D;
-                        attempt!('instruction, member::write(code, frame, form, flags, object, &name, value))
+                        attempt!('instruction, member::write(self, code, frame, form, flags, object, &name, value))
                     }
                     (tag::DELETEMEMBER_D..=tag::DELETEMEMBER_I) => {
                         let form = if tag_byte == tag::DELETEMEMBER_D {
@@ -886,7 +914,7 @@ impl Machine {
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_DELETEMEMBER_D;
-                        attempt!('instruction, member::delete(code, frame, form, dst, object, &name))
+                        attempt!('instruction, member::delete(self, code, frame, form, dst, object, &name))
                     }
                     (tag::TYPEOFMEMBER_D..=tag::TYPEOFMEMBER_I) => {
                         let form = if tag_byte == tag::TYPEOFMEMBER_D {
@@ -898,19 +926,19 @@ impl Machine {
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_TYPEOFMEMBER_D;
-                        attempt!('instruction, member::type_of(code, frame, form, MemberFlags::MUST_EXIST, dst, object, &name))
+                        attempt!('instruction, member::type_of(self, code, frame, form, MemberFlags::MUST_EXIST, dst, object, &name))
                     }
                     tag::READPROPERTY => {
                         let dst = slot(bytes, base);
                         let object = slot(bytes, base + 2);
                         pc = at + tag::SIZE_READPROPERTY;
-                        attempt!('instruction, member::read_property(frame, dst, object))
+                        attempt!('instruction, member::read_property(self, frame, dst, object))
                     }
                     tag::WRITEPROPERTY => {
                         let object = slot(bytes, base);
                         let value = slot(bytes, base + 2);
                         pc = at + tag::SIZE_WRITEPROPERTY;
-                        attempt!('instruction, member::write_property(frame, object, value));
+                        attempt!('instruction, member::write_property(self, frame, object, value));
                     }
                     // the calls
                     tag::CALL => {
@@ -1090,6 +1118,7 @@ impl Machine {
             Some(top.object()),
             frame.receiver(),
             Argv::values(&[]),
+            0,
         )?;
         Ok(result_needed.then_some(answer))
     }
@@ -1124,7 +1153,8 @@ impl Machine {
             name,
             parameter,
         } = call;
-        let closure = match frame.slot(object) {
+        let reached = frame.slot(object).clone();
+        let closure = match &reached {
             Variant::Object(closure) => closure.clone(),
             _ => {
                 return Err(Fault::Broken(
@@ -1178,22 +1208,32 @@ impl Machine {
                 }
                 .into());
             }
-            let answer = holder.prop_get(&text, MemberFlags::IGNORE_PROPERTY, objthis)?;
-            frame.store(target, answer);
+            let answer = self
+                .member_get(
+                    holder.as_ref(),
+                    &text,
+                    MemberFlags::IGNORE_PROPERTY,
+                    objthis,
+                )
+                .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
+            frame.store(target, answer.value);
             return Ok(());
         }
-        let current = holder.prop_get(&text, MemberFlags::NONE, objthis)?;
+        let current = self
+            .member_get(holder.as_ref(), &text, MemberFlags::NONE, objthis)
+            .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
         let answer = match what {
-            MemberOperation::Operator(operator) => op::apply(operator, &current, &parameter)?,
+            MemberOperation::Operator(operator) => op::apply(operator, &current.value, &parameter)?,
             MemberOperation::Step(up) => {
                 if up {
-                    op::step_up(&current)?
+                    op::step_up(&current.value)?
                 } else {
-                    op::step_down(&current)?
+                    op::step_down(&current.value)?
                 }
             }
         };
-        holder.prop_set(&text, MemberFlags::NONE, &answer, objthis)?;
+        self.member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, objthis)
+            .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
         frame.store(target, answer);
         Ok(())
     }

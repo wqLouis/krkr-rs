@@ -185,6 +185,17 @@ impl Code {
         self.stream = Stream::decode(&self.code, Window { base, len }, self.data.len())?;
         Ok(self)
     }
+
+    /// The offset in the decoded stream where the instruction at the code
+    /// area's word `word` begins.
+    ///
+    /// # Errors
+    ///
+    /// The failure of a word that is no instruction's start; see
+    /// [`Stream::entry`].
+    pub(crate) fn entry(&self, word: i32) -> Result<usize, Fault> {
+        self.stream.entry(word)
+    }
 }
 
 /// The pages a call's block comes from.

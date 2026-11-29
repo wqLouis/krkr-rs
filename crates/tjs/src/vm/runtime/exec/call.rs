@@ -75,6 +75,7 @@ use crate::vm::runtime::variant::{Closure, Variant};
 use super::frame::{Argv, Code, Frame};
 use super::instruction::{Argument, Arguments, Call, Name, Slot};
 use super::member::member_not_found;
+use super::super_class::MemberFault;
 use super::throw::Unwind;
 use super::{ContextObject, Fault, Machine, Raise};
 
@@ -368,13 +369,21 @@ fn script_call(
         Some(receiver) => Some(receiver),
         None => Some(holder.clone()),
     };
-    let member = holder
-        .prop_get(named, MemberFlags::NONE, receiver.as_deref())
-        .map_err(|error| lookup_fault(error, named))?;
+    // the lookup reads a class object's base classes too, and a base that
+    // answers may carry a receiver of its own
+    let member = machine
+        .member_get(
+            holder.as_ref(),
+            named,
+            MemberFlags::NONE,
+            receiver.as_deref(),
+        )
+        .map_err(|fault| member_lookup_fault(fault, named))?;
+    let receiver = member.objthis.or(receiver);
     // the member is called with no name of its own, which is what the engine's
     // base object does once the lookup has answered
     let none = machine.empty_name();
-    call_value(machine, &member, none, argv, receiver, false, caller)
+    call_value(machine, &member.value, none, argv, receiver, false, caller)
 }
 
 /// The answer a text gives a member call.
@@ -623,6 +632,17 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) ->
 /// The raise for a value that names no object to call.
 fn not_callable() -> Unwind {
     Raise::NotCallable.into()
+}
+
+/// The raise a name a call reaches answers when a member surface's probe fails.
+///
+/// A surface that refused the name is the call's own failure, and a raise out
+/// of the code that reaches a base class is the code's.
+fn member_lookup_fault(fault: MemberFault, name: &TjsString) -> Unwind {
+    match fault {
+        MemberFault::Surface(error) => lookup_fault(error, name),
+        MemberFault::Raised(unwind) => unwind,
+    }
 }
 
 /// The raise a name a call reaches answers when the lookup fails.

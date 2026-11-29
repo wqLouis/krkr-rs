@@ -9,17 +9,22 @@
 //!
 //! # The chain
 //!
-//! A class answers the members its own store holds and then its parent's, so
-//! `super` reaches the parent's member through the same read every other member
-//! takes. A function context does **not** chain: a nested function sees its own
-//! registers, its receiver and the global object, and nothing of the context
-//! that declared it. Chaining a function's store into its parent's would be a
-//! lexical capture, which the language does not have.
+//! A class answers the members its own store holds and no others: a name its
+//! store does not hold is answered by its base classes, which the front end
+//! compiles into the class's super-class proxy. Running that proxy is running
+//! code, so the walk lives on the machine ([`super::super_class`]) and this
+//! surface answers the store alone. A function context has no chain to begin
+//! with: a nested function sees its own registers, its receiver and the global
+//! object, and nothing of the context that declared it. Chaining a function's
+//! store into its parent's would be a lexical capture, which the language does
+//! not have.
 //!
-//! The link to the parent is set after the object is made, because a context is
-//! built before the one that holds it, and it is a weak link: a parent's members
-//! hold its children, so a strong link would close a cycle and keep the whole
-//! block alive as long as one of its contexts is.
+//! The links to the parent and to the proxy are set after the objects are made,
+//! because a context is built before the proxy and the context that holds it.
+//! The parent link is weak: a parent's members hold its children, so a strong
+//! link would close a cycle and keep the whole block alive as long as one of
+//! its contexts is. The proxy link is strong, and the proxy's own parent link
+//! is the weak one, so the pair closes no cycle either.
 //!
 //! # What the four instructions do
 //!
@@ -69,6 +74,7 @@ use super::Machine;
 use super::frame::{Argv, Code, Frame};
 use super::instruction::Slot;
 use super::source::{FrameSource, ScriptText};
+use super::super_class::{MemberFault, SuperClass};
 use super::throw::Unwind;
 
 /// The member flags a published member carries: it is created when absent, and
@@ -222,6 +228,11 @@ pub struct ContextObject {
     /// It is set when the block is run, and it outlives the block: a declared
     /// function can be called after the script that declared it has finished.
     script: RefCell<Option<Rc<ScriptText>>>,
+    /// The proxy that evaluates the class's base classes, and the places in it
+    /// they are evaluated at.
+    ///
+    /// Only a class carries one, and only while it declares a base class.
+    super_class: RefCell<Option<Rc<SuperClass>>>,
 }
 
 impl ContextObject {
@@ -236,6 +247,7 @@ impl ContextObject {
             added: RefCell::new(Vec::new()),
             source_positions: Rc::from(Vec::new()),
             script: RefCell::new(None),
+            super_class: RefCell::new(None),
         }
     }
 
@@ -267,6 +279,19 @@ impl ContextObject {
     /// after both objects exist.
     pub fn set_parent(&self, parent: &Rc<ContextObject>) {
         *self.parent.borrow_mut() = Some(Rc::downgrade(parent));
+    }
+
+    /// Makes the class answer its base classes through `super_class`.
+    ///
+    /// The proxy is a context of its own, so the link is made once both objects
+    /// exist.
+    pub(crate) fn set_super_class(&self, super_class: SuperClass) {
+        *self.super_class.borrow_mut() = Some(Rc::new(super_class));
+    }
+
+    /// The base classes of this class, while it declares one.
+    pub fn super_class(&self) -> Option<Rc<SuperClass>> {
+        self.super_class.borrow().clone()
     }
 
     /// The context that holds this one, while it is alive.
@@ -336,22 +361,27 @@ impl ContextObject {
         // members the class carries, and the statements of its body
         machine.call_context(self, Some(instance.clone()), Argv::values(&[]))?;
         // the constructor is the member the class is named after, and it runs in
-        // the object the class made
-        match self.prop_get(
+        // the object the class made; a class that declares none takes the one a
+        // base class declares
+        match machine.member_get(
+            self,
             self.name(),
             MemberFlags::IGNORE_PROPERTY,
             Some(instance.as_ref()),
         ) {
-            Ok(constructor) => call_constructor(machine, &constructor, &instance, argv)?,
+            Ok(constructor) => call_constructor(machine, &constructor.value, &instance, argv)?,
             // a class that declares no constructor is constructible: the object
             // is made, and there is no code left to run
-            Err(ObjectError::MemberNotFound) => {}
-            Err(error) => return Err(error.into()),
+            Err(MemberFault::Surface(
+                ObjectError::MemberNotFound | ObjectError::MemberMustExist,
+            )) => {}
+            Err(MemberFault::Surface(error)) => return Err(error.into()),
+            Err(MemberFault::Raised(unwind)) => return Err(unwind),
         }
         Ok(Variant::Object(Closure::bound(instance)))
     }
 
-    /// The context a lookup of this one's members continues into.
+    /// The context a class-name lookup continues into.
     ///
     /// Only a class and the proxy that holds a class's super class continue into
     /// their parent. A function does not, because a function that could read its
@@ -379,21 +409,17 @@ impl ContextObject {
 }
 
 impl Dispatch for ContextObject {
-    /// Reads a member: the context's own store, then — for a class — its
-    /// parent's.
+    /// Reads a member from the context's own store.
+    ///
+    /// A class's base classes are not read here: their proxies are code, and
+    /// the machine that runs code reads them ([`super::super_class`]).
     fn prop_get(
         &self,
         name: &TjsString,
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        match self.members.prop_get(name, flags, objthis) {
-            Err(ObjectError::MemberNotFound) => match self.continuation() {
-                Some(parent) => parent.prop_get(name, flags, objthis),
-                None => Err(ObjectError::MemberNotFound),
-            },
-            other => other,
-        }
+        self.members.prop_get(name, flags, objthis)
     }
 
     fn prop_set(
@@ -557,13 +583,16 @@ mod tests {
         ));
     }
 
-    /// A class reaches its parent's member, and a function does not reach its
-    /// declarer's — the language has no capture
-    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2812-2820`).
+    /// A context's own surface answers its own store only: the context that
+    /// declares it is not a member chain, and a nested function does not read
+    /// its declarer's members either — the language has no capture. A class's
+    /// base classes are read by running their proxy, which this surface has no
+    /// machine for (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1312`,
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2843-2851`).
     #[test]
-    fn a_class_reaches_its_parent_and_a_function_does_not() {
-        let parent = context(ContextType::Class, "Base");
-        parent
+    fn a_context_answers_its_own_store_and_no_declarers() {
+        let declarer = context(ContextType::Class, "Base");
+        declarer
             .define(&text("v"), Variant::Integer(1))
             .expect("the member is stored");
         let child = Rc::new(ContextObject::new(
@@ -571,11 +600,14 @@ mod tests {
             ContextType::Class,
             "Child",
         ));
-        child.set_parent(&parent);
-        let read = child
-            .prop_get(&text("v"), MemberFlags::NONE, None)
-            .expect("the parent answers");
-        assert!(same(&read, &Variant::Integer(1)));
+        child.set_parent(&declarer);
+        assert!(
+            matches!(
+                child.prop_get(&text("v"), MemberFlags::NONE, None),
+                Err(ObjectError::MemberNotFound)
+            ),
+            "the context that declares a class is not a member chain"
+        );
 
         let declarer = context(ContextType::Function, "outer");
         declarer
