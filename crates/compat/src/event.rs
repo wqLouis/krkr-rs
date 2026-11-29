@@ -1008,7 +1008,7 @@ fn deliver_checked(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Tar
     if let Err(error) = deliver(ctx, name, args, target) {
         if is_missing_member(&error) {
             log::debug!("event adapter: {name} has no handler ({error})");
-        } else {
+        } else if !is_invalid_object(&error) {
             log::warn!("event adapter: {name} dispatch failed ({error})");
         }
     }
@@ -1036,6 +1036,26 @@ fn deliver(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Target) -> 
 /// Whether a member call failed because the member is absent.
 fn is_missing_member(error: &str) -> bool {
     error.contains("does not exist")
+}
+
+/// The invalid-object failure as the two executors spell it.
+///
+/// The same rule is reached through two implementations: the Rust object
+/// surface reports `"the object is invalid"`, while the compiled VM keeps its
+/// historical spelling `"The object is already invalidated"`. Both name the
+/// same condition; this one list is the only place the spellings live.
+const INVALID_OBJECT: &[&str] = &["the object is invalid", "The object is already invalidated"];
+
+/// Whether a dispatch reached an object that had already been invalidated.
+///
+/// The event delivery drops a subscriber that no longer exists instead of
+/// reporting it; the subscriber is left in whatever list named it, so the
+/// list's own length and order are unchanged and it is skipped again on the
+/// next encounter.
+fn is_invalid_object(error: &str) -> bool {
+    INVALID_OBJECT
+        .iter()
+        .any(|spelling| error.contains(spelling))
 }
 
 /// Drop the mouse capture (the `releaseCapture` path).
@@ -1117,5 +1137,26 @@ fn mouse_button_code(button: MouseButton) -> i64 {
         MouseButton::Back => 3,
         MouseButton::Forward => 4,
         MouseButton::Other(code) => i64::from(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both executors' invalid-object spellings name the rule; no other
+    /// failure is mistaken for it.
+    #[test]
+    fn the_invalid_object_rule_names_both_surfaces() {
+        for spelling in INVALID_OBJECT {
+            assert!(
+                is_invalid_object(&format!("the object surface failed: {spelling}")),
+                "{spelling:?} is the invalid-object rule"
+            );
+        }
+        assert!(!is_invalid_object("the member does not exist"));
+        assert!(!is_invalid_object(
+            "Not a function or invalid method/property type"
+        ));
     }
 }
