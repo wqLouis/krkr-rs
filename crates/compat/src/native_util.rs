@@ -10,8 +10,9 @@ use std::ptr;
 use std::slice;
 
 use tjs::{
-    NativeObjThisMethod, NativeObjThisMethodDef, NativeObjThisProperty, NativeObjThisPropertyDef,
-    Tjs2Engine, VAL_INTEGER, VAL_NULL, VAL_OCTET, VAL_VOID, Value, tjs2_malloc,
+    DetachedValue, NativeObjThisMethod, NativeObjThisMethodDef, NativeObjThisProperty,
+    NativeObjThisPropertyDef, Tjs2Engine, VAL_INTEGER, VAL_NULL, VAL_OCTET, VAL_VOID, Value,
+    tjs2_malloc,
 };
 
 use crate::{CompatCtx, CompatServices};
@@ -43,6 +44,16 @@ pub(crate) fn callback_args(argv: *const Value, argc: c_int) -> &'static [Value]
     // SAFETY: the callback trampoline passes `argc` valid `Value`s in `argv`
     // that stay valid for the callback, and the slice is used only there.
     unsafe { args(argv, argc) }
+}
+
+/// Whether a retained script object is still valid and may be dispatched to.
+///
+/// A callback value whose object was invalidated is a silent no-op: the
+/// reference event delivery drops a target that fails `TJSIsObjectValid`
+/// before calling it, and the native action members ignore the result of a
+/// call that reaches a released owner.
+pub(crate) fn object_is_valid(host: &Tjs2Engine, value: &DetachedValue) -> bool {
+    matches!(host.is_valid(value.raw_id()), Ok(true))
 }
 
 /// The single `Value` a native property setter received.

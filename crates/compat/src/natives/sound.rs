@@ -149,8 +149,8 @@ use tjs::{
 
 use crate::collections::Map;
 use crate::native_util::{
-    callback_args, host_ref, inst_mut, inst_ref, report_error, set_int, set_void, value_as_string,
-    value_ref,
+    callback_args, host_ref, inst_mut, inst_ref, object_is_valid, report_error, set_int, set_void,
+    value_as_string, value_ref,
 };
 use crate::natives::construct;
 use crate::natives::event::event_object;
@@ -2155,6 +2155,13 @@ fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
             object.action_owner = Some(action);
         });
     };
+    // A released action owner is the reference's empty `AsObjectClosure`:
+    // the native member runs nothing and returns `TJS_S_OK`.
+    if !object_is_valid(host, &action) {
+        restore(action);
+        set_void(out);
+        return 0;
+    }
     let raw_args = callback_args(argv, argc);
     if raw_args.len() < required_args {
         restore(action);
@@ -2182,16 +2189,12 @@ fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
     // consumes that retention while copying the argument, so dropping `event`
     // afterwards is an idempotent no-op.
     let event_id = event.raw_id().as_ptr() as u64;
-    if let Err(error) = host.call_member(action.raw_id(), "action", &[TjsValue::Retained(event_id)])
-    {
-        // The reference never inspects this `FuncCall` result
-        // (`EventIntf.h:227-234`): a plain object without an `action` member,
-        // a throwing callback, and an already-invalidated action owner are
-        // all swallowed by the delivery seam — nothing is logged. Keep it at
-        // `debug` so a per-tick invalidation cannot spam the warning log
-        // while the failure is still visible under `RUST_LOG=debug`.
-        log::debug!("WaveSoundBuffer.{what}: action dispatch failed: {error}");
-    }
+    // The reference never inspects this `FuncCall` result
+    // (`EventIntf.h:227-234`): a plain object without an `action` member, a
+    // throwing callback, and an already-invalidated action owner are all
+    // swallowed by the delivery seam. The call must still happen; only its
+    // failure is ignored.
+    drop(host.call_member(action.raw_id(), "action", &[TjsValue::Retained(event_id)]));
     drop(event);
     drop(member_retained);
     restore(action);

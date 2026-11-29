@@ -16,7 +16,7 @@ use super::common::{
 use super::{clear_layer_focus, focus_layer_in_input_domain};
 use crate::collections::Map;
 use crate::native_util::{
-    args, report_error, set_bool, set_int, set_null, set_void, value_as_string,
+    args, object_is_valid, report_error, set_bool, set_int, set_null, set_void, value_as_string,
 };
 use crate::natives::event::{event_dictionary, event_object};
 use crate::natives::system::{set_string_out, value_as_bool, value_as_i64};
@@ -1890,6 +1890,9 @@ fn dispatch_action_event(
     argv: *const Value,
     members: &[EventMember],
 ) -> Result<(), String> {
+    if !object_is_valid(host, owner) {
+        return Ok(());
+    }
     let event = event_object(host, event_type, objthis)?;
     // SAFETY: `argv` carries `argc` live entries for this callback.
     let raw = unsafe { args(argv, argc) };
@@ -1902,10 +1905,11 @@ fn dispatch_action_event(
         }
     }
     let event_id = event.raw_id().as_ptr() as u64;
-    if let Err(error) = host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)])
-    {
-        log::warn!("{event_type}: action dispatch failed: {error}");
-    }
+    // The reference native action members discard the `FuncCall` result
+    // (`EventIntf.h:227-234`): a plain value without `action`, a throwing
+    // callback, and a listener that was invalidated while it stayed in the
+    // script's input-notify list are all swallowed here.
+    drop(host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)]));
     drop(event);
     Ok(())
 }

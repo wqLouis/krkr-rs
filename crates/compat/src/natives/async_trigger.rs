@@ -62,7 +62,9 @@ use tjs::{
 };
 
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
+use crate::native_util::{
+    args, object_is_valid, report_error, set_bool, set_int, set_void, value_as_string,
+};
 use crate::natives::event::event_object;
 use crate::natives::system::{resolve, value_as_bool, value_as_i64};
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -325,6 +327,16 @@ fn invoke_action(
     let Some(action) = action else {
         return Ok(());
     };
+    let restore = |action: DetachedValue| {
+        if let Some(binding) = services.state::<AsyncTriggerState>().triggers.get_mut(&id) {
+            binding.action = Some(action);
+        }
+    };
+    // A released action is the reference's empty `ActionOwner`: silent.
+    if !object_is_valid(host, &action) {
+        restore(action);
+        return Ok(());
+    }
     let event = action_event(host, objthis)?;
     let event_id = event.raw_id().as_ptr() as u64;
     let result = match action_name {
@@ -337,9 +349,7 @@ fn invoke_action(
     // destroyed meanwhile (in which case dropping the handle releases the
     // retention).
     drop(event);
-    if let Some(binding) = services.state::<AsyncTriggerState>().triggers.get_mut(&id) {
-        binding.action = Some(action);
-    }
+    restore(action);
     result.map(|_| ()).map_err(AsyncTriggerError::Action)
 }
 

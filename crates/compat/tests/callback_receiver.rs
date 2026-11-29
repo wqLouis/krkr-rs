@@ -221,3 +221,40 @@ fn an_invalidated_async_trigger_never_actions() {
         "the Rust executor's answer"
     );
 }
+
+/// A sound buffer whose action owner was invalidated dispatches nothing.
+///
+/// reference/krkr2/cpp/core/sound/WaveIntf.cpp:1195-1208 — the native
+/// `onStatusChanged` runs `actionOwner.action(event)` only inside
+/// `if(obj.Object)` and never inspects the `FuncCall` result
+/// (`reference/krkr2/cpp/core/base/EventIntf.h:227-234`), so a released or
+/// invalid owner is a silent no-op.
+const SOUND_WITHOUT_ACTION: &str = r#"
+var hits = 0;
+class Listener {
+    function Listener() {}
+    function action(ev) { hits++; }
+}
+var listener = new Listener();
+var sound = new WaveSoundBuffer(listener);
+invalidate listener;
+sound.onStatusChanged("play");
+"#;
+
+#[test]
+fn an_invalidated_sound_action_is_a_silent_no_op() {
+    let _lock = vm_lock();
+    {
+        let env = Env::new();
+        env.run(SOUND_WITHOUT_ACTION);
+        assert_eq!(env.eval_int("hits"), 0, "the engine's answer");
+    }
+    let env = Env::with_storage();
+    let path = env
+        .game_dir()
+        .expect("a mounted game directory")
+        .join("sound_no_action.tjs");
+    std::fs::write(&path, SOUND_WITHOUT_ACTION).expect("write the case script");
+    env.run_rust_storage("sound_no_action.tjs");
+    assert_eq!(env.eval_rust_int("hits"), 0, "the Rust executor's answer");
+}

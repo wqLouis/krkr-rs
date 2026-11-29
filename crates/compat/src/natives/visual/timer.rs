@@ -26,7 +26,9 @@ use tjs::{
 
 use super::common::{DEFAULT_TIMER_CAPACITY, TimerBinding, VisualState, bound, set_real};
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
+use crate::native_util::{
+    args, object_is_valid, report_error, set_bool, set_int, set_void, value_as_string,
+};
 use crate::natives::event::event_object;
 use crate::natives::system::{value_as_bool, value_as_i64};
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -525,12 +527,6 @@ fn invoke_action(
         // `AsObjectClosure()` (a non-object ctor argument) never invokes.
         return Ok(());
     };
-    // An action invalidated before its timer is an object no longer there;
-    // the reference's `ActionOwner` was released with it, so the dispatch is
-    // the same silent no-op as an absent action.
-    if matches!(host.is_valid(action.raw_id()), Ok(false)) {
-        return Ok(());
-    }
     let restore = |action: DetachedValue| {
         if let Some(binding) = services.state::<VisualState>().timers.get_mut(&id) {
             binding.action_owner = Some(action);
@@ -538,6 +534,12 @@ fn invoke_action(
             drop(action);
         }
     };
+    // An action invalidated before its timer is an object no longer there;
+    // the dispatch is the same silent no-op as an absent action.
+    if !object_is_valid(host, &action) {
+        restore(action);
+        return Ok(());
+    }
     let event = match action_event(host, objthis) {
         Ok(event) => event,
         Err(error) => {

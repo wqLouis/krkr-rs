@@ -22,6 +22,7 @@ use crate::engine_api::Scene;
 use platform::{InputEvent, MouseButton, PlatformEvent};
 use tjs::TjsValue;
 
+use crate::native_util::object_is_valid;
 use crate::natives::input::shift_state::{TVP_SS_ALT, TVP_SS_CTRL, TVP_SS_SHIFT};
 use crate::natives::input::{MOUSE_CLICK_MAX_MOVE, mouse_button, shift_flags, vk_from_physical};
 use crate::natives::visual::{ObjectKind, duplicate_object};
@@ -1025,6 +1026,9 @@ fn deliver(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Target) -> 
     let Some(object) = duplicate_object(ctx, host, kind, id) else {
         return Err(format!("event target {id} has no script object"));
     };
+    if !object_is_valid(host, &object) {
+        return Ok(());
+    }
     let values: Vec<TjsValue> = args.iter().map(event_value_to_tjs).collect();
     host.call_member(object.raw_id(), name, &values).map(|_| ())
 }

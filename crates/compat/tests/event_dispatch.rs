@@ -635,3 +635,23 @@ fn dispatch_scales_the_wheel_delta_to_the_reference_notches() {
     // reference/cpp/core/environ/impl/TVPWindow.cpp:109-115
     assert_eq!(env.eval_int("delta"), -120);
 }
+
+/// An invalidated window receives no window-level `onMouseLeave`.
+///
+/// reference/krkr2/cpp/core/visual/WindowIntf.cpp:476-485 — `OnMouseLeave`
+/// returns while `CanDeliverEvents()` is false; `tTVPEvent::Deliver` also
+/// drops a target that fails its validity check
+/// (`reference/krkr2/cpp/core/base/EventIntf.cpp:97-99`).
+#[test]
+fn dispatch_skips_an_invalidated_window_target() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.run(
+        "var w = new Window(); w.setSize(320, 240); \
+         var leaves = 0; \
+         w.onMouseLeave = function() { leaves = leaves + 1; }; \
+         invalidate w;",
+    );
+    env.dispatch_events(&[PlatformEvent::Input(InputEvent::PointerLeft)]);
+    assert_eq!(env.eval_int("leaves"), 0);
+}
