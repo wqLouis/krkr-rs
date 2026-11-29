@@ -71,6 +71,11 @@ action (`krkr-gate surface-lock --update`), reviewed as a diff in
 not rewrite `docs/native_parity.md` or `docs/plugin_parity.md`; a report is
 regenerated deliberately, when the reference or the surface has moved.
 
+The benchmark (`bench`) is a check that is deliberately **not** a step of this
+table: it builds the harness and measures the machine, and a gate run must not
+depend on what else the host was doing. It runs on its own; §7 is its
+contract.
+
 The gate does **not** run the test suites. A change is done only when both the
 static gate and the tests are green.
 
@@ -246,7 +251,57 @@ tag, not a file: there is no separate version bump step.
 
 ---
 
-## 7. The TJS2 tree
+## 7. The benchmark check
+
+`krkr-gate bench` is the timing counterpart of `surface-lock`, and like it a
+check the gate never runs. It builds the script benchmark harness
+(`cargo run --release -p tjs --example bench`), runs it pinned to one core,
+and compares the numbers with the committed baseline
+`scripts/fixtures/bench/baseline.json`. A row that got slower, and a row that
+is no longer measured, are both findings.
+
+```bash
+uv run --project scripts krkr-gate bench                # measure and compare
+uv run --project scripts krkr-gate bench --self-test    # the comparison logic, no cargo
+uv run --project scripts krkr-gate bench --update       # accept this run (integrator)
+uv run --project scripts krkr-gate bench --report PATH  # write the markdown report
+```
+
+* It reads `/proc/loadavg` before anything runs and refuses a 1-minute figure
+  above `--load-max` (default 2.0); `--force` measures anyway and says so, and
+  `--load-max 0` refuses every run, because no average can prove a machine
+  quiet enough for a measurement the caller declared intolerant.
+* It pins every repetition with `taskset -c <core>` (`--core`, default 6) and
+  takes the shared cargo lock (`flock /tmp/cargo.lock`).
+* It runs `--runs` harness processes (default 5), one repetition each — the
+  protocol the perf page records — merges the samples and applies the
+  harness's own aggregate rule (`min`). The harness's reported `rust_ns` must
+  agree with the aggregate recomputed from its `runs`, or the document is a
+  harness fault and is not compared.
+* The protocol (repetitions, warmup, aggregate, pin) travels in the baseline.
+  A baseline taken under another repetition count or aggregate rule is a
+  finding, not a comparison.
+* A row fails only when **both** `rust_ns` and `ratio` are worse than the
+  baseline by more than `--tolerance` (default 0.15): either alone moves on
+  this host. A row present on one side only is reported and fails, so a row
+  cannot be dropped silently. A row whose kind or iteration count changed is
+  not comparable and is reported too.
+* `--update` rewrites `scripts/fixtures/bench/baseline.json` and prints what
+  changed against the previous baseline. Like `surface-lock --update` it is
+  the integrator's separate, reviewed action, and the file is committed with
+  the change that moved the numbers.
+* `--report PATH` writes the run's markdown report — the protocol, the
+  environment block, the table and the deltas — so the perf report is
+  generated and never hand-edited.
+
+`--self-test` compares committed fixture documents — one that must compare
+clean (including a row that is worse on `rust_ns` alone, which is noise) and
+one that differs in a single regressed row — so the verdicts are testable with
+no compiler and no cargo.
+
+---
+
+## 8. The TJS2 tree
 
 `crates/tjs/cpp/tjs2/` is the C++ TJS2 VM, maintained in this repository and
 edited in place — including the undefined-behaviour fixes the compiler would
@@ -258,7 +313,7 @@ deletes it, is [`../code/tjs/engine.md`](../code/tjs/engine.md) §4.
 
 ---
 
-## 8. Related documents
+## 9. Related documents
 
 | Topic | Document |
 |---|---|

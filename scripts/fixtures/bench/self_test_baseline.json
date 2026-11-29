@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "protocol": {
+    "runs": 5,
+    "warmup": 1,
+    "pin": 6,
+    "aggregate": "min"
+  },
+  "environment": {
+    "cpu": "self-test fixture",
+    "governor": "powersave",
+    "loadavg": 0.21,
+    "commit": "0000000",
+    "rustc": "1.90.0",
+    "date": "2026-01-01T00:00:00Z"
+  },
+  "rows": [
+    {
+      "name": "array_push",
+      "kind": "corpus",
+      "iterations": 20000,
+      "rust_ns": 2000,
+      "cpp_ns": 2500,
+      "ratio": 0.8,
+      "runs": {
+        "rust": [2000, 2010, 2020, 2030, 2040],
+        "cpp": [2500, 2510, 2520, 2530, 2540]
+      }
+    },
+    {
+      "name": "dict_get",
+      "kind": "script",
+      "iterations": 5000,
+      "rust_ns": 3000,
+      "cpp_ns": 3000,
+      "ratio": 1.0,
+      "runs": {
+        "rust": [3000, 3010, 3020, 3030, 3040],
+        "cpp": [3000, 3010, 3020, 3030, 3040]
+      }
+    },
+    {
+      "name": "locals",
+      "kind": "corpus",
+      "iterations": 10000,
+      "rust_ns": 1000,
+      "cpp_ns": 2000,
+      "ratio": 0.5,
+      "runs": {
+        "rust": [1000, 1005, 1010, 1015, 1020],
+        "cpp": [2000, 2005, 2010, 2015, 2020]
+      }
+    }
+  ]
+}

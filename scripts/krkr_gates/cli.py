@@ -6,11 +6,12 @@ Usage::
 
 ``<check>`` is one of ``stateless``, ``error-handling``, ``house-style``,
 ``layering``, ``host-facts``, ``android-target``, ``ci``, ``surface-lock``,
-``l4-parity``, ``native-parity``, ``plugin-parity``, ``callback-objthis``,
-``native-arity``, ``void-getter``, ``native-instance-lookup``, or the
-``extract-xp3`` helper.
+``bench``, ``l4-parity``, ``native-parity``, ``plugin-parity``,
+``callback-objthis``, ``native-arity``, ``void-getter``,
+``native-instance-lookup``, or the ``extract-xp3`` helper.
 ``gate`` runs the full ordered sequence; its ``cargo`` steps are for the main
-agent.
+agent.  ``bench`` is a check but never a ``gate`` step: it builds the harness
+and measures the machine, so it runs on its own.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from pathlib import Path
 from .checks import (
     android_target,
     apk_surface,
+    bench,
     callback_objthis,
     ci,
     doc_lists,
@@ -71,6 +73,7 @@ CHECKS: dict[str, Callable[[list[str]], int]] = {
     "apk-surface": apk_surface.main,
     "ci": ci.main,
     "surface-lock": surface_lock.main,
+    "bench": bench.main,
     "l4-parity": l4_parity.main,
     "native-parity": native_parity.main,
     "plugin-parity": plugin_parity.main,
@@ -79,6 +82,11 @@ CHECKS: dict[str, Callable[[list[str]], int]] = {
 
 # The gate sequence in the AGENTS §0 order. Each step is
 # ``(label, kind, name, argv)`` where ``kind`` is ``"cargo"`` or ``"check"``.
+#
+# ``bench`` is a check but deliberately not a step here: it builds the harness
+# and runs it in release, and its numbers only mean something on a quiet
+# machine, so it runs on its own (``krkr-gate bench``) and never inside the
+# gate, whose result must not depend on what else the host was doing.
 #
 # The sequence **compares**; it never rewrites the tree.  ``surface-lock``
 # reads the live dump and compares it with the committed baseline, and the
@@ -172,6 +180,7 @@ Checks:
   android-target   per-target backend-feature resolution
   ci               the release workflow: v* -> gate -> Linux + Android -> one release
   surface-lock     VM dispatch surface vs the committed baseline
+  bench            the script benchmark vs the committed baseline (never in gate)
   l4-parity        the VM surface and the VM capabilities vs the reference
   native-parity    native class surface vs the reference
   plugin-parity    plugin surface vs the reference
@@ -181,6 +190,10 @@ Checks:
                    --no-cargo   run only the compiler-free checks
                    --keep-going do not stop at the first failing step
   test             the workspace and platform test suites
+
+`bench` runs on its own and never inside `gate`: it builds the harness, runs
+it pinned and refuses a busy machine, and `--update` rewrites the committed
+baseline (integrator-only, like `surface-lock --update`).
 
 Global options:
   --quiet          only print failing checks

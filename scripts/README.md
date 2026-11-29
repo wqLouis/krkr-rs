@@ -100,7 +100,12 @@ lives in `fixtures/`, one directory per check:
   registry and the two pages that agree with it, `fixtures/doc_lists/bad/`
   holds the same registry and pages that drift from it in every way the rules
   can see. The self-test asserts that the bad tree trips every rule and that
-  the good tree trips none.
+  the good tree trips none;
+- `fixtures/bench/` holds the committed measurement `baseline.json` beside the
+  self-test's three documents (`self_test_baseline.json`, `self_test_pass.json`
+  and `self_test_regressed.json`). The baseline is the committed result of a
+  real run, not a hand-written input: it is written by
+  `krkr-gate bench --update` and reviewed as a diff.
 
 They are therefore not a reference copy of anything: they are the inputs of
 the checks' self-tests, and the gate exercises them on every run
@@ -112,7 +117,7 @@ Deleting one makes that check's self-test fail.
 `stateless`, `error-handling`, `house-style`, `log-format`, `layering`,
 `storage-boundary`, `native-construction`, `lifecycle-order`, `storage-media`,
 `callback-objthis`, `native-arity`, `void-getter`, `native-instance-lookup`,
-`host-facts`, `android-target`, `apk-surface`, `ci`, `surface-lock`,
+`host-facts`, `android-target`, `apk-surface`, `ci`, `surface-lock`, `bench`,
 `l4-parity`, `native-parity`, `plugin-parity`, `doc-lists`, the `extract-xp3`
 helper, and `gate`.
 
@@ -123,6 +128,19 @@ helper, and `gate`.
 `fixtures/stateless/tree/` holds one broken sample per rule and one clean
 sample beside it, and the self-test asserts that every rule still fires on the
 broken sample and that the clean sample trips nothing.
+
+`bench` runs the script benchmark and compares it with
+`fixtures/bench/baseline.json`: `--runs` harness processes (default 5), one
+repetition each, pinned with `taskset -c <core>` and refused while the
+1-minute load average is above `--load-max` (2.0 by default). A row fails only
+when both `rust_ns` and `ratio` are worse than the baseline by more than
+`--tolerance` (15%), and a row present on one side only is a finding, so the
+benchmark cannot be shrunk silently. `--update` rewrites the baseline
+(integrator-only, like `surface-lock --update`) and prints what changed, and
+`--report PATH` writes the markdown report. It is a check and never a step of
+`gate`: it builds the harness, and its numbers only mean something on a quiet
+machine. Its `--self-test` compares committed documents — one clean, one with
+a single regressed row — so the verdicts are testable without cargo.
 
 `doc-lists` keeps the pages that list the gate's steps in step with the code:
 it reads `GATE_SEQUENCE` from `scripts/krkr_gates/cli.py` — the registry the
@@ -221,6 +239,10 @@ fire.
 
 ## Notes
 
+- `bench` is a check and never a gate step: it builds the harness, runs it
+  pinned and refuses a busy machine, and its baseline moves only with
+  `--update` (the integrator's reviewed action). `--report` writes a report
+  only when it is passed, so a plain run never rewrites the tree.
 - No third-party runtime dependencies; the build backend is hatchling.
 - `native-parity`, `plugin-parity` and `l4-parity` regenerate their reports
   under `docs/` unless `--no-doc` is given; the gate passes `--no-doc` to all
