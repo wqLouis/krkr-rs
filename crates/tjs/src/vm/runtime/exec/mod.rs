@@ -911,8 +911,21 @@ impl Machine {
                         let target = slot(bytes, base + 1);
                         let source = slot(bytes, base + 3);
                         pc = at + tag::SIZE_OPERATEREG;
-                        let answer = attempt!('instruction, op::apply(operator, registers.slot(target), registers.slot(source)));
-                        registers.store(target, answer);
+                        // the destination is the left operand, so the value it
+                        // holds is read into a place of its own before the rule
+                        // writes the destination
+                        let left = registers.slot(target).clone();
+                        let right = if target == source {
+                            &left
+                        } else {
+                            registers.slot(source)
+                        };
+                        attempt!('instruction, op::apply_into(
+                            operator,
+                            &left,
+                            right,
+                            registers.slot_mut(target)
+                        ));
                     }
                     tag @ (tag::OPERATEMEMBER_D..=tag::OPERATEMEMBER_C) => {
                         let operator =
@@ -1115,24 +1128,43 @@ impl Machine {
                             attempt!('instruction, operator_of(operand_byte(bytes, base + 4)));
                         let operand = slot(bytes, base + 5);
                         pc = at + tag::SIZE_COPY_OPERATEREG;
-                        // the operator reads the value the copy holds, so the
-                        // copy is not put in the register for the operator to
-                        // read back out of it
-                        let value = registers.slot(source).clone();
-                        let right = if dst == operand {
-                            &value
-                        } else {
-                            registers.slot(operand)
-                        };
-                        let answer = match op::apply(operator, &value, right) {
-                            Ok(answer) => answer,
-                            // the register keeps the value the copy made
-                            Err(unwind) => {
-                                registers.store(dst, value);
-                                break 'instruction Err(unwind);
+                        // the copy runs before the operator, so the operator's
+                        // right operand is the copied value when the two halves
+                        // name one register
+                        if dst == source {
+                            // the destination is the value the copy reads, so the
+                            // copy is read into a place of its own before the
+                            // rule writes the destination
+                            let value = registers.slot(source).clone();
+                            let right = if dst == operand {
+                                &value
+                            } else {
+                                registers.slot(operand)
+                            };
+                            match op::apply_into(operator, &value, right, registers.slot_mut(dst)) {
+                                Ok(()) => {}
+                                // the register keeps the value the copy made
+                                Err(unwind) => {
+                                    registers.store(dst, value);
+                                    break 'instruction Err(unwind);
+                                }
                             }
-                        };
-                        registers.store(dst, answer);
+                        } else {
+                            let left = registers.slot(source);
+                            let right = if dst == operand {
+                                left
+                            } else {
+                                registers.slot(operand)
+                            };
+                            match op::apply_into(operator, left, right, registers.slot_mut(dst)) {
+                                Ok(()) => {}
+                                // the register keeps the value the copy made
+                                Err(unwind) => {
+                                    registers.store(dst, left);
+                                    break 'instruction Err(unwind);
+                                }
+                            }
+                        }
                     }
                     tag::LESS_JNF | tag::LESS_JNF_WIDE => {
                         let left = slot(bytes, base);
@@ -1440,16 +1472,20 @@ fn applied(
     current: &Variant,
     parameter: &Variant,
 ) -> Result<Variant, throw::Unwind> {
+    let mut answer = Variant::Void;
     match what {
-        MemberOperation::Operator(operator) => op::apply(operator, current, parameter),
+        MemberOperation::Operator(operator) => {
+            op::apply_into(operator, current, parameter, &mut answer)?;
+        }
         MemberOperation::Step(up) => {
-            if up {
-                op::step_up(current)
+            answer = if up {
+                op::step_up(current)?
             } else {
-                op::step_down(current)
-            }
+                op::step_down(current)?
+            };
         }
     }
+    Ok(answer)
 }
 
 /// One property operation, as the instruction spells it.
@@ -1675,6 +1711,278 @@ mod tests {
         assert!(
             op::discern_equals(&answer, &Variant::Integer(8)),
             "the operator read the register the copy had just written"
+        );
+    }
+
+    /// A register operation reads the destination before it writes it: the
+    /// destination is the left operand, and its old value is the sum's left
+    /// term (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1010-1043`).
+    #[test]
+    fn a_register_operation_reads_its_destination_before_writing_it() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::ADD,
+                register(1),
+                register(2),
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(2), Variant::Integer(1)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(3)),
+            "the destination's old value is the sum's left term"
+        );
+    }
+
+    /// A register operation whose two operands are the destination reads the
+    /// value once, before it writes the destination
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1010-1043`).
+    #[test]
+    fn a_register_operation_reads_one_register_twice() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::ADD,
+                register(1),
+                register(1),
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(3)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(6)),
+            "the destination doubled its old value"
+        );
+    }
+
+    /// A fused copy and operator whose copy writes its own source reads the
+    /// source before the operator writes it
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:869-880` for the
+    /// copy and `:1010-1043` for the operator).
+    #[test]
+    fn a_fused_copy_and_operator_writes_its_own_source() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CP,
+                register(1),
+                register(1),
+                vm::ADD,
+                register(1),
+                register(2),
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(4), Variant::Integer(5)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(9)),
+            "the copy kept the source's value for the operator"
+        );
+    }
+
+    /// A fused copy and operator whose destination is the operator's right
+    /// operand reads the value the copy made, not the destination's old value
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:869-880` for the
+    /// copy and `:1010-1043` for the operator).
+    #[test]
+    fn a_fused_copy_and_operator_reads_the_copied_right_operand() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CP,
+                register(1),
+                register(2),
+                vm::ADD,
+                register(1),
+                register(1),
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(100), Variant::Integer(7)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(14)),
+            "the operator read the copied value, not the destination's old value"
+        );
+    }
+
+    /// A fused copy and operator that raises leaves the copied value in the
+    /// destination, whichever register the copy wrote
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:869-880` for the
+    /// copy and `:1010-1043` for the operator).
+    #[test]
+    fn a_fused_copy_and_operator_keeps_the_copy_when_the_operator_raises() {
+        let octet = Variant::Octet(crate::vm::runtime::octet::Octet::from_slice(&[1]));
+        // the destination is the copy's own source
+        let same = code_of(
+            &[
+                vm::ENTRY,
+                crate::vm::codegen::opcode::vm_code_addr(18),
+                register(3),
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CP,
+                register(1),
+                register(1),
+                vm::ADD,
+                register(1),
+                register(2),
+                vm::SRV,
+                register(1),
+                vm::RET,
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(4), octet.clone()],
+        );
+        // the destination is another register than the copy's source
+        let other = code_of(
+            &[
+                vm::ENTRY,
+                crate::vm::codegen::opcode::vm_code_addr(21),
+                register(3),
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CONST,
+                register(4),
+                register(2),
+                vm::CP,
+                register(1),
+                register(2),
+                vm::ADD,
+                register(1),
+                register(4),
+                vm::SRV,
+                register(1),
+                vm::RET,
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(100), Variant::Integer(4), octet],
+        );
+        let mut machine = Machine::new();
+        let same = machine.run(&same, None, &[]).expect("the catch runs");
+        let other = machine.run(&other, None, &[]).expect("the catch runs");
+        assert!(
+            op::discern_equals(&same, &Variant::Integer(4)),
+            "the destination kept the value the copy made"
+        );
+        assert!(
+            op::discern_equals(&other, &Variant::Integer(4)),
+            "the destination kept the value the copy made from the source"
+        );
+    }
+
+    /// The fused constant comparison compares the stored constant in either
+    /// operand, not the value the register held before the store
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970`).
+    #[test]
+    fn a_fused_constant_comparison_substitutes_the_constant_for_either_operand() {
+        // the destination is the left operand: 2 < 9 is true, where the old
+        // nine in the register would compare false
+        let left = code_of(
+            &[
+                vm::CONST,
+                register(2),
+                register(0),
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(1),
+                register(1),
+                vm::CLT,
+                register(1),
+                register(2),
+                vm::SETF,
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            &[Variant::Integer(9), Variant::Integer(2)],
+        );
+        // the destination is the right operand: 5 < 2 is false, where the old
+        // nine in the register would compare true
+        let right = code_of(
+            &[
+                vm::CONST,
+                register(2),
+                register(0),
+                vm::CONST,
+                register(1),
+                register(1),
+                vm::CONST,
+                register(2),
+                register(2),
+                vm::CLT,
+                register(1),
+                register(2),
+                vm::SETF,
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            &[
+                Variant::Integer(9),
+                Variant::Integer(5),
+                Variant::Integer(2),
+            ],
+        );
+        let mut machine = Machine::new();
+        let left = machine.run(&left, None, &[]).expect("the stream runs");
+        let right = machine.run(&right, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&left, &Variant::Integer(1)),
+            "the comparison read the stored constant as the left operand"
+        );
+        assert!(
+            op::discern_equals(&right, &Variant::Integer(0)),
+            "the comparison read the stored constant as the right operand"
         );
     }
 

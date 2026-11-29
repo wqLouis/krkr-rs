@@ -5,10 +5,11 @@
 //! unset member reads as; `null` is an *object* whose handle is absent, not
 //! the empty variant, so the two are different values.
 //!
-//! A value is immutable: an operator answers a new value, and nothing here
-//! changes in place. Every conversion and every operator names the rule it
-//! follows, and a conversion the language does not define is a typed error —
-//! the language raises there, and so does this module.
+//! A value is immutable: an operator answers a new value, and never changes its
+//! operands. The one write an operator takes is the place its caller names for
+//! the answer. Every conversion and every operator names the rule it follows,
+//! and a conversion the language does not define is a typed error — the
+//! language raises there, and so does this module.
 //!
 //! # The one deliberate divergence
 //!
@@ -454,22 +455,38 @@ impl Variant {
         }
     }
 
-    /// The value of `self + other` when both operands are numbers.
+    /// The value of `self + other` when both operands are numbers, written into
+    /// `out`.
     ///
     /// Two integers add as integers, so a sum that does not fit wraps, and every
-    /// other numeric pair adds as a real. `None` for a pair [`Variant::add`]
-    /// answers: a text concatenates, two octets concatenate their bytes, and the
-    /// empty variant beside a number keeps the other operand's kind.
+    /// other numeric pair adds as a real. It answers `false`, and leaves `out`
+    /// untouched, for a pair [`Variant::add`] answers: a text concatenates, two
+    /// octets concatenate their bytes, and the empty variant beside a number
+    /// keeps the other operand's kind.
+    ///
+    /// `out` must not be either operand: the result is written after both are
+    /// read, and a caller whose destination is an operand reads that operand
+    /// into a place of its own first.
     #[inline(always)]
-    pub fn add_numbers(&self, other: &Self) -> Option<Self> {
+    pub fn add_numbers(&self, other: &Self, out: &mut Self) -> bool {
         match (self, other) {
             (Self::Integer(left), Self::Integer(right)) => {
-                Some(Self::Integer(left.wrapping_add(*right)))
+                out.replace(Self::Integer(left.wrapping_add(*right)));
+                true
             }
-            (Self::Integer(left), Self::Real(right)) => Some(Self::Real(*left as f64 + right)),
-            (Self::Real(left), Self::Integer(right)) => Some(Self::Real(left + *right as f64)),
-            (Self::Real(left), Self::Real(right)) => Some(Self::Real(left + right)),
-            _ => None,
+            (Self::Integer(left), Self::Real(right)) => {
+                out.replace(Self::Real(*left as f64 + right));
+                true
+            }
+            (Self::Real(left), Self::Integer(right)) => {
+                out.replace(Self::Real(left + *right as f64));
+                true
+            }
+            (Self::Real(left), Self::Real(right)) => {
+                out.replace(Self::Real(left + right));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -480,7 +497,8 @@ impl Variant {
     /// integers add, and an empty variant beside a number keeps the number's
     /// kind. Everything else adds as a real.
     pub fn add(&self, other: &Self) -> Result<Self, VariantError> {
-        if let Some(answer) = self.add_numbers(other) {
+        let mut answer = Self::Void;
+        if self.add_numbers(other, &mut answer) {
             return Ok(answer);
         }
         if matches!(self, Self::String(_)) || matches!(other, Self::String(_)) {

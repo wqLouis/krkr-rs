@@ -35,52 +35,75 @@ use crate::vm::runtime::number::Number;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Variant, VariantError};
 
-/// The value of `left op right`, with `op` naming the operator.
+/// The value of `left op right`, written into `out`, with `op` naming the
+/// operator.
 ///
 /// Every rule here is the language's; a pair the language has no operation for
 /// is a [`Raise`], never a fabricated value.
 ///
 /// A sum of two numbers is answered here, so an instruction that keeps a total
-/// in a register reads the tags and writes the sum without leaving this
-/// function. Every other pair is [`apply_rule`]'s.
+/// in a register reads the tags and writes the sum into the register itself.
+/// Every other pair is [`apply_rule`]'s.
+///
+/// `out` must not be either operand: a rule reads both before it writes. A
+/// caller whose destination is an operand reads that operand into a place of
+/// its own first.
+#[inline(always)]
+pub fn apply_into(
+    operator: Operator,
+    left: &Variant,
+    right: &Variant,
+    out: &mut Variant,
+) -> Result<(), Unwind> {
+    if operator == Operator::Add && left.add_numbers(right, out) {
+        return Ok(());
+    }
+    apply_rule(operator, left, right, out)
+}
+
+/// The value of `left op right`, for a caller that keeps the answer rather than
+/// a place to write it.
 #[inline(always)]
 pub fn apply(operator: Operator, left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
-    if operator == Operator::Add
-        && let Some(answer) = left.add_numbers(right)
-    {
-        return Ok(answer);
-    }
-    apply_rule(operator, left, right)
+    let mut answer = Variant::Void;
+    apply_into(operator, left, right, &mut answer)?;
+    Ok(answer)
 }
 
 /// Every operator's rule, for the pairs a sum of two numbers does not answer.
 #[inline(never)]
-fn apply_rule(operator: Operator, left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
+fn apply_rule(
+    operator: Operator,
+    left: &Variant,
+    right: &Variant,
+    out: &mut Variant,
+) -> Result<(), Unwind> {
     let compound = |result: Result<Variant, VariantError>| -> Result<Variant, Unwind> {
         result.map_err(|error| raised(error, left, right, operator))
     };
     match operator {
         Operator::LOr => {
             let value = truth(left)? || truth(right)?;
-            Ok(Variant::Integer(i64::from(value)))
+            out.replace(Variant::Integer(i64::from(value)));
         }
         Operator::LAnd => {
             let value = truth(left)? && truth(right)?;
-            Ok(Variant::Integer(i64::from(value)))
+            out.replace(Variant::Integer(i64::from(value)));
         }
-        Operator::Sr => logical_shift_right(left, right),
-        Operator::Add => compound(left.add(right)),
-        Operator::Sub => compound(left.subtract(right)),
-        Operator::Mul => compound(left.multiply(right)),
-        Operator::Div => compound(left.divide(right)),
-        Operator::IDiv => compound(left.idivide(right)),
-        Operator::Mod => compound(left.remainder(right)),
-        Operator::BOr => compound(left.bit_or(right)),
-        Operator::BXor => compound(left.bit_xor(right)),
-        Operator::BAnd => compound(left.bit_and(right)),
-        Operator::Sar => compound(left.shift_right(right)),
-        Operator::Sal => compound(left.shift_left(right)),
+        Operator::Sr => out.replace(logical_shift_right(left, right)?),
+        Operator::Add => out.replace(compound(left.add(right))?),
+        Operator::Sub => out.replace(compound(left.subtract(right))?),
+        Operator::Mul => out.replace(compound(left.multiply(right))?),
+        Operator::Div => out.replace(compound(left.divide(right))?),
+        Operator::IDiv => out.replace(compound(left.idivide(right))?),
+        Operator::Mod => out.replace(compound(left.remainder(right))?),
+        Operator::BOr => out.replace(compound(left.bit_or(right))?),
+        Operator::BXor => out.replace(compound(left.bit_xor(right))?),
+        Operator::BAnd => out.replace(compound(left.bit_and(right))?),
+        Operator::Sar => out.replace(compound(left.shift_right(right))?),
+        Operator::Sal => out.replace(compound(left.shift_left(right))?),
     }
+    Ok(())
 }
 
 /// The value of `self + 1`.
