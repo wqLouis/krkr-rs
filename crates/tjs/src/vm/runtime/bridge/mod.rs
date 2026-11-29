@@ -686,7 +686,28 @@ impl CHandle {
             return read_member(&self.engine, self.id(), &name.to_string(), flags, &root);
         }
         let root = self.root()?;
-        read_member(&self.engine, self.id(), &name.to_string(), flags, &root)
+        let answer = read_member(&self.engine, self.id(), &name.to_string(), flags, &root);
+        // An instance member of a native class lives on the receiver's object,
+        // and the class object's own read cannot carry a receiver. When the
+        // read through the class refuses, the receiver is the object the
+        // member belongs to.
+        if answer.is_err()
+            && let Some(receiver) = objthis
+        {
+            let receiver_id = match receiver.engine_id() {
+                Some(id) => Some(id),
+                None => root
+                    .cached_anchor(dispatch_key(receiver))
+                    .map(|anchor| anchor.raw_id()),
+            };
+            if let Some(id) = receiver_id
+                && id != self.id()
+                && let Ok(value) = read_member(&self.engine, id, &name.to_string(), flags, &root)
+            {
+                return Ok(value);
+            }
+        }
+        answer
     }
 
     /// Stores one member on the engine object, with the flags the write
@@ -1094,12 +1115,13 @@ fn is_callable(object: &Rc<dyn Dispatch>) -> Result<bool, ObjectError> {
 }
 
 /// Whether a Rust value's call runs code.
-fn is_rust_callable(value: &Variant) -> bool {
+fn is_rust_callable(value: &Variant) -> Result<bool, ObjectError> {
     match value {
-        Variant::Object(closure) => closure
-            .object()
-            .is_some_and(|object| object.context().is_some()),
-        _ => false,
+        Variant::Object(closure) => match closure.object() {
+            Some(object) => is_callable(object),
+            None => Ok(false),
+        },
+        _ => Ok(false),
     }
 }
 
@@ -1193,7 +1215,7 @@ fn mirror_object(
         .map_err(|_| ObjectError::CallNotServed)?;
     for (name, value) in members {
         if preserve_properties
-            && anchor_member_is_property(engine, anchor, &name, is_rust_callable(&value))?
+            && anchor_member_is_property(engine, anchor, &name, is_rust_callable(&value)?)?
         {
             continue;
         }

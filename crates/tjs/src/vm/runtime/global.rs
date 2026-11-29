@@ -109,6 +109,22 @@ use super::string::TjsString;
 use super::variant::Variant;
 use crate::Tjs2ValueId;
 
+/// Whether `projected` is the engine copy of `owned`, whose receiver the
+/// engine cannot hold.
+///
+/// A value with no receiver is complete in the engine, so its projection is
+/// adopted as it is. A value with a receiver keeps the owned form while the
+/// engine copy still names the same object.
+fn keeps_receiver(owned: &Variant, projected: &Variant) -> bool {
+    let (Variant::Object(owned), Variant::Object(projected)) = (owned, projected) else {
+        return false;
+    };
+    let (Some(owned_object), Some(projected_object)) = (owned.object(), projected.object()) else {
+        return false;
+    };
+    owned.objthis().is_some() && Rc::ptr_eq(owned_object, projected_object)
+}
+
 /// The failure an absent name is reported as.
 ///
 /// A read that required the member answers [`ObjectError::MemberMustExist`],
@@ -408,8 +424,25 @@ impl GlobalObject {
         } else {
             MemberFlags::NONE
         };
+        let owned = self
+            .members
+            .prop_get(name, MemberFlags::IGNORE_PROPERTY, None)
+            .ok();
         match fallback.read_projection(name, read_flags, objthis) {
             Ok(value) => {
+                // The engine's object value carries no receiver, so a projected
+                // closure that still names the owned object is the projection of
+                // the owned value and not a newer value: the owned value keeps
+                // the receiver the projection cannot carry.
+                if let Some(owned) = owned
+                    && keeps_receiver(&owned, &value)
+                {
+                    let stamp = fallback.epoch();
+                    if let Some(state) = self.mirror.borrow_mut().get_mut(name) {
+                        *state = Mirror::Held(stamp);
+                    }
+                    return Ok(Some(owned));
+                }
                 self.members.prop_set(
                     name,
                     MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,

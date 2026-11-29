@@ -250,3 +250,60 @@ fn a_native_property_write_survives_a_later_native_call() {
         NATIVE_PROPERTY_ANSWER
     );
 }
+
+/// A property a base class declares reads the native property through `super`
+/// on a subclass instance.
+///
+/// A native instance member belongs to the receiver, not to the class object
+/// the read starts from (`reference/krkr2/cpp/core/tjs2/tjsVariant.h:179-199`,
+/// the value carries `Object` and `ObjThis`; `tjsVariant.h:222-227`,
+/// `SelectObjectNoAddRef` gives `ObjThis` to the member call), so a base class's
+/// property getter reaches the subclass instance's native member.
+const SUPER_PROPERTY_SCRIPT: &str = r#"
+class Base extends ProbeBase {
+    function Base(x) { super.ProbeBase(x); }
+    property doubled { getter { return super.value * 2; } }
+}
+class Sub extends Base {
+    function Sub(x) { super.Base(x); }
+}
+var s = new Sub(21);
+return "" + s.doubled;
+"#;
+
+/// The engine's answer, recorded before the Rust executor runs the script.
+const SUPER_PROPERTY_ANSWER: &str = "42";
+
+#[test]
+fn a_base_property_reads_the_native_member_of_a_subclass_instance() {
+    let _lock = vm_lock();
+    {
+        let engine = Tjs2Engine::new().expect("the engine starts");
+        engine
+            .register_native_class_instance(&probe_builder())
+            .expect("the native class registers");
+        let answer = engine
+            .exec_script(SUPER_PROPERTY_SCRIPT, "native_super_property_engine")
+            .expect("the engine runs the script");
+        assert_eq!(text(answer), SUPER_PROPERTY_ANSWER);
+    }
+    let engine = Rc::new(Tjs2Engine::new().expect("the engine starts"));
+    engine
+        .register_native_class_instance(&probe_builder())
+        .expect("the native class registers");
+    let answer = run_with_members_options(
+        Rc::clone(&engine),
+        SUPER_PROPERTY_SCRIPT,
+        "native_super_property_rust",
+        global_members(),
+        ScriptOptions::default(),
+    )
+    .unwrap_or_else(|failure| panic!("the Rust executor failed: {}", failure.diagnostic()));
+    assert_eq!(
+        answer
+            .to_string()
+            .expect("the answer has a text")
+            .to_string(),
+        SUPER_PROPERTY_ANSWER
+    );
+}
