@@ -65,6 +65,7 @@
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
+use crate::vm::runtime::array::{ComparatorSort, SortFailure};
 use crate::vm::runtime::natives::string::{OctetError, OctetMember, StringError, StringMember};
 use crate::vm::runtime::object::{CallerFrame, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
@@ -317,6 +318,21 @@ fn call_value(
     // from here the member surface takes the values themselves and not a view of
     // a frame, so a register list is gathered into the list the machine keeps
     gather_with(machine, argv, |arguments| {
+        // a member whose rule runs code is served before the surface is asked,
+        // because the surface has no frame and no machine to run one in
+        if !construct
+            && !named.is_empty()
+            && let Some(answer) = comparator_sort(
+                machine,
+                &holder,
+                value,
+                named,
+                receiver.as_deref(),
+                arguments,
+            )
+        {
+            return answer;
+        }
         let with_caller = if construct {
             None
         } else {
@@ -339,6 +355,67 @@ fn call_value(
             Err(error) => Err(call_fault(error, Some(named), value)),
         }
     })
+}
+
+/// The answer a `sort` whose order is a comparator gives, when the call is
+/// one.
+///
+/// The comparator is a value whose call is code, so the array publishes the
+/// call and the machine here runs it: the two elements go to [`call_scripted`],
+/// which is the route every call with no name takes. `None` means the call is
+/// not a comparator sort, and the member surface answers it as it answers any
+/// other member.
+fn comparator_sort(
+    machine: &Machine,
+    holder: &Rc<dyn Dispatch>,
+    callee: &Variant,
+    named: &TjsString,
+    receiver: Option<&dyn Dispatch>,
+    arguments: &[Variant],
+) -> Option<Result<Variant, Unwind>> {
+    let sort = ComparatorSort::parse(named, &**holder, arguments)?;
+    let mut script = |value: &Variant, arguments: &[Variant]| {
+        call_scripted(machine, value, arguments).map_err(SortFailure::Raised)
+    };
+    let answer = sort
+        .sort(&**holder, &mut script)
+        .map_err(|failure| match failure {
+            SortFailure::Refused(error) => {
+                named_call_fault(&**holder, named, receiver, error, callee)
+            }
+            SortFailure::Raised(unwind) => unwind,
+        });
+    Some(answer)
+}
+
+/// Calls `value` with `arguments` the way a call that names no member does.
+///
+/// The call hands over no receiver, so a callee with none of its own sees the
+/// empty receiver, and it is the machine's call and not a second one: a raise
+/// the code leaves crosses the caller that asked for it.
+fn call_scripted(
+    machine: &Machine,
+    value: &Variant,
+    arguments: &[Variant],
+) -> Result<Variant, Unwind> {
+    let none = machine.empty_name();
+    // the arguments are values this call owns and not registers of a frame, so
+    // a callee that writes one back finds no slot to write and is refused
+    let mut writes = Vec::new();
+    let mut caller = Caller {
+        argv: Argv::values(arguments),
+        result_needed: true,
+        writes: &mut writes,
+    };
+    call_value(
+        machine,
+        value,
+        none,
+        Argv::values(arguments),
+        None,
+        false,
+        &mut caller,
+    )
 }
 
 /// The answer a value whose call is code gives.

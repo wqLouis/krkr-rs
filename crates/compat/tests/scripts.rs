@@ -851,6 +851,268 @@ fn every_opcode_compiles_to_a_runnable_container() {
 }
 
 // ---------------------------------------------------------------------------
+// A script property
+// ---------------------------------------------------------------------------
+
+/// One shape a script `property` can take: the script that exercises it, the
+/// global it leaves its answer in, and the answer the engine recorded.
+struct PropertyProbe {
+    /// The probe's name, for the script's storage file and for a failure.
+    name: &'static str,
+    /// The script, run once in the engine and once through the executor.
+    script: &'static str,
+    /// The global the script leaves its answer in.
+    probe: &'static str,
+    /// The answer, spelled the way [`answer_of`] spells it.
+    answer: &'static str,
+}
+
+/// The engine's answers for a script `property`, recorded before the executor
+/// served the property object.
+///
+/// A `property` declaration compiles to a code context of its own kind, and that
+/// object answers the *null* member name with its getter or its setter, run with
+/// the receiver as `this`; a property that declares no accessor for the
+/// operation answers the engine's access denial rather than a missing member
+/// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2830-2858`, `:2862-2880`).
+/// A member whose *value* is such an object is served by that object and falls
+/// back to the member itself only when the object refuses the name as a type
+/// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1233-1266`, `:1315-1350`), so a
+/// plain read and a plain write of the property run the accessor too. The
+/// property object's own operators read and write through it with the same null
+/// name (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1464-1487`), and a
+/// compound assignment is the read, the operator and the write
+/// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-252`).
+///
+/// A getter's raise travels as the value it threw, not as a miss and not as an
+/// empty value; the denial's text is the message table's
+/// `TJS_E_ACCESS_DENIED` entry (`crates/tjs/src/vm/runtime/message.rs`).
+const PROPERTY_PROBES: &[PropertyProbe] = &[
+    // a getter-only property: a plain read runs the getter, `typeof` reports the
+    // getter's value, and the property object itself is reached only through `&`
+    PropertyProbe {
+        name: "getter_read",
+        script: "var g = 7; property p { getter { return g; } } var probe = p;",
+        probe: "probe",
+        answer: "integer|7",
+    },
+    PropertyProbe {
+        name: "getter_typeof",
+        script: "var g = 7; property p { getter { return g; } } var probe = typeof p;",
+        probe: "probe",
+        answer: "string|Integer",
+    },
+    // the property object as a value: `&p` is the object, and it stays the
+    // object through a variable
+    PropertyProbe {
+        name: "object_typeof",
+        script: "var g = 7; property p { getter { return g; } } function f() { return typeof (&p); } var probe = f();",
+        probe: "probe",
+        answer: "string|Object",
+    },
+    PropertyProbe {
+        name: "object_typeof_variable",
+        script: "var g = 7; property p { getter { return g; } } function f() { var pr = &p; return typeof pr; } var probe = f();",
+        probe: "probe",
+        answer: "string|Object",
+    },
+    // reading through the property object runs the getter
+    PropertyProbe {
+        name: "read_through_object",
+        script: "var g = 7; property p { getter { return g; } } function f() { var pr = &p; return *pr; } var probe = f();",
+        probe: "probe",
+        answer: "integer|7",
+    },
+    // a setter-only property: writing through the property object runs the
+    // setter
+    PropertyProbe {
+        name: "write_through_object",
+        script: "var v = 0; property p { setter(x) { v = x; } } function f() { var pr = &p; *pr = 30; } f(); var probe = v;",
+        probe: "probe",
+        answer: "integer|30",
+    },
+    // both accessors: the write goes to the setter and the read to the getter,
+    // through the property object and through a plain read alike
+    PropertyProbe {
+        name: "roundtrip_through_object",
+        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr = 30; return *pr; } var probe = f();",
+        probe: "probe",
+        answer: "integer|30",
+    },
+    PropertyProbe {
+        name: "roundtrip_plain_read",
+        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr = 30; } f(); var probe = p;",
+        probe: "probe",
+        answer: "integer|30",
+    },
+    // a getter that raises: the raise is the value the getter threw
+    PropertyProbe {
+        name: "getter_raises_plain_read",
+        script: "property p { getter { throw \"boom\"; } } var caught = \"none\"; try { var probe = p; } catch (e) { caught = \"caught:\" + e; }",
+        probe: "caught",
+        answer: "string|caught:boom",
+    },
+    PropertyProbe {
+        name: "getter_raises_through_object",
+        script: "property p { getter { throw \"boom\"; } } var caught = \"none\"; try { function f() { var pr = &p; return *pr; } var probe = f(); } catch (e) { caught = \"caught:\" + e; }",
+        probe: "caught",
+        answer: "string|caught:boom",
+    },
+    // a property with no accessor for the operation is a denial, not a miss:
+    // writing a getter-only property and reading a setter-only one, through the
+    // object and through a plain access
+    PropertyProbe {
+        name: "write_getter_only",
+        script: "property p { getter { return 7; } } var caught = \"none\"; try { function f() { var pr = &p; *pr = 5; } f(); } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    PropertyProbe {
+        name: "write_getter_only_plain",
+        script: "property p { getter { return 7; } } var caught = \"none\"; try { p = 5; } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    PropertyProbe {
+        name: "read_setter_only",
+        script: "var v = 0; property p { setter(x) { v = x; } } var caught = \"none\"; try { function f() { var pr = &p; return *pr; } var probe = f(); } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    PropertyProbe {
+        name: "read_setter_only_plain",
+        script: "var v = 0; property p { setter(x) { v = x; } } var caught = \"none\"; try { var probe = p; } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    PropertyProbe {
+        name: "typeof_setter_only",
+        script: "var v = 0; property p { setter(x) { v = x; } } var caught = \"none\"; try { var probe = typeof p; } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    // the same denial on a class instance's property
+    PropertyProbe {
+        name: "class_write_getter_only_plain",
+        script: "class C { property q { getter { return 7; } } } var c = new C(); var caught = \"none\"; try { c.q = 5; } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    PropertyProbe {
+        name: "class_write_getter_only",
+        script: "class C { property q { getter { return 7; } } } var c = new C(); var caught = \"none\"; try { function f() { var pr = &c.q; *pr = 5; } f(); } catch (e) { caught = e.message; }",
+        probe: "caught",
+        answer: "string|Invalid operation for Read-only or Write-only property",
+    },
+    // the accessor runs with the receiver as `this`
+    PropertyProbe {
+        name: "setter_this",
+        script: "class C { property q { setter(x) { this.seen = x; } } } var c = new C(); function f() { var pr = &c.q; *pr = 33; } f(); var probe = c.seen;",
+        probe: "probe",
+        answer: "integer|33",
+    },
+    PropertyProbe {
+        name: "getter_this",
+        script: "class C { property q { getter { return this.base; } } } var c = new C(); c.base = 44; var probe = c.q;",
+        probe: "probe",
+        answer: "integer|44",
+    },
+    // a compound assignment through the property object reads, operates and
+    // writes back, which is the getter, the operator and the setter
+    PropertyProbe {
+        name: "compound",
+        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr += 2; return *pr; } var probe = f();",
+        probe: "probe",
+        answer: "integer|7",
+    },
+    // every compound the opcode table's property scripts use, in the order they
+    // use them
+    PropertyProbe {
+        name: "compound_all",
+        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr += 2; *pr -= 1; *pr *= 2; *pr %= 5; *pr /= 2; *pr \\= 2; *pr |= 1; *pr ^= 1; *pr &= 3; *pr >>= 1; *pr <<= 1; *pr >>>= 1; *pr ||= 4; *pr &&= 5; (*pr)++; (*pr)--; return (*pr); } var probe = f();",
+        probe: "probe",
+        answer: "integer|1",
+    },
+    // the opcode table's two property scripts, whose names the opcode check
+    // still excepts
+    PropertyProbe {
+        name: "propass",
+        script: "var propvalue; property p1 { setter(v) { propvalue = v; } getter { return propvalue; } } p1 = 5; function proptest() { var pr = &p1; *pr = 30; return (*pr); } var probe = proptest();",
+        probe: "probe",
+        answer: "integer|30",
+    },
+    PropertyProbe {
+        name: "propvariant",
+        script: "var propvalue; property p1 { setter(v) { propvalue = v; } getter { return propvalue; } } p1 = 5; function proptest() { var pr = &p1; *pr += 2; *pr -= 1; *pr *= 2; *pr %= 5; *pr /= 2; *pr \\= 2; *pr |= 1; *pr ^= 1; *pr &= 3; *pr >>= 1; *pr <<= 1; *pr >>>= 1; *pr ||= 4; *pr &&= 5; (*pr)++; (*pr)--; return (*pr); } var probe = proptest();",
+        probe: "probe",
+        answer: "integer|1",
+    },
+];
+
+/// The kind and the text of an answer, so a table can hold one string.
+fn answer_of(env: &common::Env, probe: &str) -> String {
+    match env.eval(probe) {
+        Ok(TjsValue::Void) => "void|".to_string(),
+        Ok(TjsValue::Integer(value)) => format!("integer|{value}"),
+        Ok(TjsValue::Real(value)) => format!("real|{value}"),
+        Ok(TjsValue::String(text)) => format!("string|{text}"),
+        Ok(TjsValue::Octet(bytes)) => format!("octet|{bytes:?}"),
+        Ok(TjsValue::Object) => "object|".to_string(),
+        Ok(TjsValue::Retained(id)) => format!("retained|{id}"),
+        Err(error) => format!("raised|{error}"),
+    }
+}
+
+/// A script `property` runs its getter and its setter, in the engine and through
+/// the executor, and every shape of the recorded table answers the same.
+///
+/// Ignored until the property object carries its accessor pair and the member
+/// path runs it: the pair is the object's in
+/// `crates/tjs/src/vm/runtime/exec/context.rs`, and the member path that has the
+/// machine is `crates/tjs/src/vm/runtime/exec/super_class.rs`. Both files belong
+/// to another change, so this is the recorded target and not yet a check.
+#[test]
+#[ignore = "a script property's accessors need exec/context.rs (the pair on the object) and exec/super_class.rs (the member path that runs it)"]
+fn a_script_property_runs_its_getter_and_its_setter() {
+    let _lock = vm_lock();
+    // the record: every row still answers what the engine answered
+    for probe in PROPERTY_PROBES {
+        let engine = common::Env::with_storage();
+        engine.run(probe.script);
+        assert_eq!(
+            answer_of(&engine, probe.probe),
+            probe.answer,
+            "{}: the engine's own answer",
+            probe.name
+        );
+    }
+    // the executor: the same scripts answer the same through the storage path
+    for probe in PROPERTY_PROBES {
+        let executor = common::Env::with_storage();
+        let file = format!("data/property_{}.tjs", probe.name);
+        let destination = executor.game_dir().expect("game dir").join(&file);
+        std::fs::create_dir_all(destination.parent().expect("the file's directory"))
+            .expect("create the file's directory");
+        std::fs::write(&destination, probe.script).expect("write the script");
+        executor.run(&format!(
+            "var property_failure = \"none\"; try {{ Scripts.execStorage({file:?}); }} catch (e) {{ property_failure = e.message; }}"
+        ));
+        assert_eq!(
+            answer_of(&executor, "property_failure"),
+            "string|none",
+            "{}: the executor raised where the engine ran",
+            probe.name
+        );
+        assert_eq!(
+            answer_of(&executor, probe.probe),
+            probe.answer,
+            "{}: the executor's answer",
+            probe.name
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Precompiled bytecode
 // ---------------------------------------------------------------------------
 

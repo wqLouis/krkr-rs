@@ -20,12 +20,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use tjs::vm::runtime::array::{ArrayError, ArrayMember, ArrayObject, SortOrder};
+use tjs::vm::runtime::array::{
+    ArrayError, ArrayMember, ArrayObject, ComparatorSort, SortFailure, SortOrder,
+};
 use tjs::vm::runtime::engine_core::EngineCore;
+use tjs::vm::runtime::exec::throw::Unwind;
 use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::octet::Octet;
 use tjs::vm::runtime::string::TjsString;
-use tjs::vm::runtime::variant::Variant;
+use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{Tjs2Engine, TjsValue};
 
 /// The text a class object has on the right of `instanceof`: its handle, never
@@ -1506,4 +1509,273 @@ fn a_member_name_is_the_whole_name() {
             "{name:?} names no member"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The comparator a sort is given
+// ---------------------------------------------------------------------------
+
+/// The script that gives the engine its comparators, the array the comparator
+/// probes sort and the probe function.
+///
+/// The comparators are the shapes a game writes: a boolean ordering, an
+/// ordering that calls another script function, a numeric difference, a sign,
+/// and one that raises.
+const COMPARATOR_SETUP: &str = r#"function comparatorProbe(value) {
+    return (typeof (value)) + ":" + ("" + value);
+}
+function compareLess(left, right) {
+    return left < right;
+}
+function compareMore(left, right) {
+    return left > right;
+}
+function compareDifference(left, right) {
+    return left - right;
+}
+function compareSign(left, right) {
+    return (left < right) ? -1 : 1;
+}
+function compareNested(left, right) {
+    return nestedOrder(left, right);
+}
+function nestedOrder(left, right) {
+    return left < right;
+}
+function compareRaising(left, right) {
+    throw new Exception("the comparator raised");
+}
+function catchSort() {
+    try {
+        c.sort(compareRaising);
+    } catch (exception) {
+        return "caught";
+    }
+    return "not caught";
+}
+var c = new Array();
+"#;
+
+/// The comparator probes: the id the check names the rule by, and the
+/// expression the engine evaluates against its own array `c`.
+const COMPARATOR_PROBES: &[(&str, &str)] = &[
+    ("comparator_clear", "c.clear()"),
+    ("comparator_push", "c.push(3, 1, 2)"),
+    // a boolean comparator orders the pair the way it says
+    ("comparator_less", "c.sort(compareLess)"),
+    ("comparator_less_join", "c.join(\",\")"),
+    ("comparator_more", "c.sort(compareMore)"),
+    ("comparator_more_join", "c.join(\",\")"),
+    // the comparator's own call reaches another script function
+    ("comparator_nested", "c.sort(compareNested)"),
+    ("comparator_nested_join", "c.join(\",\")"),
+    // the stable flag is the second argument, and the comparator keeps its
+    // place in the first
+    ("comparator_stable", "c.sort(compareMore, true)"),
+    ("comparator_stable_join", "c.join(\",\")"),
+    // a numeric answer is not a sign: both -1 and 1 are true, so the first
+    // element goes first either way
+    ("comparator_difference", "c.sort(compareDifference, true)"),
+    ("comparator_difference_join", "c.join(\",\")"),
+    ("comparator_sign", "c.sort(compareSign, true)"),
+    ("comparator_sign_join", "c.join(\",\")"),
+    // a comparator that raises stops the sort and leaves the elements as they
+    // were
+    ("comparator_raises", "c.sort(compareRaising)"),
+    ("comparator_raises_state", "c.join(\",\")"),
+    ("comparator_raises_stable", "c.sort(compareRaising, true)"),
+    ("comparator_raises_stable_state", "c.join(\",\")"),
+];
+
+/// The comparator a probe's script names, on the model's side.
+#[derive(Clone, Copy)]
+enum Comparator {
+    /// `left < right`
+    Less,
+    /// `left > right`
+    More,
+    /// `left - right`
+    Difference,
+    /// `(left < right) ? -1 : 1`
+    Sign,
+    /// `nestedOrder(left, right)`, which answers `left < right`
+    Nested,
+    /// `throw new Exception(...)`
+    Raising,
+}
+
+impl Comparator {
+    /// The answer the script's comparator gives for one pair, or the raise it
+    /// makes.
+    fn answer(self, left: &Variant, right: &Variant) -> Result<Variant, ()> {
+        let ordering = |value: bool| Ok(Variant::from(if value { 1i64 } else { 0i64 }));
+        match self {
+            Self::Less | Self::Nested => ordering(before(left, right)),
+            Self::More => ordering(before(right, left)),
+            Self::Difference => {
+                let left = left.to_integer().map_err(|_refused| ())?;
+                let right = right.to_integer().map_err(|_refused| ())?;
+                let difference = left.checked_sub(right).ok_or(())?;
+                Ok(Variant::from(difference))
+            }
+            // the script answers -1 or 1, and both read as true
+            Self::Sign => Ok(Variant::from(if before(left, right) {
+                -1i64
+            } else {
+                1i64
+            })),
+            Self::Raising => Err(()),
+        }
+    }
+}
+
+/// Whether `left` is below `right`, the way the script's `<` reads the pair.
+fn before(left: &Variant, right: &Variant) -> bool {
+    left.compare(right) == Ok(Some(std::cmp::Ordering::Less))
+}
+
+/// The comparator sort a probe asks for, run the way the call machinery runs
+/// it: the array publishes the call and the caller that has the machine runs
+/// the comparator.
+fn comparator_sort(
+    array: &ArrayObject,
+    comparator: Comparator,
+    stable: Option<Variant>,
+) -> Result<Variant, ()> {
+    let mut arguments = vec![Variant::Object(Closure::null())];
+    if let Some(stable) = stable {
+        arguments.push(stable);
+    }
+    let sort = ComparatorSort::parse(&text("sort"), array, &arguments)
+        .expect("the call names a comparator sort");
+    let mut call = |_value: &Variant, arguments: &[Variant]| match arguments {
+        [left, right] => comparator
+            .answer(left, right)
+            .map_err(|()| SortFailure::Raised(Unwind::from(ObjectError::CallNotServed))),
+        _ => panic!("a sort compares one pair of elements at a time"),
+    };
+    match sort.sort(array, &mut call) {
+        Ok(answer) => Ok(answer),
+        Err(_failure) => Err(()),
+    }
+}
+
+/// One comparator probe's answer on the model's array.
+fn run_comparator_probe(array: &ArrayObject, probe: &str) -> Result<Variant, ()> {
+    let flag = Some(Variant::from(1i64));
+    match probe {
+        "comparator_clear" => {
+            array.clear().expect("the elements clear");
+            Ok(Variant::Void)
+        }
+        "comparator_push" => {
+            let length = array
+                .push(&[
+                    Variant::from(3i64),
+                    Variant::from(1i64),
+                    Variant::from(2i64),
+                ])
+                .expect("the values are appended");
+            Ok(Variant::from(
+                i64::try_from(length).expect("the length fits a 64-bit integer"),
+            ))
+        }
+        "comparator_less" => comparator_sort(array, Comparator::Less, None),
+        "comparator_more" => comparator_sort(array, Comparator::More, None),
+        "comparator_nested" => comparator_sort(array, Comparator::Nested, None),
+        "comparator_stable" => comparator_sort(array, Comparator::More, flag),
+        "comparator_difference" => comparator_sort(array, Comparator::Difference, flag),
+        "comparator_sign" => comparator_sort(array, Comparator::Sign, flag),
+        "comparator_raises" => comparator_sort(array, Comparator::Raising, None),
+        "comparator_raises_stable" => comparator_sort(array, Comparator::Raising, flag),
+        "comparator_less_join"
+        | "comparator_more_join"
+        | "comparator_nested_join"
+        | "comparator_stable_join"
+        | "comparator_difference_join"
+        | "comparator_sign_join"
+        | "comparator_raises_state"
+        | "comparator_raises_stable_state" => Ok(joined(array, ",")),
+        other => panic!("the check has no replay for the comparator probe: {other}"),
+    }
+}
+
+/// The kind and the text the engine answers for one comparator probe.
+fn engine_comparator_answer(
+    engine: &Tjs2Engine,
+    expression: &str,
+    probe: &str,
+) -> (String, String) {
+    let call = format!("comparatorProbe({expression})");
+    match engine.eval(&call, "array_members") {
+        Ok(TjsValue::String(answer)) => split_engine_answer(&answer, probe),
+        Ok(other) => panic!("probe {probe}: the engine answered {other:?}"),
+        Err(_raised) => (String::from("!raise"), String::new()),
+    }
+}
+
+/// The kind and the text the Rust executor answers for one comparator probe.
+fn executor_comparator_answer(
+    core: &EngineCore,
+    expression: &str,
+    probe: &str,
+) -> (String, String) {
+    let call = format!("comparatorProbe({expression})");
+    match core.eval(&call, "array_members") {
+        Ok(Variant::String(answer)) => split_engine_answer(&answer.to_string(), probe),
+        Ok(other) => panic!("probe {probe}: the executor answered {other:?}"),
+        Err(_raised) => (String::from("!raise"), String::new()),
+    }
+}
+
+/// A sort's comparator is called through the machine of the call, and its
+/// answer is read as a boolean.
+///
+/// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:618-642 — `sort` takes a
+/// comparator when the first argument is an object and a letter otherwise;
+/// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:644-647 — the stable flag is the
+/// second argument, read as a boolean; reference/krkr2/cpp/core/tjs2/tjsArray.cpp:705-713
+/// — a comparator keeps its place in front of either sort;
+/// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:193-216 — the comparison calls
+/// the closure with the two elements, re-throws the failure of that call
+/// (`:212-213`), and answers `result.operator bool()` (`:215`), so an answer of
+/// `-1` and one of `1` are both true; reference/krkr2/cpp/core/tjs2/tjsVariant.h:911-929
+/// — a value reads as a boolean.
+#[test]
+fn the_sort_comparator_is_the_engines_on_a_live_script_and_on_the_model() {
+    let _lock = vm_lock();
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    engine
+        .exec_script_discard(COMPARATOR_SETUP, "array_members")
+        .expect("the setup runs");
+    let array = ArrayObject::new();
+    for &(probe, expression) in COMPARATOR_PROBES {
+        let recorded = engine_comparator_answer(&engine, expression, probe);
+        let replayed = answer(run_comparator_probe(&array, probe));
+        assert_eq!(recorded, replayed, "probe {probe}: `{expression}`");
+    }
+    // the raise a comparator makes is the script's own, so a handler around the
+    // sort catches it and the code after the sort runs
+    assert_eq!(
+        engine_comparator_answer(&engine, "catchSort()", "comparator_raises_caught"),
+        (String::from("String"), String::from("caught"))
+    );
+}
+
+/// The same comparators through the Rust executor: the interpreter is the
+/// engine's caller, so it runs the comparator on the call's own machine.
+#[test]
+fn a_script_sort_calls_its_comparator_through_the_interpreter() {
+    let core = EngineCore::new();
+    core.run(COMPARATOR_SETUP, "array_members")
+        .expect("the setup runs");
+    let array = ArrayObject::new();
+    for &(probe, expression) in COMPARATOR_PROBES {
+        let executed = executor_comparator_answer(&core, expression, probe);
+        let replayed = answer(run_comparator_probe(&array, probe));
+        assert_eq!(executed, replayed, "probe {probe}: `{expression}`");
+    }
+    // the raise the comparator makes is the script's own, so a handler around
+    // the sort catches it and the code after the sort runs
+    assert_eq!(evaluated(&core, "catchSort()"), "String:caught");
 }

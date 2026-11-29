@@ -1029,6 +1029,58 @@ mod tests {
         assert_eq!(class.object().class_names(), vec![TjsString::from("C")]);
     }
 
+    /// A property declaration's accessor pair is the block's: the property
+    /// context's relations name the setter and the getter it was declared with,
+    /// each is a context of its own kind, and each names the property context as
+    /// the one that holds it
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:886-896` links the
+    /// pair to the property, and
+    /// `reference/krkr2/cpp/core/tjs2/tjsByteCodeLoader.cpp:330-349` reads the
+    /// same two indices back out of a container). A property that declares one
+    /// accessor names none for the other, which is the shape a read or a write
+    /// it cannot serve is answered from.
+    #[test]
+    fn a_property_relation_names_its_setter_and_its_getter() {
+        let block = compiled(
+            "property p { setter(v) { this.v = v; } getter { return 1; } }",
+            false,
+        );
+        let property = block
+            .contexts()
+            .iter()
+            .position(|record| record.object().kind() == ContextType::Property)
+            .expect("the property has a context");
+        let relations = *block.contexts()[property].relations();
+        let setter = relations.setter.expect("the property names its setter");
+        let getter = relations.getter.expect("the property names its getter");
+        assert_eq!(
+            block.contexts()[setter].object().kind(),
+            ContextType::PropertySetter
+        );
+        assert_eq!(
+            block.contexts()[getter].object().kind(),
+            ContextType::PropertyGetter
+        );
+        assert_eq!(block.contexts()[setter].relations().parent, Some(property));
+        assert_eq!(block.contexts()[getter].relations().parent, Some(property));
+
+        let only_getter = compiled("property q { getter { return 2; } }", false);
+        let property = only_getter
+            .contexts()
+            .iter()
+            .position(|record| record.object().kind() == ContextType::Property)
+            .expect("the property has a context");
+        let relations = *only_getter.contexts()[property].relations();
+        assert!(
+            relations.setter.is_none(),
+            "a property that declares no setter names none"
+        );
+        assert!(
+            relations.getter.is_some(),
+            "a property that declares a getter names it"
+        );
+    }
+
     /// A function expression is a constant of the context it sits in, and the
     /// value is that context's object: running it runs the expression's own
     /// code.

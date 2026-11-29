@@ -38,6 +38,7 @@ use super::octet_pack::{self, PackError};
 use super::stream;
 use super::string::TjsString;
 use super::variant::{Closure, Variant, VariantError};
+use crate::vm::runtime::exec::throw::Unwind;
 
 /// The class name an array answers to.
 pub const CLASS_NAME: &str = "Array";
@@ -50,6 +51,13 @@ pub(crate) const SPLIT_INTERFACE: &str = "\u{1}split";
 
 /// The line break a text save writes after every element.
 const LINE_BREAK: &str = "\r\n";
+
+/// The name a call names when it gives the sort a comparator.
+///
+/// A comparator sort is served before the member surface is asked, so the name
+/// is tested before anything is looked up, and the table's own row spells it
+/// the same way.
+const SORT_MEMBER: &str = "sort";
 
 /// The members the class publishes.
 ///
@@ -150,7 +158,7 @@ const CLASS_MEMBERS: &[ClassMember] = &[
     },
     ClassMember {
         member: ArrayMember::Sort,
-        name: "sort",
+        name: SORT_MEMBER,
         min_params: Some(0),
     },
     ClassMember {
@@ -338,6 +346,9 @@ impl ArrayMember {
             Self::Sort => {
                 let order = match arguments.first() {
                     None | Some(Variant::Void) => SortOrder::Ascending,
+                    // a comparator is code, and a member surface has no frame
+                    // to run code in: the call machinery runs this call before
+                    // it asks the surface (`ComparatorSort`)
                     Some(Variant::Object(_)) => return Err(ObjectError::CallNotServed),
                     Some(value) => {
                         let text = value.to_string().map_err(|_| ObjectError::CallNotServed)?;
@@ -458,6 +469,102 @@ impl SortOrder {
             _ => Self::Ascending,
         }
     }
+}
+
+/// A `sort` call whose order is a comparator rather than a letter.
+///
+/// The comparator is code as well as a value, and an array's member surface has
+/// no frame to run code in, so the call is published here and the caller that
+/// has the machine runs it. The answer the comparator gives is read the way the
+/// call's own flag is read, and not as a sign: a nonzero answer means the first
+/// element goes first, so an answer of `-1` and an answer of `1` both order the
+/// first element before the second.
+pub struct ComparatorSort {
+    /// The comparator the call names.
+    comparator: Closure,
+    /// The value the call gave as the stable flag, read when the sort runs.
+    stable: Variant,
+}
+
+impl ComparatorSort {
+    /// The comparator sort a call asks for, when it asks for one.
+    ///
+    /// `None` for a call that names another member, for one whose order is not
+    /// an object, and for an object that publishes no elements as an array:
+    /// those calls are the member surface's own and run no code.
+    pub fn parse(name: &TjsString, receiver: &dyn Dispatch, arguments: &[Variant]) -> Option<Self> {
+        if !name.eq_str(SORT_MEMBER) {
+            return None;
+        }
+        let Some(Variant::Object(comparator)) = arguments.first() else {
+            return None;
+        };
+        if container_kind(receiver) != Some(Container::Array) {
+            return None;
+        }
+        Some(Self {
+            comparator: comparator.clone(),
+            stable: match arguments.get(1) {
+                Some(value) => value.clone(),
+                None => Variant::Void,
+            },
+        })
+    }
+
+    /// Sorts the elements `receiver` publishes by the comparator.
+    ///
+    /// `call` runs the comparator: it takes the comparator's value and one pair
+    /// of elements, and answers what the comparator answered or the failure the
+    /// code left. The elements are the index space the array publishes, read
+    /// before the sort and written back after it, so a comparator that raises
+    /// stops the sort and leaves the elements as they were.
+    pub fn sort(
+        &self,
+        receiver: &dyn Dispatch,
+        call: &mut ComparatorCall<'_>,
+    ) -> Result<Variant, SortFailure> {
+        let stable = truthy(&self.stable).map_err(refused)?;
+        let mut values = elements_of(receiver)?;
+        let comparator = &self.comparator;
+        let mut before = |left: &Variant, right: &Variant| -> Result<bool, SortFailure> {
+            let arguments = [left.clone(), right.clone()];
+            let answer = call(&Variant::Object(comparator.clone()), &arguments)?;
+            truthy(&answer).map_err(refused)
+        };
+        if stable {
+            values = merge_sort(values, &mut before)?;
+        } else {
+            heap_sort(&mut values, &mut before)?;
+        }
+        store_elements(receiver, &values)?;
+        Ok(Variant::Void)
+    }
+}
+
+/// The failure of a sort whose order is a comparator.
+///
+/// The two are told apart because they leave the call by different routes: a
+/// refusal is the member's own failure, which the caller reports the way it
+/// reports every member call, and a raise is the code's, which a script can
+/// catch.
+#[derive(Debug)]
+pub enum SortFailure {
+    /// The array's own rule refused the call.
+    Refused(ObjectError),
+    /// The comparator raised.
+    Raised(Unwind),
+}
+
+/// The call a comparator is reached through.
+///
+/// The value is the comparator the call named, and the list is one pair of
+/// elements; the answer is what the comparator answered, or the failure the
+/// code left.
+pub type ComparatorCall<'a> = dyn FnMut(&Variant, &[Variant]) -> Result<Variant, SortFailure> + 'a;
+
+/// The failure a sort of an array's own rule refuses a call with.
+fn refused(error: ArrayError) -> SortFailure {
+    SortFailure::Refused(object_error(error))
 }
 
 /// The failure of an array operation.
@@ -752,10 +859,11 @@ impl ArrayObject {
     pub fn sort(&self, order: SortOrder, stable: bool) -> Result<(), ArrayError> {
         self.check()?;
         let mut values = self.snapshot();
+        let mut before = |left: &Variant, right: &Variant| less(left, right, order);
         if stable {
-            values = merge_sort(values, order)?;
+            values = merge_sort(values, &mut before)?;
         } else {
-            heap_sort(&mut values, order)?;
+            heap_sort(&mut values, &mut before)?;
         }
         *self.elements.borrow_mut() = values;
         Ok(())
@@ -1659,7 +1767,14 @@ fn number_less(left: Number, right: Number) -> bool {
 }
 
 /// A stable merge sort over `values`.
-fn merge_sort(mut values: Vec<Variant>, order: SortOrder) -> Result<Vec<Variant>, ArrayError> {
+///
+/// `before` answers whether its first element goes before its second, and may
+/// fail: the order a sort compares by is the array's own for the class's
+/// orders and code for a comparator.
+fn merge_sort<E>(
+    mut values: Vec<Variant>,
+    before: &mut dyn FnMut(&Variant, &Variant) -> Result<bool, E>,
+) -> Result<Vec<Variant>, E> {
     let len = values.len();
     if len < 2 {
         return Ok(values);
@@ -1676,7 +1791,7 @@ fn merge_sort(mut values: Vec<Variant>, order: SortOrder) -> Result<Vec<Variant>
             let mut right = middle;
             let mut out = start;
             while left < middle && right < end {
-                if less(&values[right], &values[left], order)? {
+                if before(&values[right], &values[left])? {
                     buffer[out] = values[right].clone();
                     right += 1;
                 } else {
@@ -1704,28 +1819,31 @@ fn merge_sort(mut values: Vec<Variant>, order: SortOrder) -> Result<Vec<Variant>
 }
 
 /// An in-place heap sort over `values`.
-fn heap_sort(values: &mut [Variant], order: SortOrder) -> Result<(), ArrayError> {
+fn heap_sort<E>(
+    values: &mut [Variant],
+    before: &mut dyn FnMut(&Variant, &Variant) -> Result<bool, E>,
+) -> Result<(), E> {
     let len = values.len();
     if len < 2 {
         return Ok(());
     }
     for start in (0..len / 2).rev() {
-        sift_down(values, start, len, order)?;
+        sift_down(values, start, len, before)?;
     }
     for end in (1..len).rev() {
         values.swap(0, end);
-        sift_down(values, 0, end, order)?;
+        sift_down(values, 0, end, before)?;
     }
     Ok(())
 }
 
 /// Restores the heap below `root`, within `end`.
-fn sift_down(
+fn sift_down<E>(
     values: &mut [Variant],
     mut root: usize,
     end: usize,
-    order: SortOrder,
-) -> Result<(), ArrayError> {
+    before: &mut dyn FnMut(&Variant, &Variant) -> Result<bool, E>,
+) -> Result<(), E> {
     loop {
         let left = root.saturating_mul(2).saturating_add(1);
         if left >= end {
@@ -1733,15 +1851,53 @@ fn sift_down(
         }
         let mut child = left;
         let right = left.saturating_add(1);
-        if right < end && less(&values[child], &values[right], order)? {
+        if right < end && before(&values[child], &values[right])? {
             child = right;
         }
-        if !less(&values[root], &values[child], order)? {
+        if !before(&values[root], &values[child])? {
             return Ok(());
         }
         values.swap(root, child);
         root = child;
     }
+}
+
+/// The elements an array's index space publishes.
+///
+/// A caller that runs a comparator holds the array as a member surface and not
+/// as the object, so the elements are read through the surface the array
+/// publishes: its count, then one read per position.
+fn elements_of(receiver: &dyn Dispatch) -> Result<Vec<Variant>, SortFailure> {
+    let count = receiver
+        .prop_get(&TjsString::from("count"), MemberFlags::NONE, None)
+        .map_err(SortFailure::Refused)?;
+    let count = count
+        .to_integer()
+        .map_err(|error| refused(ArrayError::Convert(error)))?;
+    let count = usize::try_from(count).map_err(|_| refused(ArrayError::LengthOutOfRange))?;
+    let mut values = Vec::new();
+    values
+        .try_reserve(count)
+        .map_err(|_| refused(ArrayError::LengthOutOfRange))?;
+    for index in 0..count {
+        let position = i64::try_from(index).map_err(|_| refused(ArrayError::LengthOutOfRange))?;
+        let value = receiver
+            .prop_get_by_num(position, MemberFlags::NONE, None)
+            .map_err(SortFailure::Refused)?;
+        values.push(value);
+    }
+    Ok(values)
+}
+
+/// Writes `values` back to the array's index space.
+fn store_elements(receiver: &dyn Dispatch, values: &[Variant]) -> Result<(), SortFailure> {
+    for (index, value) in values.iter().enumerate() {
+        let position = i64::try_from(index).map_err(|_| refused(ArrayError::LengthOutOfRange))?;
+        receiver
+            .prop_set_by_num(position, MemberFlags::NONE, value, None)
+            .map_err(SortFailure::Refused)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

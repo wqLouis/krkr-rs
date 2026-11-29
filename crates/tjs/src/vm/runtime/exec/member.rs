@@ -41,7 +41,9 @@
 //! and computing the type from the value would be more correct than the engine
 //! and therefore wrong.
 
-use crate::vm::runtime::object::{MemberFlags, ObjectError};
+use std::rc::Rc;
+
+use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Target, Variant};
@@ -101,10 +103,13 @@ pub fn read(
     let answer = match value {
         Variant::String(text) => string_get(text, &name)?,
         Variant::Octet(octet) => octet_get(octet, &name)?,
-        _ => match object_get(machine, value, form, &name, flags) {
-            Ok(read) => read,
-            Err(fault) => return Err(surface_fault(fault, &text_of(&name)?, value)),
-        },
+        _ => {
+            let receiver = standing_receiver(value, frame);
+            match object_get(machine, value, form, &name, flags, receiver.as_deref()) {
+                Ok(read) => read,
+                Err(fault) => return Err(surface_fault(fault, &text_of(&name)?, value)),
+            }
+        }
     };
     frame.store(destination, answer);
     Ok(())
@@ -132,10 +137,21 @@ pub fn write(
         // a text and a byte string cannot grow, and the refusal is an access
         // denial rather than a missing member
         Variant::String(_) | Variant::Octet(_) => Err(write_refused(&name)),
-        _ => match object_set(machine, target, form, &name, value, flags) {
-            Ok(()) => Ok(()),
-            Err(fault) => Err(surface_fault(fault, &text_of(&name)?, target)),
-        },
+        _ => {
+            let receiver = standing_receiver(target, frame);
+            match object_set(
+                machine,
+                target,
+                form,
+                &name,
+                value,
+                flags,
+                receiver.as_deref(),
+            ) {
+                Ok(()) => Ok(()),
+                Err(fault) => Err(surface_fault(fault, &text_of(&name)?, target)),
+            }
+        }
     }
 }
 
@@ -143,7 +159,10 @@ pub fn write(
 ///
 /// The member name is the null one the engine passes, which this surface
 /// spells as the empty text: an object that does not answer it refuses, and a
-/// script sees a raise either way.
+/// script sees a raise either way. The surface is handed a receiver — the
+/// value's own, or the frame's while the value carries none — because the
+/// answer a property object gives is its accessor, run with that receiver as
+/// `this`.
 pub fn read_property(
     machine: &Machine,
     frame: &mut Frame,
@@ -151,8 +170,16 @@ pub fn read_property(
     holder: Slot,
 ) -> Result<(), Unwind> {
     let target = frame.slot(holder);
+    let receiver = standing_receiver(target, frame);
     let name = Variant::String(TjsString::new());
-    let answer = match object_get(machine, target, Form::Direct, &name, MemberFlags::NONE) {
+    let answer = match object_get(
+        machine,
+        target,
+        Form::Direct,
+        &name,
+        MemberFlags::NONE,
+        receiver.as_deref(),
+    ) {
         Ok(read) => read,
         Err(fault) => return Err(surface_fault(fault, &TjsString::new(), target)),
     };
@@ -161,6 +188,9 @@ pub fn read_property(
 }
 
 /// A write through a property object: `*%o = %v`.
+///
+/// The value reaches the surface with the receiver a read gets: the value's own,
+/// or the frame's while the value carries none.
 pub fn write_property(
     machine: &Machine,
     frame: &mut Frame,
@@ -169,6 +199,7 @@ pub fn write_property(
 ) -> Result<(), Unwind> {
     let target = frame.slot(holder);
     let value = frame.slot(written);
+    let receiver = standing_receiver(target, frame);
     let name = Variant::String(TjsString::new());
     object_set(
         machine,
@@ -177,6 +208,7 @@ pub fn write_property(
         &name,
         value,
         MemberFlags::NONE,
+        receiver.as_deref(),
     )
     .map_err(|fault| surface_fault(fault, &TjsString::new(), target))
 }
@@ -250,7 +282,14 @@ pub fn type_of(
         }
         // the byte string's branch applies the type in both forms
         Variant::Octet(octet) => type_of_value(&octet_get(octet, &name)?),
-        _ => match object_get(machine, value, form, &name, flags) {
+        _ => match object_get(
+            machine,
+            value,
+            form,
+            &name,
+            flags,
+            standing_receiver(value, frame).as_deref(),
+        ) {
             Ok(read) => type_of_value(&read),
             // an absent member is the text `undefined`, and no other failure is
             Err(MemberFault::Surface(
@@ -272,20 +311,38 @@ fn type_of_value(value: &Variant) -> Variant {
     Variant::String(TjsString::from(value.type_name()))
 }
 
+/// The receiver a member surface call is handed when the value the instruction
+/// reached through carries none of its own.
+///
+/// A member surface is always handed a receiver, and an unbound value takes the
+/// frame's own, which is the receiver the instruction runs for. A value that is
+/// not an object has no surface to hand it to, and one whose closure carries a
+/// receiver keeps that one, so neither reads the frame's.
+fn standing_receiver(value: &Variant, frame: &Frame) -> Option<Rc<dyn Dispatch>> {
+    match value {
+        Variant::Object(closure) if closure.objthis().is_none() => frame.receiver(),
+        _ => None,
+    }
+}
+
 /// The member surface of an object, read.
 ///
 /// A class object's base classes answer a name its own store does not hold, so
-/// the read goes through the machine, which is what runs their proxies.
+/// the read goes through the machine, which is what runs their proxies. The
+/// receiver is the one the value's own closure carries and, when it carries
+/// none, the frame's: a member surface is always handed a receiver, and an
+/// unbound value takes the one the instruction runs for.
 fn object_get(
     machine: &Machine,
     value: &Variant,
     form: Form,
     name: &Variant,
     flags: MemberFlags,
+    receiver: Option<&dyn Dispatch>,
 ) -> Result<Variant, MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().map(|handle| &**handle);
+    let objthis = closure.objthis().map(|handle| &**handle).or(receiver);
     match (form, name) {
         // the indirect form takes an integer subscript to the by-number entry
         (Form::Indirect, Variant::Integer(index)) => object
@@ -301,6 +358,9 @@ fn object_get(
 }
 
 /// The member surface of an object, written.
+///
+/// The receiver is the one the value's own closure carries and, when it carries
+/// none, the frame's, which is the receiver every member surface call is handed.
 fn object_set(
     machine: &Machine,
     value: &Variant,
@@ -308,10 +368,11 @@ fn object_set(
     name: &Variant,
     written: &Variant,
     flags: MemberFlags,
+    receiver: Option<&dyn Dispatch>,
 ) -> Result<(), MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().map(|handle| &**handle);
+    let objthis = closure.objthis().map(|handle| &**handle).or(receiver);
     match (form, name) {
         (Form::Indirect, Variant::Integer(index)) => object
             .prop_set_by_num(*index, flags, written, objthis)
@@ -347,16 +408,27 @@ fn string_get(text: &TjsString, name: &Variant) -> Result<Variant, Unwind> {
 /// member.
 fn write_refused(name: &Variant) -> Unwind {
     if index_of(name).is_some() {
-        return Raise::AccessDenied.into();
+        return access_denied();
     }
     let name = match diversion_name(name) {
         Ok(name) => name,
         Err(fault) => return fault,
     };
     if name.eq_str(LENGTH) || starts_with_digit(&name) {
-        return Raise::AccessDenied.into();
+        return access_denied();
     }
     member_not_found(&name)
+}
+
+/// The raise a member surface answers when it refuses the operation the
+/// instruction asked of it.
+///
+/// A refusal is not a miss: the member is there and the operation is not allowed,
+/// which a script can tell apart from a name that is nowhere. A text and a byte
+/// string cannot be written, so their surface refuses every write this way
+/// rather than as a name they do not hold.
+pub(super) fn access_denied() -> Unwind {
+    Raise::AccessDenied.into()
 }
 
 /// One unit of a text.
@@ -756,7 +828,14 @@ mod tests {
         let name = text("");
         // nothing answers the default member yet, so the read refuses
         assert!(matches!(
-            object_get(&machine, &target, Form::Direct, &name, MemberFlags::NONE),
+            object_get(
+                &machine,
+                &target,
+                Form::Direct,
+                &name,
+                MemberFlags::NONE,
+                None,
+            ),
             Err(MemberFault::Surface(ObjectError::MemberNotFound))
         ));
         object_set(
@@ -766,10 +845,18 @@ mod tests {
             &name,
             &integer(7),
             MemberFlags::ENSURE,
+            None,
         )
         .expect("a default-member write");
-        let answer =
-            object_get(&machine, &target, Form::Direct, &name, MemberFlags::NONE).expect("a read");
+        let answer = object_get(
+            &machine,
+            &target,
+            Form::Direct,
+            &name,
+            MemberFlags::NONE,
+            None,
+        )
+        .expect("a read");
         assert!(same(&answer, &integer(7)));
     }
 
