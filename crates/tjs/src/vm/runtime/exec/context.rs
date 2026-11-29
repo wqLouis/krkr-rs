@@ -86,15 +86,6 @@ use super::source::{FrameSource, ScriptText};
 use super::super_class::{MemberFault, SuperClass};
 use super::throw::Unwind;
 
-/// The member flags a published member carries: it is created when absent, and
-/// it is written through rather than through its property.
-///
-/// A static member is not published at all, so it never reaches this: the
-/// `STATIC` flag is tested before the write.
-fn publish_flags() -> MemberFlags {
-    MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY
-}
-
 /// `%d = global`: the machine's global object, as a value.
 pub fn global(
     frame: &mut Frame,
@@ -185,7 +176,7 @@ fn publish(context: &ContextObject, frame: &mut Frame) -> Result<(), Unwind> {
                 }
                 other => other.clone(),
             };
-            match destination.prop_set(name, publish_flags(), &copied, Some(destination.as_ref())) {
+            match destination.define_member(name, &copied, Some(destination.as_ref())) {
                 Ok(()) => true,
                 Err(error) => {
                     failure = Some(error);

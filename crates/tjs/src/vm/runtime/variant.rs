@@ -220,13 +220,15 @@ impl Variant {
     /// Releases what the value holds.
     ///
     /// The empty variant, an integer and a real hold nothing, so releasing one
-    /// is the tag it reads. A text, an octet and an object release the handle
-    /// they carry, which is the one part that is not the value's own words and
-    /// stays out of line.
+    /// is the tag it reads, and the value is forgotten rather than dropped:
+    /// nothing of one of those kinds is released, and no release is scheduled
+    /// for it. A text, an octet and an object release the handle they carry,
+    /// which is the one part that is not the value's own words and stays out of
+    /// line.
     #[inline(always)]
     pub fn clear(self) {
         match self {
-            Self::Void | Self::Integer(_) | Self::Real(_) => {}
+            Self::Void | Self::Integer(_) | Self::Real(_) => std::mem::forget(self),
             Self::String(_) | Self::Octet(_) | Self::Object(_) => self.release_handle(),
         }
     }
@@ -250,7 +252,7 @@ impl Variant {
             Self::String(text) => drop(text),
             Self::Octet(octet) => drop(octet),
             Self::Object(closure) => drop(closure),
-            Self::Void | Self::Integer(_) | Self::Real(_) => {}
+            Self::Void | Self::Integer(_) | Self::Real(_) => std::mem::forget(self),
         }
     }
 

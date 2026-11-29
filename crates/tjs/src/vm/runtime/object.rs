@@ -353,6 +353,31 @@ pub trait Dispatch {
     /// hold.
     fn set_fallback(&self, _fallback: Option<Rc<dyn Dispatch>>) {}
 
+    /// Defines `name` on the object itself, without asking a fallback.
+    ///
+    /// A class body's members are installed on the instance the class is
+    /// constructing, and the class's declaration of a name owns that name even
+    /// when a base class attached to the instance holds one too. A script write
+    /// is [`Self::prop_set`], which may reach the fallback; this is the
+    /// definition the class makes on its instance.
+    ///
+    /// # Errors
+    ///
+    /// The failure a write makes on an object that cannot hold members.
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.prop_set(
+            name,
+            MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            value,
+            objthis,
+        )
+    }
+
     /// The member this value keeps outside the engine, when it has one.
     ///
     /// An engine object cannot hold a value of the Rust object model. A handle
@@ -748,6 +773,29 @@ impl Dispatch for CustomObject {
 
     fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
         *self.fallback.borrow_mut() = fallback;
+    }
+
+    /// A class body's member belongs to this object even when the native base
+    /// the class attached holds the same name: the declaration shadows the
+    /// base, and a read of the instance answers this object's member.
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.check_valid()?;
+        let mut members = self.members.borrow_mut();
+        match members.get_mut(name) {
+            Some(member) => {
+                member.value = value.clone();
+                member.flags = MemberFlags::NONE.bits();
+            }
+            None => {
+                members.insert(name.clone(), Member::value(value.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// A member whose call runs code is a value the engine cannot hold, so a
