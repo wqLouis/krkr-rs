@@ -638,7 +638,7 @@ swap has to keep, and each is pinned:
 
 The flat form is also where the throw cost goes: 10 000 throw/catch iterations
 cost the engine 83.6 ms and this tree 1.66 ms (ratio 0.020, measured by
-`crates/tjs/examples/vm_bench.rs`), and the same loop overflowed the stack while
+`crates/tjs/examples/bench.rs`), and the same loop overflowed the stack while
 the region was a nested run.
 
 ### 4.3 A `throw` across a native call

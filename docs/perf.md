@@ -53,23 +53,37 @@ observation of one build on one host; it is not a property of the engine.
   sample (the conversion, §3.5) and where the *inclusive* time is the
   answer.
 
-**Comparing the two executors (`vm_bench`).** The harness measures the
-same script on the Rust executor and on the vendored one and prints
-`cpp_ns`, `rust_ns` and their ratio. Three things make a difference that a
-single run cannot see:
+**Comparing the two executors (`bench`, driven by `krkr-gate bench`).**
+The harness (`crates/tjs/examples/bench.rs`) measures the same script on the
+Rust executor and on the vendored one and records both times with their ratio.
+Everything a single run cannot see is now enforced by the check rather than
+remembered by the person:
 
-* **Pin the run to one core.** Unpinned runs of the same binary spread
-  30% on this host, because the two executors are timed back to back and
-  whatever else is running lands on one of them.
-  `taskset -c <core> target/release/examples/vm_bench`.
-* **Take the minimum of five runs per row.** With the pin the spread is
-  ±2%, but only the minimum is comparable across commits: a higher run is
-  a busier machine, not a slower executor.
-* **Only at load under 2, and never while another build runs.** The
-  harness prints the load average before and after; a number taken above
-  2 is not a result, and a measurement running beside `cargo` is not one
-  either. The governor is `powersave` on this host and the frequency
-  sits near its maximum, so the load, not the scaling, is what moves.
+* **Pinning.** `--pin` re-executes the harness through `taskset` and then
+  verifies `Cpus_allowed_list`, so a pin that did not take fails instead of
+  being reported as pinned. Unpinned runs of the same binary spread 30% on this
+  host.
+* **Repetition.** `--runs` (five by default) is a separate harness process per
+  repetition, and the reported value is the minimum: with the pin the spread is
+  ±2%, and only the minimum is comparable across commits — a higher run is a
+  busier machine, not a slower executor.
+* **Load.** `krkr-gate bench` refuses to measure when the 1-minute load average
+  is above `--load-max` (2.0 by default). A number taken above it is not a
+  result, and a measurement running beside `cargo` is not one either. The
+  governor is `powersave` on this host and the frequency sits near its maximum,
+  so the load, not the scaling, is what moves.
+* **Sides alternate.** Both executors run alternately in every repetition, so a
+  slow patch of machine time cannot land on one of them.
+* **The baseline is committed.** `scripts/fixtures/bench/baseline.json` holds the
+  last accepted run, and `krkr-gate bench` compares every row with it — a row
+  fails only when `rust_ns` *and* the ratio are both worse past the tolerance,
+  because either alone is noise on this machine. `--update` moves the baseline
+  deliberately; `--report` writes the table as markdown, so the report is
+  generated rather than typed.
+
+Our own scripts can be measured beside the corpora: `--script PATH` takes any
+`.tjs` that declares a global `function vmTarget()` answering a number, runs its
+top level outside the clock on both executors, then times one call.
 
 **What the profiles can and cannot say.** `perf` answers both the self
 time and the call chain; the addresses outside the binary are the C
@@ -1249,7 +1263,8 @@ measurement taken while the vendored rule still existed.
 
 ### 6.6 The interpreter (C4) — whole scripts on both executors, the harness in the tree
 
-**Status: landed, not yet measured.** `crates/tjs/examples/vm_bench.rs`.
+**Status: landed and measured; the baseline is `scripts/fixtures/bench/`.** The harness is
+`crates/tjs/examples/bench.rs`, driven by `krkr-gate bench`.
 
 **Method.** §6.1–§6.4 measured the front end and §6.5 the value layer, both
 primitive by primitive. This harness measures the interpreter on whole scripts,
@@ -1322,7 +1337,7 @@ formatted summary.
 **The command.**
 
 ```sh
-cargo run --release -p tjs --example vm_bench
+uv run --project scripts krkr-gate bench --report docs/perf-bench.md
 ```
 
 A release build is part of the measurement: the vendored tree's optimisation
