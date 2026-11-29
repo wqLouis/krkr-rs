@@ -844,6 +844,12 @@ impl Frame {
         if block.len() != code.block_len()? || base >= block.len() {
             return Err(Fault::Broken("a block is not the size its code asks for"));
         }
+        // The page carries the registers the last call of this size left in it,
+        // and the receiver a call in a loop hands over is the same object every
+        // time. A register that already holds the value this call would write
+        // keeps it: the handle the write would make is not made, and the one the
+        // register holds is not released to make room for a copy of itself.
+        let kept_this = kept_receiver(&block, base.checked_sub(1), receiver.as_ref());
         // the objthis-context, in ra[-2]: the receiver with the object behind it
         // that its members fall through to, or the fallback alone when there is
         // no receiver. A receiver with no fallback of its own *is* the view: the
@@ -863,7 +869,10 @@ impl Frame {
             (None, Some(fallback)) => Some(fallback),
             _ => None,
         };
-        let this = object_or_null(receiver);
+        let this = match kept_this {
+            Some(kept) => Variant::Object(kept.clone()),
+            None => object_or_null(receiver),
+        };
         let context = match context {
             Some(context) => object_or_null(Some(context)),
             None => this.clone(),
@@ -878,11 +887,11 @@ impl Frame {
         // fall below the block write nothing.
         let base = i64::try_from(base)
             .map_err(|_| Fault::Broken("a frame base does not fit an address"))?;
-        frame.put(base + REGISTER_OFFSET_CONTEXT, context);
+        frame.place(base + REGISTER_OFFSET_CONTEXT, context);
         // ra[-1]: the receiver itself, with itself as its own receiver
-        frame.put(base + REGISTER_OFFSET_THIS, this);
+        frame.place(base + REGISTER_OFFSET_THIS, this);
         // ra[0]: the discard register, cleared
-        frame.put(base, Variant::Void);
+        frame.place(base, Variant::Void);
         // the declared arguments, into ra[-3] downwards, the missing ones empty
         let declared = usize::try_from(code.func_decl_arg_count)
             .map_err(|_| Fault::Broken("a declared argument count is negative"))?;
@@ -936,6 +945,25 @@ impl Frame {
         };
         if let Some(cell) = self.block.get_mut(index) {
             value.write(cell);
+        }
+    }
+
+    /// Writes the value a reserved register takes, unless it already holds it.
+    ///
+    /// The receiver, its context and the discard register are written before the
+    /// code runs, and the page a call takes back from the call before it may
+    /// already carry those values. The register keeps the value it holds then: it
+    /// is the value this frame would write, and writing it again would make a
+    /// handle and release the one that is already there.
+    #[inline(always)]
+    fn place(&mut self, index: i64, value: Variant) {
+        let Some(index) = usize::try_from(index).ok() else {
+            return;
+        };
+        match self.block.get_mut(index) {
+            Some(cell) if holds(cell, &value) => {}
+            Some(cell) => value.write(cell),
+            None => {}
         }
     }
 
@@ -1126,6 +1154,55 @@ fn object_or_null(handle: Option<Rc<dyn Dispatch>>) -> Variant {
     match handle {
         Some(handle) => Variant::Object(Closure::bound(handle)),
         None => Variant::Object(Closure::null()),
+    }
+}
+
+/// The receiver the register at `index` already holds for `receiver`.
+///
+/// The register takes the receiver as both the object it names and its own
+/// receiver, which is what [`object_or_null`] builds. A register that already
+/// holds exactly that value keeps it, so the value is answered here instead of
+/// being built again.
+fn kept_receiver<'a>(
+    block: &'a [Variant],
+    index: Option<usize>,
+    receiver: Option<&Rc<dyn Dispatch>>,
+) -> Option<&'a Closure> {
+    let Variant::Object(closure) = block.get(index?)? else {
+        return None;
+    };
+    let held = match receiver {
+        Some(receiver) => {
+            let object = closure.object()?;
+            let objthis = closure.objthis()?;
+            Rc::ptr_eq(object, receiver) && Rc::ptr_eq(objthis, receiver)
+        }
+        None => closure.is_null(),
+    };
+    held.then_some(closure)
+}
+
+/// Whether `cell` already holds the value `value` is.
+///
+/// Two object values are the same value when they name the same object and the
+/// same receiver; the four forms an object value takes are told apart only by
+/// which of the two they carry, so the pair answers for the whole value.
+fn holds(cell: &Variant, value: &Variant) -> bool {
+    match (cell, value) {
+        (Variant::Void, Variant::Void) => true,
+        (Variant::Object(cell), Variant::Object(value)) => {
+            same(cell.object(), value.object()) && same(cell.objthis(), value.objthis())
+        }
+        _ => false,
+    }
+}
+
+/// Whether two handles name one object, or both name none.
+fn same(left: Option<&Rc<dyn Dispatch>>, right: Option<&Rc<dyn Dispatch>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 

@@ -201,19 +201,24 @@ fn dispatch(
         Name::Constant(index) => Some(text_of(code.value(index))?),
         Name::Register(slot) => Some(text_of(frame.slot(slot))?),
     };
-    let value = frame.slot(call.callee).clone();
+    // the callee stays where the caller laid it: the call reads it and hands it
+    // to a surface that keeps its own copy when it needs one, so an owned copy
+    // here would be one handle gained and released per call for nothing
+    let value = frame.slot(call.callee);
     // a form that names no member passes the empty name
     let named = match &name {
         Some(name) => name.as_ref(),
         None => machine.empty_name(),
     };
     // the two member forms divert a text and a byte string to their own surface
-    let diverted = match (&name, &value) {
+    let diverted = match (&name, value) {
         (Some(_), Variant::String(text)) => Some(string_call(machine, text, named, argv)?),
         (Some(_), Variant::Octet(octet)) => Some(octet_call(machine, octet, named, argv)?),
         _ => None,
     };
-    let receiver = frame.receiver();
+    // the receiver is the caller's own register, read and not copied: only a
+    // call that lays out a frame keeps it, and that frame takes its copy there
+    let receiver = frame.receiver_ref();
     let mut caller = Caller {
         argv,
         result_needed: call.result != Slot::DISCARD,
@@ -223,7 +228,7 @@ fn dispatch(
         Some(answer) => Ok(answer),
         None => call_value(
             machine,
-            &value,
+            value,
             named,
             argv,
             receiver,
@@ -266,50 +271,52 @@ impl CallerFrame for Caller<'_, '_> {
     }
 }
 
-/// The answer a value gives a call, with `receiver` handed over when the value
-/// carries none of its own.
-fn call_value(
+/// The answer a value gives a call, with `receiver` borrowed for the call when
+/// the value carries none of its own.
+fn call_value<'a>(
     machine: &Machine,
-    value: &Variant,
+    value: &'a Variant,
     named: &TjsString,
     argv: Argv<'_>,
-    receiver: Option<Rc<dyn Dispatch>>,
+    receiver: Option<&'a Rc<dyn Dispatch>>,
     construct: bool,
     caller: &mut Caller<'_, '_>,
 ) -> Result<Variant, Unwind> {
     let closure = as_closure(value)?;
     // the receiver the callee is handed: the value's own, else the one the call
-    // hands over
+    // hands over. Both are borrowed: a value stored in a register keeps its own
+    // handles, and the only frame that needs one of its own takes it there.
     let receiver = match closure.objthis() {
-        Some(objthis) => Some(objthis.clone()),
+        Some(objthis) => Some(objthis),
         None => receiver,
     };
-    let Some(holder) = closure.object().cloned() else {
+    let Some(holder) = closure.object() else {
         return Err(not_callable());
     };
+    let surface: &dyn Dispatch = &**holder;
     // a member the engine cannot hold lives on the handle itself, and a named
     // call reaches it before the engine's own member surface
     if !named.is_empty()
-        && let Some(member) = holder.rust_member(named)
+        && let Some(member) = surface.rust_member(named)
     {
         let none = machine.empty_name();
         return call_value(machine, &member, none, argv, receiver, construct, caller);
     }
     // a value whose call is code is run by the machine, which is the only part
     // that has a frame to run it in
-    if let Some(context) = holder.context() {
+    if let Some(context) = surface.context() {
         if construct {
             // a construction makes an object and runs the class's code in it,
             // which is not a call of the code
             return context.construct_from(machine, argv);
         }
-        return script_call(machine, context, &holder, named, argv, receiver, caller);
+        return script_call(machine, context, holder, named, argv, receiver, caller);
     }
     // an object that answers a named call from its members hands the member
     // value over here, because a call that reaches code needs this machine
     if !construct
         && !named.is_empty()
-        && let Some(member) = holder.func_member(named, receiver.as_deref())
+        && let Some(member) = surface.func_member(named, borrowed(receiver))
     {
         let member = member.map_err(|error| lookup_fault(error, named))?;
         if !matches!(&member, Variant::Object(_)) {
@@ -327,10 +334,10 @@ fn call_value(
             && !named.is_empty()
             && let Some(answer) = comparator_sort(
                 machine,
-                &holder,
+                surface,
                 value,
                 named,
-                receiver.as_deref(),
+                borrowed(receiver),
                 arguments,
             )
         {
@@ -339,19 +346,19 @@ fn call_value(
         let with_caller = if construct {
             None
         } else {
-            holder.func_call_with_caller(named, Some(arguments), receiver.as_deref(), caller)
+            surface.func_call_with_caller(named, Some(arguments), borrowed(receiver), caller)
         };
         let called = match with_caller {
             Some(answer) => answer,
-            None if construct => holder.create_new(named, Some(arguments), receiver.as_deref()),
-            None => holder.func_call(named, Some(arguments), receiver.as_deref()),
+            None if construct => surface.create_new(named, Some(arguments), borrowed(receiver)),
+            None => surface.func_call(named, Some(arguments), borrowed(receiver)),
         };
         match called {
             Ok(answer) => Ok(answer),
             Err(error) if !construct && !named.is_empty() => Err(named_call_fault(
-                &*holder,
+                surface,
                 named,
-                receiver.as_deref(),
+                borrowed(receiver),
                 error,
                 value,
             )),
@@ -370,22 +377,20 @@ fn call_value(
 /// other member.
 fn comparator_sort(
     machine: &Machine,
-    holder: &Rc<dyn Dispatch>,
+    holder: &dyn Dispatch,
     callee: &Variant,
     named: &TjsString,
     receiver: Option<&dyn Dispatch>,
     arguments: &[Variant],
 ) -> Option<Result<Variant, Unwind>> {
-    let sort = ComparatorSort::parse(named, &**holder, arguments)?;
+    let sort = ComparatorSort::parse(named, holder, arguments)?;
     let mut script = |value: &Variant, arguments: &[Variant]| {
         call_scripted(machine, value, arguments).map_err(SortFailure::Raised)
     };
     let answer = sort
-        .sort(&**holder, &mut script)
+        .sort(holder, &mut script)
         .map_err(|failure| match failure {
-            SortFailure::Refused(error) => {
-                named_call_fault(&**holder, named, receiver, error, callee)
-            }
+            SortFailure::Refused(error) => named_call_fault(holder, named, receiver, error, callee),
             SortFailure::Raised(unwind) => unwind,
         });
     Some(answer)
@@ -427,13 +432,13 @@ fn call_scripted(
 /// and a call that names one is the member the name reaches — the context's own
 /// store, then its parent's, and, through the frame's own `this` view, the
 /// object behind the context — called with no name of its own.
-fn script_call(
+fn script_call<'a>(
     machine: &Machine,
     context: &ContextObject,
-    holder: &Rc<dyn Dispatch>,
+    holder: &'a Rc<dyn Dispatch>,
     named: &TjsString,
     argv: Argv<'_>,
-    receiver: Option<Rc<dyn Dispatch>>,
+    receiver: Option<&'a Rc<dyn Dispatch>>,
     caller: &mut Caller<'_, '_>,
 ) -> Result<Variant, Unwind> {
     // a property's context is not callable: the engine answers the invalid type
@@ -441,20 +446,22 @@ fn script_call(
         return Err(not_callable());
     }
     if named.is_empty() {
-        return machine.call_context_traced(context, receiver, argv);
+        // the frame this runs is the one owner of the receiver it is handed, so
+        // the handle is taken here and nowhere earlier
+        return machine.call_context_traced(context, receiver.map(Rc::clone), argv);
     }
     // the receiver a named call works on: the one the call hands over, and the
     // object the call was made on when it hands over none
     let receiver = match receiver {
         Some(receiver) => Some(receiver),
-        None => Some(holder.clone()),
+        None => Some(holder),
     };
     // the lookup reads a class object's base classes too, and a base that
     // answers may carry a receiver of its own
     let member = machine
-        .member_get(holder.as_ref(), named, MemberFlags::NONE, receiver.as_ref())
+        .member_get(holder.as_ref(), named, MemberFlags::NONE, receiver)
         .map_err(|fault| member_lookup_fault(fault, named))?;
-    let receiver = member.objthis.or(receiver);
+    let receiver = member.objthis.as_ref().or(receiver);
     // the member is called with no name of its own, which is what the engine's
     // base object does once the lookup has answered
     let none = machine.empty_name();
@@ -640,6 +647,15 @@ fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
         Variant::Object(closure) => Ok(closure),
         _ => Err(Unwind::raised(Raise::Convert { to: "Object" }).with_value(value)),
     }
+}
+
+/// The receiver a member surface reads.
+///
+/// A receiver travels as the handle a frame keeps it in, and a surface reads the
+/// object behind it; borrowing the object here is what lets a call that only
+/// hands the receiver over keep the one handle it already has.
+fn borrowed(receiver: Option<&Rc<dyn Dispatch>>) -> Option<&dyn Dispatch> {
+    receiver.map(|receiver| &**receiver)
 }
 
 /// The raise a named call's failure becomes.
