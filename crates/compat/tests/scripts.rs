@@ -323,9 +323,16 @@ fn stored_scripts_honour_context_and_use_the_storage_basename() {
 
     // The block name is `TVPExtractStorageName` of the placed path, not the
     // full storage name (`reference/cpp/core/base/ScriptMgnIntf.cpp:720,782`).
-    let error = env.error("Scripts.execStorage('data/boom.tjs')");
-    assert!(error.contains("boom.tjs("), "error: {error}");
-    assert!(!error.contains("data/boom.tjs("), "error: {error}");
+    // The exception value carries the failure's own message; the block and
+    // line are the log's.
+    let (error, logs) = capture_logs(|| env.error("Scripts.execStorage('data/boom.tjs')"));
+    assert!(!error.contains("boom.tjs("), "error: {error}");
+    let failure = logs
+        .iter()
+        .find(|line| line.contains("script failure 'data/boom.tjs'"))
+        .unwrap_or_else(|| panic!("no failure diagnostic in {logs:?}"));
+    assert!(failure.contains("boom.tjs("), "{failure}");
+    assert!(!failure.contains("data/boom.tjs("), "{failure}");
 }
 
 #[test]
@@ -345,7 +352,13 @@ fn failing_storage_script_logs_its_source_window() {
     // diagnostic reprints the decoded source around the reported line, with
     // line numbers, so the failure can be read from the log alone.
     let (result, logs) = capture_logs(|| env.error("Scripts.execStorage('data/fail.tjs')"));
-    assert!(result.contains("fail.tjs("), "error: {result}");
+    assert!(!result.contains("fail.tjs("), "error: {result}");
+    assert!(
+        !result.contains("throw \"boom\";"),
+        "the exception value carries no statement: {result}"
+    );
+    // A text throw reports the engine's own exception message, not the value.
+    assert!(result.contains("script exception"), "{result}");
 
     let failure = logs
         .iter()
@@ -376,19 +389,31 @@ fn a_failure_in_another_scripts_function_names_its_own_script_and_line() {
     .unwrap();
 
     env.run("Scripts.execStorage('data/declarer.tjs');");
-    let message = env.error("Scripts.execStorage('data/caller.tjs')");
+    let (message, logs) = capture_logs(|| env.error("Scripts.execStorage('data/caller.tjs')"));
+
+    // The exception value is the failure's own message, without a frame or the
+    // statement; the log names the block and line and shows that statement.
+    assert!(
+        message.contains("Cannot convert the variable type"),
+        "{message}"
+    );
+    assert!(!message.contains("declarer.tjs("), "{message}");
+    assert!(!message.contains("not_a_function();"), "{message}");
 
     // A script error carries the block it was raised in and the line there
     // (`reference/krkr2/cpp/core/tjs2/tjsError.cpp:79-92`), and a raise names
     // the raising context's own block (`:191-203`). A declared function is a
     // value of the block that declared it, so its failure belongs to that
     // script, not to the caller's.
-    assert!(message.contains("declarer.tjs(3):"), "{message}");
+    let failure = logs
+        .iter()
+        .find(|line| line.contains("script failure 'data/caller.tjs'"))
+        .unwrap_or_else(|| panic!("no failure diagnostic in {logs:?}"));
     assert!(
-        message.contains("declarer.tjs(3): not_a_function(); — "),
-        "{message}"
+        failure.contains("declarer.tjs(3): not_a_function(); — "),
+        "{failure}"
     );
-    assert!(!message.contains("caller.tjs("), "{message}");
+    assert!(!failure.contains("caller.tjs("), "{failure}");
 }
 
 #[test]
@@ -453,7 +478,7 @@ fn failure_source_excerpt_keeps_the_failing_line_when_capped() {
     // failure it reports still comes from `execStorage`
     // (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-811`).
     let (result, logs) = capture_logs(|| env.error("Scripts.execStorage('data/big.tjs')"));
-    assert!(result.contains("big.tjs("), "error: {result}");
+    assert!(!result.contains("big.tjs("), "error: {result}");
     let failure = logs
         .iter()
         .find(|line| line.contains("script failure 'data/big.tjs'"))
@@ -919,8 +944,8 @@ fn a_failing_compiled_script_logs_no_source_excerpt() {
 
     let (result, logs) = capture_logs(|| env.error(&format!("Scripts.execStorage({compiled:?})")));
     assert!(
-        result.contains("boom"),
-        "the failure names the value: {result}"
+        result.contains("script exception"),
+        "the failure names the engine's message, not the value: {result}"
     );
     let failure = logs
         .iter()

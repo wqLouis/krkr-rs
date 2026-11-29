@@ -112,9 +112,10 @@ pub struct GlobalMembers {
     ///
     /// Every entry may have run engine code that wrote a global member, so the
     /// scope's global object asks the engine again for a member it projected
-    /// before this count last stood where it does now. A store that is not a
-    /// scope's root keeps the count its own root reads.
-    crossings: Cell<u64>,
+    /// before this count last stood where it does now. The root's counter is
+    /// shared with every store in the scope and with every handle over one of
+    /// its objects, so a handle reads it without reaching the root.
+    crossings: Rc<Cell<u64>>,
 }
 
 /// What a refused engine call reports to.
@@ -143,7 +144,7 @@ impl GlobalMembers {
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
-            crossings: Cell::new(0),
+            crossings: Rc::new(Cell::new(0)),
         }
     }
 
@@ -159,7 +160,7 @@ impl GlobalMembers {
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
-            crossings: Cell::new(0),
+            crossings: Rc::clone(&root.crossings),
         }
     }
 
@@ -231,11 +232,6 @@ impl GlobalMembers {
     /// Remembers the function value a callable Rust object published.
     fn cache_function(&self, key: *const (), function: Rc<DetachedValue>) {
         self.functions.borrow_mut().insert(key, function);
-    }
-
-    /// The numbers of times the scope entered the engine.
-    fn crossings(&self) -> u64 {
-        self.crossings.get()
     }
 }
 
@@ -337,7 +333,7 @@ pub fn global_object(
     if let Some(global) = existing {
         return Ok(global);
     }
-    let store = Rc::new(GlobalMembers::new());
+    let store = Rc::new(GlobalMembers::detached_to(&root));
     let fallback = CHandle::with_store(Rc::clone(engine), value, store, &root, false)?;
     let global = Rc::new(GlobalObject::over(Some(Rc::new(fallback))));
     root.global.borrow_mut().replace(Rc::clone(&global));
@@ -368,6 +364,11 @@ pub struct CHandle {
     /// stands for the engine's global object, so this link is weak: a strong
     /// one would keep the scope and the object alive for each other.
     root: Weak<GlobalMembers>,
+    /// The scope's entry counter, shared with the root store.
+    ///
+    /// It is the same cell the root counts entries in, so the epoch is read
+    /// without upgrading `root`.
+    crossings: Rc<Cell<u64>>,
     /// The Rust object this handle stands in front of, when it is a proxy for
     /// one that crossed into the engine.
     host: Option<Rc<dyn Dispatch>>,
@@ -419,7 +420,7 @@ impl CHandle {
         globals: SharedGlobals,
     ) -> Result<GlobalObject, ObjectError> {
         let root = root_of(&globals);
-        let store = Rc::new(GlobalMembers::new());
+        let store = Rc::new(GlobalMembers::detached_to(&root));
         let fallback = Self::with_store(engine, value, store, &root, false)?;
         Ok(GlobalObject::over(Some(Rc::new(fallback))))
     }
@@ -513,6 +514,7 @@ impl CHandle {
             class_names: Rc::new(RefCell::new(class_names)),
             valid: Rc::new(Cell::new(valid)),
             root: Rc::downgrade(root),
+            crossings: Rc::clone(&root.crossings),
             host,
             mirror,
             log,
@@ -608,13 +610,14 @@ impl CHandle {
     /// evaluated, which is the other way engine code can run; it never goes
     /// backwards, so a member stamped with an earlier moment is one the engine
     /// may have overwritten since.
+    ///
+    /// The shared cell is read directly: a lost root needs no reset because an
+    /// entry upgrades the same weak link, so a scope that is gone can never be
+    /// entered again and its count stays at its exact final value.
     pub fn epoch(&self) -> u64 {
-        let crossings = self
-            .root
-            .upgrade()
-            .map(|root| root.crossings())
-            .unwrap_or(0);
-        crossings.wrapping_add(self.engine.script_evaluation_count())
+        self.crossings
+            .get()
+            .wrapping_add(self.engine.script_evaluation_count())
     }
 
     /// Writes a member the scope owns onto the engine object this handle

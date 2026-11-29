@@ -39,7 +39,8 @@ use crate::vm::runtime::exec::source::ScriptText;
 use crate::vm::runtime::exec::throw::Unwind;
 use crate::vm::runtime::exec::throw::{self, FrameTrace};
 use crate::vm::runtime::exec::{Fault, Machine};
-use crate::vm::runtime::object::{Dispatch, ObjectError};
+use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
 use crate::vm::{ParseError, compile, compile_expression_result};
 use crate::{RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
@@ -169,6 +170,7 @@ impl ScriptFailure {
                     }
                     None => format!("the object surface failed: {error}"),
                 },
+                Fault::Thrown => thrown_message(unwind),
                 _ => throw::message_of(unwind),
             },
             EngineError::Build(error) => error.to_string(),
@@ -191,6 +193,26 @@ impl ScriptFailure {
             }
             None => self.message(),
         }
+    }
+}
+
+/// The message the engine gives a script's thrown value.
+///
+/// A thrown object's `message` member is quoted after the engine's own prefix;
+/// every other thrown value, including a text, reports only the prefix.
+fn thrown_message(unwind: &Unwind) -> String {
+    let Some(Variant::Object(closure)) = unwind.thrown_value() else {
+        return "script exception".to_string();
+    };
+    let Some(object) = closure.object() else {
+        return "script exception".to_string();
+    };
+    match object.prop_get(&TjsString::from("message"), MemberFlags::NONE, None) {
+        Ok(message) => match message.to_string() {
+            Ok(message) => format!("script exception : {message}"),
+            Err(_) => "script exception".to_string(),
+        },
+        Err(_) => "script exception".to_string(),
     }
 }
 

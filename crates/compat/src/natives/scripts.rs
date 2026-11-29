@@ -736,12 +736,18 @@ fn execute_bytecode(
         block_name,
         script_options(context, 0, true),
     );
-    let result = match answer {
+    match answer {
         Ok(answer) => runtime_engine::retained_value_with_members(engine, answer, &globals)
-            .map_err(|error| error.to_string()),
-        Err(failure) => Err(failure.diagnostic()),
-    };
-    result.inspect_err(|error| log_bytecode_failure(name, error))
+            .map_err(|error| error.to_string())
+            .inspect_err(|error| log_bytecode_failure(name, error)),
+        Err(failure) => {
+            // A compiled block carries no text, so the log can name the
+            // position but has no statement to show; the exception value keeps
+            // the failure's own message, without the block and line prefix.
+            log_bytecode_failure(name, &failure.diagnostic());
+            Err(failure.message())
+        }
+    }
 }
 
 fn execute_storage(
@@ -782,22 +788,24 @@ fn execute_storage(
         )
     };
     result.map_err(|error| {
-        let message = error.to_string();
+        let message = match &error {
+            TextScriptError::Run(failure) => failure.message(),
+            TextScriptError::Answer(_) => error.to_string(),
+        };
         match &error {
             TextScriptError::Run(failure) => {
                 // A frame of a function another script declared carries that
                 // script's text, so the excerpt and the statement it shows are
                 // the ones the reported line belongs to.
                 let failure_source = failure.source_text().unwrap_or(&source);
-                let described = describe_failure(failure_source, &message);
+                let described = describe_failure(failure_source, &failure.diagnostic());
                 log_script_failure(name, failure_source, &described);
-                described
             }
             TextScriptError::Answer(_) => {
                 log_script_failure(name, &source, &message);
-                message
             }
         }
+        message
     })
 }
 
