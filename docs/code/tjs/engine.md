@@ -76,12 +76,11 @@ per-entry counts are [`ffi.md`](ffi.md) §2.
 | `eval_retained_with_context_result` | `compat` 1 | the same, with the result flag |
 | `eval_retained_cached` | tests only (3) | `tjs2_eval` with a null name, i.e. the C++ script cache |
 | `exec_script_retained_with_context` | tests only | `tjs2_exec_script` + a retention |
-| `exec_script_retained_wide_with_context`, `eval_retained_wide_with_context` | none | `tjs2_exec_script_wide` / `tjs2_eval_wide` (`abi.cpp:2014`, `:2099`) |
 | `compile_script` | `compat` 1 (`natives/scripts.rs:1087`, `Scripts.compileStorage`) | `tjs2_compile_script` (`abi.cpp:2193`) → `tTJS::CompileScript` (`tjs2/tjs.cpp:533`) → `tTJSScriptBlock::Compile`/`ExportByteCode` (`tjs2/tjsScriptBlock.cpp:1030`, `:922`), writing through a storage stream |
 | `dump` | `compat` 1 (`natives/scripts.rs:1233`, `Scripts.dump`) | `tjs2_dump` (`abi.cpp:2255`) → `tTJS::Dump` → `tjs2/tjsDisassemble.cpp` |
 | `do_rehash` | `compat` 2 (`natives/system.rs:303`, `plugins/scripts_ex/mod.rs:1379`) | `tjs2_do_rehash` (`abi.cpp:2289`) → the rebuild magic every object checks on its next property access |
 | `do_gc` | `compat` 2 (`natives/system.rs:382`, `:1459`) | `tjs2_do_gc` (`abi.cpp:2295`): `DoGarbageCollection` **plus** a variant-stack compact |
-| `assign_message` | `compat` 1 (`natives/system.rs:1171`) | `tjs2_assign_message_checked` (`abi.cpp:2112`) → `TJSAssignMessage` over the holders `tjs2/tjsError.h:238-243` register at static-init |
+| `assign_message` | `compat` 1 (`natives/system.rs:1171`) | `vm::runtime::message::assign` (`crates/tjs/src/vm/runtime/message.rs`); the ABI export the earlier port left behind is deleted |
 | `tjs_version_string`, `compile_date_time` | `compat` 1 each (`natives/system.rs:2088-2089`) | `tjs2_tjs_version_string`, `tjs2_compile_date`, `tjs2_compile_time` (`abi.cpp:2180-2191`): `TJS_VERSION`, `__DATE__`, `__TIME__` of the C++ translation unit |
 | `result_needed` | `compat` 2 (`natives/scripts.rs:1030`, `plugins/window_ex/scripts.rs:76`) | `tjs2_result_needed` (`abi.cpp:1665`), the `result_needed` field the dispatcher saves and restores |
 | `retained_count`, `script_evaluation_count` | tests only | the C `retained` map's size (`abi.cpp:3199`) / the handle's own counter |
@@ -125,7 +124,7 @@ callers are compat's bootstrap and helper scripts — the TVP constant table
 | `member_ignore_prop` | `compat` 1 (`plugins/scripts_ex/mod.rs:427`) | `tjs2_prop_get` with `TJS_IGNOREPROP` |
 | `set_call_missing` | `compat` 1 (`natives/scripts.rs:1140`) | `tjs2_set_call_missing` (`abi.cpp:2563`) |
 | `set_arg` | `compat` 1 (`visual/window.rs:2145`) | `tjs2_set_arg` (`abi.cpp:4188`), which writes the caller's own argument slot from the `param_stack` frame (`abi.cpp:97`) |
-| `create_new`, `call_value`, `retain_value`, `release_value`, `operation`, `set_default_member`, `set_member_with_flags` | none: 0 call sites anywhere (`set_default_member` has one test file, `crates/tjs/tests/prop_default.rs`) | `tjs2_create_new`, `tjs2_call_value`, `tjs2_retain_value`, `tjs2_release_value`, `tjs2_operation`, `tjs2_prop_set_default` (`abi.cpp:3865`, `:3637`, `:3290`, `:3476`, `:4282`, `:4219`) |
+| `call_value`, `retain_value`, `release_value`, `set_member_with_flags` | none: 0 call sites anywhere | `tjs2_call_value` (`abi.cpp:3637`), `tjs2_retain_value` (`:3290`), `tjs2_release_value` (`:3476`), `tjs2_prop_set` (`:3955`) |
 | `is_instance_of`, `is_valid` | `is_valid` 1 (`native_util.rs`) and 1 in the Rust runtime (`bridge/mod.rs`); `is_instance_of` 0 in `compat` and 1 in the Rust runtime | `tjs2_is_instance_of` (`abi.cpp:4362`), `tjs2_is_valid` (`:4413`) |
 
 The object and retained-value methods are **≈535** production call sites. That

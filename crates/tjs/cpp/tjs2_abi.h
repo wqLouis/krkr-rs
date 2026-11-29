@@ -203,31 +203,6 @@ int tjs2_eval(tjs2_engine *e, const char *expression, size_t expression_len,
               tjs2_value *out_result, char **out_error);
 
 /*
- * Execute a TJS script whose source is UTF-16 code units (the reference
- * `tjs_char` array). Identical to tjs2_exec_script except the payload is not
- * a UTF-8 byte range, so an unpaired surrogate survives the boundary. The
- * script loader uses this because the reference text stream keeps the code
- * units (`reference/cpp/core/base/TextStream.cpp`). `script_len` counts code
- * units; `name` is UTF-8 like tjs2_exec_script.
- */
-int tjs2_exec_script_wide(tjs2_engine *e, const uint16_t *script,
-                          size_t script_len, const char *name, void *context,
-                          int lineofs, tjs2_value *out_result,
-                          char **out_error);
-
-/* Evaluate a TJS expression from UTF-16 code units; same conventions. */
-int tjs2_eval_wide(tjs2_engine *e, const uint16_t *expression,
-                   size_t expression_len, const char *name, void *context,
-                   int lineofs, tjs2_value *out_result, char **out_error);
-
-/*
- * Replace the text of the registered TJS message named `name` (UTF-8) and
- * return 1, or return 0 when no message by that name is registered
- * (reference `TJS::TJSAssignMessage`).
- */
-int tjs2_assign_message(const char *name, const char *message);
-
-/*
  * Compile a UTF-8 script to a binary bytecode stream (reference
  * `tTJS::CompileScript` / `TVPCompileStorage`). `script`/`script_len` are
  * length-aware like tjs2_exec_script; `output_path` stays NUL-terminated
@@ -549,22 +524,6 @@ int tjs2_call_member_retained(void *engine, tjs2_value_id id,
                               tjs2_value *out, char **out_error);
 
 /*
- * Construct a new object through a retained value's default member (CreateNew
- * with no member name, which is what `new C(...)` does on a class object)
- * with argc arguments. The object it answers crosses as a TJS2_VAL_OBJECT
- * value: retain it with tjs2_retain_value before the next engine call to keep
- * it alive across the call, because the value itself carries no handle.
- *
- * The arguments follow tjs2_call_value's convention, and a TJS2_VAL_RETAINED
- * argument is consumed. On failure (an unknown id, a value that is not a
- * class, or a script exception) returns non-zero and, if out_error is
- * non-NULL, points it at a malloc'd UTF-8 message.
- */
-int tjs2_create_new(void *engine, tjs2_value_id id, int argc,
-                    const tjs2_value *argv, tjs2_value *out,
-                    char **out_error);
-
-/*
  * Construct through a named member of a retained value, with a retained
  * receiver, and retain an object answer for the caller. `membername` is the
  * member to construct through, or NULL/empty for the value's default member.
@@ -675,41 +634,6 @@ int tjs2_array_add(void *engine, tjs2_value_id id, const tjs2_value *value,
  */
 int tjs2_prop_delete(tjs2_engine *e, tjs2_value_id obj,
                      const char *membername_utf8, char **out_error);
-
-/*
- * Write the **default member** of a retained object value (PropSet with a
- * NULL member name). A native `missing` handler uses this to supply the
- * value for an absent member: the VM passes a `tTJSSimpleGetSetProperty` as
- * the handler's third argument, and `CallGetMissing` reads that object's
- * default member back, so setting it is what lets an absent member be
- * *called* rather than merely read.
- *
- * Same value/error conventions as tjs2_prop_set.
- */
-int tjs2_prop_set_default(void *engine, tjs2_value_id id,
-                          const tjs2_value *value, char **out_error);
-
-/*
- * Apply a compound assignment to a member of a retained object value
- * (Operation) in one call, so a property or a container sees the read and the
- * write as the single operation it is instead of observing both halves.
- *
- * `membername` names the member, or is NULL for the value's default member.
- * `op` carries one compound-assignment code, in its low five bits:
- *   0x0001 &=   0x0002 |=   0x0003 ^=   0x0004 -=
- *   0x0005 +=   0x0006 %=   0x0007 /=   0x0008 \=
- *   0x0009 *=   0x000a ||   0x000b &&   0x000c >>= (arithmetic)
- *   0x000d <<=  0x000e >>>= 0x000f ++      0x0010 --
- * `right` is the right-hand operand and is NULL only for 0x000f and 0x0010,
- * which take no operand; a TJS2_VAL_RETAINED operand is consumed. On success
- * the member's new value is written to out when it is non-NULL.
- *
- * Same error convention as tjs2_prop_get: returns 0 on success; on failure
- * returns non-zero with a malloc'd UTF-8 message in out_error.
- */
-int tjs2_operation(void *engine, tjs2_value_id id, const char *membername,
-                   unsigned int op, const tjs2_value *right, tjs2_value *out,
-                   char **out_error);
 
 /*
  * Whether a retained value belongs to a class (IsInstanceOf with no member
@@ -834,19 +758,6 @@ int tjs2_make_native_function(tjs2_engine *e, void *host,
                               tjs2_native_function_release_fn release,
                               tjs2_value *out, char **out_error);
 
-/*
- * Register a native class named `class_name` on the VM **global object** so
- * scripts can call ClassName.method(...). Methods are registered as static
- * members; `objthis` is not passed through (instance semantics are handled
- * by tjs2_register_native_class_instance below). The class and its members
- * are owned by the engine and released by tjs2_destroy.
- *
- * Returns 0 on success; non-zero on failure (invalid arguments, duplicate
- * class name, or an exception while registering).
- */
-int tjs2_register_native_class(tjs2_engine *e, const char *class_name_utf8,
-                               const tjs2_native_method *methods, int count);
-
 /* Native property accessors, implemented in Rust.
  *
  * A get callback returns 0 on success and fills `out`; on error returns
@@ -866,7 +777,7 @@ typedef struct tjs2_native_property {
 } tjs2_native_property;
 
 /*
- * Like tjs2_register_native_class, but also registers static, class-level
+ * Registers a native class with its methods and its static, class-level
  * native properties. Scripts read and write them as plain members
  * (ClassName.prop / ClassName.prop = v) and may `delete ClassName.prop`.
  * A registered property without a getter reads as Void; without a setter,
@@ -938,7 +849,7 @@ typedef struct tjs2_native_instance_property {
  * invoked on. Calling an instance method on an object of a different native
  * class (or on the class itself) raises a TJS error.
  *
- * Same return conventions as tjs2_register_native_class.
+ * Same return conventions as tjs2_register_native_class_ex.
  */
 int tjs2_register_native_class_instance(
     tjs2_engine *e, const char *class_name_utf8,
@@ -974,7 +885,8 @@ int tjs2_register_native_static_members(
  * tjs2_native_instance_method_fn, the callbacks receive no opaque `instance`
  * pointer: only `objthis`, the object the member was invoked on.
  *
- * A `Class` registered by tjs2_register_native_class[_instance] receives the
+ * A `Class` registered by `tjs2_register_native_class_ex` or
+ * `…_class_instance` receives the
  * members as ordinary (non-static) instance members. Any other name is looked
  * up on the VM global object as a builtin class object (the same lookup
  * `NCB_ATTACH_CLASS` performs) and the members are PropSet onto it, so they

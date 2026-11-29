@@ -1384,7 +1384,7 @@ extern "C" fn native_text_encoding_set(
 
 /// Attach `globals` to the engine a Rust-executed script runs on.
 ///
-/// The C++ executor keeps its globals on the engine's global object; the Rust
+/// The compiled VM keeps its globals on the engine's global object; the Rust
 /// executor keeps them in the store, so a later Rust script entry must use the
 /// same store as the one this entry ran with.
 pub(crate) fn attach_script_globals(engine: &Tjs2Engine, globals: &SharedGlobals) {

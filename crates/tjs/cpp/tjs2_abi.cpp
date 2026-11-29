@@ -2174,20 +2174,6 @@ int tjs2_exec_script(tjs2_engine *e, const char *script, size_t script_len,
                                context, lineofs, out_result, out_error);
 }
 
-int tjs2_exec_script_wide(tjs2_engine *e, const uint16_t *script,
-                          size_t script_len, const char *name, void *context,
-                          int lineofs, tjs2_value *out_result,
-                          char **out_error) {
-    if(!e || (!script && script_len != 0)) {
-        if(out_error)
-            *out_error = nullptr;
-        return -1;
-    }
-    return exec_script_decoded(e, reinterpret_cast<const tjs_char *>(script),
-                               script_len, name, context, lineofs,
-                               out_result, out_error);
-}
-
 // Run an EvalExpression call with an already-decoded UTF-16 payload. Shared
 // by the UTF-8 entry point and the code-unit entry point.
 static int eval_decoded(tjs2_engine *e, const tjs_char *s, size_t s_len,
@@ -2257,58 +2243,6 @@ int tjs2_eval(tjs2_engine *e, const char *expression, size_t expression_len,
     std::u16string decoded = utf8_to_u16(expression, expression_len);
     return eval_decoded(e, decoded.c_str(), decoded.size(), name, context,
                         lineofs, out_result, out_error);
-}
-
-int tjs2_eval_wide(tjs2_engine *e, const uint16_t *expression,
-                   size_t expression_len, const char *name, void *context,
-                   int lineofs, tjs2_value *out_result, char **out_error) {
-    if(!e || (!expression && expression_len != 0)) {
-        if(out_error)
-            *out_error = nullptr;
-        return -1;
-    }
-    return eval_decoded(e, reinterpret_cast<const tjs_char *>(expression),
-                        expression_len, name, context, lineofs, out_result,
-                        out_error);
-}
-
-extern "C" int tjs2_assign_message_checked(const char *name,
-                                          const char *message,
-                                          char **out_error) {
-    if(out_error)
-        *out_error = nullptr;
-    if(!name || !message)
-        return 0;
-    try {
-        std::u16string n = utf8_to_u16(name);
-        std::u16string m = utf8_to_u16(message);
-        return TJS::TJSAssignMessage(n.c_str(), m.c_str()) ? 1 : 0;
-    } catch(const TJS::eTJS &err) {
-        if(out_error)
-            *out_error = make_error_message(err);
-        return -1;
-    } catch(const std::exception &err) {
-        if(out_error) {
-            std::string m = std::string("C++ exception: ") + err.what();
-            char *buf = (char *)malloc(m.size() + 1);
-            if(buf)
-                std::memcpy(buf, m.c_str(), m.size() + 1);
-            *out_error = buf;
-        }
-        return -1;
-    } catch(...) {
-        if(out_error) {
-            char *buf = (char *)malloc(8);
-            if(buf)
-                std::memcpy(buf, "unknown", 8);
-            *out_error = buf;
-        }
-        return -1;
-    }
-}
-
-int tjs2_assign_message(const char *name, const char *message) {
-    return tjs2_assign_message_checked(name, message, nullptr);
 }
 
 // Guarded wrapper over the streams.cpp data-dir setter. The setter assigns a
@@ -2930,12 +2864,6 @@ int tjs2_register_native_class_ex(tjs2_engine *e, const char *class_name_utf8,
     }
 }
 
-int tjs2_register_native_class(tjs2_engine *e, const char *class_name_utf8,
-                               const tjs2_native_method *methods, int count) {
-    return tjs2_register_native_class_ex(e, class_name_utf8, methods, count,
-                                         nullptr, 0);
-}
-
 // Empty method body used for the automatically-registered `finalize` member
 // (see tjs2_register_native_class_instance).
 int tjs2_noop_instance_method(void *, void *, int, const tjs2_value *,
@@ -3358,29 +3286,6 @@ tjs2_value_id tjs2_canonical_retained_id(void *engine, tjs2_value_id id) {
                 best = kv.first;
         }
         return best ? (tjs2_value_id)best : nullptr;
-    } catch(...) {
-        return nullptr;
-    }
-}
-
-// Find the retained id of a value already in the engine's retained map
-// (without retaining anything new). OBJECT-typed inputs resolve exactly like
-// tjs2_retain_value (per-argument handle first, last_object fallback), then
-// the map is scanned for a map entry that is the same script value. Returns
-// NULL (the null id) when not found.
-tjs2_value_id tjs2_find_retained_id(void *engine, const tjs2_value *v) {
-    tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !v)
-        return nullptr;
-    try {
-        TJS::tTJSVariant var;
-        if(!resolve_value_variant(e, v, var))
-            return nullptr;
-        for(auto &kv : e->retained) {
-            if(tjs2_same_value(kv.second, var))
-                return (tjs2_value_id)kv.first;
-        }
-        return nullptr;
     } catch(...) {
         return nullptr;
     }
@@ -3862,13 +3767,6 @@ static int tjs2_create_new_impl(void *engine, tjs2_value_id id,
     }
 }
 
-int tjs2_create_new(void *engine, tjs2_value_id id, int argc,
-                    const tjs2_value *argv, tjs2_value *out,
-                    char **out_error) {
-    return tjs2_create_new_impl(engine, id, nullptr, argc, argv, nullptr,
-                                false, out, out_error);
-}
-
 int tjs2_create_new_named(void *engine, tjs2_value_id id,
                           const char *membername, int argc,
                           const tjs2_value *argv, tjs2_value_id objthis,
@@ -4212,144 +4110,6 @@ int tjs2_prop_delete(tjs2_engine *e, tjs2_value_id obj,
     } catch(...) {
         if(out_error)
             *out_error = make_error_string("prop_delete failed");
-        return 1;
-    }
-}
-
-int tjs2_prop_set_default(void *engine, tjs2_value_id id,
-                          const tjs2_value *value, char **out_error) {
-    tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !id || !value) {
-        if(out_error)
-            *out_error = make_error_string("invalid retained value");
-        return 1;
-    }
-    try {
-        // Validate the target before converting the value: conversion can
-        // consume a TJS2_VAL_RETAINED entry, so re-resolve afterwards.
-        if(e->retained.find((uintptr_t)id) == e->retained.end()) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained value");
-            return 1;
-        }
-        TJS::tTJSVariant var;
-        value_to_variant(e, value, &var);
-        auto it = e->retained.find((uintptr_t)id);
-        if(it == e->retained.end()) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained value");
-            return 1;
-        }
-        TJS::tTJSVariantClosure clo =
-            it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        tjs_error hr =
-            clo.PropSet(TJS_MEMBERENSURE, nullptr, nullptr, &var, nullptr);
-        if(TJS_FAILED(hr))
-            TJSThrowFrom_tjs_error(hr, nullptr); // -> catch below
-        if(out_error)
-            *out_error = nullptr;
-        return 0;
-    } catch(const TJS::eTJS &err) {
-        if(out_error)
-            *out_error = make_error_message(err);
-        return 1;
-    } catch(const std::exception &err) {
-        if(out_error) {
-            std::string m = std::string("C++ exception: ") + err.what();
-            char *buf = (char *)malloc(m.size() + 1);
-            if(buf)
-                std::memcpy(buf, m.c_str(), m.size() + 1);
-            *out_error = buf;
-        }
-        return 1;
-    } catch(...) {
-        if(out_error)
-            *out_error = make_error_string("prop_set_default failed");
-        return 1;
-    }
-}
-
-// Apply a compound assignment to a member of a retained object value
-// (Operation), in one call, so a property or a container sees the read and the
-// write as the single operation it is instead of observing both halves.
-// `membername` names the member, or is null for the value's default member;
-// `right` is the right-hand operand and is null only for the increment and
-// decrement codes, which take none.
-//
-// The target is resolved before the operand is converted and again after it:
-// the conversion can consume a TJS2_VAL_RETAINED entry, possibly the target
-// itself. Same error convention as tjs2_prop_get.
-int tjs2_operation(void *engine, tjs2_value_id id, const char *membername,
-                   unsigned int op, const tjs2_value *right, tjs2_value *out,
-                   char **out_error) {
-    tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !id) {
-        if(out_error)
-            *out_error = make_error_string("invalid retained value");
-        return 1;
-    }
-    try {
-        if(out) {
-            out->type = TJS2_VAL_VOID;
-            out->integer = 0;
-            out->real = 0.0;
-            out->string = nullptr;
-            out->array = nullptr;
-            out->array_count = 0;
-            out->retained = nullptr;
-        }
-        if(e->retained.find((uintptr_t)id) == e->retained.end()) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained value");
-            return 1;
-        }
-        TJS::tTJSVariant param;
-        if(right)
-            value_to_variant(e, right, &param);
-        auto it = e->retained.find((uintptr_t)id);
-        if(it == e->retained.end()) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained value");
-            return 1;
-        }
-        std::u16string member16;
-        const tjs_char *name = nullptr;
-        if(membername) {
-            member16 = utf8_to_u16(membername);
-            name = member16.c_str();
-        }
-        TJS::tTJSVariantClosure clo =
-            it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        // A discarded result is passed on as absent, so the object skips
-        // producing a value the caller will not read.
-        TJS::tTJSVariant result;
-        tjs_error hr =
-            clo.Operation((tjs_uint32)op, name, nullptr,
-                          out ? &result : nullptr,
-                          right ? &param : nullptr, nullptr);
-        if(TJS_FAILED(hr))
-            TJSThrowFrom_tjs_error(hr, name); // -> catch below
-        if(out)
-            variant_to_value(e, result, out);
-        if(out_error)
-            *out_error = nullptr;
-        return 0;
-    } catch(const TJS::eTJS &err) {
-        if(out_error)
-            *out_error = make_error_message(err);
-        return 1;
-    } catch(const std::exception &err) {
-        if(out_error) {
-            std::string m = std::string("C++ exception: ") + err.what();
-            char *buf = (char *)malloc(m.size() + 1);
-            if(buf)
-                std::memcpy(buf, m.c_str(), m.size() + 1);
-            *out_error = buf;
-        }
-        return 1;
-    } catch(...) {
-        if(out_error)
-            *out_error = make_error_string("operation failed");
         return 1;
     }
 }
