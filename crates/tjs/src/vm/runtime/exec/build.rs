@@ -40,18 +40,19 @@
 //!
 //! # What the object does not hold
 //!
-//! A context's property setter and getter belong to the context and not to its
-//! object: [`ContextObject`] has no entry for them. The block holds them, and
-//! [`Relations`] answers them. A class's base classes are the object's: the
-//! block gives the class its proxy and the place in that proxy each base is
-//! evaluated at, and the member surface that runs the proxy reads them from the
-//! object ([`SuperClass`]). The source positions and the script text stay on
-//! the context object, because a declared function can outlive the block that
-//! made it.
+//! A class's base classes are the object's: the block gives the class its proxy
+//! and the place in that proxy each base is evaluated at, and the member surface
+//! that runs the proxy reads them from the object ([`SuperClass`]). The source
+//! positions and the script text stay on the context object, because a declared
+//! function can outlive the block that made it. A property's accessor pair is
+//! the object's too: the block's relations name the two contexts, and the pair is
+//! resolved and set on the property's object once every context exists
+//! ([`PropertyAccessors`]), because the property answers a read and a write with
+//! them.
 
 use std::rc::Rc;
 
-use crate::vm::codegen::context::{Context as GeneratedContext, SourcePos};
+use crate::vm::codegen::context::{Context as GeneratedContext, ContextType, SourcePos};
 use crate::vm::codegen::ffi::{Image, build_image, line_table, tjs2_codegen_context};
 use crate::vm::codegen::value::Value;
 use crate::vm::runtime::array::{ArrayError, ArrayObject};
@@ -62,7 +63,7 @@ use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant, VariantError};
 use crate::vm::{Generator, Lexer, Parser};
 
-use super::context::ContextObject;
+use super::context::{ContextObject, PropertyAccessors};
 use super::frame::Code;
 use super::source::{ScriptText, source_position};
 use super::super_class::SuperClass;
@@ -460,6 +461,29 @@ impl Block {
             contexts[index]
                 .object()
                 .set_super_class(SuperClass::new(Rc::clone(record.object()), starts));
+        }
+
+        // the accessor pairs, now that every context is a record: a property
+        // answers a read and a write with the two contexts its relations name
+        for (index, record) in contexts.iter().enumerate() {
+            if record.object().kind() != ContextType::Property {
+                continue;
+            }
+            let relations = *record.relations();
+            let accessor = |named: Option<usize>| -> Result<Option<Rc<ContextObject>>, BuildError> {
+                let Some(named) = named else {
+                    return Ok(None);
+                };
+                let held = contexts.get(named).ok_or(BuildError::UnknownContext {
+                    context: index,
+                    named,
+                })?;
+                Ok(Some(Rc::clone(held.object())))
+            };
+            record.object().set_accessors(PropertyAccessors {
+                getter: accessor(relations.getter)?,
+                setter: accessor(relations.setter)?,
+            });
         }
 
         let top_level = if block.top_level < 0 {

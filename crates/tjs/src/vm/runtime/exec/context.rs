@@ -48,8 +48,17 @@
 //! over, and a named call as the member the name reaches. A construction is the
 //! machine's as well: it makes the object, runs the code in it and answers the
 //! object, which is what [`ContextObject::construct`] is. This module therefore
-//! runs no code itself, and its own surface is the member store and the class
-//! names.
+//! runs no code itself, and its own surface is the member store, the class names
+//! and the accessor pair a property declares.
+//!
+//! # The property
+//!
+//! A property declaration compiles to a context of its own kind whose two children
+//! are the getter and the setter, and the block's relations name the pair as
+//! context indices. The pair is resolved to the contexts it names once every
+//! context exists and is held on the property's object ([`PropertyAccessors`]);
+//! running an accessor is running code, so the machine runs it, at the null member
+//! name the language reads and writes a property object through.
 //!
 //! # The construction
 //!
@@ -191,6 +200,19 @@ fn publish(context: &ContextObject, frame: &mut Frame) -> Result<(), Unwind> {
     }
 }
 
+/// The accessor pair a property declaration links to its context.
+///
+/// A property object answers the null member name with this pair: a read runs the
+/// getter, a write runs the setter, and an operation the property declares no
+/// accessor for is the language's access denial. Either accessor may be absent.
+#[derive(Debug)]
+pub struct PropertyAccessors {
+    /// The context a read of the property runs.
+    pub getter: Option<Rc<ContextObject>>,
+    /// The context a write of the property runs.
+    pub setter: Option<Rc<ContextObject>>,
+}
+
 /// The object one code context is.
 ///
 /// It answers the members its store holds and, for a class, its parent's, and it
@@ -233,6 +255,11 @@ pub struct ContextObject {
     ///
     /// Only a class carries one, and only while it declares a base class.
     super_class: RefCell<Option<Rc<SuperClass>>>,
+    /// The accessor pair the property declares.
+    ///
+    /// Only a property carries one. The block's relations name the getter and
+    /// the setter as contexts, and the pair is made once every context exists.
+    accessors: RefCell<Option<Rc<PropertyAccessors>>>,
 }
 
 impl ContextObject {
@@ -248,6 +275,7 @@ impl ContextObject {
             source_positions: Rc::from(Vec::new()),
             script: RefCell::new(None),
             super_class: RefCell::new(None),
+            accessors: RefCell::new(None),
         }
     }
 
@@ -292,6 +320,22 @@ impl ContextObject {
     /// The base classes of this class, while it declares one.
     pub fn super_class(&self) -> Option<Rc<SuperClass>> {
         self.super_class.borrow().clone()
+    }
+
+    /// Gives the property the accessor pair it declares.
+    ///
+    /// The pair is the block's relation resolved to the contexts it names, so it
+    /// is made once every context exists.
+    pub(crate) fn set_accessors(&self, accessors: PropertyAccessors) {
+        *self.accessors.borrow_mut() = Some(Rc::new(accessors));
+    }
+
+    /// The accessor pair of the property, while the context is one.
+    ///
+    /// The pair is cloned out, so a caller may run an accessor while this object
+    /// is borrowed shared.
+    pub fn accessors(&self) -> Option<Rc<PropertyAccessors>> {
+        self.accessors.borrow().clone()
     }
 
     /// The context that holds this one, while it is alive.
@@ -367,7 +411,7 @@ impl ContextObject {
             self,
             self.name(),
             MemberFlags::IGNORE_PROPERTY,
-            Some(instance.as_ref()),
+            Some(&instance),
         ) {
             Ok(constructor) => call_constructor(machine, &constructor.value, &instance, argv)?,
             // a class that declares no constructor is constructible: the object

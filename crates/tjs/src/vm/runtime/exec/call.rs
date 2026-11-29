@@ -449,12 +449,7 @@ fn script_call(
     // the lookup reads a class object's base classes too, and a base that
     // answers may carry a receiver of its own
     let member = machine
-        .member_get(
-            holder.as_ref(),
-            named,
-            MemberFlags::NONE,
-            receiver.as_deref(),
-        )
+        .member_get(holder.as_ref(), named, MemberFlags::NONE, receiver.as_ref())
         .map_err(|fault| member_lookup_fault(fault, named))?;
     let receiver = member.objthis.or(receiver);
     // the member is called with no name of its own, which is what the engine's

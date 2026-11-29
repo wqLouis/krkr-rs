@@ -212,15 +212,14 @@ var o = new f();
     );
 }
 
-/// A property declaration is not a class either: its call is the member it
-/// stands for, and a construction is not that.
+/// A construction of a property reads it first, so the callee is the accessor's
+/// answer and the construction fails on that value, not on the property.
 ///
-/// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2916-2918 (only a class
-/// constructs; a property answers `TJS_E_INVALIDTYPE`);
-/// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2799-2800 (a property's
-/// call is the invalid type too).
+/// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1464-1474 (a read of a
+/// property runs its getter, and the value the getter answers is what the
+/// construction receives).
 #[test]
-fn a_property_is_not_a_constructor() {
+fn a_construction_reads_the_property_it_names() {
     let _lock = vm_lock();
     let raise = refusal(
         r#"
@@ -233,8 +232,12 @@ var o = new p();
     );
     assert_eq!(
         raise.fault(),
-        Fault::Raised(tjs::vm::runtime::exec::Raise::NotCallable),
-        "the raise is the invalid type"
+        Fault::Raised(tjs::vm::runtime::exec::Raise::Convert { to: "Object" }),
+        "the getter's answer is what the construction reaches"
+    );
+    assert_eq!(
+        message_of(&raise),
+        "Cannot convert the variable type ((int)1 to Object)"
     );
 }
 

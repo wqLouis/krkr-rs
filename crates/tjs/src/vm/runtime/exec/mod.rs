@@ -37,7 +37,6 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
-use crate::vm::codegen::opcode::vm;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
@@ -127,20 +126,12 @@ pub enum Raise {
 /// The reason an instruction did not answer.
 ///
 /// Every branch is a distinct outcome, because a caller has to tell them apart:
-/// a part is missing, the code raised, the code stream is defective, or a
-/// register is outside the window. A fault names its cause and holds no value,
-/// so it can be copied and needs no drop.
+/// the code raised, the code stream is defective, or a register or a value is
+/// outside what the instruction can use. A fault names its cause and holds no
+/// value, so it can be copied and needs no drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Fault {
-    /// The instruction belongs to a part of the interpreter this build does not
-    /// have.
-    Refused {
-        /// The instruction's opcode.
-        opcode: i32,
-        /// The part that owns the behaviour.
-        part: &'static str,
-    },
     /// The code raised: a conversion, a divisor, or an integer that did not fit.
     Raised(Raise),
     /// The code stream does not hold an opcode at this position.
@@ -176,11 +167,6 @@ pub enum Fault {
 impl std::fmt::Display for Fault {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused { opcode, part } => write!(
-                formatter,
-                "the instruction {} belongs to {part}",
-                decode::mnemonic(*opcode)
-            ),
             Self::Raised(_) => formatter.write_str("the code raised"),
             Self::InvalidOpcode(word) => write!(formatter, "the word {word} is not an opcode"),
             Self::Truncated => formatter.write_str("the code stream ends inside an instruction"),
@@ -1171,9 +1157,10 @@ impl Machine {
     ///
     /// A member named by a constant or by a register is read, operated on and
     /// written back, which is what the engine's base object does for a compound
-    /// assignment. The closure form — the object itself as the property — is the
-    /// one the object's own `operation` entry is asked, because it is the one
-    /// form the surface can express without a name.
+    /// assignment. The closure form — the object itself as the property — asks
+    /// the object's own `operation` entry first: an object that serves the
+    /// operator applied it, so its member already holds the answer, and one that
+    /// answers that it does not serve it takes the same three steps.
     ///
     /// # Why the named forms do not consult the object's own entry
     ///
@@ -1213,7 +1200,10 @@ impl Machine {
                 return Err(Fault::Broken("a property operation names a null object").into());
             }
         };
-        let objthis = closure.objthis().map(|handle| &**handle);
+        // the receiver the surface is handed: the value's own, and the frame's
+        // while the value carries none
+        let frame_receiver = frame.receiver();
+        let receiver = closure.objthis().or(frame_receiver.as_ref());
         let parameter = match parameter {
             Some(slot) => frame.slot(slot).clone(),
             None => Variant::Void,
@@ -1235,51 +1225,59 @@ impl Machine {
                 }
             };
             let operator = TjsString::from(operator);
-            let served = holder.operation(&operator, &parameter, objthis)?;
+            let served =
+                holder.operation(&operator, &parameter, receiver.map(|handle| &**handle))?;
             if !served {
-                return Err(Fault::Refused {
-                    opcode: match what {
-                        MemberOperation::Operator(operator) => operator_opcode(operator),
-                        MemberOperation::Step(up) => {
-                            if up {
-                                vm::INC_P
-                            } else {
-                                vm::DEC_P
-                            }
-                        }
-                    },
-                    part: "the closure form of a property operation",
-                }
-                .into());
+                let current = self
+                    .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
+                    .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
+                let answer = applied(what, &current.value, &parameter)?;
+                self.member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
+                    .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
+                frame.store(target, answer);
+                return Ok(());
             }
             let answer = self
                 .member_get(
                     holder.as_ref(),
                     &text,
                     MemberFlags::IGNORE_PROPERTY,
-                    objthis,
+                    receiver,
                 )
                 .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
             frame.store(target, answer.value);
             return Ok(());
         }
         let current = self
-            .member_get(holder.as_ref(), &text, MemberFlags::NONE, objthis)
+            .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
             .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
-        let answer = match what {
-            MemberOperation::Operator(operator) => op::apply(operator, &current.value, &parameter)?,
-            MemberOperation::Step(up) => {
-                if up {
-                    op::step_up(&current.value)?
-                } else {
-                    op::step_down(&current.value)?
-                }
-            }
-        };
-        self.member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, objthis)
+        let answer = applied(what, &current.value, &parameter)?;
+        self.member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
             .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
         frame.store(target, answer);
         Ok(())
+    }
+}
+
+/// The value a member operation produces from the member's current value.
+///
+/// The named forms and the closure form differ in where the member is; what the
+/// instruction computes from its current value and the right operand is one rule,
+/// the same one the plain instruction applies to a register.
+fn applied(
+    what: MemberOperation,
+    current: &Variant,
+    parameter: &Variant,
+) -> Result<Variant, throw::Unwind> {
+    match what {
+        MemberOperation::Operator(operator) => op::apply(operator, current, parameter),
+        MemberOperation::Step(up) => {
+            if up {
+                op::step_up(current)
+            } else {
+                op::step_down(current)
+            }
+        }
     }
 }
 
@@ -1313,28 +1311,6 @@ enum MemberOperation {
     Operator(Operator),
     /// An increment or a decrement; the flag says which.
     Step(bool),
-}
-
-/// The opcode a member operation belongs to, for a message.
-fn operator_opcode(operator: Operator) -> i32 {
-    let offset = match operator {
-        Operator::LOr => 0,
-        Operator::LAnd => 1,
-        Operator::BOr => 2,
-        Operator::BXor => 3,
-        Operator::BAnd => 4,
-        Operator::Sar => 5,
-        Operator::Sal => 6,
-        Operator::Sr => 7,
-        Operator::Add => 8,
-        Operator::Sub => 9,
-        Operator::Mod => 10,
-        Operator::Div => 11,
-        Operator::IDiv => 12,
-        Operator::Mul => 13,
-    };
-    // the property form of the family, which is the base plus three
-    (26 + offset * 4) + 3
 }
 
 /// The comparison the less-than instruction asks for.
@@ -1390,7 +1366,9 @@ fn instance_of(value: &Variant, class: &TjsString) -> Result<bool, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::codegen::opcode::vm;
     use crate::vm::runtime::object::CustomObject;
+    use crate::vm::runtime::variant::Closure;
 
     /// A context with nothing declared, and a code stream to run.
     fn code_of(words: &[i32], data: &[Variant]) -> Code {
@@ -2105,6 +2083,103 @@ mod tests {
         assert!(matches!(out_of_stream(4), Err(Fault::Broken(_))));
     }
 
+    /// A member operation in the closure form asks the object for the operator
+    /// and, when the object does not serve it, reads the member, applies the
+    /// operation and writes the result back
+    /// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-252`; the form itself is
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1686-1706`).
+    #[test]
+    fn a_closure_form_operation_reads_applies_and_writes_when_it_is_not_served() {
+        let holder = CustomObject::new(Vec::new());
+        holder
+            .prop_set(
+                &TjsString::new(),
+                MemberFlags::ENSURE,
+                &Variant::Integer(5),
+                None,
+            )
+            .expect("the default member holds a value");
+        let object: Rc<dyn Dispatch> = Rc::new(holder);
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::ADD_P,
+                register(3),
+                register(1),
+                register(2),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            &[
+                Variant::Object(Closure::new(Rc::clone(&object))),
+                Variant::Integer(2),
+            ],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(7)),
+            "the answer is the operated value"
+        );
+        let stored = object
+            .prop_get(&TjsString::new(), MemberFlags::NONE, None)
+            .expect("the default member");
+        assert!(
+            op::discern_equals(&stored, &Variant::Integer(7)),
+            "the member holds the operated value"
+        );
+    }
+
+    /// The step form of the closure reads, steps and writes the same way
+    /// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-252`; the form is
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:975-1008`).
+    #[test]
+    fn a_closure_form_step_reads_steps_and_writes_when_it_is_not_served() {
+        let holder = CustomObject::new(Vec::new());
+        holder
+            .prop_set(
+                &TjsString::new(),
+                MemberFlags::ENSURE,
+                &Variant::Integer(5),
+                None,
+            )
+            .expect("the default member holds a value");
+        let object: Rc<dyn Dispatch> = Rc::new(holder);
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::INC_P,
+                register(2),
+                register(1),
+                vm::SRV,
+                register(2),
+                vm::RET,
+            ],
+            &[Variant::Object(Closure::new(Rc::clone(&object)))],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(6)),
+            "the answer is the stepped value"
+        );
+        let stored = object
+            .prop_get(&TjsString::new(), MemberFlags::NONE, None)
+            .expect("the default member");
+        assert!(
+            op::discern_equals(&stored, &Variant::Integer(6)),
+            "the member holds the stepped value"
+        );
+    }
+
     /// The frame's receiver is reachable from the code
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:707`).
     #[test]
@@ -2126,16 +2201,6 @@ mod tests {
         };
         let answer = closure.object().cloned().expect("an object");
         assert!(Rc::ptr_eq(&answer, &this));
-    }
-
-    /// The operator of a member operation maps back to its opcode, so a refusal
-    /// names the instruction that was attempted.
-    #[test]
-    fn the_property_form_of_an_operator_names_its_opcode() {
-        assert_eq!(operator_opcode(Operator::Add), vm::ADD_P);
-        assert_eq!(operator_opcode(Operator::LOr), vm::LOR_P);
-        assert_eq!(operator_opcode(Operator::Mul), vm::MUL_P);
-        assert_eq!(decode::mnemonic(operator_opcode(Operator::Add)), "ADDP");
     }
 
     /// A value that is not an object answers by its kind: one name per kind and

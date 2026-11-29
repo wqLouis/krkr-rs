@@ -27,6 +27,15 @@
 //! machine — the member instructions, a named call, a construction and a
 //! property operation — reads and writes through [`Machine`] instead.
 //!
+//! # The property
+//!
+//! A property object is the one object that answers a *null* member name, and its
+//! answer is code: the getter for a read and the setter for a write. That is why
+//! the answer is here as well — and why a member whose **value** is a property
+//! object is served by it, which is what a plain read or write of a property
+//! does. An operation the property declares no accessor for is the language's
+//! access denial, not a miss, so it travels as the raise it is.
+//!
 //! # The two operations that are not a plain walk
 //!
 //! A write does not create the member on the class while it looks for a base to
@@ -42,6 +51,7 @@ use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 
 use super::frame::Argv;
+use super::member;
 use super::throw::Unwind;
 use super::{ContextObject, Machine, Raise};
 
@@ -86,7 +96,9 @@ pub struct Answer {
 pub enum MemberFault {
     /// The surface's own answer: an absent member, or a refusal.
     Surface(ObjectError),
-    /// The code that was run to reach the base raised.
+    /// Code ran and raised: the proxy that reaches a base class, an accessor a
+    /// property runs, and the access denial a property without the accessor for
+    /// the operation answers.
     Raised(Unwind),
 }
 
@@ -110,33 +122,57 @@ impl MemberFault {
 impl Machine {
     /// Reads `name` from `object`, with the base classes of a class object
     /// answering the names its own store does not hold.
+    ///
+    /// A property object answers the null member name with its getter, and a
+    /// member whose value is a property object is served by that object, which is
+    /// what a plain read of a property is. The receiver travels as a handle
+    /// because running the getter is running code, and the accessor runs with the
+    /// receiver the read was handed.
     pub(crate) fn member_get(
         &self,
         object: &dyn Dispatch,
         name: &TjsString,
         flags: MemberFlags,
-        objthis: Option<&dyn Dispatch>,
+        receiver: Option<&Rc<dyn Dispatch>>,
     ) -> Result<Answer, MemberFault> {
-        match object.prop_get(name, flags, objthis) {
-            Ok(value) => Ok(Answer {
+        if name.is_empty()
+            && let Some(property) = property_context(object)
+        {
+            return self.property_read(property, receiver);
+        }
+        let objthis = receiver.map(|handle| &**handle);
+        let answer = match object.prop_get(name, flags, objthis) {
+            Ok(value) => Answer {
                 value,
                 objthis: None,
-            }),
+            },
             Err(absent) if is_absent(&absent) => match class_with_bases(object) {
                 Some(proxy) => self.base_answer(&proxy, &mut |base| {
                     let held = base_object(base)?;
                     // the base's own receiver wins, and the caller's applies
                     // when the base carries none
-                    let receiver = base.objthis().cloned();
-                    let mut answer =
-                        self.member_get(held, name, flags, receiver.as_deref().or(objthis))?;
-                    answer.objthis = answer.objthis.or(receiver);
+                    let reached = base.objthis().cloned().or_else(|| receiver.cloned());
+                    let mut answer = self.member_get(held, name, flags, reached.as_ref())?;
+                    answer.objthis = answer.objthis.or(reached);
                     Ok(answer)
-                }),
-                None => Err(MemberFault::Surface(absent)),
+                })?,
+                None => return Err(MemberFault::Surface(absent)),
             },
-            Err(error) => Err(MemberFault::Surface(error)),
+            Err(error) => return Err(MemberFault::Surface(error)),
+        };
+        // a member whose value is a property object answers through it, and the
+        // receiver the value's own closure carries wins over the one the read was
+        // handed
+        if !flags.contains(MemberFlags::IGNORE_PROPERTY)
+            && let Variant::Object(closure) = &answer.value
+            && let Some(property) = closure
+                .object()
+                .and_then(|held| property_context(held.as_ref()))
+        {
+            let reached = closure.objthis().cloned().or_else(|| receiver.cloned());
+            return self.property_read(property, reached.as_ref());
         }
+        Ok(answer)
     }
 
     /// Writes `name` on `object`, with the base classes of a class object
@@ -146,14 +182,29 @@ impl Machine {
     /// flag: creating the member on the class would shadow the base that holds
     /// it. When no base holds it either and the caller asked for the member to
     /// be ensured, the class creates it, which is what the flag means.
+    ///
+    /// A write of a property object's null member name runs its setter, and a
+    /// member whose value is a property object takes the write through that
+    /// object's setter, which is what a plain write of a property is.
     pub(crate) fn member_set(
         &self,
         object: &dyn Dispatch,
         name: &TjsString,
         flags: MemberFlags,
         value: &Variant,
-        objthis: Option<&dyn Dispatch>,
+        receiver: Option<&Rc<dyn Dispatch>>,
     ) -> Result<(), MemberFault> {
+        if name.is_empty()
+            && let Some(property) = property_context(object)
+        {
+            return self.property_write(property, receiver, value);
+        }
+        if !flags.contains(MemberFlags::IGNORE_PROPERTY)
+            && self.property_member_write(object, name, value, receiver)?
+        {
+            return Ok(());
+        }
+        let objthis = receiver.map(|handle| &**handle);
         let Some(proxy) = class_with_bases(object) else {
             return object
                 .prop_set(name, flags, value, objthis)
@@ -167,8 +218,8 @@ impl Machine {
         }
         let taken = self.base_answer(&proxy, &mut |base| {
             let held = base_object(base)?;
-            let receiver = base.objthis().cloned();
-            self.member_set(held, name, reach, value, receiver.as_deref().or(objthis))
+            let reached = base.objthis().cloned().or_else(|| receiver.cloned());
+            self.member_set(held, name, reach, value, reached.as_ref())
         });
         match taken {
             Ok(()) => Ok(()),
@@ -186,20 +237,108 @@ impl Machine {
         object: &dyn Dispatch,
         name: &TjsString,
         flags: MemberFlags,
-        objthis: Option<&dyn Dispatch>,
+        receiver: Option<&Rc<dyn Dispatch>>,
     ) -> Result<(), MemberFault> {
+        let objthis = receiver.map(|handle| &**handle);
         match object.delete_member(name, flags, objthis) {
             Ok(()) => Ok(()),
             Err(absent) if is_absent(&absent) => match class_with_bases(object) {
                 Some(proxy) => self.base_answer(&proxy, &mut |base| {
                     let held = base_object(base)?;
-                    let receiver = base.objthis().cloned();
-                    self.member_delete(held, name, flags, receiver.as_deref().or(objthis))
+                    let reached = base.objthis().cloned().or_else(|| receiver.cloned());
+                    self.member_delete(held, name, flags, reached.as_ref())
                 }),
                 None => Err(MemberFault::Surface(absent)),
             },
             Err(error) => Err(MemberFault::Surface(error)),
         }
+    }
+
+    /// Reads a property object's null member name: its getter, run with the
+    /// receiver the read was handed.
+    ///
+    /// A property that declares no getter answers the language's access denial,
+    /// which is not a miss: the property is there and the read is not allowed.
+    fn property_read(
+        &self,
+        property: &ContextObject,
+        receiver: Option<&Rc<dyn Dispatch>>,
+    ) -> Result<Answer, MemberFault> {
+        let Some(getter) = property
+            .accessors()
+            .and_then(|accessors| accessors.getter.clone())
+        else {
+            return Err(MemberFault::Raised(member::access_denied()));
+        };
+        let value = self
+            .call_context_traced(&getter, receiver.cloned(), Argv::values(&[]))
+            .map_err(MemberFault::Raised)?;
+        Ok(Answer {
+            value,
+            objthis: None,
+        })
+    }
+
+    /// Writes a property object's null member name: its setter, run with the
+    /// value and the receiver the write was handed.
+    ///
+    /// A property that declares no setter answers the language's access denial.
+    fn property_write(
+        &self,
+        property: &ContextObject,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        value: &Variant,
+    ) -> Result<(), MemberFault> {
+        let Some(setter) = property
+            .accessors()
+            .and_then(|accessors| accessors.setter.clone())
+        else {
+            return Err(MemberFault::Raised(member::access_denied()));
+        };
+        self.call_context_traced(
+            &setter,
+            receiver.cloned(),
+            Argv::values(std::slice::from_ref(value)),
+        )
+        .map(|_answer| ())
+        .map_err(MemberFault::Raised)
+    }
+
+    /// Writes through the property object a member holds, when the member's value
+    /// is one.
+    ///
+    /// Answers whether the member holds a property object: a name the object does
+    /// not hold, and a value that is not a property object, are the write's own.
+    /// The member is read without creating it and without invoking a property, so
+    /// the write sees the value the member holds.
+    fn property_member_write(
+        &self,
+        object: &dyn Dispatch,
+        name: &TjsString,
+        value: &Variant,
+        receiver: Option<&Rc<dyn Dispatch>>,
+    ) -> Result<bool, MemberFault> {
+        let held = match object.prop_get(
+            name,
+            MemberFlags::IGNORE_PROPERTY,
+            receiver.map(|handle| &**handle),
+        ) {
+            Ok(held) => held,
+            Err(absent) if is_absent(&absent) => return Ok(false),
+            Err(error) => return Err(MemberFault::Surface(error)),
+        };
+        let Variant::Object(closure) = &held else {
+            return Ok(false);
+        };
+        let Some(property) = closure
+            .object()
+            .and_then(|held| property_context(held.as_ref()))
+        else {
+            return Ok(false);
+        };
+        let reached = closure.objthis().cloned().or_else(|| receiver.cloned());
+        self.property_write(property, reached.as_ref(), value)?;
+        Ok(true)
     }
 
     /// Asks each base class a proxy evaluates, from the last one in source
@@ -236,6 +375,16 @@ fn class_with_bases(object: &dyn Dispatch) -> Option<Rc<SuperClass>> {
         return None;
     }
     class.super_class()
+}
+
+/// The context a value names, when that context is a property declaration.
+///
+/// A property object is the only object that answers a null member name, and it
+/// answers it with its accessor pair; every other context answers its member store
+/// alone.
+fn property_context(object: &dyn Dispatch) -> Option<&ContextObject> {
+    let context = object.context()?;
+    (context.kind() == ContextType::Property).then_some(context)
 }
 
 /// Whether a surface's error says the member is not there.

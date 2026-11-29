@@ -105,7 +105,7 @@ pub fn read(
         Variant::Octet(octet) => octet_get(octet, &name)?,
         _ => {
             let receiver = standing_receiver(value, frame);
-            match object_get(machine, value, form, &name, flags, receiver.as_deref()) {
+            match object_get(machine, value, form, &name, flags, receiver.as_ref()) {
                 Ok(read) => read,
                 Err(fault) => return Err(surface_fault(fault, &text_of(&name)?, value)),
             }
@@ -146,7 +146,7 @@ pub fn write(
                 &name,
                 value,
                 flags,
-                receiver.as_deref(),
+                receiver.as_ref(),
             ) {
                 Ok(()) => Ok(()),
                 Err(fault) => Err(surface_fault(fault, &text_of(&name)?, target)),
@@ -157,12 +157,11 @@ pub fn write(
 
 /// A read through a property object: `%d = *%s`.
 ///
-/// The member name is the null one the engine passes, which this surface
-/// spells as the empty text: an object that does not answer it refuses, and a
-/// script sees a raise either way. The surface is handed a receiver — the
-/// value's own, or the frame's while the value carries none — because the
-/// answer a property object gives is its accessor, run with that receiver as
-/// `this`.
+/// The member name is the null one the engine passes, which this surface spells
+/// as the empty text. A property object answers it with its getter, run with the
+/// receiver the surface is handed — the value's own, or the frame's while the
+/// value carries none; an object that is not a property declares no accessor for
+/// it and refuses, and a script sees a raise either way.
 pub fn read_property(
     machine: &Machine,
     frame: &mut Frame,
@@ -178,7 +177,7 @@ pub fn read_property(
         Form::Direct,
         &name,
         MemberFlags::NONE,
-        receiver.as_deref(),
+        receiver.as_ref(),
     ) {
         Ok(read) => read,
         Err(fault) => return Err(surface_fault(fault, &TjsString::new(), target)),
@@ -208,7 +207,7 @@ pub fn write_property(
         &name,
         value,
         MemberFlags::NONE,
-        receiver.as_deref(),
+        receiver.as_ref(),
     )
     .map_err(|fault| surface_fault(fault, &TjsString::new(), target))
 }
@@ -238,18 +237,14 @@ pub fn delete(
         Form::Direct => frame.receiver(),
         Form::Indirect => closure.objthis().cloned().or_else(|| frame.receiver()),
     };
-    let answer = match machine.member_delete(
-        object.as_ref(),
-        &text,
-        MemberFlags::NONE,
-        receiver.as_deref(),
-    ) {
-        Ok(()) => Variant::Integer(1),
-        // a refusal is the answer, not a failure the instruction reports; a
-        // raise out of the code that reaches a base class is the code's own
-        Err(MemberFault::Raised(unwind)) => return Err(unwind),
-        Err(MemberFault::Surface(_refused)) => Variant::Integer(0),
-    };
+    let answer =
+        match machine.member_delete(object.as_ref(), &text, MemberFlags::NONE, receiver.as_ref()) {
+            Ok(()) => Variant::Integer(1),
+            // a refusal is the answer, not a failure the instruction reports; a
+            // raise out of the code that reaches a base class is the code's own
+            Err(MemberFault::Raised(unwind)) => return Err(unwind),
+            Err(MemberFault::Surface(_refused)) => Variant::Integer(0),
+        };
     frame.store(destination, answer);
     Ok(())
 }
@@ -288,7 +283,7 @@ pub fn type_of(
             form,
             &name,
             flags,
-            standing_receiver(value, frame).as_deref(),
+            standing_receiver(value, frame).as_ref(),
         ) {
             Ok(read) => type_of_value(&read),
             // an absent member is the text `undefined`, and no other failure is
@@ -338,15 +333,15 @@ fn object_get(
     form: Form,
     name: &Variant,
     flags: MemberFlags,
-    receiver: Option<&dyn Dispatch>,
+    receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<Variant, MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().map(|handle| &**handle).or(receiver);
+    let objthis = closure.objthis().or(receiver);
     match (form, name) {
         // the indirect form takes an integer subscript to the by-number entry
         (Form::Indirect, Variant::Integer(index)) => object
-            .prop_get_by_num(*index, flags, objthis)
+            .prop_get_by_num(*index, flags, objthis.map(|handle| &**handle))
             .map_err(MemberFault::Surface),
         _ => {
             let text = text_of(name)?;
@@ -368,14 +363,14 @@ fn object_set(
     name: &Variant,
     written: &Variant,
     flags: MemberFlags,
-    receiver: Option<&dyn Dispatch>,
+    receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<(), MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().map(|handle| &**handle).or(receiver);
+    let objthis = closure.objthis().or(receiver);
     match (form, name) {
         (Form::Indirect, Variant::Integer(index)) => object
-            .prop_set_by_num(*index, flags, written, objthis)
+            .prop_set_by_num(*index, flags, written, objthis.map(|handle| &**handle))
             .map_err(MemberFault::Surface),
         _ => {
             let text = text_of(name)?;

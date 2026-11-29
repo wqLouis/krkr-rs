@@ -788,11 +788,6 @@ const OPCODE_SCRIPTS: &[(&str, &str)] = &[
     // VM_DEBUGGER: the debugger statement.
     ("p_debugger", "debugger; var p_debugger = 1;"),
 ];
-/// The opcode scripts whose text form the executor does not serve yet: a
-/// property object's read and write (`*pr`). Their containers still have to
-/// load, and every other script's text and container have to answer alike.
-const EXECUTOR_UNRUNNABLE: &[&str] = &["p_propass", "p_propvariant"];
-
 /// Every script the opcode table names compiles to the reference's container
 /// through `Scripts.compileStorage`, and that container runs: the loader reads
 /// the writer's own bytes, and the block it builds answers what the text form
@@ -800,9 +795,7 @@ const EXECUTOR_UNRUNNABLE: &[&str] = &["p_propass", "p_propvariant"];
 ///
 /// The writer still has to accept every opcode the generator emits, so a
 /// source form that fails to compile is a writer finding; and a container the
-/// loader cannot read is a loader finding even though the text ran. A script
-/// whose text form the executor cannot run is loaded but not executed, so the
-/// property object's read and write are still held to the loader's decoder.
+/// loader cannot read is a loader finding even though the text ran.
 #[test]
 fn every_opcode_compiles_to_a_runnable_container() {
     let _lock = vm_lock();
@@ -811,16 +804,8 @@ fn every_opcode_compiles_to_a_runnable_container() {
         let text = common::Env::with_storage();
         let source_name = format!("data/{name}_src.tjs");
         let compiled = compile_fixture(&text, source, &source_name, &format!("data/{name}.tjsb"));
-        let text_answer = match text.eval(&format!("Scripts.execStorage({source_name:?});")) {
-            Ok(_) => Some(text.eval_ok(&probe)),
-            Err(error) => {
-                assert!(
-                    EXECUTOR_UNRUNNABLE.contains(name),
-                    "{name}: the text form did not run: {error}"
-                );
-                None
-            }
-        };
+        text.run(&format!("Scripts.execStorage({source_name:?});"));
+        let text_answer = text.eval_ok(&probe);
         let bytes = std::fs::read(text.game_dir().unwrap().join(&compiled)).unwrap();
         assert_eq!(
             &bytes[..8],
@@ -829,12 +814,11 @@ fn every_opcode_compiles_to_a_runnable_container() {
         );
         drop(text);
 
-        let Some(text_answer) = text_answer else {
-            match tjs::vm::runtime::exec::bytecode::load(&bytes) {
-                Ok(_) => continue,
-                Err(error) => panic!("{name}: the loader refused the container: {error}"),
-            }
-        };
+        // the loader reads the bytes the writer wrote
+        match tjs::vm::runtime::exec::bytecode::load(&bytes) {
+            Ok(_) => {}
+            Err(error) => panic!("{name}: the loader refused the container: {error}"),
+        }
 
         let bytecode = common::Env::with_storage();
         let destination = bytecode.game_dir().unwrap().join(&compiled);
@@ -1066,13 +1050,10 @@ fn answer_of(env: &common::Env, probe: &str) -> String {
 /// A script `property` runs its getter and its setter, in the engine and through
 /// the executor, and every shape of the recorded table answers the same.
 ///
-/// Ignored until the property object carries its accessor pair and the member
-/// path runs it: the pair is the object's in
-/// `crates/tjs/src/vm/runtime/exec/context.rs`, and the member path that has the
-/// machine is `crates/tjs/src/vm/runtime/exec/super_class.rs`. Both files belong
-/// to another change, so this is the recorded target and not yet a check.
+/// The engine's answers are the table's, and the executor answers them too: the
+/// property object carries the accessor pair its relations name, and the member
+/// surface that has the machine runs it.
 #[test]
-#[ignore = "a script property's accessors need exec/context.rs (the pair on the object) and exec/super_class.rs (the member path that runs it)"]
 fn a_script_property_runs_its_getter_and_its_setter() {
     let _lock = vm_lock();
     // the record: every row still answers what the engine answered

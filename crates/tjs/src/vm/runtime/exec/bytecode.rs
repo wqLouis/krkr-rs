@@ -78,7 +78,7 @@ use crate::vm::runtime::variant::{Closure, Variant};
 
 use super::Fault;
 use super::build::{Block, ContextRecord, Line, Relations};
-use super::context::ContextObject;
+use super::context::{ContextObject, PropertyAccessors};
 use super::decode::{self, ArgKind, TailKind};
 use super::frame::Code;
 use super::super_class::SuperClass;
@@ -205,7 +205,8 @@ pub enum BytecodeError {
         count: usize,
     },
 
-    /// A constant names a context that is not built yet.
+    /// A constant or a relation names a context the block does not hold, or one
+    /// that is not built yet.
     ///
     /// A context's constant area holds the objects of the contexts it
     /// declares, and the container lists a context before the contexts it
@@ -797,6 +798,29 @@ impl Container {
             records[index]
                 .object()
                 .set_super_class(SuperClass::new(Rc::clone(getter_object), starts));
+        }
+
+        // the accessor pairs, now that every context is a record: a property
+        // answers a read and a write with the two contexts its relations name
+        for record in &records {
+            if record.object().kind() != ContextType::Property {
+                continue;
+            }
+            let relations = *record.relations();
+            let accessor =
+                |named: Option<usize>| -> Result<Option<Rc<ContextObject>>, BytecodeError> {
+                    let Some(named) = named else {
+                        return Ok(None);
+                    };
+                    let held = records
+                        .get(named)
+                        .ok_or(BytecodeError::ContextNotBuilt { index: named })?;
+                    Ok(Some(Rc::clone(held.object())))
+                };
+            record.object().set_accessors(PropertyAccessors {
+                getter: accessor(relations.getter)?,
+                setter: accessor(relations.setter)?,
+            });
         }
 
         Ok(Block::from_parts(

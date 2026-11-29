@@ -184,7 +184,7 @@ impl fmt::Debug for Closure {
 }
 
 /// A script value: one of the six kinds the language has.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub enum Variant {
     /// The empty variant.
     #[default]
@@ -199,6 +199,43 @@ pub enum Variant {
     Octet(Octet),
     /// An object value.
     Object(Closure),
+}
+
+/// A value copies what holds no handle and shares what holds one: a copy of a
+/// text, of an octet and of an object is the increment of the handle it carries,
+/// and a copy of the empty variant, of an integer and of a real is the value.
+impl Clone for Variant {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Void => Self::Void,
+            Self::Integer(value) => Self::Integer(*value),
+            Self::Real(value) => Self::Real(*value),
+            Self::String(_) | Self::Octet(_) | Self::Object(_) => self.clone_shared(),
+        }
+    }
+}
+
+impl Variant {
+    /// The clone of a value that holds a shared handle: a text, an octet or an
+    /// object.
+    ///
+    /// A copy of one of those is the increment of the handle it carries, which
+    /// is the one part of a clone that is not the copy of the value's own words.
+    #[cold]
+    #[inline(never)]
+    fn clone_shared(&self) -> Self {
+        match self {
+            Self::String(text) => Self::String(text.clone()),
+            Self::Octet(octet) => Self::Octet(octet.clone()),
+            Self::Object(closure) => Self::Object(closure.clone()),
+            // the kinds that hold no handle are copied by `clone`; these arms
+            // answer the same copy
+            Self::Void => Self::Void,
+            Self::Integer(value) => Self::Integer(*value),
+            Self::Real(value) => Self::Real(*value),
+        }
+    }
 }
 
 impl From<i64> for Variant {
@@ -1341,8 +1378,8 @@ mod tests {
     /// and one pointer, and a value and a failure travel together in no more
     /// than the failure's own size.
     const _: () = {
-        assert!(size_of::<Fault>() == 32);
-        assert!(size_of::<Unwind>() == 40);
-        assert!(size_of::<Result<Variant, Unwind>>() == 40);
+        assert!(size_of::<Fault>() == 24);
+        assert!(size_of::<Unwind>() == 32);
+        assert!(size_of::<Result<Variant, Unwind>>() == 32);
     };
 }
