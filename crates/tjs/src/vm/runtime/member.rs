@@ -38,6 +38,26 @@
 //! in the enumeration order above and each member is placed in the new array
 //! by the rule an insertion uses, so the enumeration order after a growth is
 //! the order of the new buckets, not the order of the old ones.
+//!
+//! # The generation
+//!
+//! A lookup answers where it found the member (`Location`), and a member site
+//! keeps that answer to skip the next probe. The answer is only worth keeping
+//! while the map's layout is the one the lookup saw, so the map carries a
+//! generation that changes with its layout and with nothing else:
+//!
+//! * an insertion of a new name raises it, and a growth it makes is that same
+//!   insertion's change;
+//! * a removal raises it;
+//! * a clearing raises it;
+//! * a write to a name the map already holds leaves it alone, because the
+//!   member keeps its slot;
+//! * a lookup that moves a member to the head of its chain leaves it alone,
+//!   because that move rewrites links and no member changes its slot.
+//!
+//! Those are the whole list: a [`MemberMap`] changes its layout nowhere else, and
+//! every one of them is a `&mut self` method, so a shared map cannot change
+//! under a location a caller holds.
 
 use std::cell::Cell;
 
@@ -93,9 +113,14 @@ impl<V> Bucket<V> {
     }
 }
 
-/// Where a lookup found a member.
-#[derive(Clone, Copy)]
-enum Found {
+/// Where a lookup found a member: one slot of the map's layout.
+///
+/// A site keeps one of these to answer the next read without the probe, so it is
+/// read back only by the map that made it: [`MemberMap::at`] answers the member
+/// a location names, and [`MemberMap::generation`] says whether the layout the
+/// location was taken from is still the map's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Location {
     /// The primary slot of the bucket at the index.
     Primary(usize),
     /// The member at the index of the overflow arena.
@@ -116,6 +141,8 @@ pub struct MemberMap<V> {
     free: Vec<u32>,
     /// The number of members.
     len: usize,
+    /// The layout's generation: a value that changes whenever the layout does.
+    generation: u64,
 }
 
 impl<V> MemberMap<V> {
@@ -126,12 +153,31 @@ impl<V> MemberMap<V> {
             overflow: Vec::new(),
             free: Vec::new(),
             len: 0,
+            generation: 0,
         }
     }
 
     /// The number of members.
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// The generation of the map's layout: the value a site keeps to know
+    /// whether the location it holds still means what it meant.
+    ///
+    /// The number is not a count of anything. Two reads compare it, and every
+    /// change to the layout makes it a different value; the module documentation
+    /// lists the changes.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Notes that the map's layout changed, so that no location taken before it
+    /// is answered after it.
+    fn changed(&mut self) {
+        // sixty-four bits, and one change per insertion, removal or clearing of
+        // one map: a repeat is not reachable
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Whether the map holds no member.
@@ -149,8 +195,8 @@ impl<V> MemberMap<V> {
         let hash = name.member_hash();
         if let Some(found) = self.find(hash, &name) {
             let slot = match found {
-                Found::Primary(bucket) => &mut self.primary_mut(bucket).value,
-                Found::Chain(index) => &mut self.overflow_mut(index).value,
+                Location::Primary(bucket) => &mut self.primary_mut(bucket).value,
+                Location::Chain(index) => &mut self.overflow_mut(index).value,
             };
             return Some(std::mem::replace(slot, value));
         }
@@ -164,6 +210,7 @@ impl<V> MemberMap<V> {
             next: Cell::new(NO_MEMBER),
         });
         self.len += 1;
+        self.changed();
         None
     }
 
@@ -174,10 +221,45 @@ impl<V> MemberMap<V> {
     /// that is the lookup's own rule and it applies to every lookup.
     #[inline(always)]
     pub fn get(&self, name: &TjsString) -> Option<&V> {
-        match self.find(name.member_hash(), name)? {
-            Found::Primary(bucket) => Some(&self.primary(bucket).value),
-            Found::Chain(index) => Some(&self.overflow(index).value),
+        self.locate(name.member_hash(), name)
+            .map(|(_location, value)| value)
+    }
+
+    /// The value stored under the name `name` is filed under as `hash`, and
+    /// where the lookup found it, or `None` when the name is absent.
+    ///
+    /// The lookup is [`Self::get`]'s: it moves the member it finds to the head
+    /// of its chain when it lies more than two places down it. The location it
+    /// answers is what a member site keeps, and [`Self::generation`] says
+    /// whether that location still names the member.
+    #[inline(always)]
+    pub(crate) fn locate(&self, hash: u32, name: &TjsString) -> Option<(Location, &V)> {
+        let found = self.find(hash, name)?;
+        let member = match found {
+            Location::Primary(bucket) => self.primary(bucket),
+            Location::Chain(index) => self.overflow(index),
+        };
+        Some((found, &member.value))
+    }
+
+    /// The value at `location`, when the member there is filed under `hash`.
+    ///
+    /// A location is a slot of this map's layout, and it names the member the
+    /// lookup that made it found; the hash says whether the slot still holds a
+    /// member of the name that lookup asked for. A location answers only at the
+    /// generation the lookup saw, so a layout change is what makes this answer
+    /// `None`, and the read that holds a stale location then takes the probe,
+    /// which is the read the site exists to skip and never one it replaces.
+    #[inline(always)]
+    pub(crate) fn at(&self, location: Location, hash: u32) -> Option<&V> {
+        let member = match location {
+            Location::Primary(bucket) => self.buckets.get(bucket)?.primary.as_ref()?,
+            Location::Chain(index) => self.overflow.get(index as usize)?.as_ref()?,
+        };
+        if member.hash != hash {
+            return None;
         }
+        Some(&member.value)
     }
 
     /// The value stored under `name` for change, or `None` when the name is
@@ -189,8 +271,8 @@ impl<V> MemberMap<V> {
     pub fn get_mut(&mut self, name: &TjsString) -> Option<&mut V> {
         let found = self.find(name.member_hash(), name)?;
         Some(match found {
-            Found::Primary(bucket) => &mut self.primary_mut(bucket).value,
-            Found::Chain(index) => &mut self.overflow_mut(index).value,
+            Location::Primary(bucket) => &mut self.primary_mut(bucket).value,
+            Location::Chain(index) => &mut self.overflow_mut(index).value,
         })
     }
 
@@ -209,6 +291,7 @@ impl<V> MemberMap<V> {
         if is_primary {
             self.buckets[bucket].primary = None;
             self.len -= 1;
+            self.changed();
             return true;
         }
         let mut previous = NO_MEMBER;
@@ -226,6 +309,7 @@ impl<V> MemberMap<V> {
                 self.overflow[index as usize] = None;
                 self.free.push(index);
                 self.len -= 1;
+                self.changed();
                 return true;
             }
             previous = index;
@@ -242,6 +326,7 @@ impl<V> MemberMap<V> {
         self.overflow.clear();
         self.free.clear();
         self.len = 0;
+        self.changed();
     }
 
     /// The members, in the object's enumeration order.
@@ -300,7 +385,7 @@ impl<V> MemberMap<V> {
     /// is the order a lookup uses. A member found more than two places down
     /// the chain moves to the chain's head before the answer is returned.
     #[inline(always)]
-    fn find(&self, hash: u32, name: &TjsString) -> Option<Found> {
+    fn find(&self, hash: u32, name: &TjsString) -> Option<Location> {
         let bucket = self.bucket_of(hash);
         let mut previous = NO_MEMBER;
         let mut distance = 0;
@@ -312,21 +397,23 @@ impl<V> MemberMap<V> {
                     // three links down, so the member before it is a real one
                     self.move_to_chain_head(bucket, previous, index);
                 }
-                return Some(Found::Chain(index));
+                return Some(Location::Chain(index));
             }
             previous = index;
             distance += 1;
             index = member.next.get();
         }
         match self.buckets[bucket].primary.as_ref() {
-            Some(member) if member.matches(hash, name) => Some(Found::Primary(bucket)),
+            Some(member) if member.matches(hash, name) => Some(Location::Primary(bucket)),
             _ => None,
         }
     }
 
     /// Moves the chain member at `index` to the head of its bucket's chain.
     ///
-    /// `previous` is the member whose link points at it.
+    /// `previous` is the member whose link points at it. The move rewrites the
+    /// two links that place the member and the bucket's head, and the member
+    /// keeps its slot in the arena, so a location that names it still does.
     fn move_to_chain_head(&self, bucket: usize, previous: u32, index: u32) {
         let next = self.overflow(index).next.get();
         self.overflow(previous).next.set(next);
@@ -366,7 +453,10 @@ impl<V> MemberMap<V> {
     /// Grows the symbol array and re-files every member.
     ///
     /// The old array is walked in the enumeration order, and each member is
-    /// filed in the new array by the rule an insertion uses.
+    /// filed in the new array by the rule an insertion uses. Every location
+    /// taken before the growth names its old slot, so the growth is a change to
+    /// the layout: its one caller records it, on the insertion of the new
+    /// member that asked for the growth.
     fn grow(&mut self) {
         let bits = bucket_bits(self.len);
         let size = 1usize
@@ -380,6 +470,7 @@ impl<V> MemberMap<V> {
             overflow: Vec::new(),
             free: Vec::new(),
             len: self.len,
+            generation: self.generation,
         };
         let old = std::mem::take(&mut self.buckets);
         let mut old_overflow = std::mem::take(&mut self.overflow);

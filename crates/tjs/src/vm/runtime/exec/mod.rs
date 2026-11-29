@@ -52,6 +52,7 @@ use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
+use crate::vm::runtime::cache::MemberSite;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
@@ -396,6 +397,21 @@ fn member_name(bytes: &[u8], at: usize, form: PropertyForm) -> Name {
         PropertyForm::Direct => Name::Constant(word(bytes, at)),
         PropertyForm::Indirect => Name::Register(slot(bytes, at)),
         PropertyForm::Plain | PropertyForm::Closure => Name::None,
+    }
+}
+
+/// The member site a read instruction records its lookups at, when the
+/// instruction names its member the one way a site can keep.
+///
+/// Only the direct form consults a site: its member is the instruction's own
+/// constant, so every read of the instruction asks for the one name. The
+/// indirect form's name is the value a register happens to hold, and a site
+/// remembers one answer about one name.
+#[inline]
+fn read_site<'a>(code: &'a Code, bytes: &[u8], at: usize, form: Form) -> Option<&'a MemberSite> {
+    match form {
+        Form::Direct => Some(code.stream.site(index(bytes, at))),
+        Form::Indirect => None,
     }
 }
 
@@ -959,6 +975,7 @@ impl Machine {
                         let dst = slot(bytes, base);
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
+                        let site = read_site(code, bytes, base + 8, form);
                         pc = at + tag::SIZE_READMEMBER_D;
                         attempt!('instruction, member::read(
                             self,
@@ -971,6 +988,7 @@ impl Machine {
                                 flags,
                             },
                             dst,
+                            site,
                         ))
                     }
                     tag @ (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI) => {

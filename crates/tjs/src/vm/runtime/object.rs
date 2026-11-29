@@ -32,11 +32,23 @@
 //! a property object is not served by that object's default member here: the
 //! store answers the object with the write it could not take
 //! ([`Dispatch::prop_set_through`]), and the machine that runs code serves it.
+//!
+//! # The identity
+//!
+//! Every [`CustomObject`] carries an id the object model hands out once and
+//! never again, and no script sees it. It is what a member site remembers an
+//! object by ([`MemberSite`]), so a site can name no object but the one it
+//! recorded and an entry cannot outlive its object. A runtime is
+//! single-threaded — an object is an `Rc` — so a counter per thread names every
+//! object of that thread's runtime.
 
 use std::cell::{Cell, RefCell};
 use std::ops::BitOr;
 use std::rc::Rc;
 
+use super::cache::MemberSite;
+#[cfg(test)]
+use super::cache::tally;
 use super::member::MemberMap;
 use super::number::Number;
 use super::string::TjsString;
@@ -265,6 +277,31 @@ pub trait Dispatch {
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError>;
+
+    /// Reads the member `name`, and remembers in `site` where the read found it
+    /// so that the instruction naming the member can ask again without the
+    /// probe.
+    ///
+    /// `None` is a read no instruction site asked about, and it is exactly
+    /// [`Self::prop_get`]. `Some` is a read an instruction names: an object whose
+    /// members are a store a location can name ([`CustomObject`]) answers it from
+    /// the site when the site names that store at the generation it is at, and
+    /// the probe otherwise, which is then what the site is recorded from. Every
+    /// other object answers this the way it answers [`Self::prop_get`]: it has no
+    /// location to remember, and the site keeps none.
+    ///
+    /// The site measures one name — the instruction's own constant — and the
+    /// store checks that the member a location names is filed under that name's
+    /// hash, so a site handed another name answers nothing.
+    fn prop_get_with(
+        &self,
+        _site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.prop_get(name, flags, objthis)
+    }
 
     /// Writes `value` to the member `name`.
     ///
@@ -604,6 +641,27 @@ pub struct CustomObject {
     fallback: RefCell<Option<Rc<dyn Dispatch>>>,
     /// Whether the object has been invalidated.
     invalid: Cell<bool>,
+    /// The id a member site remembers this object by.
+    id: u64,
+}
+
+// The counter the next id comes from. An id is not a value any script sees: it
+// is what a member site remembers the object it read by, so that a site can
+// never name an object that is gone. A runtime is single-threaded — an object
+// is an `Rc` — so one counter per thread names every object of that thread's
+// runtime, and an id is never handed out twice.
+thread_local! {
+    static NEXT_OBJECT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Takes the id of the next object.
+fn next_object_id() -> u64 {
+    NEXT_OBJECT_ID.with(|next| {
+        let id = next.get();
+        // sixty-four bits, and one id per object: a repeat is not reachable
+        next.set(id.wrapping_add(1));
+        id
+    })
 }
 
 /// What a write does with a member whose value is a property object.
@@ -653,6 +711,7 @@ impl CustomObject {
             class_names: RefCell::new(class_names.into_iter().collect()),
             fallback: RefCell::new(None),
             invalid: Cell::new(false),
+            id: next_object_id(),
         }
     }
 
@@ -694,6 +753,67 @@ impl CustomObject {
             return Err(ObjectError::InvalidObject);
         }
         Ok(())
+    }
+
+    /// Reads `name`, and remembers where the read found the member in `site`
+    /// when the caller hands one over.
+    ///
+    /// One lookup: the site answers where the member sits while it names this
+    /// object at the generation its map is at, and only a read the site does not
+    /// answer takes the probe, which then tells the site what it found. The
+    /// entry is recorded inside the borrow that read the generation, so the two
+    /// cannot straddle a change to the map, and the getter runs after the borrow
+    /// is gone, so a property may reach this object again.
+    #[inline(always)]
+    fn read(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+        site: Option<&MemberSite>,
+    ) -> Result<Variant, ObjectError> {
+        self.check_valid()?;
+        let members = self.members.borrow();
+        let hash = name.member_hash();
+        let generation = members.generation();
+        let cached = site
+            .and_then(|site| site.location(self.id, generation))
+            .and_then(|location| members.at(location, hash));
+        // a read with no site is not a miss: it is a read no instruction asked
+        // the site about
+        #[cfg(test)]
+        if site.is_some() {
+            tally::count(cached.is_some());
+        }
+        let member = match cached {
+            // the site names this map at this generation, and a location the map
+            // reaches is the member it names
+            Some(member) => member,
+            None => {
+                let Some((location, member)) = members.locate(hash, name) else {
+                    drop(members);
+                    return self.prop_get_miss(name, flags, objthis);
+                };
+                if let Some(site) = site {
+                    site.record(self.id, generation, location);
+                }
+                member
+            }
+        };
+        // The value and the property are cloned out so the borrow is gone before
+        // the getter runs, and the getter may reach this object again.
+        let property = match &member.property {
+            Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
+                Some(property.clone())
+            }
+            _ => None,
+        };
+        let value = member.value.clone();
+        drop(members);
+        match property {
+            Some(property) => property.read(value, objthis),
+            None => Ok(value),
+        }
     }
 
     /// Answers whether the flags create a member a call missed, and the
@@ -845,28 +965,17 @@ impl Dispatch for CustomObject {
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        self.check_valid()?;
-        // One lookup: a member that is here answers the read, and only a miss
-        // asks the fallback or the flags. The value and the property are
-        // cloned out so the borrow is gone before the getter runs, and the
-        // getter may reach this object again.
-        let members = self.members.borrow();
-        let Some(member) = members.get(name) else {
-            drop(members);
-            return self.prop_get_miss(name, flags, objthis);
-        };
-        let property = match &member.property {
-            Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
-                Some(property.clone())
-            }
-            _ => None,
-        };
-        let value = member.value.clone();
-        drop(members);
-        match property {
-            Some(property) => property.read(value, objthis),
-            None => Ok(value),
-        }
+        self.read(name, flags, objthis, None)
+    }
+
+    fn prop_get_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.read(name, flags, objthis, site)
     }
 
     fn prop_set(

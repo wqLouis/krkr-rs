@@ -46,6 +46,7 @@
 
 use std::borrow::Cow;
 
+use crate::vm::runtime::cache::MemberSite;
 use crate::vm::runtime::object::{MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
@@ -89,12 +90,18 @@ pub struct Operands<'a> {
 }
 
 /// A read: `%d = %o[@k]` or `%d = %o[%n]`.
+///
+/// `site` is the instruction's own member site, when its member is the
+/// instruction's constant: the read records where it found the member there and
+/// answers from it the next time without the probe. A read the site does not
+/// answer is the probe, which is the read this instruction always makes.
 pub fn read(
     machine: &Machine,
     code: &Code,
     frame: &mut Frame,
     operands: Operands<'_>,
     destination: Slot,
+    site: Option<&MemberSite>,
 ) -> Result<(), Unwind> {
     let Operands {
         holder,
@@ -107,7 +114,7 @@ pub fn read(
     let answer = match value {
         Variant::String(text) => string_get(text, name)?,
         Variant::Octet(octet) => octet_get(octet, name)?,
-        _ => match object_get(machine, value, form, name, flags, frame) {
+        _ => match object_get(machine, value, form, name, flags, frame, site) {
             Ok(read) => read,
             // only a raise builds a failure: it keeps the name the surface
             // answered with and the class of the value it was reached on
@@ -189,6 +196,7 @@ pub fn read_property(
         MemberName::Empty(name),
         MemberFlags::NONE,
         frame,
+        None,
     ) {
         Ok(read) => read,
         Err(fault) => return Err(surface_fault(fault, name, target)),
@@ -290,7 +298,7 @@ pub(super) fn operate(
         let served = holder.operation(&operator, parameter, receiver.map(|handle| &**handle))?;
         if !served {
             let current = machine
-                .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
+                .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver, None)
                 .map_err(|fault| surface_fault(fault, &text, reached))?;
             let mut answer = Variant::Void;
             apply_operation(what, &current.value, parameter, &mut answer)?;
@@ -306,13 +314,14 @@ pub(super) fn operate(
                 &text,
                 MemberFlags::IGNORE_PROPERTY,
                 receiver,
+                None,
             )
             .map_err(|fault| surface_fault(fault, &text, reached))?;
         frame.store(target, answer.value);
         return Ok(());
     }
     let current = machine
-        .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
+        .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver, None)
         .map_err(|fault| surface_fault(fault, &text, reached))?;
     let mut answer = Variant::Void;
     apply_operation(what, &current.value, parameter, &mut answer)?;
@@ -433,7 +442,7 @@ pub fn type_of(
         }
         // the byte string's branch applies the type in both forms
         Variant::Octet(octet) => type_of_value(&octet_get(octet, name)?),
-        _ => match object_get(machine, value, form, name, flags, frame) {
+        _ => match object_get(machine, value, form, name, flags, frame, None) {
             Ok(read) => type_of_value(&read),
             // an absent member is the text `undefined`, and no other failure is
             Err(MemberFault::Surface(
@@ -463,6 +472,9 @@ fn type_of_value(value: &Variant) -> Variant {
 /// none, the frame's: a member surface is always handed a receiver, and an
 /// unbound value takes the one the instruction runs for. Both are read here,
 /// from the one closure the read already holds.
+///
+/// `site` is the instruction's own member site, when the instruction names its
+/// member by a constant; see [`Machine::member_get`].
 #[inline(always)]
 fn object_get(
     machine: &Machine,
@@ -471,6 +483,7 @@ fn object_get(
     name: MemberName<'_>,
     flags: MemberFlags,
     frame: &Frame,
+    site: Option<&MemberSite>,
 ) -> Result<Variant, MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
@@ -483,7 +496,7 @@ fn object_get(
         _ => {
             let text = name.text()?;
             Ok(machine
-                .member_get(object.as_ref(), &text, flags, objthis)?
+                .member_get(object.as_ref(), &text, flags, objthis, site)?
                 .value)
         }
     }
@@ -1044,7 +1057,7 @@ mod tests {
         let name = TjsString::new();
         // nothing answers the default member yet, so the read refuses
         assert!(matches!(
-            machine.member_get(object.as_ref(), &name, MemberFlags::NONE, None),
+            machine.member_get(object.as_ref(), &name, MemberFlags::NONE, None, None),
             Err(MemberFault::Surface(ObjectError::MemberNotFound))
         ));
         machine
@@ -1057,7 +1070,7 @@ mod tests {
             )
             .expect("a default-member write");
         let answer = machine
-            .member_get(object.as_ref(), &name, MemberFlags::NONE, None)
+            .member_get(object.as_ref(), &name, MemberFlags::NONE, None, None)
             .expect("a read");
         assert!(same(&answer.value, &integer(7)));
     }

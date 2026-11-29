@@ -48,6 +48,7 @@
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
+use crate::vm::runtime::cache::MemberSite;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError, property_context};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -130,12 +131,18 @@ impl Machine {
     /// what a plain read of a property is. The receiver travels as a handle
     /// because running the getter is running code, and the accessor runs with the
     /// receiver the read was handed.
+    ///
+    /// `site` is the member site of the instruction the read belongs to, when it
+    /// has one: the object's own store answers the read from the site instead of
+    /// the probe when the site names it, and the site is otherwise what the probe
+    /// records. `None` is a read no instruction names, and it is the probe.
     pub(crate) fn member_get(
         &self,
         object: &dyn Dispatch,
         name: &TjsString,
         flags: MemberFlags,
         receiver: Option<&Rc<dyn Dispatch>>,
+        site: Option<&MemberSite>,
     ) -> Result<Answer, MemberFault> {
         if name.is_empty()
             && let Some(property) = property_context(object)
@@ -143,7 +150,7 @@ impl Machine {
             return self.property_read(property, receiver);
         }
         let objthis = receiver.map(|handle| &**handle);
-        let answer = match object.prop_get(name, flags, objthis) {
+        let answer = match object.prop_get_with(site, name, flags, objthis) {
             Ok(value) => Answer {
                 value,
                 objthis: None,
@@ -154,7 +161,7 @@ impl Machine {
                     // the base's own receiver wins, and the caller's applies
                     // when the base carries none
                     let reached = base.objthis().cloned().or_else(|| receiver.cloned());
-                    let mut answer = self.member_get(held, name, flags, reached.as_ref())?;
+                    let mut answer = self.member_get(held, name, flags, reached.as_ref(), site)?;
                     answer.objthis = answer.objthis.or(reached);
                     Ok(answer)
                 })?,

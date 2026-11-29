@@ -46,6 +46,7 @@
 use super::Fault;
 use super::decode::{self, Operator, PropertyForm};
 use crate::vm::codegen::opcode::vm;
+use crate::vm::runtime::cache::MemberSite;
 use crate::vm::runtime::object::MemberFlags;
 
 /// A register, as a slot of the frame's block.
@@ -714,11 +715,12 @@ pub mod tag {
         35 IS_VALID         SIZE_IS_VALID          "IsValid"                  3,
         36 CLEAR_RUN        SIZE_CLEAR_RUN         "ClearRun"                 7,
         // a member read: the low bit is the read's flags and the bit
-        // above it the form, the direct form in the low half of each pair
-        37 READMEMBER_D     SIZE_READMEMBER_D      "ReadMemberDirect"         9,
-        38 READMEMBER_DI    SIZE_READMEMBER_DI     "ReadMemberDirectIgnore"   9,
-        39 READMEMBER_I     SIZE_READMEMBER_I      "ReadMemberIndirect"       9,
-        40 READMEMBER_II    SIZE_READMEMBER_II     "ReadMemberIndirectIgnore" 9,
+        // above it the form, the direct form in the low half of each pair; the
+        // trailing index names the instruction's own member site
+        37 READMEMBER_D     SIZE_READMEMBER_D      "ReadMemberDirect"         11,
+        38 READMEMBER_DI    SIZE_READMEMBER_DI     "ReadMemberDirectIgnore"   11,
+        39 READMEMBER_I     SIZE_READMEMBER_I      "ReadMemberIndirect"       11,
+        40 READMEMBER_II    SIZE_READMEMBER_II     "ReadMemberIndirectIgnore" 11,
         // a member write: the two low bits are the flags it carries and
         // the bit above them its form, so one form's four flag sets are a run
         41 WRITEMEMBER_D    SIZE_WRITEMEMBER_D     "WriteMemberDirect"        9,
@@ -938,7 +940,8 @@ struct Planned {
 /// because it has as many entries as the call has arguments: the instruction
 /// carries the range and the table the entries. A call's operands live in a
 /// second table for the same reason: they are wider than the stream should
-/// carry.
+/// carry. A member read names its [`MemberSite`] by an index in a third table,
+/// which the decoder fills one entry per read as it encodes them.
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
     /// The instructions, in the order they run: a tag byte and its operands.
@@ -947,6 +950,8 @@ pub struct Stream {
     arguments: Vec<Argument>,
     /// Every call of the stream, in one table.
     calls: Vec<Call>,
+    /// Every member read's site, in one table.
+    sites: Vec<MemberSite>,
     /// The word of the code area each instruction was decoded from, in order.
     words: Vec<usize>,
     /// The offset in [`Self::bytes`] where each instruction starts, in order.
@@ -1001,6 +1006,17 @@ impl Stream {
         self.calls
             .get(usize::from(index))
             .ok_or(Fault::Broken("a call instruction names no call"))
+    }
+
+    /// The member site of the read instruction at `index`.
+    ///
+    /// The index is one the encoder wrote into a read instruction, and the
+    /// encoder is the only writer: it gives each read the place its own entry
+    /// takes in the table, so an index a read carries names an entry the table
+    /// holds.
+    #[inline]
+    pub fn site(&self, index: u16) -> &MemberSite {
+        &self.sites[usize::from(index)]
     }
 
     /// Decodes a code stream into the instructions it runs.
@@ -1075,6 +1091,7 @@ impl Stream {
     /// until every narrow jump reaches and the widths stop changing.
     fn write(&mut self, planned: &[Planned]) -> Result<Vec<usize>, Fault> {
         let mut wide = vec![false; planned.len()];
+        let mut scratch_sites = Vec::new();
         let offsets = loop {
             let mut scratch = Vec::new();
             let mut scratch_calls = Vec::new();
@@ -1082,12 +1099,16 @@ impl Stream {
             let mut lengths = Vec::with_capacity(planned.len());
             for (index, item) in planned.iter().enumerate() {
                 scratch.clear();
+                // one instruction's own sites, so the measured length is the
+                // length the table of all of them gives
+                scratch_sites.clear();
                 encode(
                     &item.op,
                     wide[index],
                     &mut scratch,
                     &mut scratch_calls,
                     &mut scratch_jumps,
+                    &mut scratch_sites,
                 )?;
                 lengths.push(scratch.len());
             }
@@ -1121,12 +1142,20 @@ impl Stream {
         let mut out = Vec::new();
         let mut calls = Vec::new();
         let mut jumps = Vec::new();
+        let mut sites = Vec::new();
         for (index, item) in planned.iter().enumerate() {
             let start = out.len();
             if start != offsets[index] {
                 return Err(Fault::Broken("the decoded layout moved"));
             }
-            encode(&item.op, wide[index], &mut out, &mut calls, &mut jumps)?;
+            encode(
+                &item.op,
+                wide[index],
+                &mut out,
+                &mut calls,
+                &mut jumps,
+                &mut sites,
+            )?;
             let tag = out[start];
             let length = usize::from(tag::SIZES[usize::from(tag)]);
             if out.len() - start != length {
@@ -1149,6 +1178,7 @@ impl Stream {
         }
         self.bytes = out;
         self.calls = calls;
+        self.sites = sites;
         Ok(offsets)
     }
 
@@ -1657,6 +1687,7 @@ fn encode(
     out: &mut Vec<u8>,
     calls: &mut Vec<Call>,
     jumps: &mut Vec<Jump>,
+    sites: &mut Vec<MemberSite>,
 ) -> Result<(), Fault> {
     match op {
         Op::Nop => push_tag(out, tag::NOP),
@@ -1869,6 +1900,7 @@ fn encode(
             push_slot(out, *dst);
             push_slot(out, *object);
             push_name(out, name);
+            push_site(out, sites)?;
         }
         Op::WriteMember {
             form,
@@ -2141,6 +2173,19 @@ fn push_name(out: &mut Vec<u8>, name: &Name) {
 /// Zero bytes, for an operand the encoder fills once the layout is known.
 fn push_gap(out: &mut Vec<u8>, len: usize) {
     out.resize(out.len() + len, 0);
+}
+
+/// One member site, which takes the entry's own place in the stream's table.
+///
+/// The index is the entry's place, so a read instruction carries the index the
+/// table answers it at, and the entry starts empty: the first read of the
+/// instruction is the one that records where its member sits.
+fn push_site(out: &mut Vec<u8>, sites: &mut Vec<MemberSite>) -> Result<(), Fault> {
+    let index = u16::try_from(sites.len())
+        .map_err(|_| Fault::Broken("a stream holds more member sites than a site index holds"))?;
+    sites.push(MemberSite::default());
+    push_index(out, index);
+    Ok(())
 }
 
 /// The flag a call instruction writes before an argument that passes the
@@ -2468,6 +2513,11 @@ mod tests {
         assert_eq!(slot_of(&bytes, 1), 3, "the result register");
         assert_eq!(slot_of(&bytes, 3), 4, "the object register");
         assert_eq!(word_of(&bytes, 5), 0, "the constant-area name");
+        assert_eq!(slot_of(&bytes, 9), 0, "the read's own member site");
+        assert_eq!(
+            usize::from(tag::SIZES[usize::from(tag::READMEMBER_D)]),
+            bytes.len()
+        );
         let indirect = [vm::GPI, vm_reg_addr(1), vm_reg_addr(2), vm_reg_addr(3)];
         let bytes = emitted(&indirect);
         assert_eq!(bytes[0], tag::READMEMBER_I);
@@ -2846,8 +2896,15 @@ mod tests {
         ];
         for (op, first, last) in cases {
             let mut out = Vec::new();
-            encode(&op, false, &mut out, &mut Vec::new(), &mut Vec::new())
-                .expect("the encoding carries the instruction");
+            encode(
+                &op,
+                false,
+                &mut out,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect("the encoding carries the instruction");
             let value = out[0];
             assert!(
                 (first..=last).contains(&value),
@@ -2875,8 +2932,15 @@ mod tests {
                     value: slot,
                 };
                 let mut out = Vec::new();
-                encode(&op, false, &mut out, &mut Vec::new(), &mut Vec::new())
-                    .expect("the encoding carries the write");
+                encode(
+                    &op,
+                    false,
+                    &mut out,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .expect("the encoding carries the write");
                 let value = out[0];
                 assert!(
                     (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI).contains(&value),
@@ -2899,8 +2963,15 @@ mod tests {
                     name,
                 };
                 let mut out = Vec::new();
-                encode(&op, false, &mut out, &mut Vec::new(), &mut Vec::new())
-                    .expect("the encoding carries the read");
+                encode(
+                    &op,
+                    false,
+                    &mut out,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .expect("the encoding carries the read");
                 let code = out[0] - tag::READMEMBER_D;
                 assert_eq!(tag::read_member_form_of(code), form);
                 assert_eq!(tag::read_member_flags_of(code), flags);

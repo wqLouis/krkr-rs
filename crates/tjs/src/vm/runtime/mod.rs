@@ -14,6 +14,7 @@
 //! | the string | [`string`] | the heap string a script's text values are |
 //! | the number conversion | [`number`] | the text-to-number rules a string's arithmetic uses |
 //! | the member table | [`hash`] | the table an object's members are stored in |
+//! | the member site | [`cache`] | what a member instruction remembers about its last read |
 //! | the message table | [`message`] | the registered messages and the text a raise reads |
 //! | the object model | [`object`] | the member surface and the objects that hold members |
 //! | the variant | [`variant`] | the value a script holds, and its operators |
@@ -58,6 +59,7 @@
 
 pub mod array;
 pub mod bridge;
+pub mod cache;
 pub mod dictionary;
 pub mod engine;
 pub mod engine_core;

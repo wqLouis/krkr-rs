@@ -411,6 +411,7 @@ impl ContextObject {
             self.name(),
             MemberFlags::IGNORE_PROPERTY,
             Some(&instance),
+            None,
         ) {
             Ok(constructor) => call_constructor(machine, &constructor.value, &instance, argv)?,
             // a class that declares no constructor is constructible: the object
