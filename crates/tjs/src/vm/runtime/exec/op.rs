@@ -39,7 +39,23 @@ use crate::vm::runtime::variant::{Variant, VariantError};
 ///
 /// Every rule here is the language's; a pair the language has no operation for
 /// is a [`Raise`], never a fabricated value.
+///
+/// A sum of two numbers is answered here, so an instruction that keeps a total
+/// in a register reads the tags and writes the sum without leaving this
+/// function. Every other pair is [`apply_rule`]'s.
+#[inline(always)]
 pub fn apply(operator: Operator, left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
+    if operator == Operator::Add
+        && let Some(answer) = left.add_numbers(right)
+    {
+        return Ok(answer);
+    }
+    apply_rule(operator, left, right)
+}
+
+/// Every operator's rule, for the pairs a sum of two numbers does not answer.
+#[inline(never)]
+fn apply_rule(operator: Operator, left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
     let compound = |result: Result<Variant, VariantError>| -> Result<Variant, Unwind> {
         result.map_err(|error| raised(error, left, right, operator))
     };
@@ -71,17 +87,28 @@ pub fn apply(operator: Operator, left: &Variant, right: &Variant) -> Result<Vari
 ///
 /// The step instructions convert their operand the way the arithmetic does, and
 /// an octet or an object has no increment.
+#[inline(always)]
 pub fn step_up(value: &Variant) -> Result<Variant, Unwind> {
-    value
-        .increment()
-        .map_err(|error| refused_conversion(error, value))
+    match value.increment() {
+        Ok(answer) => Ok(answer),
+        Err(error) => Err(step_failed(error, value)),
+    }
 }
 
 /// The value of `self - 1`.
+#[inline(always)]
 pub fn step_down(value: &Variant) -> Result<Variant, Unwind> {
-    value
-        .decrement()
-        .map_err(|error| refused_conversion(error, value))
+    match value.decrement() {
+        Ok(answer) => Ok(answer),
+        Err(error) => Err(step_failed(error, value)),
+    }
+}
+
+/// The failure of a step: the conversion the operand refuses.
+#[cold]
+#[inline(never)]
+fn step_failed(error: VariantError, value: &Variant) -> Unwind {
+    refused_conversion(error, value)
 }
 
 /// The value of `~self`.
@@ -119,6 +146,7 @@ pub fn to_number(value: &Variant) -> Result<Variant, Unwind> {
 /// The empty variant and a null object are false; an object is true when it has
 /// one; a text is true when it reads as a number that is not zero; an octet is
 /// true when it holds a byte; a number is true when it is not zero.
+#[inline]
 pub fn truth(value: &Variant) -> Result<bool, Unwind> {
     match value {
         Variant::Void => Ok(false),
@@ -126,16 +154,23 @@ pub fn truth(value: &Variant) -> Result<bool, Unwind> {
         Variant::Real(number) => Ok(*number != 0.0),
         Variant::Object(closure) => Ok(closure.object().is_some()),
         Variant::Octet(octet) => Ok(!octet.is_empty()),
-        Variant::String(_) => match value.to_integer() {
-            Ok(number) => Ok(number != 0),
-            Err(error) => Err(refused_conversion(error, value)),
-        },
+        Variant::String(_) => truth_text(value),
+    }
+}
+
+/// The truth of a text: true when the number it reads as is not zero.
+#[inline(never)]
+fn truth_text(value: &Variant) -> Result<bool, Unwind> {
+    match value.to_integer() {
+        Ok(number) => Ok(number != 0),
+        Err(error) => Err(refused_conversion(error, value)),
     }
 }
 
 /// The truth of a value as the `!` operator answers it.
 ///
 /// The answer is an integer, not a separate boolean kind.
+#[inline]
 pub fn logical_not(value: &Variant) -> Result<Variant, Unwind> {
     Ok(Variant::Integer(i64::from(!truth(value)?)))
 }

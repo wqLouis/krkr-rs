@@ -217,6 +217,43 @@ impl Clone for Variant {
 }
 
 impl Variant {
+    /// Releases what the value holds.
+    ///
+    /// The empty variant, an integer and a real hold nothing, so releasing one
+    /// is the tag it reads. A text, an octet and an object release the handle
+    /// they carry, which is the one part that is not the value's own words and
+    /// stays out of line.
+    #[inline(always)]
+    pub fn clear(self) {
+        match self {
+            Self::Void | Self::Integer(_) | Self::Real(_) => {}
+            Self::String(_) | Self::Octet(_) | Self::Object(_) => self.release_handle(),
+        }
+    }
+
+    /// Writes the new value into this one, releasing the value it held.
+    ///
+    /// The value it held is released exactly once, and the value it takes is
+    /// never released here: this is what a register write is.
+    #[inline(always)]
+    pub fn replace(&mut self, value: Self) {
+        std::mem::replace(self, value).clear();
+    }
+
+    /// Releases the handle a text, an octet and an object carry.
+    ///
+    /// The other kinds hold no handle, and [`Variant::clear`] answers them
+    /// without this call.
+    #[inline(never)]
+    fn release_handle(self) {
+        match self {
+            Self::String(text) => drop(text),
+            Self::Octet(octet) => drop(octet),
+            Self::Object(closure) => drop(closure),
+            Self::Void | Self::Integer(_) | Self::Real(_) => {}
+        }
+    }
+
     /// The clone of a value that holds a shared handle: a text, an octet or an
     /// object.
     ///
@@ -412,6 +449,25 @@ impl Variant {
         }
     }
 
+    /// The value of `self + other` when both operands are numbers.
+    ///
+    /// Two integers add as integers, so a sum that does not fit wraps, and every
+    /// other numeric pair adds as a real. `None` for a pair [`Variant::add`]
+    /// answers: a text concatenates, two octets concatenate their bytes, and the
+    /// empty variant beside a number keeps the other operand's kind.
+    #[inline(always)]
+    pub fn add_numbers(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => {
+                Some(Self::Integer(left.wrapping_add(*right)))
+            }
+            (Self::Integer(left), Self::Real(right)) => Some(Self::Real(*left as f64 + right)),
+            (Self::Real(left), Self::Integer(right)) => Some(Self::Real(left + *right as f64)),
+            (Self::Real(left), Self::Real(right)) => Some(Self::Real(left + right)),
+            _ => None,
+        }
+    }
+
     /// The value of `self + other`.
     ///
     /// A text operand concatenates instead of converting: the other operand's
@@ -419,6 +475,9 @@ impl Variant {
     /// integers add, and an empty variant beside a number keeps the number's
     /// kind. Everything else adds as a real.
     pub fn add(&self, other: &Self) -> Result<Self, VariantError> {
+        if let Some(answer) = self.add_numbers(other) {
+            return Ok(answer);
+        }
         if matches!(self, Self::String(_)) || matches!(other, Self::String(_)) {
             let left = self.to_string()?;
             let right = other.to_string()?;
@@ -431,11 +490,6 @@ impl Variant {
                 left.as_slice(),
                 right.as_slice(),
             )));
-        }
-        if let Self::Integer(left) = self
-            && let Self::Integer(right) = other
-        {
-            return Ok(Self::Integer(left.wrapping_add(*right)));
         }
         if matches!(self, Self::Void)
             && let Self::Integer(value) = other
@@ -549,16 +603,24 @@ impl Variant {
     ///
     /// The empty variant increments to the integer one, a text increments to
     /// the number it reads as, and an octet or an object has no increment.
+    #[inline]
     pub fn increment(&self) -> Result<Self, VariantError> {
         match self {
             Self::Void => Ok(Self::Integer(1)),
             Self::Integer(value) => Ok(Self::Integer(value.wrapping_add(1))),
             Self::Real(value) => Ok(Self::Real(value + 1.0)),
-            Self::String(_) => Self::from(self.to_number()?).increment(),
+            Self::String(_) => self.incremented_text(),
             Self::Octet(_) | Self::Object(_) => Err(VariantError::Convert {
                 to: Target::Number.name(),
             }),
         }
+    }
+
+    /// The value of a text incremented: the number the text reads as, stepped
+    /// by one.
+    #[inline(never)]
+    fn incremented_text(&self) -> Result<Self, VariantError> {
+        Self::from(self.to_number()?).increment()
     }
 
     /// The value of `self - 1`.
@@ -566,16 +628,24 @@ impl Variant {
     /// The empty variant decrements to the integer minus one, a text
     /// decrements to the number it reads as, and an octet or an object has no
     /// decrement.
+    #[inline]
     pub fn decrement(&self) -> Result<Self, VariantError> {
         match self {
             Self::Void => Ok(Self::Integer(-1)),
             Self::Integer(value) => Ok(Self::Integer(value.wrapping_sub(1))),
             Self::Real(value) => Ok(Self::Real(value - 1.0)),
-            Self::String(_) => Self::from(self.to_number()?).decrement(),
+            Self::String(_) => self.decremented_text(),
             Self::Octet(_) | Self::Object(_) => Err(VariantError::Convert {
                 to: Target::Number.name(),
             }),
         }
+    }
+
+    /// The value of a text decremented: the number the text reads as, stepped
+    /// down by one.
+    #[inline(never)]
+    fn decremented_text(&self) -> Result<Self, VariantError> {
+        Self::from(self.to_number()?).decrement()
     }
 
     /// The value of `-self`: the number the value reads as, negated.
@@ -635,17 +705,41 @@ impl Variant {
     /// as a number. `None` is an unordered pair: one operand is a
     /// not-a-number, and both `<` and `>` answer false for it. An octet and
     /// an object are not ordered at all.
+    #[inline]
     pub fn compare(&self, other: &Self) -> Result<Option<Ordering>, VariantError> {
         if let Self::String(left) = self
             && let Self::String(right) = other
         {
             return Ok(Some(left.cmp(right)));
         }
-        if let Self::Integer(left) = self
-            && let Self::Integer(right) = other
-        {
-            return Ok(Some(left.cmp(right)));
+        match self.order_numbers(other) {
+            Some(order) => Ok(order),
+            None => self.compare_as_real(other),
         }
+    }
+
+    /// The order of the two values when both are numbers.
+    ///
+    /// Two integers compare by value, and every other numeric pair compares as a
+    /// real, so a not-a-number is an unordered pair. `None` for a pair
+    /// [`Variant::compare`] answers: two texts compare by code unit, and a text
+    /// beside a number is read as a number.
+    #[inline(always)]
+    pub fn order_numbers(&self, other: &Self) -> Option<Option<Ordering>> {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => Some(Some(left.cmp(right))),
+            (Self::Integer(left), Self::Real(right)) => Some((*left as f64).partial_cmp(right)),
+            (Self::Real(left), Self::Integer(right)) => Some(left.partial_cmp(&(*right as f64))),
+            (Self::Real(left), Self::Real(right)) => Some(left.partial_cmp(right)),
+            _ => None,
+        }
+    }
+
+    /// The order of a pair [`Variant::order_numbers`] does not answer: a text
+    /// beside a number is read as a number, and only a value that reads as a
+    /// real is ordered at all.
+    #[inline(never)]
+    fn compare_as_real(&self, other: &Self) -> Result<Option<Ordering>, VariantError> {
         let left = self.to_real()?;
         let right = other.to_real()?;
         Ok(left.partial_cmp(&right))
@@ -1357,6 +1451,30 @@ mod tests {
         let value = object_of(&first);
         assert!(value.equals(&object_of(&first)));
         assert!(!value.equals(&object_of(&second)));
+    }
+
+    /// A register write releases the value the register held, exactly once, and
+    /// never the value it takes.
+    ///
+    /// reference/cpp/core/tjs2/tjsVariant.cpp:381-401
+    /// reference/cpp/core/tjs2/tjsVariant.cpp:470-520
+    #[test]
+    fn a_register_write_releases_the_value_it_held() {
+        let held: Rc<dyn Dispatch> = Rc::new(TestObject);
+        let taken: Rc<dyn Dispatch> = Rc::new(TestObject);
+        let mut register = Variant::Object(Closure::new(Rc::clone(&held)));
+        assert_eq!(Rc::strong_count(&held), 2);
+        register.replace(Variant::Object(Closure::new(Rc::clone(&taken))));
+        // the value the register held is released, the one it took is not
+        assert_eq!(Rc::strong_count(&held), 1);
+        assert_eq!(Rc::strong_count(&taken), 2);
+        // and the register holds the value it took
+        match &register {
+            Variant::Object(closure) => {
+                assert!(closure.same_object(&Closure::new(Rc::clone(&taken))));
+            }
+            other => panic!("expected an object, got {other:?}"),
+        }
     }
 
     /// A value is two words: its tag and the widest payload it carries.
