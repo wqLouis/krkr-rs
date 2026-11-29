@@ -386,10 +386,13 @@ extern "C" fn timer_invalidate(engine: *mut c_void, instance: *mut c_void) {
         return;
     }
     // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_invalidate`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
+    let inst = unsafe { &mut *(instance as *mut TimerInst) };
     let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) else {
         return;
     };
+    // Reference `Owner = nullptr` (`TimerIntf.cpp:58-64`): the invalidated
+    // object cannot fire again even if a stale dispatch still names it.
+    inst.id = None;
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     // Reference `CancelEvents()` + `Owner`/`ActionOwner` release: the entry's
@@ -522,6 +525,12 @@ fn invoke_action(
         // `AsObjectClosure()` (a non-object ctor argument) never invokes.
         return Ok(());
     };
+    // An action invalidated before its timer is an object no longer there;
+    // the reference's `ActionOwner` was released with it, so the dispatch is
+    // the same silent no-op as an absent action.
+    if matches!(host.is_valid(action.raw_id()), Ok(false)) {
+        return Ok(());
+    }
     let restore = |action: DetachedValue| {
         if let Some(binding) = services.state::<VisualState>().timers.get_mut(&id) {
             binding.action_owner = Some(action);
