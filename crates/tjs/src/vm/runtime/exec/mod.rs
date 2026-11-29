@@ -562,6 +562,7 @@ impl Machine {
         start: usize,
     ) -> Result<Variant, throw::Unwind> {
         let bytes = code.stream.bytes();
+        let registers = frame.registers();
         let mut pc = start;
         let mut flag = false;
         let mut result = Variant::Void;
@@ -585,18 +586,18 @@ impl Machine {
                         let dst = slot(bytes, base);
                         let value = word(bytes, base + 2);
                         pc = at + tag::SIZE_CONST;
-                        frame.store(dst, code.value(value).clone());
+                        registers.store(dst, code.value(value).clone());
                     }
                     tag::COPY => {
                         let dst = slot(bytes, base);
                         let source = slot(bytes, base + 2);
                         pc = at + tag::SIZE_COPY;
-                        frame.store(dst, frame.slot(source).clone());
+                        registers.store(dst, registers.slot(source).clone());
                     }
                     tag::CLEAR => {
                         let dst = slot(bytes, base);
                         pc = at + tag::SIZE_CLEAR;
-                        frame.store(dst, Variant::Void);
+                        registers.store(dst, Variant::Void);
                     }
                     tag::CLEAR_RUN => {
                         let start = slot(bytes, base);
@@ -611,46 +612,46 @@ impl Machine {
                     tag::TRUTH => {
                         let source = slot(bytes, base);
                         pc = at + tag::SIZE_TRUTH;
-                        flag = attempt!('instruction, op::truth(frame.slot(source)));
+                        flag = attempt!('instruction, op::truth(registers.slot(source)));
                     }
                     tag::FALSITY => {
                         let source = slot(bytes, base);
                         pc = at + tag::SIZE_FALSITY;
-                        flag = !attempt!('instruction, op::truth(frame.slot(source)));
+                        flag = !attempt!('instruction, op::truth(registers.slot(source)));
                     }
                     tag::EQUAL => {
                         let left = slot(bytes, base);
                         let right = slot(bytes, base + 2);
                         pc = at + tag::SIZE_EQUAL;
-                        flag = frame.slot(left).equals(frame.slot(right));
+                        flag = registers.slot(left).equals(registers.slot(right));
                     }
                     tag::DISCRETEQUAL => {
                         let left = slot(bytes, base);
                         let right = slot(bytes, base + 2);
                         pc = at + tag::SIZE_DISCRETEQUAL;
-                        flag = op::discern_equals(frame.slot(left), frame.slot(right));
+                        flag = op::discern_equals(registers.slot(left), registers.slot(right));
                     }
                     tag::LESS => {
                         let left = slot(bytes, base);
                         let right = slot(bytes, base + 2);
                         pc = at + tag::SIZE_LESS;
-                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
                     }
                     tag::GREATER => {
                         let left = slot(bytes, base);
                         let right = slot(bytes, base + 2);
                         pc = at + tag::SIZE_GREATER;
-                        flag = attempt!('instruction, greater(frame.slot(left), frame.slot(right)));
+                        flag = attempt!('instruction, greater(registers.slot(left), registers.slot(right)));
                     }
                     tag::STORE_FLAG => {
                         let dst = slot(bytes, base);
                         pc = at + tag::SIZE_STORE_FLAG;
-                        frame.store(dst, Variant::Integer(i64::from(flag)));
+                        registers.store(dst, Variant::Integer(i64::from(flag)));
                     }
                     tag::STORE_NOT_FLAG => {
                         let dst = slot(bytes, base);
                         pc = at + tag::SIZE_STORE_NOT_FLAG;
-                        frame.store(dst, Variant::Integer(i64::from(!flag)));
+                        registers.store(dst, Variant::Integer(i64::from(!flag)));
                     }
                     tag::NOT_FLAG => {
                         pc = at + tag::SIZE_NOT_FLAG;
@@ -660,115 +661,118 @@ impl Machine {
                     tag::LOGICAL_NOT => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_LOGICAL_NOT;
-                        let answer = attempt!('instruction, op::logical_not(frame.slot(target)));
-                        frame.store(target, answer);
+                        let answer =
+                            attempt!('instruction, op::logical_not(registers.slot(target)));
+                        registers.store(target, answer);
                     }
                     tag::COMPLEMENT => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_COMPLEMENT;
-                        let answer = attempt!('instruction, op::complement(frame.slot(target)));
-                        frame.store(target, answer);
+                        let answer = attempt!('instruction, op::complement(registers.slot(target)));
+                        registers.store(target, answer);
                     }
                     tag::NEGATE => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_NEGATE;
-                        let answer = attempt!('instruction, op::negate(frame.slot(target)));
-                        frame.store(target, answer);
+                        let answer = attempt!('instruction, op::negate(registers.slot(target)));
+                        registers.store(target, answer);
                     }
                     tag::TO_NUMBER => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_TO_NUMBER;
-                        let answer = attempt!('instruction, op::to_number(frame.slot(target)));
-                        frame.store(target, answer);
+                        let answer = attempt!('instruction, op::to_number(registers.slot(target)));
+                        registers.store(target, answer);
                     }
                     tag::CHARACTER_CODE => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_CHARACTER_CODE;
-                        let answer = attempt!('instruction, op::character_code(frame.slot(target)));
-                        frame.store(target, answer);
+                        let answer =
+                            attempt!('instruction, op::character_code(registers.slot(target)));
+                        registers.store(target, answer);
                     }
                     tag::CHARACTER => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_CHARACTER;
-                        let answer = attempt!('instruction, op::character_from(frame.slot(target)));
-                        frame.store(target, answer);
+                        let answer =
+                            attempt!('instruction, op::character_from(registers.slot(target)));
+                        registers.store(target, answer);
                     }
                     tag::TO_INTEGER => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_TO_INTEGER;
-                        let value = frame.slot(target);
+                        let value = registers.slot(target);
                         let integer = attempt!('instruction, value
                             .to_integer()
                             .map_err(|error| op::refused_conversion(error, value)));
-                        frame.store(target, Variant::Integer(integer));
+                        registers.store(target, Variant::Integer(integer));
                     }
                     tag::TO_REAL => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_TO_REAL;
-                        let value = frame.slot(target);
+                        let value = registers.slot(target);
                         let real = attempt!('instruction, value
                             .to_real()
                             .map_err(|error| op::refused_conversion(error, value)));
-                        frame.store(target, Variant::Real(real));
+                        registers.store(target, Variant::Real(real));
                     }
                     tag::TO_STRING => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_TO_STRING;
-                        let value = frame.slot(target);
+                        let value = registers.slot(target);
                         let text = attempt!('instruction, value
                             .to_string()
                             .map_err(|error| op::refused_conversion(error, value)));
-                        frame.store(target, Variant::String(text));
+                        registers.store(target, Variant::String(text));
                     }
                     tag::TO_OCTET => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_TO_OCTET;
-                        let value = frame.slot(target);
+                        let value = registers.slot(target);
                         let octet = attempt!('instruction, value
                             .to_octet()
                             .map_err(|error| op::refused_conversion(error, value)));
-                        frame.store(target, Variant::Octet(octet));
+                        registers.store(target, Variant::Octet(octet));
                     }
                     tag::TYPE_OF => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_TYPE_OF;
-                        let name = TjsString::from(frame.slot(target).type_name());
-                        frame.store(target, Variant::String(name));
+                        let name = TjsString::from(registers.slot(target).type_name());
+                        registers.store(target, Variant::String(name));
                     }
                     tag::INSTANCE_OF => {
                         let target = slot(bytes, base);
                         let class = slot(bytes, base + 2);
                         pc = at + tag::SIZE_INSTANCE_OF;
-                        let class = attempt!('instruction, op::class_name(frame.slot(class)));
+                        let class = attempt!('instruction, op::class_name(registers.slot(class)));
                         let belongs = attempt!(
                             'instruction,
-                            instance_of(frame.slot(target), &class).map_err(throw::Unwind::from)
+                            instance_of(registers.slot(target), &class).map_err(throw::Unwind::from)
                         );
-                        frame.store(target, Variant::Integer(i64::from(belongs)));
+                        registers.store(target, Variant::Integer(i64::from(belongs)));
                     }
                     tag::INVALIDATE => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_INVALIDATE;
-                        let invalidated = match frame.slot(target) {
+                        let invalidated = match registers.slot(target) {
                             Variant::Object(closure) => match closure.object() {
                                 Some(object) => object.invalidate(),
                                 None => false,
                             },
                             _ => false,
                         };
-                        frame.store(target, Variant::Integer(i64::from(invalidated)));
+                        registers.store(target, Variant::Integer(i64::from(invalidated)));
                     }
                     tag::IS_VALID => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_IS_VALID;
-                        let valid = match frame.slot(target) {
+                        let valid = match registers.slot(target) {
                             Variant::Object(closure) => match closure.object() {
                                 Some(object) => object.is_valid(),
                                 None => true,
                             },
                             _ => true,
                         };
-                        frame.store(target, Variant::Integer(i64::from(valid)));
+                        registers.store(target, Variant::Integer(i64::from(valid)));
                     }
                     // the jumps: a distance is resolved against the end of the
                     // jump instruction
@@ -812,7 +816,7 @@ impl Machine {
                     tag::RESULT => {
                         let source = slot(bytes, base);
                         pc = at + tag::SIZE_RESULT;
-                        result = frame.slot(source).clone();
+                        result = registers.slot(source).clone();
                     }
                     tag::RETURN => break 'instruction Ok(Step::Return),
                     tag::EXIT_PROTECTED => {
@@ -844,7 +848,7 @@ impl Machine {
                             }
                         };
                         if let Some(answer) = answer {
-                            frame.store(text, answer);
+                            registers.store(text, answer);
                         }
                     }
                     // the step instructions
@@ -857,13 +861,13 @@ impl Machine {
                             } else {
                                 tag::SIZE_STEPREG_DOWN
                             };
-                        let value = frame.slot(target);
+                        let value = registers.slot(target);
                         let answer = if up {
                             attempt!('instruction, op::step_up(value))
                         } else {
                             attempt!('instruction, op::step_down(value))
                         };
-                        frame.store(target, answer);
+                        registers.store(target, answer);
                     }
                     tag @ (tag::STEPMEMBER_DU..=tag::STEPMEMBER_CD) => {
                         let target = slot(bytes, base);
@@ -892,8 +896,8 @@ impl Machine {
                         let target = slot(bytes, base + 1);
                         let source = slot(bytes, base + 3);
                         pc = at + tag::SIZE_OPERATEREG;
-                        let answer = attempt!('instruction, op::apply(operator, frame.slot(target), frame.slot(source)));
-                        frame.store(target, answer);
+                        let answer = attempt!('instruction, op::apply(operator, registers.slot(target), registers.slot(source)));
+                        registers.store(target, answer);
                     }
                     tag @ (tag::OPERATEMEMBER_D..=tag::OPERATEMEMBER_C) => {
                         let operator =
@@ -1096,10 +1100,10 @@ impl Machine {
                             attempt!('instruction, operator_of(operand_byte(bytes, base + 4)));
                         let operand = slot(bytes, base + 5);
                         pc = at + tag::SIZE_COPY_OPERATEREG;
-                        let value = frame.slot(source).clone();
-                        frame.store(dst, value);
-                        let answer = attempt!('instruction, op::apply(operator, frame.slot(dst), frame.slot(operand)));
-                        frame.store(dst, answer);
+                        let value = registers.slot(source).clone();
+                        registers.store(dst, value);
+                        let answer = attempt!('instruction, op::apply(operator, registers.slot(dst), registers.slot(operand)));
+                        registers.store(dst, answer);
                     }
                     tag::LESS_JNF | tag::LESS_JNF_WIDE => {
                         let left = slot(bytes, base);
@@ -1116,7 +1120,7 @@ impl Machine {
                             } else {
                                 tag::SIZE_LESS_JNF
                             };
-                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
                         if !flag {
                             pc = landed(pc, distance);
                         }
@@ -1127,8 +1131,8 @@ impl Machine {
                         let left = slot(bytes, base + 6);
                         let right = slot(bytes, base + 8);
                         pc = at + tag::SIZE_CONST_LESS;
-                        frame.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                        registers.store(dst, code.value(value).clone());
+                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
                     }
                     tag::CONST_LESS_JNF | tag::CONST_LESS_JNF_WIDE => {
                         let dst = slot(bytes, base);
@@ -1147,8 +1151,8 @@ impl Machine {
                             } else {
                                 tag::SIZE_CONST_LESS_JNF
                             };
-                        frame.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                        registers.store(dst, code.value(value).clone());
+                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
                         if !flag {
                             pc = landed(pc, distance);
                         }
@@ -1172,13 +1176,13 @@ impl Machine {
                             } else {
                                 tag::SIZE_STEPREG_UP_JMP
                             };
-                        let value = frame.slot(target);
+                        let value = registers.slot(target);
                         let answer = if up {
                             attempt!('instruction, op::step_up(value))
                         } else {
                             attempt!('instruction, op::step_down(value))
                         };
-                        frame.store(target, answer);
+                        registers.store(target, answer);
                         pc = landed(pc, distance);
                     }
                     tag @ (tag::TRUTH_JNF
@@ -1200,7 +1204,7 @@ impl Machine {
                             } else {
                                 tag::SIZE_TRUTH_JNF
                             };
-                        let value = attempt!('instruction, op::truth(frame.slot(source)));
+                        let value = attempt!('instruction, op::truth(registers.slot(source)));
                         flag = if truth { value } else { !value };
                         if !flag {
                             pc = landed(pc, distance);

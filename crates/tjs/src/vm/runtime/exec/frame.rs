@@ -42,10 +42,10 @@
 //! instruction, and each of those accesses names a slot the decoder resolved and
 //! proved before the stream ran: the window it proves against is the block this
 //! frame holds, so a bounds check per access repeats a proof that was already
-//! made. [`Frame::slot`] and [`Frame::slot_mut`] read the block without the check
-//! and carry the proof in their safety note; the debug build keeps the check, so
-//! a stream naming a register the block does not hold still fails where the check
-//! is cheap.
+//! made. [`Frame::slot`] and [`Registers`] read and write the block without the
+//! check and carry the proof in their safety notes; the debug build keeps the
+//! check, so a stream naming a register the block does not hold still fails where
+//! the check is cheap.
 #![allow(unsafe_code)]
 
 use std::rc::Rc;
@@ -702,6 +702,70 @@ impl<'a> Argv<'a> {
     }
 }
 
+/// The registers of a frame, for a run loop that names many of them.
+///
+/// The block a frame lays out is never resized or moved while the stream runs,
+/// so its base is the frame's for the whole call: a loop takes it once
+/// ([`Frame::registers`]) and names its registers through it, instead of
+/// reaching the block through the frame for every operand.
+///
+/// The invariants are the frame's: the slot was resolved against the frame's
+/// window by the decoder, and the frame refused a block of another length. What
+/// the type adds is that a value read through it is valid only until the frame
+/// it came from is changed, which is how an instruction already reads one: it
+/// clones the operand, or hands it to a rule that reads nothing else, before it
+/// writes a register.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Registers {
+    /// The first value of the block.
+    base: *mut Variant,
+    /// The number of values the block holds.
+    len: usize,
+}
+
+impl Registers {
+    /// The value a decoded slot names.
+    #[inline(always)]
+    pub(super) fn slot<'a>(self, slot: Slot) -> &'a Variant {
+        debug_assert!(
+            slot.index() < self.len,
+            "a decoded slot names a register the block holds"
+        );
+        // SAFETY: the proof is `Frame::slot`'s — the decoder resolved every
+        // register operand against the frame's own window and refused the stream
+        // when one was outside it, and `Frame::new` refused a block whose length
+        // is not the `block_len` that window was built from — and the block is
+        // where the frame laid it out, because no instruction resizes it. The
+        // caller reads the value before the frame changes.
+        unsafe { &*self.base.add(slot.index()) }
+    }
+
+    /// The value a decoded slot names, for change.
+    #[inline(always)]
+    pub(super) fn slot_mut<'a>(self, slot: Slot) -> &'a mut Variant {
+        debug_assert!(
+            slot.index() < self.len,
+            "a decoded slot names a register the block holds"
+        );
+        // SAFETY: the proof is `slot`'s, and `store` returns on the discard
+        // value before it reaches this, so the index is one the block holds.
+        unsafe { &mut *self.base.add(slot.index()) }
+    }
+
+    /// Writes a decoded slot, and nothing when the instruction keeps no result.
+    #[inline(always)]
+    pub(super) fn store(self, slot: Slot, value: Variant) {
+        if slot == Slot::DISCARD {
+            return;
+        }
+        // the register is written before the value it held is dropped: the drop
+        // reads only the value it was handed, so nothing that reads this
+        // register has to wait for it
+        let previous = std::mem::replace(self.slot_mut(slot), value);
+        drop(previous);
+    }
+}
+
 /// One call's register window.
 ///
 /// The window borrows nothing: it owns its block, which the [`BlockStack`] takes
@@ -896,26 +960,23 @@ impl Frame {
         unsafe { self.block.get_unchecked(slot.index()) }
     }
 
-    /// The value a decoded slot names, for change.
+    /// The base of the register window, for a run loop that names many
+    /// registers.
+    ///
+    /// The block is laid out once, before the stream runs, and no instruction
+    /// resizes it, so its base is the frame's for the whole run.
     #[inline(always)]
-    pub(super) fn slot_mut(&mut self, slot: Slot) -> &mut Variant {
-        debug_assert!(
-            slot.index() < self.block.len(),
-            "a decoded slot names a register the block holds"
-        );
-        // SAFETY: the proof is `slot`'s — the decoder proved the slot against the
-        // window, `Frame::new` refused a block of another length — and `store`
-        // returns on the discard value before it reaches this.
-        unsafe { self.block.get_unchecked_mut(slot.index()) }
+    pub(super) fn registers(&mut self) -> Registers {
+        Registers {
+            base: self.block.as_mut_ptr(),
+            len: self.block.len(),
+        }
     }
 
     /// Writes a decoded slot, and nothing when the instruction keeps no result.
     #[inline(always)]
     pub(super) fn store(&mut self, slot: Slot, value: Variant) {
-        if slot == Slot::DISCARD {
-            return;
-        }
-        *self.slot_mut(slot) = value;
+        self.registers().store(slot, value);
     }
 
     /// The receiver the frame acts on, when it has one.
