@@ -101,11 +101,12 @@ pub struct GlobalMembers {
     /// script-visible identity of its own.
     anchors: RefCell<HashMap<*const (), Rc<DetachedValue>>>,
     /// The engine function value each callable Rust object already has in
-    /// this scope.
+    /// this scope, with the receiver it was published with.
     ///
     /// A callable is published as a native function object, not as a
-    /// dictionary anchor; the key is its address, like `anchors`.
-    functions: RefCell<HashMap<*const (), Rc<DetachedValue>>>,
+    /// dictionary anchor; the key is its address and its receiver's, like
+    /// `anchors`.
+    functions: RefCell<HashMap<(usize, usize), Rc<DetachedValue>>>,
     /// The global object of this scope, once its first script call made it.
     global: RefCell<Option<Rc<GlobalObject>>>,
     /// The number of times this scope entered the engine.
@@ -225,12 +226,12 @@ impl GlobalMembers {
     }
 
     /// The function value a callable Rust object already has, when it has one.
-    fn cached_function(&self, key: *const ()) -> Option<Rc<DetachedValue>> {
+    fn cached_function(&self, key: (usize, usize)) -> Option<Rc<DetachedValue>> {
         self.functions.borrow().get(&key).cloned()
     }
 
     /// Remembers the function value a callable Rust object published.
-    fn cache_function(&self, key: *const (), function: Rc<DetachedValue>) {
+    fn cache_function(&self, key: (usize, usize), function: Rc<DetachedValue>) {
         self.functions.borrow_mut().insert(key, function);
     }
 }
@@ -719,8 +720,20 @@ impl CHandle {
         value: &Variant,
     ) -> Result<(), ObjectError> {
         let root = self.root()?;
+        self.store_member_on(self.id(), &root, name, flags, value)
+    }
+
+    /// Stores one member on the engine object `target`.
+    fn store_member_on(
+        &self,
+        target: Tjs2ValueId,
+        root: &SharedGlobals,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+    ) -> Result<(), ObjectError> {
         let mut keep = Vec::new();
-        let crossing = to_value(&self.engine, value, &root, &mut keep)?;
+        let crossing = to_value(&self.engine, value, root, &mut keep)?;
         let member = name.to_string();
         // The write carries the instruction's own flags, unrewritten: a flagless
         // assignment asks the object to set what it holds, so an object that
@@ -729,7 +742,7 @@ impl CHandle {
         // on the receiver instead, where the script's own scope never looks.
         let answer = self
             .engine
-            .set_member_with_flags(self.id(), &member, flags.bits(), &crossing);
+            .set_member_with_flags(target, &member, flags.bits(), &crossing);
         drop(keep);
         match answer {
             Ok(()) => Ok(()),
@@ -812,6 +825,10 @@ fn object_to_value(
     globals: &SharedGlobals,
     keep: &mut Vec<DetachedValue>,
 ) -> Result<TjsValue, ObjectError> {
+    let receiver = match (closure.object(), closure.objthis()) {
+        (Some(object), Some(receiver)) if !Rc::ptr_eq(object, receiver) => Some(receiver),
+        _ => None,
+    };
     let retained = match closure.object() {
         // `null` is an object with no handle; the engine has a retained form
         // for it, so it crosses as itself.
@@ -822,7 +839,7 @@ fn object_to_value(
             Some(id) => engine
                 .duplicate_retained(id)
                 .map_err(|_| ObjectError::CallNotServed)?,
-            None => retain_host_object(engine, object, globals)?,
+            None => anchor_object(engine, object, globals, &mut Vec::new(), receiver)?,
         },
     };
     let value = retained_value(&retained);
@@ -980,7 +997,7 @@ pub fn retain_host_object(
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
-    anchor_object(engine, object, globals, &mut Vec::new())
+    anchor_object(engine, object, globals, &mut Vec::new(), None)
 }
 
 /// The address that names a Rust object in its scope's anchor table.
@@ -1056,10 +1073,11 @@ fn anchor_object(
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
     stack: &mut Vec<*const ()>,
+    receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<DetachedValue, ObjectError> {
     let root = root_of(globals);
     if is_callable(object)? {
-        return function_object(engine, object, globals);
+        return function_object(engine, object, receiver, globals);
     }
     let key = object_key(object);
     if let Some(anchor) = root.cached_anchor(key) {
@@ -1135,10 +1153,16 @@ fn is_rust_callable(value: &Variant) -> Result<bool, ObjectError> {
 fn function_object(
     engine: &Tjs2Engine,
     object: &Rc<dyn Dispatch>,
+    receiver: Option<&Rc<dyn Dispatch>>,
     globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
     let root = root_of(globals);
-    let key = object_key(object);
+    let key = (
+        object_key(object) as usize,
+        receiver
+            .map(|receiver| dispatch_key(receiver.as_ref()) as usize)
+            .unwrap_or(0),
+    );
     if let Some(function) = root.cached_function(key) {
         let id = function.raw_id();
         child_of(globals, id).set_host(Rc::clone(object));
@@ -1148,6 +1172,7 @@ fn function_object(
     }
     let host = Box::new(HostFunction::new(
         Rc::clone(object),
+        receiver.cloned(),
         engine.weak_handle(),
         Rc::downgrade(&root),
     ));
@@ -1367,7 +1392,7 @@ fn mirror_member(
                         .map_err(|_| ObjectError::CallNotServed)?;
                     set_retained_member(engine, anchor, &member, duplicate)
                 } else {
-                    let nested = anchor_object(engine, object, globals, stack)?;
+                    let nested = anchor_object(engine, object, globals, stack, None)?;
                     set_retained_member(engine, anchor, &member, nested)
                 }
             }
@@ -1422,7 +1447,29 @@ impl Dispatch for CHandle {
             return Ok(());
         }
         self.enter()?;
-        self.store_member(name, flags, value)
+        let root = self.root()?;
+        let answer = self.store_member_on(self.id(), &root, name, flags, value);
+        // An instance property of a native class lives on the receiver's
+        // object, and the class object's own write cannot carry a receiver.
+        // When the write through the class refuses, the receiver is the object
+        // the member belongs to.
+        if answer.is_err()
+            && let Some(receiver) = objthis
+        {
+            let receiver_id = match receiver.engine_id() {
+                Some(id) => Some(id),
+                None => root
+                    .cached_anchor(dispatch_key(receiver))
+                    .map(|anchor| anchor.raw_id()),
+            };
+            if let Some(id) = receiver_id
+                && id != self.id()
+                && self.store_member_on(id, &root, name, flags, value).is_ok()
+            {
+                return Ok(());
+            }
+        }
+        answer
     }
 
     fn delete_member(

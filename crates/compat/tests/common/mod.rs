@@ -260,6 +260,16 @@ impl Env {
             .unwrap_or_else(|error| panic!("exec {script:?} failed: {error}"));
     }
 
+    /// Run one mounted storage through the production Rust path.
+    pub fn run_rust_storage(&self, name: &str) {
+        let storage = self
+            ._storage
+            .as_deref()
+            .expect("the env has no mounted storage");
+        compat::exec_storage(&self.engine, storage, name)
+            .unwrap_or_else(|error| panic!("the Rust executor failed on {name:?}: {error}"));
+    }
+
     pub fn eval(&self, expression: &str) -> Result<TjsValue, String> {
         self.engine
             .eval(expression, "compat-test")
@@ -274,6 +284,34 @@ impl Env {
     pub fn eval_int(&self, expression: &str) -> i64 {
         match self.eval_ok(expression) {
             TjsValue::Integer(value) => value,
+            other => panic!("{expression:?} returned {other:?}, expected an integer"),
+        }
+    }
+
+    /// Evaluate an expression through the Rust executor in the shared globals.
+    pub fn eval_rust_int(&self, expression: &str) -> i64 {
+        let engine = std::rc::Rc::new(self.engine.share());
+        let ctx = self._host.ctx().expect("bound compat context");
+        // SAFETY: the host is live and bound for this call.
+        let globals = unsafe { ctx.services() }.script_globals();
+        let value = tjs::vm::runtime::engine::eval_with_members_options(
+            engine,
+            expression,
+            "compat-rust-test",
+            globals,
+            tjs::vm::runtime::engine::ScriptOptions {
+                result_needed: true,
+                ..tjs::vm::runtime::engine::ScriptOptions::default()
+            },
+        )
+        .unwrap_or_else(|failure| {
+            panic!(
+                "the Rust executor failed on {expression:?}: {}",
+                failure.diagnostic()
+            )
+        });
+        match value {
+            tjs::vm::runtime::variant::Variant::Integer(value) => value,
             other => panic!("{expression:?} returned {other:?}, expected an integer"),
         }
     }
@@ -407,6 +445,12 @@ impl Env {
     pub fn poll_async(&self) {
         let mut ctx = self._host.ctx().expect("bound compat context");
         compat::async_trigger_poll(&mut ctx).expect("async trigger poll");
+    }
+
+    /// One frame-body `continuous_handler_poll` step.
+    pub fn poll_continuous(&self) -> bool {
+        let mut ctx = self._host.ctx().expect("bound compat context");
+        compat::continuous_handler_poll(&mut ctx).expect("continuous handler poll")
     }
 
     /// Feed one frame's platform events through the L3 adapter and deliver

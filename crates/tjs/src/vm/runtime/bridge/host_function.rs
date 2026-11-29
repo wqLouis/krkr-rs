@@ -35,6 +35,8 @@ use crate::{
 pub(super) struct HostFunction {
     /// The Rust object the value calls.
     object: Rc<dyn Dispatch>,
+    /// The receiver the value was published with, when it is a bound method.
+    receiver: Option<Rc<dyn Dispatch>>,
     /// A non-owning handle to the engine the value belongs to.
     engine: EngineHandle,
     /// The scope whose globals the object's code runs against.
@@ -45,11 +47,13 @@ impl HostFunction {
     /// The owner handle of one published function value.
     pub(super) fn new(
         object: Rc<dyn Dispatch>,
+        receiver: Option<Rc<dyn Dispatch>>,
         engine: EngineHandle,
         globals: Weak<GlobalMembers>,
     ) -> Self {
         Self {
             object,
+            receiver,
             engine,
             globals,
         }
@@ -312,6 +316,12 @@ pub(super) extern "C" fn dispatch_host_function(
             Ok(handle) => Some(Rc::new(handle) as Rc<dyn Dispatch>),
             Err(error) => return report_function_error(out_error, &error.to_string()),
         }
+    };
+    // A published bound method keeps the receiver it was published with; an
+    // explicit receiver from the engine is the fallback for an unbound value.
+    let receiver = match &host.receiver {
+        Some(receiver) => Some(Rc::clone(receiver)),
+        None => receiver,
     };
     let global: Option<Rc<dyn Dispatch>> =
         scope_global(&root).map(|global| global as Rc<dyn Dispatch>);
