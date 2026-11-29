@@ -3,7 +3,10 @@
 //!
 //! A member instruction names a value to reach into and a name to reach for.
 //! The value is a register; the name is a slot of the constant area for the
-//! direct form and a register for the indirect one. What the instruction then
+//! direct form and a register for the indirect one. Both outlive the
+//! instruction, so the name is read where it lies: a name that is already a
+//! text is looked up as it is, and only a name that is another value is
+//! converted, once, where a lookup needs text. What the instruction then
 //! does depends on the kind of the value, and that is the whole point of this
 //! module: a text and a byte string are **their own member surface**, not
 //! objects, and the interpreter reaches them before it ever looks for an
@@ -41,6 +44,7 @@
 //! and computing the type from the value would be more correct than the engine
 //! and therefore wrong.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
@@ -98,16 +102,16 @@ pub fn read(
         form,
         flags,
     } = operands;
-    let name = value_of(code, frame, name);
+    let name = name_of(machine, code, frame, name);
     let value = frame.slot(holder);
     let answer = match value {
-        Variant::String(text) => string_get(text, &name)?,
-        Variant::Octet(octet) => octet_get(octet, &name)?,
+        Variant::String(text) => string_get(text, name)?,
+        Variant::Octet(octet) => octet_get(octet, name)?,
         _ => {
             let receiver = standing_receiver(value, frame);
-            match object_get(machine, value, form, &name, flags, receiver.as_ref()) {
+            match object_get(machine, value, form, name, flags, receiver.as_ref()) {
                 Ok(read) => read,
-                Err(fault) => return Err(surface_fault(fault, &text_of(&name)?, value)),
+                Err(fault) => return Err(surface_fault(fault, name.text()?.as_ref(), value)),
             }
         }
     };
@@ -130,26 +134,18 @@ pub fn write(
         form,
         flags,
     } = operands;
-    let name = value_of(code, frame, name);
+    let name = name_of(machine, code, frame, name);
     let value = frame.slot(written);
     let target = frame.slot(holder);
     match target {
         // a text and a byte string cannot grow, and the refusal is an access
         // denial rather than a missing member
-        Variant::String(_) | Variant::Octet(_) => Err(write_refused(&name)),
+        Variant::String(_) | Variant::Octet(_) => Err(write_refused(name)),
         _ => {
             let receiver = standing_receiver(target, frame);
-            match object_set(
-                machine,
-                target,
-                form,
-                &name,
-                value,
-                flags,
-                receiver.as_ref(),
-            ) {
+            match object_set(machine, target, form, name, value, flags, receiver.as_ref()) {
                 Ok(()) => Ok(()),
-                Err(fault) => Err(surface_fault(fault, &text_of(&name)?, target)),
+                Err(fault) => Err(surface_fault(fault, name.text()?.as_ref(), target)),
             }
         }
     }
@@ -170,17 +166,17 @@ pub fn read_property(
 ) -> Result<(), Unwind> {
     let target = frame.slot(holder);
     let receiver = standing_receiver(target, frame);
-    let name = Variant::String(TjsString::new());
+    let name = machine.empty_name();
     let answer = match object_get(
         machine,
         target,
         Form::Direct,
-        &name,
+        MemberName::Empty(name),
         MemberFlags::NONE,
         receiver.as_ref(),
     ) {
         Ok(read) => read,
-        Err(fault) => return Err(surface_fault(fault, &TjsString::new(), target)),
+        Err(fault) => return Err(surface_fault(fault, name, target)),
     };
     frame.store(destination, answer);
     Ok(())
@@ -199,17 +195,17 @@ pub fn write_property(
     let target = frame.slot(holder);
     let value = frame.slot(written);
     let receiver = standing_receiver(target, frame);
-    let name = Variant::String(TjsString::new());
+    let name = machine.empty_name();
     object_set(
         machine,
         target,
         Form::Direct,
-        &name,
+        MemberName::Empty(name),
         value,
         MemberFlags::NONE,
         receiver.as_ref(),
     )
-    .map_err(|fault| surface_fault(fault, &TjsString::new(), target))
+    .map_err(|fault| surface_fault(fault, name, target))
 }
 
 /// A delete: `%d = delete %o[@k]` and its indirect form.
@@ -226,11 +222,11 @@ pub fn delete(
     let Operands {
         holder, name, form, ..
     } = operands;
-    let name = value_of(code, frame, name);
+    let name = name_of(machine, code, frame, name);
     let value = frame.slot(holder);
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let text = text_of(&name)?;
+    let text = name.text()?;
     // the direct form hands the delete the frame's own receiver and the
     // indirect one the closure's
     let receiver = match form {
@@ -263,11 +259,11 @@ pub fn type_of(
         form,
         flags,
     } = operands;
-    let name = value_of(code, frame, name);
+    let name = name_of(machine, code, frame, name);
     let value = frame.slot(holder);
     let answer = match value {
         Variant::String(text) => {
-            let character = string_get(text, &name)?;
+            let character = string_get(text, name)?;
             // the indirect form's text branch never reaches its destination, so
             // the character it read is the answer
             match form {
@@ -276,12 +272,12 @@ pub fn type_of(
             }
         }
         // the byte string's branch applies the type in both forms
-        Variant::Octet(octet) => type_of_value(&octet_get(octet, &name)?),
+        Variant::Octet(octet) => type_of_value(&octet_get(octet, name)?),
         _ => match object_get(
             machine,
             value,
             form,
-            &name,
+            name,
             flags,
             standing_receiver(value, frame).as_ref(),
         ) {
@@ -291,7 +287,7 @@ pub fn type_of(
                 ObjectError::MemberNotFound | ObjectError::MemberMustExist,
             )) => Variant::String(TjsString::from("undefined")),
             Err(MemberFault::Surface(error)) => {
-                return Err(member_fault(error, &text_of(&name)?, value));
+                return Err(member_fault(error, name.text()?.as_ref(), value));
             }
             // a raise out of the code that reaches a base class is the code's
             Err(MemberFault::Raised(unwind)) => return Err(unwind),
@@ -331,20 +327,20 @@ fn object_get(
     machine: &Machine,
     value: &Variant,
     form: Form,
-    name: &Variant,
+    name: MemberName<'_>,
     flags: MemberFlags,
     receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<Variant, MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
     let objthis = closure.objthis().or(receiver);
-    match (form, name) {
+    match (form, name.value()) {
         // the indirect form takes an integer subscript to the by-number entry
-        (Form::Indirect, Variant::Integer(index)) => object
+        (Form::Indirect, Some(Variant::Integer(index))) => object
             .prop_get_by_num(*index, flags, objthis.map(|handle| &**handle))
             .map_err(MemberFault::Surface),
         _ => {
-            let text = text_of(name)?;
+            let text = name.text()?;
             Ok(machine
                 .member_get(object.as_ref(), &text, flags, objthis)?
                 .value)
@@ -360,7 +356,7 @@ fn object_set(
     machine: &Machine,
     value: &Variant,
     form: Form,
-    name: &Variant,
+    name: MemberName<'_>,
     written: &Variant,
     flags: MemberFlags,
     receiver: Option<&Rc<dyn Dispatch>>,
@@ -368,12 +364,12 @@ fn object_set(
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
     let objthis = closure.objthis().or(receiver);
-    match (form, name) {
-        (Form::Indirect, Variant::Integer(index)) => object
+    match (form, name.value()) {
+        (Form::Indirect, Some(Variant::Integer(index))) => object
             .prop_set_by_num(*index, flags, written, objthis.map(|handle| &**handle))
             .map_err(MemberFault::Surface),
         _ => {
-            let text = text_of(name)?;
+            let text = name.text()?;
             machine.member_set(object.as_ref(), &text, flags, written, objthis)
         }
     }
@@ -384,7 +380,7 @@ fn object_set(
 /// A name that is a number is an index; the name `length` answers the number of
 /// units; a name that starts with a digit is a decimal index; anything else is
 /// not there.
-fn string_get(text: &TjsString, name: &Variant) -> Result<Variant, Unwind> {
+fn string_get(text: &TjsString, name: MemberName<'_>) -> Result<Variant, Unwind> {
     if let Some(index) = index_of(name) {
         return string_index(text, index);
     }
@@ -401,7 +397,7 @@ fn string_get(text: &TjsString, name: &Variant) -> Result<Variant, Unwind> {
 /// A text's member write: every name is refused, and the two that name a
 /// position or the count are refused *as an access* rather than as a missing
 /// member.
-fn write_refused(name: &Variant) -> Unwind {
+fn write_refused(name: MemberName<'_>) -> Unwind {
     if index_of(name).is_some() {
         return access_denied();
     }
@@ -446,7 +442,7 @@ fn string_index(text: &TjsString, index: i64) -> Result<Variant, Unwind> {
 }
 
 /// A byte string's member read.
-fn octet_get(octet: &Octet, name: &Variant) -> Result<Variant, Unwind> {
+fn octet_get(octet: &Octet, name: MemberName<'_>) -> Result<Variant, Unwind> {
     if let Some(index) = index_of(name) {
         return octet_index(octet, index);
     }
@@ -481,8 +477,8 @@ fn octet_index(octet: &Octet, index: i64) -> Result<Variant, Unwind> {
 ///
 /// A real converts with a truncating cast; a text is not a number here even
 /// when it reads as one, because the diversion tests the variant's kind.
-fn index_of(name: &Variant) -> Option<i64> {
-    match name {
+fn index_of(name: MemberName<'_>) -> Option<i64> {
+    match name.value()? {
         Variant::Integer(index) => Some(*index),
         // the engine casts a real with `(tjs_int)`; a value outside the range a
         // 64-bit integer holds saturates rather than stopping the process
@@ -493,18 +489,76 @@ fn index_of(name: &Variant) -> Option<i64> {
 
 /// The name a diversion reads, or the "no such member" failure a value with no
 /// text answers.
-fn diversion_name(name: &Variant) -> Result<TjsString, Unwind> {
-    match name.to_string() {
-        Ok(text) => Ok(text),
-        Err(_) => Err(member_not_found(&TjsString::from(NO_NAME))),
+fn diversion_name(name: MemberName<'_>) -> Result<Cow<'_, TjsString>, Unwind> {
+    name.text()
+        // a name with no text names no member of a diversion's own surface
+        .map_err(|_| member_not_found(&TjsString::from(NO_NAME)))
+}
+
+/// The name a member instruction reaches for.
+///
+/// The direct form names a constant-area slot and the indirect one a register,
+/// and both outlive the instruction, so a name is read where the instruction
+/// keeps it rather than copied. A name that is already a text is the one the
+/// lookup reads; every other value is converted where a lookup needs text. An
+/// instruction that names no member at all reaches for the empty name.
+#[derive(Clone, Copy)]
+enum MemberName<'a> {
+    /// The value the instruction names the member with.
+    Value(&'a Variant),
+    /// No member is named: the empty name.
+    Empty(&'a TjsString),
+}
+
+impl<'a> MemberName<'a> {
+    /// The value the instruction names the member with, or none when it names
+    /// no member at all.
+    fn value(self) -> Option<&'a Variant> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Empty(_) => None,
+        }
+    }
+
+    /// The text the name stands for: the text it is, or the conversion the
+    /// value needs.
+    fn text(self) -> Result<Cow<'a, TjsString>, Unwind> {
+        match self {
+            Self::Value(value) => text_of(value),
+            Self::Empty(text) => Ok(Cow::Borrowed(text)),
+        }
     }
 }
 
-/// The name a member instruction passes to an object, or the conversion failure
-/// a value with no text raises.
-fn text_of(name: &Variant) -> Result<TjsString, Unwind> {
-    name.to_string()
-        .map_err(|error| op::refused_conversion(error, name))
+/// The name a member instruction reaches for: a constant-area slot for the
+/// direct form and a register for the indirect one.
+fn name_of<'a>(
+    machine: &'a Machine,
+    code: &'a Code,
+    frame: &'a Frame,
+    name: &Name,
+) -> MemberName<'a> {
+    match name {
+        Name::Constant(index) => MemberName::Value(code.value(*index)),
+        Name::Register(slot) => MemberName::Value(frame.slot(*slot)),
+        Name::None => MemberName::Empty(machine.empty_name()),
+    }
+}
+
+/// The text a name value stands for, or the conversion failure a value with no
+/// text raises.
+///
+/// A text is the name itself, so a lookup reads the constant the instruction
+/// already holds; every other value is converted here and nowhere else, and an
+/// octet is the one value with no text at all.
+fn text_of(value: &Variant) -> Result<Cow<'_, TjsString>, Unwind> {
+    match value {
+        Variant::String(text) => Ok(Cow::Borrowed(text)),
+        value => value
+            .to_string()
+            .map(Cow::Owned)
+            .map_err(|error| op::refused_conversion(error, value)),
+    }
 }
 
 /// Whether the name begins with a decimal digit, which is the test for a
@@ -619,16 +673,6 @@ pub(super) fn member_not_found(name: &TjsString) -> Unwind {
     Unwind::raised(Raise::MemberNotFound).with_text(name.clone())
 }
 
-/// The value the instruction names a member with: a constant-area slot for the
-/// direct form and a register for the indirect one.
-fn value_of(code: &Code, frame: &Frame, name: &Name) -> Variant {
-    match name {
-        Name::Constant(index) => code.value(*index).clone(),
-        Name::Register(slot) => frame.slot(*slot).clone(),
-        Name::None => Variant::Void,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,16 +697,21 @@ mod tests {
         Variant::Integer(value)
     }
 
+    /// The name a test reaches a member with.
+    fn named(value: &Variant) -> MemberName<'_> {
+        MemberName::Value(value)
+    }
+
     /// A text's length is its number of units
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:57-63`).
     #[test]
     fn a_texts_length_is_its_units() {
         assert!(same(
-            &string_get(&TjsString::from("abc"), &text("length")).expect("a length"),
+            &string_get(&TjsString::from("abc"), named(&text("length"))).expect("a length"),
             &integer(3)
         ));
         assert!(same(
-            &string_get(&TjsString::from(""), &text("length")).expect("a length"),
+            &string_get(&TjsString::from(""), named(&text("length"))).expect("a length"),
             &integer(0)
         ));
     }
@@ -674,20 +723,23 @@ mod tests {
     fn a_texts_index_answers_a_unit_and_the_end_is_empty() {
         let source = TjsString::from("abc");
         assert!(same(
-            &string_get(&source, &integer(1)).expect("the second unit"),
+            &string_get(&source, named(&integer(1))).expect("the second unit"),
             &text("b")
         ));
         assert!(same(
-            &string_get(&source, &text("1")).expect("a decimal name"),
+            &string_get(&source, named(&text("1"))).expect("a decimal name"),
             &text("b")
         ));
         assert!(same(
-            &string_get(&source, &integer(3)).expect("the end"),
+            &string_get(&source, named(&integer(3))).expect("the end"),
             &text("")
         ));
-        assert!(refused(string_get(&source, &integer(4)), Raise::RangeError));
         assert!(refused(
-            string_get(&source, &integer(-1)),
+            string_get(&source, named(&integer(4))),
+            Raise::RangeError
+        ));
+        assert!(refused(
+            string_get(&source, named(&integer(-1))),
             Raise::RangeError
         ));
     }
@@ -697,7 +749,7 @@ mod tests {
     #[test]
     fn a_text_answers_no_other_member() {
         assert!(refused(
-            string_get(&TjsString::from("abc"), &text("nope")),
+            string_get(&TjsString::from("abc"), named(&text("nope"))),
             Raise::MemberNotFound
         ));
     }
@@ -707,19 +759,19 @@ mod tests {
     #[test]
     fn a_text_write_is_a_refused_access() {
         assert_eq!(
-            write_refused(&text("length")).fault(),
+            write_refused(named(&text("length"))).fault(),
             Fault::Raised(Raise::AccessDenied)
         );
         assert_eq!(
-            write_refused(&text("1")).fault(),
+            write_refused(named(&text("1"))).fault(),
             Fault::Raised(Raise::AccessDenied)
         );
         assert_eq!(
-            write_refused(&integer(1)).fault(),
+            write_refused(named(&integer(1))).fault(),
             Fault::Raised(Raise::AccessDenied)
         );
         assert_eq!(
-            write_refused(&text("nope")).fault(),
+            write_refused(named(&text("nope"))).fault(),
             Fault::Raised(Raise::MemberNotFound)
         );
     }
@@ -730,22 +782,25 @@ mod tests {
     fn a_byte_strings_index_answers_a_byte() {
         let source = Octet::from_slice(b"ABC");
         assert!(same(
-            &octet_get(&source, &text("length")).expect("a length"),
+            &octet_get(&source, named(&text("length"))).expect("a length"),
             &integer(3)
         ));
         assert!(same(
-            &octet_get(&source, &integer(1)).expect("the second byte"),
+            &octet_get(&source, named(&integer(1))).expect("the second byte"),
             &integer(66)
         ));
         assert!(same(
-            &octet_get(&source, &text("2")).expect("a decimal name"),
+            &octet_get(&source, named(&text("2"))).expect("a decimal name"),
             &integer(67)
         ));
         assert!(
-            refused(octet_get(&source, &integer(3)), Raise::RangeError),
+            refused(octet_get(&source, named(&integer(3))), Raise::RangeError),
             "a byte string has no empty end"
         );
-        assert!(refused(octet_get(&source, &integer(-1)), Raise::RangeError));
+        assert!(refused(
+            octet_get(&source, named(&integer(-1))),
+            Raise::RangeError
+        ));
     }
 
     /// A byte string cannot be written either
@@ -753,11 +808,11 @@ mod tests {
     #[test]
     fn a_byte_string_write_is_a_refused_access() {
         assert_eq!(
-            write_refused(&text("length")).fault(),
+            write_refused(named(&text("length"))).fault(),
             Fault::Raised(Raise::AccessDenied)
         );
         assert_eq!(
-            write_refused(&integer(0)).fault(),
+            write_refused(named(&integer(0))).fault(),
             Fault::Raised(Raise::AccessDenied)
         );
     }
@@ -767,7 +822,7 @@ mod tests {
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1876-1882`).
     #[test]
     fn the_direct_type_of_a_texts_length_is_integer() {
-        let length = string_get(&TjsString::from("abc"), &text("length")).expect("a length");
+        let length = string_get(&TjsString::from("abc"), named(&text("length"))).expect("a length");
         assert!(same(&type_of_value(&length), &text("Integer")));
     }
 
@@ -778,7 +833,7 @@ mod tests {
     /// object model's recorded `string_subscript_typeof`).
     #[test]
     fn the_indirect_type_of_a_texts_subscript_is_the_character() {
-        let character = string_get(&TjsString::from("abc"), &integer(1)).expect("a unit");
+        let character = string_get(&TjsString::from("abc"), named(&integer(1))).expect("a unit");
         assert!(same(&character, &text("b")));
         assert!(
             !same(&type_of_value(&character), &text("b")),
@@ -791,7 +846,7 @@ mod tests {
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1931-1937`).
     #[test]
     fn the_indirect_type_of_a_byte_strings_subscript_is_integer() {
-        let byte = octet_get(&Octet::from_slice(b"ABC"), &integer(1)).expect("a byte");
+        let byte = octet_get(&Octet::from_slice(b"ABC"), named(&integer(1))).expect("a byte");
         assert!(same(&type_of_value(&byte), &text("Integer")));
     }
 
@@ -827,7 +882,7 @@ mod tests {
                 &machine,
                 &target,
                 Form::Direct,
-                &name,
+                named(&name),
                 MemberFlags::NONE,
                 None,
             ),
@@ -837,7 +892,7 @@ mod tests {
             &machine,
             &target,
             Form::Direct,
-            &name,
+            named(&name),
             &integer(7),
             MemberFlags::ENSURE,
             None,
@@ -847,7 +902,7 @@ mod tests {
             &machine,
             &target,
             Form::Direct,
-            &name,
+            named(&name),
             MemberFlags::NONE,
             None,
         )
