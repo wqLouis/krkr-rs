@@ -747,21 +747,67 @@ impl Registers {
             slot.index() < self.len,
             "a decoded slot names a register the block holds"
         );
-        // SAFETY: the proof is `slot`'s, and `store` returns on the discard
-        // value before it reaches this, so the index is one the block holds.
+        // SAFETY: the proof is `slot`'s, and `store` passes no place for the
+        // discard value, so the index it reaches this with is one the block
+        // holds.
         unsafe { &mut *self.base.add(slot.index()) }
     }
 
     /// Writes a decoded slot, and nothing when the instruction keeps no result.
+    ///
+    /// The value is either the one the instruction holds or the one it names
+    /// elsewhere; [`Written`] is the one write either of them takes.
     #[inline(always)]
-    pub(super) fn store(self, slot: Slot, value: Variant) {
+    pub(super) fn store(self, slot: Slot, value: impl Written) {
         if slot == Slot::DISCARD {
-            value.clear();
+            value.discard();
             return;
         }
         // the slot writes the new value and then releases the value it held
-        self.slot_mut(slot).replace(value);
+        value.write(self.slot_mut(slot));
     }
+}
+
+/// The value a register write takes: the value the instruction holds, or the
+/// value it names where that value lies.
+///
+/// An instruction that made its result writes the value it holds; one that
+/// copies a register or a constant writes the value it named, and the register
+/// takes a copy of it. Both end in [`Variant::replace`], which is the one write:
+/// the value the register held is released there, and a copy a text, an octet or
+/// an object takes is the increment of the handle it carries.
+pub(super) trait Written {
+    /// Writes the value into the register.
+    fn write(self, place: &mut Variant);
+
+    /// Releases the value when no register keeps the result.
+    fn discard(self);
+}
+
+impl Written for Variant {
+    #[inline(always)]
+    fn write(self, place: &mut Variant) {
+        place.replace(self);
+    }
+
+    #[inline(always)]
+    fn discard(self) {
+        // no register keeps the result, so the value the instruction made is
+        // released here
+        self.clear();
+    }
+}
+
+impl Written for &Variant {
+    #[inline(always)]
+    fn write(self, place: &mut Variant) {
+        // a value the instruction only named stays where it lies: the register
+        // takes a copy of it
+        place.replace(self.clone());
+    }
+
+    #[inline(always)]
+    fn discard(self) {}
 }
 
 /// One call's register window.
@@ -833,13 +879,14 @@ impl Frame {
         let declared = usize::try_from(code.func_decl_arg_count)
             .map_err(|_| Fault::Broken("a declared argument count is negative"))?;
         for index in 0..declared {
-            let value = match argv.get(index)? {
-                Some(value) => value.clone(),
-                None => Variant::Void,
-            };
-            let index = i64::try_from(index)
+            let register = i64::try_from(index)
                 .map_err(|_| Fault::Broken("a declared argument count is too large"))?;
-            frame.put(base - 3 - index, value);
+            match argv.get(index)? {
+                // the argument stays where the caller laid it, and the frame
+                // takes a copy of it
+                Some(value) => frame.put(base - 3 - register, value),
+                None => frame.put(base - 3 - register, Variant::Void),
+            }
         }
         // the named collapse argument: an array of the surplus arguments
         if code.func_decl_collapse_base >= 0 {
@@ -873,14 +920,14 @@ impl Frame {
     /// This is the frame setup's writer: an argument past the window's low end
     /// was the caller's to place, and a frame with no caller places nothing, so
     /// the register stays absent rather than the call failing.
-    fn put(&mut self, index: i64, value: Variant) {
+    fn put(&mut self, index: i64, value: impl Written) {
         // a register below the base belongs to the caller, and a frame with no
         // caller places nothing, so the write is skipped rather than failed
         let Some(index) = usize::try_from(index).ok() else {
             return;
         };
         if let Some(cell) = self.block.get_mut(index) {
-            cell.replace(value);
+            value.write(cell);
         }
     }
 
@@ -973,7 +1020,7 @@ impl Frame {
 
     /// Writes a decoded slot, and nothing when the instruction keeps no result.
     #[inline(always)]
-    pub(super) fn store(&mut self, slot: Slot, value: Variant) {
+    pub(super) fn store(&mut self, slot: Slot, value: impl Written) {
         self.registers().store(slot, value);
     }
 
