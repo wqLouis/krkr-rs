@@ -1113,7 +1113,22 @@ between 1.33 and 1.39. Two further runs were disturbed by load from another
 build on the host; their ratios (1.3525 and 1.1168) are recorded in the
 report rather than dropped.
 
-**Where the time goes on the Rust side.**
+**What this comparison can no longer be made against.** The reference's own
+compile path was a C++ lexer, parser and code generator; that code is gone from
+this tree (the C1–C3 columns deleted it), and `tTJSScriptBlock::Parse` now calls
+`BuildFromRustImage` (`crates/tjs/cpp/tjs2/tjsScriptBlock.cpp:560`, `:824`),
+which compiles with the Rust front end (`tjs2_script_compile`) and then adapts
+the image and writes bytecode. So the two numbers above are the record of a state
+this tree no longer has, and the 1.356× cannot be re-measured or refuted here.
+
+What can be measured now is the cost of the adapter: `crates/tjs/examples/front_end.rs`
+compiles the same decoded text with the bare Rust front end (`tjs::vm::compile`)
+and through the compiled VM's entry (`Tjs2Engine::compile_script`, which is Rust
+front end + image adaptation + bytecode export). Over the game's 54 scripts
+(61 789 lines, 1 722 549 bytes of UTF-8): **89.8 ms against 140.2 ms, 1.56×
+(bare : adapted; geometric mean over the 50 rows whose spread admitted a ratio:
+1.615, replicated at 1.534 and 1.562)**. That is the price of the export path, not
+a front-end comparison — there is only one front end left.**Where the time goes on the Rust side.**
 
 | | share |
 |---|---|
