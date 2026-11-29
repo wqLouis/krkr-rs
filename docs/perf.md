@@ -1358,7 +1358,64 @@ and the primitive-level harness is where the cause is looked for.
 
 ---
 
-## 7. The render path
+### 6.7 The dispatch was never the problem: the value layer's calling convention was
+
+**Status: landed and measured.** The rows below are the corpus of §6.6.
+
+A dispatch in this interpreter is ~13 ns against the engine's ~3.6 ns, and the
+obvious reading — too many instructions per dispatch, too many dispatches per
+loop — is wrong, twice measured:
+
+* **The instruction count does not predict the time.** A whole extra dispatch
+  injected into a loop costs 2.7 ns; deleting 18 instructions per iteration
+  costs zero. The loop has slack, and removing work just fills it.
+* **The dispatch mechanism is not the cost.** The tag jump table mispredicts
+  0.028 times per iteration (1 in 36) and the run has 7 633 L1i misses. IPC
+  was 1.81 before the changes below and 2.00 after, with the instruction count
+  flat.
+
+What a dispatch *is* — the static counts of the four instructions a
+ten-thousand-iteration loop runs, read off the real path in a debugger — shows
+where the fat actually is:
+
+| fused instruction | instructions | what it does |
+|---|---:|---|
+| `ConstLessJumpIfNotFlag` | 106 | the loop-head test |
+| `CopyOperateReg` | 145 | a copy and the operator it feeds |
+| `StepRegUpJump` | 87 | the step and the back edge |
+| `Copy` | 46 | one copy |
+
+The cost is one **register update**, about 66 cycles for `i = i + 1`:
+load the slot → compute through a stack temporary → store the tag → reload the
+tag → reload the payload → call the drop glue → store. Three causes, all in
+the value layer rather than in the interpreter:
+
+1. `Result<Variant, Unwind>` is larger than a `Variant`, so every fallible
+   value operation returned through a memory temporary (sret).
+2. Every register write called **out-of-line drop glue**, which first loads
+   the old tag, on the loop-carried chain.
+3. The arithmetic paths rebuilt values byte by byte from stack temps.
+
+The changes, each its own same-window A/B on `rust_ns`:
+
+| change | effect |
+|---|---|
+| register window handed to the loop once; a store writes before it drops | locals −9.3%, dictionary −8.0%, parsenum −8.0%, array −7.8%, property −7.0% |
+| hot value operations inline, `Option<Variant>` fast path, no sret | locals −10.3%, parsenum −6.9%, compare −5.2%, array/call −4.8% |
+| one copy of the comparison rule; compare dispatch calls out to nothing | compare −3.1%, rest inside layout noise |
+| a plain value schedules no drop (`forget` in `clear`/`release_handle`) | 25 drop-glue branches in `execute` → 0; per-write static count 16 → 12 and 29 → 25 |
+
+Across the batch `locals` went 562 → ~420 µs (−25%) and the instruction count
+per dispatch 71 → 56.
+
+**The lesson to keep.** Reducing the dispatch count is not a win by itself:
+fusion of the same loop took it from six dispatches an iteration to four
+(−33% dispatches) and the time fell 5.9%, because the two removed were the
+cheapest. Measure cycles per register update, not instructions per dispatch,
+and check the value layer's calling convention before touching the loop. The
+one shape that would make a dispatch genuinely cheaper — threading the
+dispatches through the stream, or a register window in registers — is the one
+this project's rules exclude (no inline asm, no per-architecture `cfg`).## 7. The render path
 
 ### 7.1 The dirty region: a pixel write must not re-upload the whole image
 
