@@ -256,8 +256,13 @@ fn global_exists(ctx: &CompatCtx, name: &str) -> bool {
     // `typeof global.<name>` reports an absent member as `"undefined"`; the
     // bare `typeof <name>` spelling reads the name as an ordinary variable,
     // and an unknown global raises instead of answering.
-    match engine.eval(&format!("typeof global.{name}"), "motion_player") {
-        Ok(TjsValue::String(kind)) => kind != "undefined",
+    let expression = format!("typeof global.{name}");
+    match ScriptScope::new(engine, ctx).evaluate(
+        &expression,
+        "motion_player",
+        ScriptOptions::default(),
+    ) {
+        Ok(RetainedValue::Value(TjsValue::String(kind))) => kind != "undefined",
         Ok(_) => true,
         Err(_) => false,
     }
@@ -270,8 +275,12 @@ fn member_exists(ctx: &CompatCtx, object: &str, member: &str) -> bool {
     // The last member of the chain is read with the must-exist semantics,
     // so an absent member answers `"undefined"` instead of raising.
     let expression = format!("typeof global.{object}.{member}");
-    match engine.eval(&expression, "motion_player") {
-        Ok(TjsValue::String(kind)) => kind != "undefined",
+    match ScriptScope::new(engine, ctx).evaluate(
+        &expression,
+        "motion_player",
+        ScriptOptions::default(),
+    ) {
+        Ok(RetainedValue::Value(TjsValue::String(kind))) => kind != "undefined",
         _ => false,
     }
 }

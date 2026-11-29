@@ -194,6 +194,84 @@ fn a_script_class_extends_a_native_class() {
     );
 }
 
+/// A missing member read on a class object is absent, and does not continue to
+/// the receiver's global object.
+///
+/// The engine's member read answers the member the object holds and nothing
+/// else: a name the class object does not hold is `TJS_E_MEMBERNOTFOUND`, and
+/// a global member of the same name is a different object's member
+/// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1311`). The read is
+/// handed the frame's receiver (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1400-1428`),
+/// but that receiver is the property getter's `this`; it is not a second place
+/// to look for the name. `typeof` therefore answers `undefined` from its
+/// member-not-found arm (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1865-1904`),
+/// and a plain read raises the member-not-found error. An instance answers the
+/// same way, and a dictionary's absent member still reads as `void`
+/// (`reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:735-743`).
+const MISSING_MEMBER_SCRIPT: &str = r#"
+var Missing = 99;
+class Hidden { function Hidden() { } }
+global.Hidden = Hidden;
+class Scripted { function Scripted() { } }
+var scripted = new Scripted();
+var dictionary = new Dictionary();
+var report = "";
+function note(label, value) { report += label + "=" + value + ";"; }
+try { note("class_typeof", typeof global.ProbeBase.Missing); } catch (e) { note("class_typeof", "raise"); }
+try { var classRead = global.ProbeBase.Missing; note("class_read", "read"); } catch (e) { note("class_read", "raise"); }
+try { note("class_global_typeof", typeof global.ProbeBase.Hidden); } catch (e) { note("class_global_typeof", "raise"); }
+try { var classGlobalRead = global.ProbeBase.Hidden; note("class_global_read", "read"); } catch (e) { note("class_global_read", "raise"); }
+try { note("script_class_typeof", typeof global.Scripted.Missing); } catch (e) { note("script_class_typeof", "raise"); }
+try { var scriptClassRead = global.Scripted.Missing; note("script_class_read", "read"); } catch (e) { note("script_class_read", "raise"); }
+try { note("script_instance_typeof", typeof scripted.Missing); } catch (e) { note("script_instance_typeof", "raise"); }
+try { var scriptInstanceRead = scripted.Missing; note("script_instance_read", "read"); } catch (e) { note("script_instance_read", "raise"); }
+try { note("dictionary_typeof", typeof dictionary.Missing); } catch (e) { note("dictionary_typeof", "raise"); }
+try { var dictionaryRead = dictionary.Missing; note("dictionary_read", "read"); } catch (e) { note("dictionary_read", "raise"); }
+return report;
+"#;
+
+/// The engine's recorded answer for `MISSING_MEMBER_SCRIPT`.
+///
+/// The class object's absent names are `undefined` through `typeof` and raise
+/// through a plain read, even while `global.Missing` and `global.Hidden` hold
+/// values; the script class and its instance answer the same; the dictionary
+/// instance reads its absent member as `void`.
+const MISSING_MEMBER_ANSWER: &str = "class_typeof=undefined;class_read=raise;class_global_typeof=undefined;class_global_read=raise;script_class_typeof=undefined;script_class_read=raise;script_instance_typeof=undefined;script_instance_read=raise;dictionary_typeof=undefined;dictionary_read=read;";
+
+#[test]
+fn a_missing_class_member_does_not_fall_through_to_the_global_object() {
+    let _lock = vm_lock();
+    {
+        let engine = Tjs2Engine::new().expect("the engine starts");
+        engine
+            .register_native_class_instance(&probe_builder())
+            .expect("the native class registers");
+        let answer = engine
+            .exec_script_cpp(MISSING_MEMBER_SCRIPT, "missing_member_engine")
+            .expect("the engine runs the script");
+        assert_eq!(text(answer), MISSING_MEMBER_ANSWER);
+    }
+    let engine = Rc::new(Tjs2Engine::new().expect("the engine starts"));
+    engine
+        .register_native_class_instance(&probe_builder())
+        .expect("the native class registers");
+    let answer = run_with_members_options(
+        Rc::clone(&engine),
+        MISSING_MEMBER_SCRIPT,
+        "missing_member_rust",
+        global_members(),
+        ScriptOptions::default(),
+    )
+    .unwrap_or_else(|failure| panic!("the Rust executor failed: {}", failure.diagnostic()));
+    assert_eq!(
+        answer
+            .to_string()
+            .expect("the answer has a text")
+            .to_string(),
+        MISSING_MEMBER_ANSWER
+    );
+}
+
 /// A script write to a native property is the native instance's state, so a
 /// later native call reads the value that was written rather than a snapshot
 /// taken before it.

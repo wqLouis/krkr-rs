@@ -689,11 +689,12 @@ impl CHandle {
         let root = self.root()?;
         let answer = read_member(&self.engine, self.id(), &name.to_string(), flags, &root);
         // An instance member of a native class lives on the receiver's object,
-        // and the class object's own read cannot carry a receiver. When the
-        // read through the class refuses, the receiver is the object the
-        // member belongs to.
+        // and the class object's own read cannot carry a receiver. Only a name
+        // the class object holds can be such a member: a name it does not hold
+        // is absent, and the reader's receiver is not a second place to look.
         if answer.is_err()
             && let Some(receiver) = objthis
+            && self.holds_member(name)
         {
             let receiver_id = match receiver.engine_id() {
                 Some(id) => Some(id),
@@ -709,6 +710,14 @@ impl CHandle {
             }
         }
         answer
+    }
+
+    /// Whether this object holds `name` itself, without asking the receiver.
+    fn holds_member(&self, name: &TjsString) -> bool {
+        let flags = crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST;
+        self.engine
+            .member_read_exact(self.id(), &name.to_string(), flags)
+            .is_ok_and(|shape| !matches!(shape, crate::MemberShape::Absent))
     }
 
     /// Stores one member on the engine object, with the flags the write

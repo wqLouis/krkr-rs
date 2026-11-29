@@ -128,7 +128,7 @@ is named; `rt` counts call sites inside the Rust runtime
 
 | entry | C++ | wrapper | callers | what it does |
 |---|---|---|---|---|
-| `tjs2_eval` | `:2235` (`eval_decoded` `:2193`) | `eval_with_context_result` | **9** production sites left after step 2: `eval_retained` 6 + `eval_retained_with_context` 1 + `eval` 2 (4 blocked, 3 conditional, 2 refused); the other 19 expression sites call the Rust entry; plus 17 examples | `tTJS::EvalExpression` → the C++ script cache → the C++ executor, which runs the image the Rust front end built |
+| `tjs2_eval` | `:2235` (`eval_decoded` `:2193`) | `eval_with_context_result` | **7** production sites left after step 2: `eval_retained` 6 + `eval_retained_with_context` 1 (4 blocked, 3 conditional); the other 21 expression sites call the Rust entry; plus 17 examples | `tTJS::EvalExpression` → the C++ script cache → the C++ executor, which runs the image the Rust front end built |
 | `tjs2_exec_script` | `:2164` (`exec_script_decoded` `:2109`) | `exec_script_cpp_with_context` (reached by both `exec_script` and `exec_script_cpp`), `exec_script_discard_cpp`, `exec_script_retained_cpp_with_context` | **8** in `src` (the natives that run text through the handle, e.g. `dirlist`, `json`, `save_struct`), plus 37 test/oracle files on the `_cpp` names | The compiled VM's script entry |
 | `tjs2_compile_script` | `:2290` | `compile_script` | 1 (`Scripts.compileStorage`, `natives/scripts.rs`) | `tTJS::CompileScript` → `tTJSScriptBlock::Compile` + `ExportByteCode`, writing a `TJS2100` container to a storage |
 | `tjs2_dump` | `:2352` | `dump` | 1 (`Scripts.dump`) | `tTJS::Dump` → `tjsDisassemble.cpp` prints every live script block |
@@ -139,7 +139,7 @@ is named; `rt` counts call sites inside the Rust runtime
 | `tjs2_compile_time` | `:2288` | `compile_date_time` | 1 (`System.getAboutString`) | `__TIME__` of the translation unit |
 
 Both executor entries are on the compiled VM in this base: `exec_script` and
-the nine remaining `eval_retained`/`eval` sites run a C++ block; the 19
+the seven remaining `eval_retained` sites run a C++ block; the 21
 expression sites moved in step 2 run the Rust executor. The Rust executor is
 reachable as `exec_script_rust`,
 `exec_script_discard_rust`, `exec_script_retained_rust_with_context` and
@@ -352,7 +352,7 @@ writes only an eval result made (`:2196`, `:1267`).
 `ScriptScope::evaluate`, `crates/compat/src/script.rs`). The step is
 `exec_script_with_context` and `eval_with_context_result` calling them: the 8
 script sites move in one place, and the 28 expression sites are the table below
-(19 moved, 2 refused, 3 conditional, 4 blocked until step 6).
+(21 moved, 3 conditional, 4 blocked until step 6).
 
 **The 28 expression sites, by result use.** `eval_wide` has no call site left
 (the wide entries went in step 1), and `eval_retained_cached` has no production
@@ -378,8 +378,8 @@ is blocked until step 6.
 | `crates/compat/src/natives/visual/layer/mod.rs:3765` | `new Font()` | Engine `Font`; cached in `LayerInst.font_object`. | **DONE** — `ScriptScope::evaluate`; `new Font()` reports class `Font` on both entries. |
 | `crates/compat/src/natives/visual/layer/util.rs:454` | `new Rect()` | Engine `Rect`; fields set and the id emitted. | **DONE** — `ScriptScope::evaluate`; `new Rect()` reports class `Rect` on both entries. |
 | `crates/compat/src/natives/plugins/motion_player/helpers.rs:664` | generic `eval_object` | Engine `EmotePlayer`/`Motion.LayerGetter`/`Motion.ResourceManager`; native class instances. | **DONE** — `ScriptScope::evaluate`; `new Motion.LayerGetter()`/`ResourceManager`/`EmotePlayer` report the same native classes on both entries. |
-| `crates/compat/src/natives/plugins/motion_player/mod.rs:258` | `typeof global.<name>` | String scalar. | **REFUSED** — the Rust member read resolves a missing `Motion.<member>` through the receiver's global object and answers `"Object"`; the registration check then skips the attach and `new Motion.ResourceManager` fails. Stays on C++. |
-| `crates/compat/src/natives/plugins/motion_player/mod.rs:272` | `typeof global.<object>.<member>` | String scalar. | **REFUSED** — same receiver-fallback difference as `:258`; the existence test reports the global class as a `Motion` member. Stays on C++. |
+| `crates/compat/src/natives/plugins/motion_player/mod.rs:258` | `typeof global.<name>` | String scalar. | **DONE** — `ScriptScope::evaluate`; a missing `Motion.<member>` answers `"undefined"` on both entries, so the registration attaches the class; `resource_manager_allocates_and_releases_layer_ids` covers the plugin. |
+| `crates/compat/src/natives/plugins/motion_player/mod.rs:272` | `typeof global.<object>.<member>` | String scalar. | **DONE** — `ScriptScope::evaluate`; the same class-member absence now answers `"undefined"` on both entries, and the existence test no longer reports the global class as a `Motion` member. |
 | `crates/compat/src/natives/plugins/motion_player/mod.rs:291` | internal class name | Engine class object; attached under `Motion` and dropped. | **DONE** — `ScriptScope::evaluate`; the internal class object resolves `SAME` on both entries. |
 | `crates/compat/src/natives/plugins/motion_player/mod.rs:363` | `Motion` | Engine `Motion` class object; registration handle, dropped. | **DONE** — `ScriptScope::evaluate`; `Motion` resolves `SAME` on both entries. |
 | `crates/compat/src/natives/plugins/save_struct/mod.rs:547` | `NAMESPACE_NAME` | Engine dictionary from the C++ `exec_script` install; cached in `SaveStructState.namespace`. Safe only while `exec_script` stays C++. | **CONDITIONAL** (C++-owned) — not migrated while `exec_script` stays C++. |
@@ -391,11 +391,11 @@ is blocked until step 6.
 | `crates/compat/src/natives/plugins/window_ex/system.rs:82` | `System` | Engine `System` class object; `metrics` dictionary attached. | **DONE** — `ScriptScope::evaluate`; `System` resolves `SAME` on both entries. |
 | `crates/compat/src/natives/plugins/window_ex/window.rs:865` | `Window` | Engine `Window` class object; `_Notifications` attached. | **DONE** — `ScriptScope::evaluate`; `Window` resolves `SAME` on both entries. |
 
-**Landed and refused.** The 19 migrated sites are: `kag` 2, `visual/draw_device`
-1, `layer_ex` 4, `motion_player` 3, `scripts_ex` 1, `tree_owner` 1,
-`win32_dialog` 1, `window_ex` 3, `visual/font` 1 and `visual/layer` 2. The two
-`motion_player` `typeof` sites are refused and stay on the C++ entry; so do the
-three conditional helpers and the four blocked sites. Nothing else moved.
+**Landed.** The 21 migrated sites are: `kag` 2, `visual/draw_device`
+1, `layer_ex` 4, `motion_player` 5, `scripts_ex` 1, `tree_owner` 1,
+`win32_dialog` 1, `window_ex` 3, `visual/font` 1 and `visual/layer` 2. The
+three conditional helpers and the four blocked sites stay on the C++ entry.
+Nothing else moved.
 
 The `json` and `save_struct` rows are safe only while `exec_script` stays on
 the compiled VM; a change that flips both executor entries adds those stored
@@ -406,18 +406,15 @@ helpers to the blocked set with the four above.
 `motion_player/player` are test code, and `eval_retained_cached` has only
 `tests/cached_expression.rs`. None is a production site.
 
-**Conclusion.** Step 2 moved **19** of the 24 sites the census called safe.
+**Conclusion.** Step 2 moved **21** of the 24 sites the census called safe.
 Each calls `ScriptScope::evaluate`, which is
 `runtime::engine::eval_with_members_options` plus
-`runtime::engine::retained_value_with_members` for the answer. The five that
-did not move are the three **conditional** C++-owned helpers (`json`,
-`save_struct` ×2) and the two **refused** `motion_player` existence checks:
-the Rust member read fails back to the receiver's global object, so a missing
-`Motion.<member>` reads as `"Object"` and registration skips the attach. The
-four **blocked** sites still need step 6 or an explicit C++ eval entry. The
-nine production sites still on `tjs2_eval` are therefore 6 `eval_retained`
-(3 blocked + 3 conditional), 1 `eval_retained_with_context` (blocked) and the
-2 refused `eval` sites.
+`runtime::engine::retained_value_with_members` for the answer. The three that
+did not move are the **conditional** C++-owned helpers (`json`,
+`save_struct` ×2). The four **blocked** sites still need step 6 or an explicit
+C++ eval entry. The seven production sites still on `tjs2_eval` are therefore
+6 `eval_retained` (3 blocked + 3 conditional) and 1
+`eval_retained_with_context` (blocked).
 
 Two consequences to decide in the same change:
 
