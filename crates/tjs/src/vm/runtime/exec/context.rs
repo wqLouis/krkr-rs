@@ -76,7 +76,7 @@ use std::rc::{Rc, Weak};
 use crate::vm::codegen::context::{ContextType, SourcePos};
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
-use crate::vm::runtime::variant::{Closure, Variant};
+use crate::vm::runtime::variant::{Closure, Target, Variant};
 
 use super::Fault;
 use super::Machine;
@@ -133,11 +133,19 @@ pub fn add_class_name(frame: &mut Frame, target: Slot, name: Slot) -> Result<(),
             return Err(Unwind::raised(super::Raise::Convert { to: "Object" }).with_value(&named));
         }
     };
-    // a value with no text names the empty class, which is what the engine's
-    // null string becomes
-    let name = value
-        .to_string()
-        .unwrap_or_else(|_no_text| TjsString::new());
+    // a void names the empty class, which is what the engine's null string
+    // becomes; every other value must already be a text, because the name is
+    // read without converting an integer, a real, an octet or an object
+    let name = match &value {
+        Variant::Void => TjsString::new(),
+        Variant::String(text) => text.clone(),
+        Variant::Integer(_) | Variant::Real(_) | Variant::Octet(_) | Variant::Object(_) => {
+            return Err(Unwind::raised(super::Raise::Convert {
+                to: Target::Text.name(),
+            })
+            .with_value(&value));
+        }
+    };
     object.add_class_name(&name).map_err(Unwind::from)
 }
 
@@ -916,6 +924,50 @@ mod tests {
         assert_eq!(instance.class_names(), vec![text("C")]);
         assert_eq!(instance.is_instance_of(&text("C"), None), Ok(true));
         assert_eq!(instance.is_instance_of(&text("Other"), None), Ok(false));
+    }
+
+    /// `ADDCI` reads the class name as a text: a byte string has no text and
+    /// raises the conversion rather than naming the empty class
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2245-2254`,
+    /// `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1970-1984`,
+    /// `reference/krkr2/cpp/core/tjs2/tjsVariant.h:777-789`).
+    #[test]
+    fn addci_refuses_a_class_name_with_no_text() {
+        let instance = Rc::new(CustomObject::new(Vec::new()));
+        let handle: Rc<dyn Dispatch> = instance.clone();
+        let octet = Variant::Octet(crate::vm::runtime::octet::Octet::from_slice(&[0x01]));
+        let code = code_of(
+            vec![
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::ADDCI,
+                register(1),
+                register(2),
+                vm::RET,
+            ],
+            vec![Variant::Object(Closure::new(handle)), octet.clone()],
+        );
+        let mut machine = super::super::Machine::new();
+        let unwind = machine
+            .run(&code, None, &[])
+            .expect_err("the class name has no text");
+        assert_eq!(
+            unwind.fault(),
+            Fault::Raised(super::super::Raise::Convert {
+                to: Target::Text.name()
+            })
+        );
+        assert!(same(
+            unwind
+                .value()
+                .expect("the raise carries the value it was asked of"),
+            &octet
+        ));
+        assert!(instance.class_names().is_empty());
     }
 
     /// A name added to a class joins the chain both of its readers walk, so an
