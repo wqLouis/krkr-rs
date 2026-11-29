@@ -497,20 +497,56 @@ pub enum Op {
         /// The instruction index the flag's falsity jumps to.
         target: usize,
     },
-    /// `%d = #v` followed by `%l < %r` whose left operand is `%d`, as one
+    /// `%d = #v` followed by `%l < %r` one of whose operands is `%d`, as one
     /// instruction.
     ///
     /// The constant is stored before the comparison runs, so the register the
-    /// comparison reads is the one the store wrote, whichever registers the two
-    /// halves share.
+    /// comparison reads is the one the store wrote, whichever operand it is.
     ConstLess {
-        /// The register the constant is stored in, and the comparison's left
-        /// operand.
+        /// The register the constant is stored in.
         dst: Slot,
         /// The constant-area index.
         value: u32,
+        /// The left operand.
+        left: Slot,
         /// The right operand.
         right: Slot,
+    },
+    /// `%t++` followed by the jump that ends a loop, as one instruction.
+    StepRegJump {
+        /// Whether the step is up.
+        up: bool,
+        /// The register the value is in and the result goes to.
+        register: Slot,
+        /// The instruction index the jump goes to.
+        target: usize,
+    },
+    /// `Truth` or `Falsity` followed by the jump that reads the flag it set, as
+    /// one instruction.
+    FlagJumpIfNotFlag {
+        /// Whether the flag takes the value's truth rather than its falsity.
+        truth: bool,
+        /// The value's register.
+        source: Slot,
+        /// The instruction index the flag's falsity jumps to.
+        target: usize,
+    },
+    /// `%d = #v`, `%l < %r` one of whose operands is `%d`, and the jump that
+    /// reads the flag, as one instruction.
+    ///
+    /// The constant is stored before the comparison runs, so the register the
+    /// comparison reads is the one the store wrote, whichever operand it is.
+    ConstLessJumpIfNotFlag {
+        /// The register the constant is stored in.
+        dst: Slot,
+        /// The constant-area index.
+        value: u32,
+        /// The left operand.
+        left: Slot,
+        /// The right operand.
+        right: Slot,
+        /// The instruction index the flag's falsity jumps to.
+        target: usize,
     },
 }
 
@@ -525,7 +561,10 @@ impl Op {
             Self::Jump { target }
             | Self::JumpIfFlag { target }
             | Self::JumpIfNotFlag { target }
-            | Self::LessJumpIfNotFlag { target, .. } => Some(*target),
+            | Self::LessJumpIfNotFlag { target, .. }
+            | Self::StepRegJump { target, .. }
+            | Self::FlagJumpIfNotFlag { target, .. }
+            | Self::ConstLessJumpIfNotFlag { target, .. } => Some(*target),
             Self::Enter(entry) => Some(entry.target),
             _ => None,
         }
@@ -537,7 +576,10 @@ impl Op {
             Self::Jump { target }
             | Self::JumpIfFlag { target }
             | Self::JumpIfNotFlag { target }
-            | Self::LessJumpIfNotFlag { target, .. } => *target = map[*target],
+            | Self::LessJumpIfNotFlag { target, .. }
+            | Self::StepRegJump { target, .. }
+            | Self::FlagJumpIfNotFlag { target, .. }
+            | Self::ConstLessJumpIfNotFlag { target, .. } => *target = map[*target],
             Self::Enter(entry) => entry.target = map[entry.target],
             _ => {}
         }
@@ -727,11 +769,25 @@ pub mod tag {
         76 JNF_WIDE         SIZE_JNF_WIDE          "JumpIfNotFlagWide"        5,
         77 ENTER_WIDE       SIZE_ENTER_WIDE        "EnterWide"                7,
         // the pairs a compiled loop head runs as one instruction each, and the
-        // wide form of the fused compare-and-jump
+        // wide forms of the fused jumps
         78 COPY_OPERATEREG  SIZE_COPY_OPERATEREG   "CopyOperateReg"           8,
         79 LESS_JNF         SIZE_LESS_JNF          "LessJumpIfNotFlag"        7,
         80 LESS_JNF_WIDE    SIZE_LESS_JNF_WIDE     "LessJumpIfNotFlagWide"    9,
-        81 CONST_LESS       SIZE_CONST_LESS        "ConstLess"                9,
+        81 CONST_LESS       SIZE_CONST_LESS        "ConstLess"                11,
+        82 CONST_LESS_JNF   SIZE_CONST_LESS_JNF    "ConstLessJumpIfNotFlag"   13,
+        83 CONST_LESS_JNF_WIDE SIZE_CONST_LESS_JNF_WIDE "ConstLessJumpIfNotFlagWide" 15,
+        // a step and the jump that ends the loop: the low bit is the
+        // direction and the bit above it the distance's width
+        84 STEPREG_UP_JMP   SIZE_STEPREG_UP_JMP    "StepRegUpJump"            5,
+        85 STEPREG_DOWN_JMP SIZE_STEPREG_DOWN_JMP  "StepRegDownJump"          5,
+        86 STEPREG_UP_JMP_WIDE SIZE_STEPREG_UP_JMP_WIDE "StepRegUpJumpWide"    7,
+        87 STEPREG_DOWN_JMP_WIDE SIZE_STEPREG_DOWN_JMP_WIDE "StepRegDownJumpWide" 7,
+        // a flag and the jump that reads it: the low bit is the flag's value
+        // and the bit above it the distance's width
+        88 TRUTH_JNF        SIZE_TRUTH_JNF         "TruthJumpIfNotFlag"       5,
+        89 FALSITY_JNF      SIZE_FALSITY_JNF       "FalsityJumpIfNotFlag"     5,
+        90 TRUTH_JNF_WIDE   SIZE_TRUTH_JNF_WIDE    "TruthJumpIfNotFlagWide"   7,
+        91 FALSITY_JNF_WIDE SIZE_FALSITY_JNF_WIDE  "FalsityJumpIfNotFlagWide" 7,
     ];
 
     // a family's tags are a run whose width is the packing its encoder uses, so
@@ -751,6 +807,14 @@ pub mod tag {
         "a step is three forms of two directions"
     );
     const _: () = assert!(OPERATEMEMBER_D + 2 == OPERATEMEMBER_C);
+    const _: () = assert!(
+        STEPREG_UP_JMP + 3 == STEPREG_DOWN_JMP_WIDE,
+        "a step-and-jump is two directions of two widths"
+    );
+    const _: () = assert!(
+        TRUTH_JNF + 3 == FALSITY_JNF_WIDE,
+        "a flag-and-jump is two flag values of two widths"
+    );
 
     // a family's tags share a length, because the arm that runs the family
     // advances the position past whichever of them it read
@@ -773,6 +837,13 @@ pub mod tag {
     const _: () = assert!(SIZE_STEPMEMBER_DU == SIZE_STEPMEMBER_CU);
     const _: () = assert!(SIZE_OPERATEMEMBER_D == SIZE_OPERATEMEMBER_C);
     const _: () = assert!(SIZE_OPERATEMEMBER_D == SIZE_OPERATEMEMBER_I);
+    const _: () = assert!(SIZE_STEPREG_UP_JMP == SIZE_STEPREG_DOWN_JMP);
+    const _: () = assert!(SIZE_STEPREG_UP_JMP_WIDE == SIZE_STEPREG_DOWN_JMP_WIDE);
+    const _: () = assert!(SIZE_TRUTH_JNF == SIZE_FALSITY_JNF);
+    const _: () = assert!(SIZE_TRUTH_JNF_WIDE == SIZE_FALSITY_JNF_WIDE);
+    const _: () = assert!(SIZE_STEPREG_UP_JMP < SIZE_STEPREG_UP + SIZE_JMP);
+    const _: () = assert!(SIZE_TRUTH_JNF < SIZE_TRUTH + SIZE_JNF);
+    const _: () = assert!(SIZE_CONST_LESS_JNF < SIZE_CONST_LESS + SIZE_JNF);
 
     /// The flags a member read's code names.
     pub fn read_member_flags_of(code: u8) -> MemberFlags {
@@ -1427,23 +1498,21 @@ impl Stream {
     }
 }
 
-/// The instructions, with the pairs that run as one fused.
+/// The instructions, with the runs that execute as one fused.
 ///
-/// A pair is fused only when the instruction that runs second is not the target
+/// A run is fused only when the instruction that runs second is not the target
 /// of a jump or of a protected region: that instruction must stay one the stream
 /// can start at, and fusing deletes it. The instruction that runs first keeps its
-/// position, so a target of it still names the fused instruction.
+/// position, so a target of it still names the fused instruction. A run of three
+/// is fused only when neither of its later instructions is a target.
 ///
-/// # The pairs that are not fused
+/// # The instructions that are not fused
 ///
 /// * `ReadMember` then `Call`: the call takes its receiver from the member it
 ///   names only when the call names one, and a plain call's receiver is the
 ///   frame's. Fusing would have to prove the two receiver rules equal for every
 ///   callee kind, and the call's own work dominates the one dispatch the fuse
 ///   would save.
-/// * `Truth` and `Falsity` then `JumpIfNotFlag`: the three pairs below cover the
-///   loop heads the corpus runs; a fourth family of tags is a second change with
-///   its own measurement.
 /// * `OperateReg` then `JumpIfNotFlag`: the operator raises on a value it cannot
 ///   convert, so the fused instruction would have to keep its own effect and
 ///   report the failure of its second half — and the flag the jump reads is not
@@ -1463,16 +1532,21 @@ fn fused(planned: Vec<Planned>) -> (Vec<Planned>, Vec<usize>) {
     let mut cursor = 0;
     while cursor < planned.len() {
         let first = planned[cursor];
-        let pair = match planned.get(cursor + 1) {
-            Some(next) if !targeted[cursor + 1] => fused_pair(&first.op, &next.op),
+        let third = match planned.get(cursor + 2) {
+            Some(next) if !targeted[cursor + 2] => Some(&next.op),
             _ => None,
         };
-        match pair {
-            Some(op) => {
-                map[cursor] = out.len();
-                map[cursor + 1] = out.len();
+        let run = match planned.get(cursor + 1) {
+            Some(next) if !targeted[cursor + 1] => fused_run(&first.op, &next.op, third),
+            _ => None,
+        };
+        match run {
+            Some((op, width)) => {
+                for entry in &mut map[cursor..cursor + width] {
+                    *entry = out.len();
+                }
                 out.push(Planned { op });
-                cursor += 2;
+                cursor += width;
             }
             None => {
                 map[cursor] = out.len();
@@ -1487,9 +1561,9 @@ fn fused(planned: Vec<Planned>) -> (Vec<Planned>, Vec<usize>) {
     (out, map)
 }
 
-/// The one instruction a pair of instructions becomes, when the pair is one the
-/// encoding carries.
-fn fused_pair(first: &Op, second: &Op) -> Option<Op> {
+/// The one instruction a run of two or three instructions becomes, when the run
+/// is one the encoding carries, and how many instructions the run consumes.
+fn fused_run(first: &Op, second: &Op, third: Option<&Op>) -> Option<(Op, usize)> {
     match (first, second) {
         // the copy writes the register the operator reads first
         (
@@ -1499,26 +1573,79 @@ fn fused_pair(first: &Op, second: &Op) -> Option<Op> {
                 target,
                 source: operand,
             },
-        ) if dst == target => Some(Op::CopyOperateReg {
-            dst: *dst,
-            source: *source,
-            operator: *operator,
-            operand: *operand,
-        }),
+        ) if dst == target => Some((
+            Op::CopyOperateReg {
+                dst: *dst,
+                source: *source,
+                operator: *operator,
+                operand: *operand,
+            },
+            2,
+        )),
         // the comparison sets the flag the jump reads, and nothing runs between
-        (Op::Less { left, right }, Op::JumpIfNotFlag { target }) => Some(Op::LessJumpIfNotFlag {
-            left: *left,
-            right: *right,
-            target: *target,
-        }),
-        // the constant is the comparison's left operand
-        (Op::Const { dst, value }, Op::Less { left, right }) if dst == left => {
-            Some(Op::ConstLess {
+        (Op::Less { left, right }, Op::JumpIfNotFlag { target }) => Some((
+            Op::LessJumpIfNotFlag {
+                left: *left,
+                right: *right,
+                target: *target,
+            },
+            2,
+        )),
+        // the constant is one of the comparison's operands, and the jump reads
+        // the flag the comparison sets when the run is three long
+        (Op::Const { dst, value }, Op::Less { left, right }) if dst == left || dst == right => {
+            let less = Op::ConstLess {
                 dst: *dst,
                 value: *value,
+                left: *left,
                 right: *right,
-            })
+            };
+            match third {
+                Some(Op::JumpIfNotFlag { target }) => Some((
+                    Op::ConstLessJumpIfNotFlag {
+                        dst: *dst,
+                        value: *value,
+                        left: *left,
+                        right: *right,
+                        target: *target,
+                    },
+                    3,
+                )),
+                _ => Some((less, 2)),
+            }
         }
+        // the step writes the register, then the jump runs with no condition
+        (
+            Op::StepReg {
+                up,
+                target: register,
+            },
+            Op::Jump { target },
+        ) => Some((
+            Op::StepRegJump {
+                up: *up,
+                register: *register,
+                target: *target,
+            },
+            2,
+        )),
+        // the flag takes the value's truth or falsity, and the jump reads it
+        (Op::Truth { source }, Op::JumpIfNotFlag { target }) => Some((
+            Op::FlagJumpIfNotFlag {
+                truth: true,
+                source: *source,
+                target: *target,
+            },
+            2,
+        )),
+        (Op::Falsity { source }, Op::JumpIfNotFlag { target }) => Some((
+            Op::FlagJumpIfNotFlag {
+                truth: false,
+                source: *source,
+                target: *target,
+            },
+            2,
+        )),
         _ => None,
     }
 }
@@ -1866,11 +1993,56 @@ fn encode(
             push_slot(out, *right);
             jumps.push(push_distance(out, wide, *target));
         }
-        Op::ConstLess { dst, value, right } => {
+        Op::ConstLess {
+            dst,
+            value,
+            left,
+            right,
+        } => {
             push_tag(out, tag::CONST_LESS);
             push_slot(out, *dst);
             push_word(out, *value);
+            push_slot(out, *left);
             push_slot(out, *right);
+        }
+        Op::ConstLessJumpIfNotFlag {
+            dst,
+            value,
+            left,
+            right,
+            target,
+        } => {
+            let tag = if wide {
+                tag::CONST_LESS_JNF_WIDE
+            } else {
+                tag::CONST_LESS_JNF
+            };
+            push_tag(out, tag);
+            push_slot(out, *dst);
+            push_word(out, *value);
+            push_slot(out, *left);
+            push_slot(out, *right);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::StepRegJump {
+            up,
+            register,
+            target,
+        } => {
+            let code = u8::from(!*up) + if wide { 2 } else { 0 };
+            push_tag(out, tag::STEPREG_UP_JMP + code);
+            push_slot(out, *register);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::FlagJumpIfNotFlag {
+            truth,
+            source,
+            target,
+        } => {
+            let code = u8::from(!*truth) + if wide { 2 } else { 0 };
+            push_tag(out, tag::TRUTH_JNF + code);
+            push_slot(out, *source);
+            jumps.push(push_distance(out, wide, *target));
         }
         Op::Throw { value, at } => {
             push_tag(out, tag::THROW);
@@ -2436,8 +2608,138 @@ mod tests {
         assert_eq!(bytes[0], tag::CONST_LESS);
         assert_eq!(slot_of(&bytes, 1), 3);
         assert_eq!(word_of(&bytes, 3), 0, "the constant-area index");
-        assert_eq!(slot_of(&bytes, 7), 4, "the register the comparison reads");
+        assert_eq!(slot_of(&bytes, 7), 3, "the comparison's left operand");
+        assert_eq!(slot_of(&bytes, 9), 4, "the comparison's right operand");
         assert_eq!(bytes.len(), tag::SIZE_CONST_LESS + tag::SIZE_RETURN);
+    }
+
+    /// A constant, the comparison that reads its register and the jump that
+    /// reads the flag are one instruction, and the jump still lands on the
+    /// instruction it named
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970` and
+    /// `:1244-1252`). The generator loads the bound into the comparison's right
+    /// operand, so that is the shape the test writes.
+    #[test]
+    fn a_constant_comparison_and_the_jump_it_feeds_are_one_instruction() {
+        let words = [
+            vm::CONST,
+            vm_reg_addr(2),
+            vm_reg_addr(0),
+            vm::CLT,
+            vm_reg_addr(1),
+            vm_reg_addr(2),
+            vm::JNF,
+            vm_code_addr(2),
+            vm::RET,
+        ];
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::CONST_LESS_JNF);
+        assert_eq!(
+            slot_of(&bytes, 1),
+            4,
+            "the register the constant is stored in"
+        );
+        assert_eq!(word_of(&bytes, 3), 0, "the constant-area index");
+        assert_eq!(slot_of(&bytes, 7), 3, "the comparison's left operand");
+        assert_eq!(slot_of(&bytes, 9), 4, "the comparison's right operand");
+        assert_eq!(i16::from_le_bytes([bytes[11], bytes[12]]), 0);
+        assert_eq!(bytes.len(), tag::SIZE_CONST_LESS_JNF + tag::SIZE_RETURN);
+        assert_eq!(bytes[tag::SIZE_CONST_LESS_JNF], tag::RETURN);
+    }
+
+    /// A step of a counted loop and the jump back to its head are one
+    /// instruction, and the tag names the step's direction
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:869-880` and
+    /// `:952-970`).
+    #[test]
+    fn a_step_and_the_jump_that_ends_the_loop_are_one_instruction() {
+        for (step, expected) in [
+            (vm::INC, tag::STEPREG_UP_JMP),
+            (vm::DEC, tag::STEPREG_DOWN_JMP),
+        ] {
+            let words = [step, vm_reg_addr(1), vm::JMP, vm_code_addr(2), vm::RET];
+            let bytes = emitted(&words);
+            assert_eq!(bytes[0], expected);
+            assert_eq!(slot_of(&bytes, 1), 3, "the register the step writes");
+            assert_eq!(i16::from_le_bytes([bytes[3], bytes[4]]), 0);
+            assert_eq!(bytes.len(), tag::SIZE_STEPREG_UP_JMP + tag::SIZE_RETURN);
+            assert_eq!(bytes[tag::SIZE_STEPREG_UP_JMP], tag::RETURN);
+        }
+    }
+
+    /// The truth or falsity of a value and the jump that reads the flag are one
+    /// instruction, and the tag names which flag the first half sets
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970`).
+    #[test]
+    fn a_flag_and_the_jump_it_feeds_are_one_instruction() {
+        for (flag, expected) in [(vm::TT, tag::TRUTH_JNF), (vm::TF, tag::FALSITY_JNF)] {
+            let words = [flag, vm_reg_addr(1), vm::JNF, vm_code_addr(2), vm::RET];
+            let bytes = emitted(&words);
+            assert_eq!(bytes[0], expected);
+            assert_eq!(slot_of(&bytes, 1), 3, "the register the flag reads");
+            assert_eq!(i16::from_le_bytes([bytes[3], bytes[4]]), 0);
+            assert_eq!(bytes.len(), tag::SIZE_TRUTH_JNF + tag::SIZE_RETURN);
+            assert_eq!(bytes[tag::SIZE_TRUTH_JNF], tag::RETURN);
+        }
+    }
+
+    /// Points the jump whose distance operand is the last word of `words` at a
+    /// return past a run long enough that its distance does not fit a `i16`.
+    fn point_past_a_long_run(words: &mut Vec<i32>, jump_at: usize) {
+        let operand = words.len() - 1;
+        for _ in 0..30_000 {
+            words.push(vm::CL);
+            words.push(vm_reg_addr(1));
+        }
+        let target = i32::try_from(words.len()).expect("a short stream");
+        words.push(vm::RET);
+        let jump_at = i32::try_from(jump_at).expect("a short stream");
+        words[operand] = vm_code_addr(target - jump_at);
+    }
+
+    /// Each fused pair whose jump is out of a `i16` distance is written wide,
+    /// and the wide distance still lands on the instruction the jump named.
+    #[test]
+    fn a_long_fused_jump_of_each_pair_is_written_wide() {
+        // the step and the jump that ends the loop
+        let mut words = vec![vm::INC, vm_reg_addr(1), vm::JMP, 0];
+        point_past_a_long_run(&mut words, 2);
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::STEPREG_UP_JMP_WIDE);
+        let distance = i32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+        assert_eq!(
+            usize::try_from(distance).expect("a forward jump"),
+            bytes.len() - tag::SIZE_RETURN - tag::SIZE_STEPREG_UP_JMP_WIDE
+        );
+        // the flag and the jump that reads it
+        let mut words = vec![vm::TT, vm_reg_addr(1), vm::JNF, 0];
+        point_past_a_long_run(&mut words, 2);
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::TRUTH_JNF_WIDE);
+        let distance = i32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+        assert_eq!(
+            usize::try_from(distance).expect("a forward jump"),
+            bytes.len() - tag::SIZE_RETURN - tag::SIZE_TRUTH_JNF_WIDE
+        );
+        // the constant comparison and the jump that reads the flag
+        let mut words = vec![
+            vm::CONST,
+            vm_reg_addr(2),
+            vm_reg_addr(0),
+            vm::CLT,
+            vm_reg_addr(1),
+            vm_reg_addr(2),
+            vm::JNF,
+            0,
+        ];
+        point_past_a_long_run(&mut words, 6);
+        let bytes = emitted(&words);
+        assert_eq!(bytes[0], tag::CONST_LESS_JNF_WIDE);
+        let distance = i32::from_le_bytes([bytes[11], bytes[12], bytes[13], bytes[14]]);
+        assert_eq!(
+            usize::try_from(distance).expect("a forward jump"),
+            bytes.len() - tag::SIZE_RETURN - tag::SIZE_CONST_LESS_JNF_WIDE
+        );
     }
 
     /// A fused compare-and-jump whose target is out of a `i16` distance is

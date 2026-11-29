@@ -1124,10 +1124,87 @@ impl Machine {
                     tag::CONST_LESS => {
                         let dst = slot(bytes, base);
                         let value = word(bytes, base + 2);
-                        let right = slot(bytes, base + 6);
+                        let left = slot(bytes, base + 6);
+                        let right = slot(bytes, base + 8);
                         pc = at + tag::SIZE_CONST_LESS;
                         frame.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, less(frame.slot(dst), frame.slot(right)));
+                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                    }
+                    tag::CONST_LESS_JNF | tag::CONST_LESS_JNF_WIDE => {
+                        let dst = slot(bytes, base);
+                        let value = word(bytes, base + 2);
+                        let left = slot(bytes, base + 6);
+                        let right = slot(bytes, base + 8);
+                        let wide = tag_byte == tag::CONST_LESS_JNF_WIDE;
+                        let distance = if wide {
+                            far_distance(bytes, base + 10)
+                        } else {
+                            distance(bytes, base + 10)
+                        };
+                        pc = at
+                            + if wide {
+                                tag::SIZE_CONST_LESS_JNF_WIDE
+                            } else {
+                                tag::SIZE_CONST_LESS_JNF
+                            };
+                        frame.store(dst, code.value(value).clone());
+                        flag = attempt!('instruction, less(frame.slot(left), frame.slot(right)));
+                        if !flag {
+                            pc = landed(pc, distance);
+                        }
+                    }
+                    tag @ (tag::STEPREG_UP_JMP
+                    | tag::STEPREG_DOWN_JMP
+                    | tag::STEPREG_UP_JMP_WIDE
+                    | tag::STEPREG_DOWN_JMP_WIDE) => {
+                        let packed = tag - tag::STEPREG_UP_JMP;
+                        let up = packed & 1 == 0;
+                        let wide = packed & 2 != 0;
+                        let target = slot(bytes, base);
+                        let distance = if wide {
+                            far_distance(bytes, base + 2)
+                        } else {
+                            distance(bytes, base + 2)
+                        };
+                        pc = at
+                            + if wide {
+                                tag::SIZE_STEPREG_UP_JMP_WIDE
+                            } else {
+                                tag::SIZE_STEPREG_UP_JMP
+                            };
+                        let value = frame.slot(target);
+                        let answer = if up {
+                            attempt!('instruction, op::step_up(value))
+                        } else {
+                            attempt!('instruction, op::step_down(value))
+                        };
+                        frame.store(target, answer);
+                        pc = landed(pc, distance);
+                    }
+                    tag @ (tag::TRUTH_JNF
+                    | tag::FALSITY_JNF
+                    | tag::TRUTH_JNF_WIDE
+                    | tag::FALSITY_JNF_WIDE) => {
+                        let packed = tag - tag::TRUTH_JNF;
+                        let truth = packed & 1 == 0;
+                        let wide = packed & 2 != 0;
+                        let source = slot(bytes, base);
+                        let distance = if wide {
+                            far_distance(bytes, base + 2)
+                        } else {
+                            distance(bytes, base + 2)
+                        };
+                        pc = at
+                            + if wide {
+                                tag::SIZE_TRUTH_JNF_WIDE
+                            } else {
+                                tag::SIZE_TRUTH_JNF
+                            };
+                        let value = attempt!('instruction, op::truth(frame.slot(source)));
+                        flag = if truth { value } else { !value };
+                        if !flag {
+                            pc = landed(pc, distance);
+                        }
                     }
                     _ => {
                         break 'instruction Err(Fault::Broken(
@@ -1623,6 +1700,143 @@ mod tests {
             op::discern_equals(&answer, &Variant::Integer(2)),
             "9 < 2 is false, so the jump is taken and the second constant stays"
         );
+    }
+
+    /// A constant, the comparison that reads its register and the jump that
+    /// reads the flag are one instruction, and the constant is stored before the
+    /// comparison runs: the register holds an octet, which the comparison cannot
+    /// convert, and the stored constant is what it reads
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970` and
+    /// `:1244-1252`). The generator loads the bound into the comparison's right
+    /// operand, so that is the register the constant is written to.
+    #[test]
+    fn a_fused_constant_comparison_and_jump_reads_the_stored_constant() {
+        // if (9 < 9) %3 = #1 else %3 = #2, then answer %3: the octet the
+        // second constant leaves in the right operand would raise if the
+        // comparison read it.
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CONST,
+                register(2),
+                register(2),
+                vm::CLT,
+                register(1),
+                register(2),
+                vm::JNF,
+                crate::vm::codegen::opcode::vm_code_addr(8),
+                vm::CONST,
+                register(3),
+                register(3),
+                vm::SRV,
+                register(3),
+                vm::RET,
+                vm::CONST,
+                register(3),
+                register(4),
+                vm::SRV,
+                register(3),
+                vm::RET,
+            ],
+            &[
+                Variant::Integer(9),
+                Variant::Octet(crate::vm::runtime::octet::Octet::from_slice(&[1])),
+                Variant::Integer(9),
+                Variant::Integer(1),
+                Variant::Integer(2),
+            ],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(2)),
+            "the constant was stored before the comparison read it, so the jump is taken"
+        );
+    }
+
+    /// A step and the jump that ends the loop run as one instruction, and the
+    /// loop counts to its bound
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:869-880` and
+    /// `:952-970`).
+    #[test]
+    fn a_fused_step_and_jump_runs_the_counted_loop() {
+        let code = code_of(
+            &[
+                vm::CONST,
+                register(1),
+                register(0),
+                vm::CONST,
+                register(2),
+                register(1),
+                vm::CLT,
+                register(1),
+                register(2),
+                vm::JNF,
+                crate::vm::codegen::opcode::vm_code_addr(6),
+                vm::INC,
+                register(1),
+                vm::JMP,
+                crate::vm::codegen::opcode::vm_code_addr(-10),
+                vm::SRV,
+                register(1),
+                vm::RET,
+            ],
+            &[Variant::Integer(0), Variant::Integer(3)],
+        );
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(
+            op::discern_equals(&answer, &Variant::Integer(3)),
+            "the fused step and jump ran the loop three times"
+        );
+    }
+
+    /// The truth or falsity of a value and the jump that reads the flag run as
+    /// one instruction, and their two halves set the flag each name
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:898-970`).
+    #[test]
+    fn a_fused_flag_and_jump_takes_the_branch_it_names() {
+        for (flag, expected) in [(vm::TT, Variant::Integer(1)), (vm::TF, Variant::Integer(2))] {
+            let code = code_of(
+                &[
+                    vm::CONST,
+                    register(1),
+                    register(0),
+                    flag,
+                    register(1),
+                    vm::JNF,
+                    crate::vm::codegen::opcode::vm_code_addr(8),
+                    vm::CONST,
+                    register(2),
+                    register(1),
+                    vm::SRV,
+                    register(2),
+                    vm::RET,
+                    vm::CONST,
+                    register(2),
+                    register(2),
+                    vm::SRV,
+                    register(2),
+                    vm::RET,
+                ],
+                &[
+                    Variant::Integer(1),
+                    Variant::Integer(1),
+                    Variant::Integer(2),
+                ],
+            );
+            let mut machine = Machine::new();
+            let answer = machine.run(&code, None, &[]).expect("the stream runs");
+            assert!(
+                op::discern_equals(&answer, &expected),
+                "the flag instruction set the flag its tag names"
+            );
+        }
     }
 
     /// The strict comparison tells apart what the plain one holds equal
