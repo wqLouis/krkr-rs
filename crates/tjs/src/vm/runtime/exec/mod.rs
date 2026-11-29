@@ -14,20 +14,6 @@
 //! not an opcode, an operand that is outside the frame's window or a jump outside
 //! the stream refuses the block there, before any instruction of it runs.
 //!
-//! # The operand reads
-//!
-//! The loop reads the operands of the instruction it stands on — a slot, a
-//! constant index, a jump distance, an operator byte — and every one of them is
-//! a value the decoder wrote and checked before the stream ran: an instruction
-//! is the length its tag names, and every position the loop reaches is either
-//! an instruction start or the end of the stream. The readers below make those
-//! reads without the bounds check a slice index makes, and `operand` carries
-//! that proof in its safety note; the debug build keeps the check, so a stream
-//! that disagrees with its own tags still fails where the check is cheap. The
-//! tag byte itself is read through the slice, because the position after the
-//! last instruction has run off the end of the stream and that read is what
-//! reports it.
-//!
 //! # The member seam
 //!
 //! A member read or write stops at the member part ([`member`]), a call at the
@@ -45,8 +31,6 @@
 //! receiver and the machine's global object. The block it makes belongs to the
 //! instruction, which is why the text's own declared functions do not outlive the
 //! statement that evaluated it.
-
-#![allow(unsafe_code)]
 
 use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
@@ -295,59 +279,29 @@ fn slot(bytes: &[u8], at: usize) -> Slot {
     Slot::of(index(bytes, at))
 }
 
-/// The operand bytes an instruction spends at `at`.
-///
-/// The operand is a value the decoder wrote into the instruction and checked,
-/// so a bounds check per read repeats a proof that was already made; this is the
-/// one place the read is made without it.
-#[inline]
-fn operand<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
-    debug_assert!(
-        at + N <= bytes.len(),
-        "a decoded operand lies inside the stream"
-    );
-    // SAFETY: the decoder checked both facts this read depends on before the
-    // stream ran. `Stream::write` refuses a stream whose instruction is not the
-    // length its tag names, so a tag's instruction is exactly the bytes that tag
-    // reserves and its operands lie inside it. And `Stream::decode` refuses a
-    // jump or an entry target that is not an instruction start, so a position
-    // the loop reached holds an instruction. The only position that is not a
-    // start is the one after the last instruction — the end of the stream — and
-    // the tag read refuses that before an operand is read. The debug build
-    // re-checks the bound above.
-    unsafe { bytes.as_ptr().add(at).cast::<[u8; N]>().read_unaligned() }
-}
-
 /// The two-byte index an instruction's operand names.
 #[inline]
 fn index(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(operand(bytes, at))
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
 /// The four-byte word an instruction's operand names.
 #[inline]
 fn word(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(operand(bytes, at))
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 /// The jump distance an instruction's operand names, in decoded bytes from the
 /// end of the instruction.
 #[inline]
 fn distance(bytes: &[u8], at: usize) -> isize {
-    isize::from(i16::from_le_bytes(operand(bytes, at)))
+    isize::from(i16::from_le_bytes([bytes[at], bytes[at + 1]]))
 }
 
 /// The wide jump distance an instruction's operand names.
 #[inline]
 fn far_distance(bytes: &[u8], at: usize) -> isize {
-    i32::from_le_bytes(operand(bytes, at)) as isize
-}
-
-/// The byte of an operand that names an operator, or a flag the encoding keeps
-/// in one byte.
-#[inline]
-fn operand_byte(bytes: &[u8], at: usize) -> u8 {
-    operand::<1>(bytes, at)[0]
+    i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as isize
 }
 
 /// The stream position a jump from `end` by `distance` lands on.
@@ -887,8 +841,7 @@ impl Machine {
                     }
                     // the two-operand operators
                     tag::OPERATEREG => {
-                        let operator =
-                            attempt!('instruction, operator_of(operand_byte(bytes, base)));
+                        let operator = attempt!('instruction, operator_of(bytes[base]));
                         let target = slot(bytes, base + 1);
                         let source = slot(bytes, base + 3);
                         pc = at + tag::SIZE_OPERATEREG;
@@ -896,8 +849,7 @@ impl Machine {
                         frame.store(target, answer);
                     }
                     tag @ (tag::OPERATEMEMBER_D..=tag::OPERATEMEMBER_C) => {
-                        let operator =
-                            attempt!('instruction, operator_of(operand_byte(bytes, base)));
+                        let operator = attempt!('instruction, operator_of(bytes[base]));
                         let target = slot(bytes, base + 1);
                         let object = slot(bytes, base + 3);
                         let form = tag::form_of(tag - tag::OPERATEMEMBER_D);
@@ -1092,8 +1044,7 @@ impl Machine {
                     tag::COPY_OPERATEREG => {
                         let dst = slot(bytes, base);
                         let source = slot(bytes, base + 2);
-                        let operator =
-                            attempt!('instruction, operator_of(operand_byte(bytes, base + 4)));
+                        let operator = attempt!('instruction, operator_of(bytes[base + 4]));
                         let operand = slot(bytes, base + 5);
                         pc = at + tag::SIZE_COPY_OPERATEREG;
                         let value = frame.slot(source).clone();

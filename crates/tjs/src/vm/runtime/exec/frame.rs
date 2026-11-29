@@ -880,7 +880,7 @@ impl Frame {
     /// block this frame holds, so a slot a read names is always inside it: a
     /// stream whose register a read cannot reach never decodes, and the discard
     /// register names no read.
-    #[inline]
+    #[inline(always)]
     pub(super) fn slot(&self, slot: Slot) -> &Variant {
         debug_assert!(
             slot.index() < self.block.len(),
@@ -897,7 +897,7 @@ impl Frame {
     }
 
     /// The value a decoded slot names, for change.
-    #[inline]
+    #[inline(always)]
     pub(super) fn slot_mut(&mut self, slot: Slot) -> &mut Variant {
         debug_assert!(
             slot.index() < self.block.len(),
@@ -910,7 +910,7 @@ impl Frame {
     }
 
     /// Writes a decoded slot, and nothing when the instruction keeps no result.
-    #[inline]
+    #[inline(always)]
     pub(super) fn store(&mut self, slot: Slot, value: Variant) {
         if slot == Slot::DISCARD {
             return;
