@@ -1105,7 +1105,7 @@ fn split_join(
 /// Splits and asserts the dispatch surface refused the call.
 fn split_refused(array: &ArrayObject, pattern: &Variant, text: &Variant) -> Result<Variant, ()> {
     match call_split(array, pattern, text, &Variant::Void, &Variant::Void) {
-        Err(ObjectError::CallNotServed) => Err(()),
+        Err(ObjectError::Engine(_)) => Err(()),
         Ok(()) => panic!("the split answered where the engine raised"),
         Err(error) => panic!("the split failed with another error: {error}"),
     }

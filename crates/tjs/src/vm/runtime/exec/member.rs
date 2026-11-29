@@ -45,9 +45,10 @@
 //! and therefore wrong.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use crate::vm::runtime::cache::MemberSite;
-use crate::vm::runtime::object::{MemberFlags, ObjectError};
+use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Target, Variant};
@@ -234,10 +235,12 @@ pub fn write_property(
 ///
 /// The named forms take the member's current value through the object surface,
 /// apply the operation into an answer of its own, and write the answer back
-/// through the same surface a plain write uses. The closure form asks the
-/// object's own `operation` entry first: an object that serves the operator has
-/// already applied it to its member, and one that answers that it does not serve
-/// it takes the same three steps.
+/// through the same surface a plain write uses. The left-operand read keeps the
+/// object's own missing-member rule and ensures a name that reads as void before
+/// the operation runs. The closure form asks the object's own `operation` entry
+/// first: an object that serves the operator has already applied it to its
+/// member, and one that answers that it does not serve it takes the same three
+/// steps.
 ///
 /// # Why the named forms do not consult the object's own entry
 ///
@@ -261,17 +264,10 @@ pub(super) fn operate(
         parameter,
     } = call;
     let reached = frame.slot(object);
-    let closure = match reached {
-        Variant::Object(closure) => closure,
-        _ => {
-            return Err(
-                Fault::Broken("a property operation names a value that is not an object").into(),
-            );
-        }
-    };
+    let closure = as_closure(reached)?;
     let holder = match closure.object() {
         Some(holder) => holder,
-        None => return Err(Fault::Broken("a property operation names a null object").into()),
+        None => return Err(null_object()),
     };
     // the receiver the surface is handed: the value's own, and the frame's
     // while the value carries none
@@ -297,11 +293,9 @@ pub(super) fn operate(
         let operator = TjsString::from(operator);
         let served = holder.operation(&operator, parameter, receiver.map(|handle| &**handle))?;
         if !served {
-            let current = machine
-                .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver, None)
-                .map_err(|fault| surface_fault(fault, &text, reached))?;
+            let current = operation_operand(machine, holder.as_ref(), &text, receiver, reached)?;
             let mut answer = Variant::Void;
-            apply_operation(what, &current.value, parameter, &mut answer)?;
+            apply_operation(what, &current, parameter, &mut answer)?;
             machine
                 .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
                 .map_err(|fault| surface_fault(fault, &text, reached))?;
@@ -320,16 +314,43 @@ pub(super) fn operate(
         frame.store(target, answer.value);
         return Ok(());
     }
-    let current = machine
-        .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver, None)
-        .map_err(|fault| surface_fault(fault, &text, reached))?;
+    let current = operation_operand(machine, holder.as_ref(), &text, receiver, reached)?;
     let mut answer = Variant::Void;
-    apply_operation(what, &current.value, parameter, &mut answer)?;
+    apply_operation(what, &current, parameter, &mut answer)?;
     machine
         .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
         .map_err(|fault| surface_fault(fault, &text, reached))?;
     frame.store(target, answer);
     Ok(())
+}
+
+/// Reads a compound operation's left operand through the object's own surface.
+///
+/// An object that refuses an absent name raises here. An object that answers the
+/// name as void has the member ensured before the operation, with property
+/// invocation disabled so a present property's getter still runs exactly once.
+fn operation_operand(
+    machine: &Machine,
+    holder: &dyn Dispatch,
+    name: &TjsString,
+    receiver: Option<&Rc<dyn Dispatch>>,
+    reached: &Variant,
+) -> Result<Variant, Unwind> {
+    let current = machine
+        .member_get(holder, name, MemberFlags::NONE, receiver, None)
+        .map_err(|fault| surface_fault(fault, name, reached))?;
+    if !name.is_empty() && matches!(&current.value, Variant::Void) {
+        machine
+            .member_get(
+                holder,
+                name,
+                MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+                receiver,
+                None,
+            )
+            .map_err(|fault| surface_fault(fault, name, reached))?;
+    }
+    Ok(current.value)
 }
 
 /// Applies the operation to the member's current value and the right operand,
@@ -857,7 +878,9 @@ pub(super) fn member_not_found(name: &TjsString) -> Unwind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::runtime::object::{CustomObject, Dispatch};
+    use crate::Tjs2Engine;
+    use crate::vm::runtime::object::CustomObject;
+    use crate::vm::runtime::test_support::vm_lock;
     use std::rc::Rc;
 
     /// Equality over every kind, which a variant does not carry.
@@ -1073,6 +1096,171 @@ mod tests {
             .member_get(object.as_ref(), &name, MemberFlags::NONE, None, None)
             .expect("a read");
         assert!(same(&answer.value, &integer(7)));
+    }
+
+    /// Runs a script on both executors and compares the Rust answer with the
+    /// compiled engine's live answer.
+    fn assert_script_answer(script: &str) {
+        let engine = Tjs2Engine::new().expect("the compiled engine starts");
+        let compiled = engine
+            .exec_script_cpp(script, "compound_member")
+            .map_err(|error| error.to_string());
+        drop(engine);
+
+        let engine = Tjs2Engine::new().expect("the Rust engine starts");
+        let rust = engine
+            .exec_script_rust(script, "compound_member")
+            .map_err(|error| error.to_string());
+        assert_eq!(rust, compiled, "the Rust executor's live answer");
+    }
+
+    /// A host-facing engine failure names the block and the instruction that
+    /// raised it. A catch still receives the unprefixed message, including when
+    /// it rethrows the exception object.
+    ///
+    /// `reference/krkr2/cpp/core/tjs2/tjsError.cpp:84-91` and
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1304-1329`.
+    #[test]
+    fn host_faults_name_the_raising_line_without_prefixing_caught_messages() {
+        let _lock = vm_lock();
+        for script in [
+            "var a = new Array();\na[0] = 1;\na.erase(9);",
+            "function fail(raise) {\n    var a = new Array();\n    a[0] = 1;\n    if (raise) a.erase(9);\n}\nfail(false);\nfail(true);",
+            "function fail() {\n    try {\n        var a = new Array();\n        a[0] = 1;\n        a.erase(9);\n    } catch (e) {\n        throw e;\n    }\n}\nfail();",
+        ] {
+            assert_script_answer(script);
+        }
+        for script in [
+            "try {\n    var a = new Array();\n    a[0] = 1;\n    a.erase(9);\n} catch (e) {\n    return e.message;\n}",
+            "try {\n    try {\n        var a = new Array();\n        a[0] = 1;\n        a.erase(9);\n    } catch (e) {\n        throw e;\n    }\n} catch (e) {\n    return e.message;\n}",
+        ] {
+            assert_script_answer(script);
+        }
+    }
+
+    /// A dictionary and a plain object read an absent member as void, then the
+    /// compound operation creates it with the answer. A class instance and an
+    /// instance whose base class also lacks the name raise before creating it.
+    ///
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:970-1006` dispatches
+    /// the member operation; `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-244`
+    /// reads, operates and writes through the object's surface, and
+    /// `reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:732-777` supplies the
+    /// dictionary's absent-as-void read and ensuring retry.
+    #[test]
+    fn compound_members_use_the_objects_absent_member_rule() {
+        let _lock = vm_lock();
+        for setup in [
+            "var d = new Dictionary();",
+            "var d = %[];",
+            "class A { } var d = new A();",
+            "class A { } class B extends A { } var d = new B();",
+        ] {
+            for (operation, tail) in [
+                ("d.k += w(2);", "return d.k;"),
+                ("d.k -= w(2);", "return d.k;"),
+                ("var old = d.k++;", r#"return old + ":" + d.k;"#),
+                ("var old = ++d.k;", r#"return old + ":" + d.k;"#),
+            ] {
+                let script = format!("function w(x) {{ return x; }} {setup} {operation} {tail}");
+                assert_script_answer(&script);
+            }
+        }
+    }
+
+    /// An explicit read keeps the object's rule: dictionaries and plain objects
+    /// answer void, while a class instance and its base-class chain raise.
+    ///
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:110-122` and
+    /// `reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:732-743`.
+    #[test]
+    fn explicit_absent_member_reads_keep_the_objects_rule() {
+        let _lock = vm_lock();
+        for setup in ["var d = new Dictionary();", "var d = %[];"] {
+            let script = format!("{setup} var value = d.k; return typeof value;");
+            assert_script_answer(&script);
+        }
+        for setup in [
+            "class A { } var d = new A();",
+            "class A { } class B extends A { } var d = new B();",
+        ] {
+            let script = format!("{setup} return d.k;");
+            assert_script_answer(&script);
+        }
+    }
+
+    /// A present property runs its getter for the operation's left operand and
+    /// its setter for the answer, including when a base class declares it.
+    ///
+    /// `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1856-1927` and
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:970-1006`.
+    #[test]
+    fn compound_members_run_present_property_accessors() {
+        let _lock = vm_lock();
+        for base in [
+            "class A { property k { getter { global.gets++; return 4; } setter(v) { global.sets++; global.stored = v; } } } var a = new A();",
+            "class A { property k { getter { global.gets++; return 4; } setter(v) { global.sets++; global.stored = v; } } } class B extends A { } var a = new B();",
+        ] {
+            let prefix = format!(
+                "function w(x) {{ return x; }} global.gets = 0; global.sets = 0; global.stored = void; {base}"
+            );
+            let script = format!(
+                r#"{prefix} a.k += w(2); return global.gets + ":" + global.sets + ":" + global.stored;"#
+            );
+            assert_script_answer(&script);
+            let script = format!(
+                r#"{prefix} var old = a.k++; return old + ":" + global.gets + ":" + global.sets + ":" + global.stored;"#
+            );
+            assert_script_answer(&script);
+        }
+    }
+
+    /// A property whose getter answers void is still a present member: its
+    /// getter runs once and the ensuring read neither invokes it again nor
+    /// calls its setter before the operation.
+    ///
+    /// `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1883-1927` and
+    /// `reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:759-775`.
+    #[test]
+    fn a_void_property_getter_runs_once_for_a_compound_member() {
+        let _lock = vm_lock();
+        let script = r#"
+function w(x) { return x; }
+global.gets = 0; global.sets = 0; global.stored = void;
+class A { property k { getter { global.gets++; return void; } setter(v) { global.sets++; global.stored = v; } } }
+var a = new A(); a.k += w(2);
+return global.gets + ":" + global.sets + ":" + global.stored;
+"#;
+        assert_script_answer(script);
+    }
+
+    /// A present name that holds a property object follows the engine's
+    /// compound-operation rule through both the named and forced forms.
+    ///
+    /// `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-244` and
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1468-1535`.
+    #[test]
+    fn held_property_compounds_match_engine() {
+        let _lock = vm_lock();
+        let prefix = r#"
+function w(x) { return x; }
+global.gets = 0; global.sets = 0; global.stored = void;
+class A { property k { getter { global.gets++; return 4; } setter(v) { global.sets++; global.stored = v; } } }
+var a = new A();
+var d = new Dictionary(); d.p = (&a.k);
+var p = (&a.k);
+"#;
+        for (operation, tail) in [
+            ("d.p += w(2);", ""),
+            ("(*p) += w(2);", ""),
+            ("var old = d.p++;", r#"old + ":" + "#),
+            ("var old = (*p)++;", r#"old + ":" + "#),
+        ] {
+            let script = format!(
+                r#"{prefix} {operation} return {tail}global.gets + ":" + global.sets + ":" + global.stored;"#
+            );
+            assert_script_answer(&script);
+        }
     }
 
     /// A value that is not an object has no member surface of its own

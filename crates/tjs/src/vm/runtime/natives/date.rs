@@ -50,6 +50,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::date_parse;
 use crate::vm::runtime::natives::string::Arity;
+use crate::vm::runtime::object::ObjectError;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Target, Variant, VariantError};
 
@@ -429,7 +430,13 @@ impl DateMember {
             Self::SetMinutes => set_field(date, parameters, |fields| &mut fields.minute),
             Self::SetSeconds => set_field(date, parameters, |fields| &mut fields.second),
             Self::SetTime => {
-                date.seconds = seconds_from_milliseconds(parameters[0].to_integer()?);
+                date.seconds =
+                    seconds_from_milliseconds(parameters[0].to_integer().map_err(|error| {
+                        DateMemberError::Convert {
+                            parameter: 0,
+                            error,
+                        }
+                    })?);
                 Ok(Variant::Void)
             }
             Self::GetDate => get_field(date, |fields| fields.day),
@@ -443,10 +450,12 @@ impl DateMember {
             Self::GetYear => get_field(date, |fields| fields.year),
             Self::Parse => {
                 let Variant::String(text) = &parameters[0] else {
-                    return Err(VariantError::Convert {
-                        to: Target::Text.name(),
-                    }
-                    .into());
+                    return Err(DateMemberError::Convert {
+                        parameter: 0,
+                        error: VariantError::Convert {
+                            to: Target::Text.name(),
+                        },
+                    });
                 };
                 date.seconds = date_parse::parse(text.as_utf16(), date.offset)?;
                 Ok(Variant::Void)
@@ -484,7 +493,12 @@ impl Date {
             Some(Variant::String(text)) => date_parse::parse(text.as_utf16(), offset)?,
             Some(year) => {
                 let mut fields = Fields {
-                    year: year.to_integer()?,
+                    year: year
+                        .to_integer()
+                        .map_err(|error| DateMemberError::Convert {
+                            parameter: 0,
+                            error,
+                        })?,
                     month: 0,
                     day: 1,
                     hour: 0,
@@ -504,7 +518,12 @@ impl Date {
                         break;
                     };
                     if !matches!(value, Variant::Void) {
-                        *slot = value.to_integer()?;
+                        *slot = value
+                            .to_integer()
+                            .map_err(|error| DateMemberError::Convert {
+                                parameter: position + 1,
+                                error,
+                            })?;
                     }
                 }
                 local_seconds(&fields, offset)?
@@ -532,7 +551,12 @@ fn set_field(
     parameters: &[Variant],
     select: for<'a> fn(&'a mut Fields) -> &'a mut i64,
 ) -> Result<Variant, DateMemberError> {
-    let value = parameters[0].to_integer()?;
+    let value = parameters[0]
+        .to_integer()
+        .map_err(|error| DateMemberError::Convert {
+            parameter: 0,
+            error,
+        })?;
     let mut fields = local_fields(date.seconds, date.offset)?;
     *select(&mut fields) = value;
     date.seconds = local_seconds(&fields, date.offset)?;
@@ -559,8 +583,30 @@ pub enum DateMemberError {
     #[error(transparent)]
     Date(#[from] DateError),
     /// A parameter has no conversion the rule needs.
-    #[error(transparent)]
-    Convert(#[from] VariantError),
+    #[error("the value cannot be converted")]
+    Convert {
+        /// The position of the parameter the rule read.
+        parameter: usize,
+        /// The conversion that failed.
+        #[source]
+        error: VariantError,
+    },
+}
+
+/// Maps a date member failure onto the dispatch surface.
+pub(crate) fn object_error(error: DateMemberError, arguments: &[Variant]) -> ObjectError {
+    match error {
+        DateMemberError::ParameterCount { .. } => ObjectError::ParameterCount,
+        DateMemberError::Date(DateError::CannotParse) => {
+            ObjectError::Engine(TjsString::from("Invalid date format"))
+        }
+        DateMemberError::Date(DateError::InvalidTimestamp) => {
+            ObjectError::Engine(TjsString::from("Invalid value for date/time"))
+        }
+        DateMemberError::Convert { parameter, error } => {
+            super::conversion_error(&arguments[parameter], error)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ use super::object::{CustomObject, MemberFlags, ObjectError};
 use super::octet_pack::{self, PackError};
 use super::stream;
 use super::string::TjsString;
-use super::variant::{Closure, Variant, VariantError};
+use super::variant::{Closure, Variant, VariantError, conversion_message};
 use crate::vm::runtime::exec::throw::Unwind;
 
 /// The class name an array answers to.
@@ -334,7 +334,7 @@ impl ArrayMember {
             Self::Join => {
                 let delimiter = arguments[0]
                     .to_string()
-                    .map_err(|_| ObjectError::CallNotServed)?;
+                    .map_err(|error| object_error(conversion(&arguments[0], error)))?;
                 let purge = match arguments.get(2) {
                     Some(value) => truthy(value).map_err(object_error)?,
                     None => false,
@@ -351,7 +351,9 @@ impl ArrayMember {
                     // it asks the surface (`ComparatorSort`)
                     Some(Variant::Object(_)) => return Err(ObjectError::CallNotServed),
                     Some(value) => {
-                        let text = value.to_string().map_err(|_| ObjectError::CallNotServed)?;
+                        let text = value
+                            .to_string()
+                            .map_err(|error| object_error(conversion(value, error)))?;
                         let letter = text
                             .as_utf16()
                             .first()
@@ -427,7 +429,7 @@ impl ArrayMember {
             Self::Pack => {
                 let format = arguments[0]
                     .to_string()
-                    .map_err(|_| ObjectError::CallNotServed)?;
+                    .map_err(|error| object_error(conversion(&arguments[0], error)))?;
                 array.pack(&format).map_err(object_error)
             }
             Self::Count | Self::Length => Err(ObjectError::NotImplemented),
@@ -584,8 +586,14 @@ pub enum ArrayError {
     LengthOutOfRange,
 
     /// A value cannot be converted where the operation needs it.
-    #[error("the value cannot be converted")]
-    Convert(#[from] VariantError),
+    #[error("{message}")]
+    Convert {
+        /// The conversion that failed.
+        #[source]
+        error: VariantError,
+        /// The message the failed conversion raises.
+        message: TjsString,
+    },
 
     /// The pack format refused the call.
     #[error("the pack format refused the call")]
@@ -802,7 +810,7 @@ impl ArrayObject {
     ) -> Result<(), ArrayError> {
         self.check()?;
         self.elements.borrow_mut().clear();
-        let text = text.to_string()?;
+        let text = text.to_string().map_err(|error| conversion(text, error))?;
         let purge = truthy(purge)?;
         if let Variant::Object(closure) = pattern
             && let Some(object) = closure.object()
@@ -821,7 +829,9 @@ impl ArrayObject {
             )?;
             return Ok(());
         }
-        let pattern = pattern.to_string()?;
+        let pattern = pattern
+            .to_string()
+            .map_err(|error| conversion(pattern, error))?;
         let fields = split_fields(&text, &pattern, purge);
         *self.elements.borrow_mut() = fields;
         Ok(())
@@ -844,7 +854,9 @@ impl ArrayObject {
                 out = out.concat(delimiter);
             }
             first = false;
-            let text = value.to_string()?;
+            let text = value
+                .to_string()
+                .map_err(|error| conversion(value, error))?;
             out = out.concat(&text);
         }
         Ok(out)
@@ -1207,7 +1219,9 @@ impl ArrayObject {
     /// Sets the count from the value a write to `count` or `length` holds.
     fn set_length(&self, length: &Variant) -> Result<(), ArrayError> {
         self.check()?;
-        let length = length.to_integer()?;
+        let length = length
+            .to_integer()
+            .map_err(|error| conversion(length, error))?;
         if length < 0 {
             return Err(ArrayError::LengthOutOfRange);
         }
@@ -1440,23 +1454,58 @@ impl Dispatch for ArrayObject {
 
 /// Maps an array operation's failure onto the dispatch surface.
 ///
-/// A position error, a length that cannot be held, and a conversion failure
-/// are calls the object cannot serve; the dispatch's own member errors keep
-/// their identity.
-fn object_error(error: ArrayError) -> ObjectError {
+/// The operation's own range, conversion and pack messages travel as the
+/// engine's refusal; the dispatch's own member errors keep their identity.
+pub(crate) fn object_error(error: ArrayError) -> ObjectError {
     match error {
         ArrayError::InvalidObject => ObjectError::InvalidObject,
-        ArrayError::IndexOutOfRange
-        | ArrayError::LengthOutOfRange
-        | ArrayError::Convert(_)
-        | ArrayError::Pack(_) => ObjectError::CallNotServed,
+        ArrayError::IndexOutOfRange => {
+            ObjectError::Engine(TjsString::from("The value is out of the range"))
+        }
+        ArrayError::LengthOutOfRange => ObjectError::CallNotServed,
+        ArrayError::Convert { message, .. } => ObjectError::Engine(message),
+        ArrayError::Pack(error) => pack_error(error),
         ArrayError::Dispatch(error) => error,
     }
 }
 
+/// The message a pack format's own refusal raises.
+fn pack_error(error: PackError) -> ObjectError {
+    match error {
+        PackError::UnknownTemplate => {
+            ObjectError::Engine(TjsString::from("Unknown pack/unpack TEMPLATE charcter"))
+        }
+        PackError::BitString => ObjectError::Engine(TjsString::from("Unknown bit string charcter")),
+        PackError::HexString => ObjectError::Engine(TjsString::from("Unknown Hex string charcter")),
+        PackError::LengthOutOfRange => {
+            ObjectError::Engine(TjsString::from("The value is out of the range"))
+        }
+        PackError::Value(_)
+        | PackError::OutputUnderflow
+        | PackError::Unsupported
+        | PackError::Text
+        | PackError::Base64
+        | PackError::NoProgress => ObjectError::CallNotServed,
+    }
+}
+
+/// An array conversion with the value and target its message names.
+fn conversion(value: &Variant, error: VariantError) -> ArrayError {
+    let message = match &error {
+        VariantError::Convert { to } => {
+            TjsString::from(conversion_message(&value.readable().to_string(), to))
+        }
+        VariantError::IntegerOutOfRange => TjsString::from("The integer result is out of range"),
+        VariantError::DivideByZero => TjsString::from("Division by zero"),
+    };
+    ArrayError::Convert { error, message }
+}
+
 /// The integer a call's argument is read as.
 fn integer_argument(value: &Variant) -> Result<i64, ObjectError> {
-    value.to_integer().map_err(|_| ObjectError::CallNotServed)
+    value
+        .to_integer()
+        .map_err(|error| object_error(conversion(value, error)))
 }
 
 /// The text a call's name or mode argument is read as.
@@ -1468,7 +1517,9 @@ fn integer_argument(value: &Variant) -> Result<i64, ObjectError> {
 fn text_argument(value: Option<&Variant>) -> Result<TjsString, ObjectError> {
     match value {
         None | Some(Variant::Void) => Ok(TjsString::new()),
-        Some(value) => value.to_string().map_err(|_| ObjectError::CallNotServed),
+        Some(value) => value
+            .to_string()
+            .map_err(|error| object_error(conversion(value, error))),
     }
 }
 
@@ -1529,7 +1580,9 @@ fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError>
     let array_class = TjsString::from(CLASS_NAME);
     if object.class_names().iter().any(|name| name == &array_class) {
         let count = object.prop_get(&TjsString::from("count"), MemberFlags::NONE, receiver)?;
-        let count = count.to_integer().map_err(|_| ObjectError::CallNotServed)?;
+        let count = count
+            .to_integer()
+            .map_err(|error| object_error(conversion(&count, error)))?;
         if count < 0 {
             return Err(ObjectError::CallNotServed);
         }
@@ -1573,7 +1626,10 @@ fn truthy(value: &Variant) -> Result<bool, ArrayError> {
         Variant::Void => Ok(false),
         Variant::Integer(value) => Ok(*value != 0),
         Variant::Real(value) => Ok(*value != 0.0),
-        Variant::String(_) => Ok(value.to_integer()? != 0),
+        Variant::String(_) => Ok(value
+            .to_integer()
+            .map_err(|error| conversion(value, error))?
+            != 0),
         Variant::Octet(value) => Ok(!value.is_empty()),
         Variant::Object(value) => Ok(!value.is_null()),
     }
@@ -1723,33 +1779,55 @@ fn discern_compare(left: &Variant, right: &Variant) -> bool {
 /// Whether `left` sorts before `right` in `order`.
 fn less(left: &Variant, right: &Variant, order: SortOrder) -> Result<bool, ArrayError> {
     match order {
-        SortOrder::Ascending => Ok(left.compare(right)? == Some(Ordering::Less)),
-        SortOrder::Descending => Ok(left.compare(right)? == Some(Ordering::Greater)),
+        SortOrder::Ascending => Ok(compare_values(left, right)? == Some(Ordering::Less)),
+        SortOrder::Descending => Ok(compare_values(left, right)? == Some(Ordering::Greater)),
         SortOrder::NumericAscending => {
             if both_text(left, right) {
-                Ok(number_less(left.to_number()?, right.to_number()?))
+                Ok(number_less(
+                    left.to_number().map_err(|error| conversion(left, error))?,
+                    right
+                        .to_number()
+                        .map_err(|error| conversion(right, error))?,
+                ))
             } else {
-                Ok(left.compare(right)? == Some(Ordering::Less))
+                Ok(compare_values(left, right)? == Some(Ordering::Less))
             }
         }
         SortOrder::NumericDescending => {
             if both_text(left, right) {
-                Ok(number_less(right.to_number()?, left.to_number()?))
+                Ok(number_less(
+                    right
+                        .to_number()
+                        .map_err(|error| conversion(right, error))?,
+                    left.to_number().map_err(|error| conversion(left, error))?,
+                ))
             } else {
-                Ok(left.compare(right)? == Some(Ordering::Greater))
+                Ok(compare_values(left, right)? == Some(Ordering::Greater))
             }
         }
         SortOrder::TextAscending => {
-            let left = left.to_string()?;
-            let right = right.to_string()?;
+            let left = left.to_string().map_err(|error| conversion(left, error))?;
+            let right = right
+                .to_string()
+                .map_err(|error| conversion(right, error))?;
             Ok(left.cmp(&right) == Ordering::Less)
         }
         SortOrder::TextDescending => {
-            let left = left.to_string()?;
-            let right = right.to_string()?;
+            let left = left.to_string().map_err(|error| conversion(left, error))?;
+            let right = right
+                .to_string()
+                .map_err(|error| conversion(right, error))?;
             Ok(left.cmp(&right) == Ordering::Greater)
         }
     }
+}
+
+/// The order of two values, with a failed conversion naming its operand.
+fn compare_values(left: &Variant, right: &Variant) -> Result<Option<Ordering>, ArrayError> {
+    left.compare(right).map_err(|error| {
+        let value = if left.to_real().is_err() { left } else { right };
+        conversion(value, error)
+    })
 }
 
 /// Whether both values are texts.
@@ -1873,7 +1951,7 @@ fn elements_of(receiver: &dyn Dispatch) -> Result<Vec<Variant>, SortFailure> {
         .map_err(SortFailure::Refused)?;
     let count = count
         .to_integer()
-        .map_err(|error| refused(ArrayError::Convert(error)))?;
+        .map_err(|error| refused(conversion(&count, error)))?;
     let count = usize::try_from(count).map_err(|_| refused(ArrayError::LengthOutOfRange))?;
     let mut values = Vec::new();
     values

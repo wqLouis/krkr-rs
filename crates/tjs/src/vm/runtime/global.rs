@@ -774,7 +774,8 @@ impl Dispatch for GlobalObject {
                 | ObjectError::ParameterCount
                 | ObjectError::ArgumentOutOfRange
                 | ObjectError::NotImplemented
-                | ObjectError::InvalidObject,
+                | ObjectError::InvalidObject
+                | ObjectError::Engine(_),
             ) => {}
         }
         self.fallback

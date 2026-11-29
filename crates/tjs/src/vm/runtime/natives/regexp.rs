@@ -35,7 +35,9 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use crate::vm::regexp_engine;
-use crate::vm::runtime::array::{ArrayError, ArrayObject, SPLIT_INTERFACE};
+use crate::vm::runtime::array::{
+    ArrayError, ArrayObject, SPLIT_INTERFACE, object_error as array_error,
+};
 use crate::vm::runtime::natives::string::Arity;
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
@@ -855,7 +857,7 @@ impl Dispatch for RegExpObject {
             return Ok(Variant::Object(Closure::with(Some(method), objthis)));
         }
         let state = self.state.borrow();
-        member.get(&state).map_err(|_| ObjectError::CallNotServed)
+        member.get(&state).map_err(|error| object_error(error, &[]))
     }
 
     fn prop_set(
@@ -873,7 +875,7 @@ impl Dispatch for RegExpObject {
                 let mut state = self.state.borrow_mut();
                 return member
                     .set(&mut state, value)
-                    .map_err(|_| ObjectError::CallNotServed);
+                    .map_err(|error| object_error(error, std::slice::from_ref(value)));
             }
             if member.arity().is_none() {
                 return Err(ObjectError::CallNotServed);
@@ -905,7 +907,9 @@ impl Dispatch for RegExpObject {
             let value = if without_value || member.arity().is_some() {
                 Variant::Void
             } else {
-                member.get(&state).map_err(|_| ObjectError::CallNotServed)?
+                member
+                    .get(&state)
+                    .map_err(|error| object_error(error, &[]))?
             };
             if !callback(&TjsString::from(member.name()), 0, &value) {
                 break;
@@ -960,16 +964,16 @@ impl Dispatch for RegExpObject {
             let Some(value) = arguments.first() else {
                 return Err(ObjectError::ParameterCount);
             };
-            let target = text_of(value, 0).map_err(|_| ObjectError::CallNotServed)?;
+            let target = text_of(value, 0).map_err(|error| object_error(error, arguments))?;
             let purge = match arguments.get(1) {
-                Some(value) => truth(value).map_err(|_| ObjectError::CallNotServed)?,
+                Some(value) => truth(value).map_err(|error| object_error(error, arguments))?,
                 None => false,
             };
             let fields = self
                 .state
                 .borrow()
                 .split_values(&target, purge)
-                .map_err(|_| ObjectError::CallNotServed)?;
+                .map_err(|error| object_error(error, arguments))?;
             let array = objthis.ok_or(ObjectError::CallNotServed)?;
             array.func_call(&TjsString::from("push"), Some(&fields), None)?;
             return Ok(Variant::Void);
@@ -989,7 +993,7 @@ impl Dispatch for RegExpObject {
         let mut state = self.state.borrow_mut();
         member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(|_| ObjectError::CallNotServed)
+            .map_err(|error| object_error(error, arguments))
     }
 
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
@@ -1091,7 +1095,7 @@ impl Dispatch for RegExpMethod {
         let mut state = self.state.borrow_mut();
         self.member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(|_| ObjectError::CallNotServed)
+            .map_err(|error| object_error(error, arguments))
     }
 }
 
@@ -1111,6 +1115,7 @@ pub enum RegExpError {
         /// The position of the parameter the rule read.
         parameter: usize,
         /// The conversion that failed.
+        #[source]
         error: VariantError,
     },
     /// The engine refused the pattern, with its own message.
@@ -1155,6 +1160,25 @@ pub enum RegExpError {
     /// The answer array could not hold the values.
     #[error("the answer cannot hold the values")]
     Array(#[from] ArrayError),
+}
+
+/// Maps a regular-expression failure onto the dispatch surface.
+pub(crate) fn object_error(error: RegExpError, parameters: &[Variant]) -> ObjectError {
+    match error {
+        RegExpError::ParameterCount { .. } => ObjectError::ParameterCount,
+        RegExpError::Convert { parameter, error } => {
+            super::conversion_error(&parameters[parameter], error)
+        }
+        RegExpError::Compile { message } => ObjectError::Engine(message),
+        RegExpError::Array(error) => array_error(error),
+        RegExpError::InvalidFormat
+        | RegExpError::NotCompiled
+        | RegExpError::NotReadable { .. }
+        | RegExpError::NotCallable { .. }
+        | RegExpError::Static { .. }
+        | RegExpError::ReadOnly { .. }
+        | RegExpError::Range => ObjectError::CallNotServed,
+    }
 }
 
 /// The text the parameter at `index` is read as.
@@ -1267,7 +1291,7 @@ fn truth(value: &Variant) -> Result<bool, RegExpError> {
         Variant::Integer(value) => Ok(*value != 0),
         Variant::Real(value) => Ok(*value != 0.0),
         Variant::String(_) => Ok(value.to_integer().map_err(|error| RegExpError::Convert {
-            parameter: 2,
+            parameter: 1,
             error,
         })? != 0),
         Variant::Octet(value) => Ok(!value.is_empty()),

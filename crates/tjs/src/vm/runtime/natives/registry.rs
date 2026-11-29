@@ -23,11 +23,13 @@ use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::date::{self, Date, DateMember};
+use super::date::{self, Date, DateMember, object_error as date_error};
 use super::exception::{CLASS_NAME as EXCEPTION, Exception, ExceptionMember};
-use super::math::MathMember;
+use super::math::{MathMember, object_error as math_error};
 use super::random::{RandomGenerator, RandomGeneratorMember, Seed, Xorshift};
-use super::regexp::{CLASS_NAME as REGEXP, RegExpMember, RegExpObject};
+use super::regexp::{
+    CLASS_NAME as REGEXP, RegExpMember, RegExpObject, object_error as regexp_error,
+};
 use crate::vm::runtime::array::{ArrayMember, ArrayObject, CLASS_NAME as ARRAY};
 use crate::vm::runtime::bridge::CHandle;
 use crate::vm::runtime::dictionary::{
@@ -528,7 +530,7 @@ impl Class for MathClass {
                 Some(method(move |arguments, _objthis| {
                     member
                         .call(arguments)
-                        .map_err(|_| ObjectError::CallNotServed)
+                        .map_err(|error| math_error(error, arguments))
                 }))
             }
             MathRule::Random => {
@@ -555,7 +557,7 @@ impl Class for MathClass {
                 }
                 member
                     .call(arguments)
-                    .map_err(|_| ObjectError::CallNotServed)
+                    .map_err(|error| math_error(error, arguments))
             }
             MathRule::Random => Ok(Variant::Real(self.random.borrow_mut().next_real())),
             MathRule::RandomGenerator => Err(ObjectError::CallNotServed),
@@ -732,7 +734,7 @@ impl Class for DateClass {
             return Some(empty_method());
         }
         if member != DateMember::GetTimezoneOffset {
-            return Some(refused_method());
+            return Some(invalid_context_method());
         }
         let zone = self.zone.clone();
         Some(method(move |arguments, _objthis| {
@@ -740,7 +742,7 @@ impl Class for DateClass {
             let mut date = Date { seconds: 0, offset };
             DateMember::GetTimezoneOffset
                 .call(&mut date, arguments)
-                .map_err(|_| ObjectError::CallNotServed)
+                .map_err(|error| date_error(error, arguments))
         }))
     }
 
@@ -759,14 +761,15 @@ impl Class for DateClass {
                 };
                 member
                     .call(&mut date, arguments)
-                    .map_err(|_| ObjectError::CallNotServed)
+                    .map_err(|error| date_error(error, arguments))
             }
-            _ => Err(ObjectError::CallNotServed),
+            _ => Err(invalid_object_context()),
         }
     }
 
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
-        let date = Date::new(arguments, self.offset()?).map_err(|_| ObjectError::CallNotServed)?;
+        let date =
+            Date::new(arguments, self.offset()?).map_err(|error| date_error(error, arguments))?;
         Ok(date_value(date))
     }
 }
@@ -970,7 +973,7 @@ struct TrackedRegExp {
 impl TrackedRegExp {
     /// The instance a construction makes.
     fn new(arguments: &[Variant], last: Weak<LastRegExp>) -> Result<Rc<Self>, ObjectError> {
-        let inner = RegExpObject::new(arguments).map_err(|_| ObjectError::CallNotServed)?;
+        let inner = RegExpObject::new(arguments).map_err(|error| regexp_error(error, arguments))?;
         Ok(Rc::new_cyclic(|this| Self {
             inner,
             last,
@@ -1278,7 +1281,7 @@ impl Dispatch for DateObject {
             let mut date = state.borrow_mut();
             member
                 .call(&mut date, arguments)
-                .map_err(|_| ObjectError::CallNotServed)
+                .map_err(|error| date_error(error, arguments))
         }))
     }
 
@@ -1331,7 +1334,7 @@ impl Dispatch for DateObject {
                     let mut date = state.borrow_mut();
                     member
                         .call(&mut date, arguments)
-                        .map_err(|_| ObjectError::CallNotServed)
+                        .map_err(|error| date_error(error, arguments))
                 })
             };
             if !callback(&name, 0, &value) {
@@ -1389,7 +1392,7 @@ impl Dispatch for DateObject {
         let mut date = self.state.borrow_mut();
         member
             .call(&mut date, arguments)
-            .map_err(|_| ObjectError::CallNotServed)
+            .map_err(|error| date_error(error, arguments))
     }
 }
 
@@ -1491,6 +1494,16 @@ fn empty_method() -> Variant {
 /// A method a class object publishes but cannot run without an instance.
 fn refused_method() -> Variant {
     method(|_arguments, _objthis| Err(ObjectError::CallNotServed))
+}
+
+/// The refusal of an instance member reached on its class object.
+fn invalid_object_context() -> ObjectError {
+    ObjectError::Engine(TjsString::from("Invalid object context"))
+}
+
+/// A method that refuses an instance member reached on its class object.
+fn invalid_context_method() -> Variant {
+    method(|_arguments, _objthis| Err(invalid_object_context()))
 }
 
 /// The object value a dispatch object becomes.

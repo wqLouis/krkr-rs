@@ -95,8 +95,8 @@ fn apply_rule(
         Operator::Sub => out.replace(compound(left.subtract(right))?),
         Operator::Mul => out.replace(compound(left.multiply(right))?),
         Operator::Div => out.replace(compound(left.divide(right))?),
-        Operator::IDiv => out.replace(compound(left.idivide(right))?),
-        Operator::Mod => out.replace(compound(left.remainder(right))?),
+        Operator::IDiv => out.replace(idivide(left, right)?),
+        Operator::Mod => out.replace(remainder(left, right)?),
         Operator::BOr => out.replace(compound(left.bit_or(right))?),
         Operator::BXor => out.replace(compound(left.bit_xor(right))?),
         Operator::BAnd => out.replace(compound(left.bit_and(right))?),
@@ -299,6 +299,48 @@ pub fn class_name(value: &Variant) -> Result<TjsString, Unwind> {
         .map_err(|error| refused_conversion(error, value))
 }
 
+/// Integer division converts the divisor before the dividend and names the
+/// operand whose conversion failed.
+fn idivide(left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
+    let divisor = right
+        .to_integer()
+        .map_err(|error| refused_conversion(error, right))?;
+    let dividend = left
+        .to_integer()
+        .map_err(|error| refused_conversion(error, left))?;
+    Variant::idivide_integers(dividend, divisor).map_err(|error| {
+        raised(
+            error,
+            &Variant::Integer(dividend),
+            &Variant::Integer(divisor),
+            Operator::IDiv,
+        )
+    })
+}
+
+/// Remainder converts the divisor before the dividend, rejects a zero divisor
+/// before converting the dividend, and names the operand whose conversion
+/// failed.
+fn remainder(left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
+    let divisor = right
+        .to_integer()
+        .map_err(|error| refused_conversion(error, right))?;
+    if divisor == 0 {
+        return Err(Unwind::raised(Raise::DivideByZero));
+    }
+    let dividend = left
+        .to_integer()
+        .map_err(|error| refused_conversion(error, left))?;
+    Variant::remainder_integers(dividend, divisor).map_err(|error| {
+        raised(
+            error,
+            &Variant::Integer(dividend),
+            &Variant::Integer(divisor),
+            Operator::Mod,
+        )
+    })
+}
+
 /// A variant failure as a raise, naming the operand the operator converts
 /// first.
 fn raised(error: VariantError, left: &Variant, right: &Variant, operator: Operator) -> Unwind {
@@ -323,7 +365,7 @@ mod tests {
     use crate::vm::runtime::exec::Fault;
     use crate::vm::runtime::object::{CustomObject, Dispatch};
     use crate::vm::runtime::octet::Octet;
-    use crate::vm::runtime::variant::Closure;
+    use crate::vm::runtime::variant::{Closure, conversion_message};
 
     fn text(value: &str) -> Variant {
         Variant::String(TjsString::from(value))
@@ -564,28 +606,38 @@ mod tests {
         }
     }
 
-    /// The remainder reads its divisor first, so a failure names the divisor
+    /// The remainder and integer division name the operand whose conversion
+    /// failed, after reading the divisor first
     /// (`reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1008-1037`).
     #[test]
-    fn the_remainder_names_the_divisor() {
-        match apply(Operator::Mod, &integer(1), &object_value()) {
-            Err(unwind) => {
-                assert!(
-                    matches!(unwind.value(), Some(Variant::Object(_))),
-                    "the divisor is named"
-                );
-            }
-            Ok(value) => panic!("expected a conversion raise, got the value {value:?}"),
+    fn integer_division_names_the_operand_that_cannot_convert() {
+        let octet = Variant::from(Octet::from_slice(&[7]));
+        for operator in [Operator::Mod, Operator::IDiv] {
+            let unwind =
+                apply(operator, &octet, &integer(3)).expect_err("the octet cannot convert");
+            let value = unwind.value().expect("the conversion names its operand");
+            assert_eq!(unwind.fault(), Fault::Raised(Raise::Convert { to: "int" }));
+            assert!(discern_equals(value, &octet));
+            assert_eq!(
+                conversion_message(&value.readable().to_string(), "int"),
+                "Cannot convert the variable type ((octet)<% 07 %> to int)"
+            );
         }
-        match apply(Operator::BAnd, &object_value(), &integer(1)) {
-            Err(unwind) => {
-                assert!(
-                    matches!(unwind.value(), Some(Variant::Object(_))),
-                    "the dividend is named"
-                );
-            }
-            Ok(value) => panic!("expected a conversion raise, got the value {value:?}"),
+
+        let object = object_value();
+        for operator in [Operator::Mod, Operator::IDiv] {
+            let unwind = apply(operator, &octet, &object).expect_err("the divisor cannot convert");
+            let value = unwind.value().expect("the conversion names its operand");
+            assert!(discern_equals(value, &object));
         }
+        raises(
+            apply(Operator::Mod, &octet, &integer(0)),
+            Raise::DivideByZero,
+        );
+        let unwind = apply(Operator::IDiv, &octet, &integer(0))
+            .expect_err("integer division converts the dividend before checking zero");
+        let value = unwind.value().expect("the conversion names its operand");
+        assert!(discern_equals(value, &octet));
     }
 
     /// `#` answers the first unit's code, and a value with no text is refused

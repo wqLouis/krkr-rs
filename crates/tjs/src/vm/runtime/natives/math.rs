@@ -19,6 +19,7 @@
 //! class object, so the part that owns the class supplies it. The constants
 //! are read properties, not calls.
 
+use crate::vm::runtime::object::ObjectError;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Variant, VariantError};
 
@@ -250,7 +251,7 @@ impl MathMember {
             Self::Min => minimum(arguments),
             Self::Pow => binary(arguments, required, f64::powf),
             Self::Round => {
-                let value = argument(arguments, 0, required)?.to_real()?;
+                let value = real_argument(arguments, 0, required)?;
                 Ok(Variant::Real((value + 0.5).floor()))
             }
             Self::Sin => unary(arguments, required, f64::sin),
@@ -287,7 +288,24 @@ pub enum MathError {
 
     /// A parameter has no real.
     #[error("the value cannot be converted")]
-    Convert(#[from] VariantError),
+    Convert {
+        /// The position of the parameter the rule read.
+        parameter: usize,
+        /// The conversion that failed.
+        #[source]
+        error: VariantError,
+    },
+}
+
+/// Maps a math failure onto the dispatch surface.
+pub(crate) fn object_error(error: MathError, arguments: &[Variant]) -> ObjectError {
+    match error {
+        MathError::ParameterCount { .. } => ObjectError::ParameterCount,
+        MathError::NotCallable => ObjectError::CallNotServed,
+        MathError::Convert { parameter, error } => {
+            super::conversion_error(&arguments[parameter], error)
+        }
+    }
 }
 
 /// Applies a one-parameter function to the first argument.
@@ -296,7 +314,7 @@ fn unary(
     required: usize,
     operation: fn(f64) -> f64,
 ) -> Result<Variant, MathError> {
-    let value = argument(arguments, 0, required)?.to_real()?;
+    let value = real_argument(arguments, 0, required)?;
     Ok(Variant::Real(operation(value)))
 }
 
@@ -306,8 +324,8 @@ fn binary(
     required: usize,
     operation: fn(f64, f64) -> f64,
 ) -> Result<Variant, MathError> {
-    let left = argument(arguments, 0, required)?.to_real()?;
-    let right = argument(arguments, 1, required)?.to_real()?;
+    let left = real_argument(arguments, 0, required)?;
+    let right = real_argument(arguments, 1, required)?;
     Ok(Variant::Real(operation(left, right)))
 }
 
@@ -319,11 +337,22 @@ fn argument(arguments: &[Variant], index: usize, required: usize) -> Result<&Var
     })
 }
 
+/// The real value of the argument at `index`.
+fn real_argument(arguments: &[Variant], index: usize, required: usize) -> Result<f64, MathError> {
+    let value = argument(arguments, index, required)?;
+    value.to_real().map_err(|error| MathError::Convert {
+        parameter: index,
+        error,
+    })
+}
+
 /// The greatest parameter, or the negative infinity for none.
 fn maximum(arguments: &[Variant]) -> Result<Variant, MathError> {
     let mut greatest = f64::NEG_INFINITY;
-    for argument in arguments {
-        let value = argument.to_real()?;
+    for (parameter, argument) in arguments.iter().enumerate() {
+        let value = argument
+            .to_real()
+            .map_err(|error| MathError::Convert { parameter, error })?;
         if value.is_nan() {
             return Ok(Variant::Real(f64::NAN));
         }
@@ -339,8 +368,10 @@ fn maximum(arguments: &[Variant]) -> Result<Variant, MathError> {
 /// The smallest parameter, or the positive infinity for none.
 fn minimum(arguments: &[Variant]) -> Result<Variant, MathError> {
     let mut smallest = f64::INFINITY;
-    for argument in arguments {
-        let value = argument.to_real()?;
+    for (parameter, argument) in arguments.iter().enumerate() {
+        let value = argument
+            .to_real()
+            .map_err(|error| MathError::Convert { parameter, error })?;
         if value.is_nan() {
             return Ok(Variant::Real(f64::NAN));
         }

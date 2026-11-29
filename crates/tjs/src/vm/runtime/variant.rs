@@ -128,20 +128,28 @@ impl Closure {
         self.same_object(other) && same_handle(self.objthis(), other.objthis())
     }
 
-    /// The object form: the two handles.
+    /// The object form: the two handles and the first class name of each.
     fn form(&self) -> TjsString {
-        let object = match self.object() {
-            // the data address, not the fat pointer: its metadata half is
-            // Rust's, and the engine's form is one address per handle
-            Some(object) => format!("{:p}", Rc::as_ptr(object) as *const ()),
-            None => String::from("0x0"),
-        };
-        let objthis = match self.objthis() {
-            Some(objthis) => format!("{:p}", Rc::as_ptr(objthis) as *const ()),
-            None => String::from("0x0"),
-        };
+        let object = handle_form(self.object());
+        let objthis = handle_form(self.objthis());
         TjsString::from(format!("(object {object}:{objthis})"))
     }
+}
+
+/// One handle's address and class name in an object's text form.
+fn handle_form(handle: Option<&Rc<dyn Dispatch>>) -> String {
+    let Some(handle) = handle else {
+        return String::from("0x0");
+    };
+    // the data address, not the fat pointer: its metadata half is Rust's, and
+    // the object's form is one address per handle
+    let mut form = format!("{:p}", Rc::as_ptr(handle) as *const ());
+    if let Some(class) = handle.class_names().first() {
+        form.push_str("[instance of class ");
+        form.push_str(&class.to_string());
+        form.push(']');
+    }
+    form
 }
 
 impl Handles {
@@ -565,8 +573,13 @@ impl Variant {
     /// The value of `self \ other`: an integer division, whose divisor of
     /// zero raises.
     pub fn idivide(&self, other: &Self) -> Result<Self, VariantError> {
-        let left = self.to_integer()?;
         let right = other.to_integer()?;
+        let left = self.to_integer()?;
+        Self::idivide_integers(left, right)
+    }
+
+    /// The quotient of two integers, whose divisor of zero raises.
+    pub(crate) fn idivide_integers(left: i64, right: i64) -> Result<Self, VariantError> {
         if right == 0 {
             return Err(VariantError::DivideByZero);
         }
@@ -579,11 +592,16 @@ impl Variant {
     /// The value of `self % other`: the truncating remainder of two integers,
     /// whose divisor of zero raises.
     pub fn remainder(&self, other: &Self) -> Result<Self, VariantError> {
-        let left = self.to_integer()?;
         let right = other.to_integer()?;
         if right == 0 {
             return Err(VariantError::DivideByZero);
         }
+        let left = self.to_integer()?;
+        Self::remainder_integers(left, right)
+    }
+
+    /// The remainder of two integers with a non-zero divisor.
+    pub(crate) fn remainder_integers(left: i64, right: i64) -> Result<Self, VariantError> {
         match left.checked_rem(right) {
             Some(remainder) => Ok(Self::Integer(remainder)),
             None => Err(VariantError::IntegerOutOfRange),
@@ -877,7 +895,7 @@ mod tests {
     use crate::vm::runtime::exec::Fault;
     use crate::vm::runtime::exec::throw::Unwind;
     use crate::vm::runtime::number::Number;
-    use crate::vm::runtime::object::{MemberFlags, ObjectError};
+    use crate::vm::runtime::object::{CustomObject, MemberFlags, ObjectError};
     use crate::vm::runtime::octet::Octet;
     use crate::vm::runtime::string::TjsString;
 
@@ -957,12 +975,6 @@ mod tests {
         let value = value.expect("the operator does not raise here");
         let text = value.to_string().expect("the value has a text");
         format!("{}: {text}", value.type_name())
-    }
-
-    /// Whether the text is the reference's object form.
-    fn is_object_form(text: &TjsString) -> bool {
-        let text = text.to_string();
-        text.starts_with("(object ") && text.ends_with(')') && text.contains(':')
     }
 
     // reference/cpp/core/tjs2/tjsInterCodeExec.cpp:2602-2638
@@ -1108,17 +1120,24 @@ mod tests {
         );
     }
 
-    /// An object's text is its form: the two handles it carries, and `0x0`
-    /// for one it does not.
+    /// An object's text is its form: the two handles it carries, the first
+    /// class name after each present handle, and `0x0` for an absent handle.
     ///
     /// reference/cpp/core/tjs2/tjsVariant.h:755-759
     /// reference/cpp/core/tjs2/tjsVariant.cpp:187-210
+    /// reference/cpp/core/tjs2/tjsObject.cpp:1970-1983
     #[test]
     fn an_objects_text_is_its_form() {
-        let dispatch: Rc<dyn Dispatch> = Rc::new(TestObject);
-        let value = object_of(&dispatch);
-        let text = value.to_string().expect("an object has its form");
-        assert!(is_object_form(&text), "not the object form: {text}");
+        let dispatch: Rc<dyn Dispatch> = Rc::new(CustomObject::new([
+            TjsString::from("Array"),
+            TjsString::from("Object"),
+        ]));
+        let value = Variant::Object(Closure::bound(Rc::clone(&dispatch)));
+        let address = format!("{:p}", Rc::as_ptr(&dispatch) as *const ());
+        let expected = format!(
+            "(object {address}[instance of class Array]:{address}[instance of class Array])"
+        );
+        assert_eq!(value.to_string(), Ok(TjsString::from(expected)));
         // the null object carries no handle, so its form holds two zeros
         let null = Variant::Object(Closure::null());
         assert_eq!(null.type_name(), "Object");

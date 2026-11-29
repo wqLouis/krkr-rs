@@ -553,6 +553,7 @@ mod tests {
 
     use super::MemberMap;
     use crate::vm::runtime::string::TjsString;
+    use crate::vm::runtime::test_support::vm_lock;
     use crate::{RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue, VAL_RETAINED, VAL_VOID, Value};
 
     // Citations name reference/krkr2/cpp/core/tjs2/tjsObject.cpp unless the
@@ -928,6 +929,7 @@ mod tests {
     #[test]
     #[ignore = "records the fixture: cargo test -p tjs --lib vm::runtime::member::tests::record_member_order -- --ignored --nocapture"]
     fn record_member_order() {
+        let _lock = vm_lock();
         let engine = Tjs2Engine::new().expect("the engine starts");
         let mut table = String::from(HEADER);
         table.push('\n');
