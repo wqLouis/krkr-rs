@@ -225,7 +225,7 @@ fn main() {
     if let Err(error) = engine.register_native_class(&class) {
         fail(format_args!("the engine refused the probe class: {error}"));
     }
-    if let Err(error) = engine.exec_script_discard(SETUP, "frame_bridge") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "frame_bridge") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     let mut table = String::new();
@@ -262,7 +262,7 @@ fn main() {
         let outcome = if probe.expression {
             engine.eval(probe.script, "frame_bridge_probe")
         } else {
-            engine.exec_script(probe.script, "frame_bridge_probe")
+            engine.exec_script_cpp(probe.script, "frame_bridge_probe")
         };
         if let Err(error) = outcome {
             table.push_str(&format!(

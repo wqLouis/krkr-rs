@@ -54,10 +54,10 @@ fn a_global_property_keeps_its_receiver_across_scripts() {
     {
         let engine = Tjs2Engine::new().expect("the engine starts");
         engine
-            .exec_script_discard(DEFINE, "global_bound_member_engine_setup")
+            .exec_script_discard_cpp(DEFINE, "global_bound_member_engine_setup")
             .expect("the engine defines the property");
         let answer = engine
-            .exec_script(PROBE, "global_bound_member_engine_probe")
+            .exec_script_cpp(PROBE, "global_bound_member_engine_probe")
             .expect("the engine reads the property");
         assert_eq!(
             answer,

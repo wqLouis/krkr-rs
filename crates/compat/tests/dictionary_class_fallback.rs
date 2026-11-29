@@ -48,7 +48,7 @@ fn the_rust_dictionary_class_reaches_the_plugin_statics() {
     // The engine's own answers, recorded first: the class members are on the
     // engine's class object, and a dictionary receiver via `incontextof` is
     // what the plugin serializes.
-    env.run(
+    env.run_cpp(
         "var d = %[a: 1, text: \"x\"]; \
          global.engine_struct = (Dictionary.toStructString incontextof d)(); \
          (Dictionary.saveStruct2 incontextof d)('engine-dictionary.txt');",

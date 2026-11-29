@@ -161,7 +161,7 @@ fn main() {
     if let Err(error) = engine.register_native_class(&class) {
         fail(format_args!("the engine refused the probe class: {error}"));
     }
-    if let Err(error) = engine.exec_script_discard(SETUP, "trace_live") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "trace_live") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     // A build without the debugging support has no tracer, and every probe

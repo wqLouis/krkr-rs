@@ -101,7 +101,7 @@ fn a_top_level_dictionary_is_read_by_the_engine() {
     {
         let engine = engine();
         engine
-            .exec_script("var d = %[a: %[b: 3]];", "global_anchor")
+            .exec_script_cpp("var d = %[a: %[b: 3]];", "global_anchor")
             .expect("the engine runs its own script");
         assert_eq!(
             engine_int(&engine, "d.a.b"),
@@ -142,7 +142,7 @@ fn a_top_level_array_and_function_are_read_by_the_engine() {
     {
         let engine = engine();
         engine
-            .exec_script(
+            .exec_script_cpp(
                 "var a = [10, 20]; function next(x) { return x + 1; }",
                 "global_anchor",
             )
@@ -197,7 +197,7 @@ fn a_name_written_on_either_side_is_read_on_the_other() {
     let engine = engine();
     let globals = global_members();
     engine
-        .exec_script("var fromEngine = %[x: 9];", "global_anchor")
+        .exec_script_cpp("var fromEngine = %[x: 9];", "global_anchor")
         .expect("the engine writes its own value");
     assert_eq!(
         integer(run_scope(&engine, &globals, "return fromEngine.x;")),
@@ -246,7 +246,7 @@ fn a_second_write_replaces_the_engines_value() {
     // the engine's delete removes the only copy, so the scope does not answer
     // a value from a store beside it
     engine
-        .exec_script("delete global.d;", "global_anchor")
+        .exec_script_cpp("delete global.d;", "global_anchor")
         .expect("the engine deletes the name");
     assert_eq!(
         text(run_scope(&engine, &globals, "return typeof this.d;")),
@@ -269,7 +269,7 @@ fn a_method_on_a_rust_instance_is_called() {
     {
         let engine = engine();
         engine
-            .exec_script(script, "global_anchor")
+            .exec_script_cpp(script, "global_anchor")
             .expect("the engine runs its own class");
         assert_eq!(
             engine_int(&engine, "c.m()"),
@@ -303,7 +303,7 @@ fn a_method_reference_crosses_as_an_argument() {
     {
         let engine = engine();
         engine
-            .exec_script(script, "global_anchor")
+            .exec_script_cpp(script, "global_anchor")
             .expect("the engine runs its own class");
         assert_eq!(
             engine_int(&engine, "a[0]()"),

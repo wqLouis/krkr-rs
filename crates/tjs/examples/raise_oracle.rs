@@ -35,7 +35,7 @@ fn main() {
     table.push_str(HEADER);
     table.push('\n');
     for (probe, script) in probes() {
-        match engine.exec_script(&script, "raise_messages") {
+        match engine.exec_script_cpp(&script, "raise_messages") {
             Ok(TjsValue::String(text)) => {
                 table.push_str(&format!("{probe}\t{}\n", escaped(&text)));
             }

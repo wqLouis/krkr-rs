@@ -116,7 +116,7 @@ fn main() {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SCRIPT, "dictionary_members") {
+    if let Err(error) = engine.exec_script_discard_cpp(SCRIPT, "dictionary_members") {
         fail(format_args!("the engine rejected the script: {error}"));
     }
     let mut table = String::new();
@@ -162,7 +162,7 @@ fn save(engine: &Tjs2Engine, object: &str, name: &str) -> String {
         "var {name}_frame = [{object}]; {name}_frame.saveStruct({:?}, \"\");",
         path.to_string_lossy()
     );
-    if let Err(error) = engine.exec_script_discard(&script, "dictionary_save") {
+    if let Err(error) = engine.exec_script_discard_cpp(&script, "dictionary_save") {
         fail(format_args!(
             "the engine rejected the save of {object}: {error}"
         ));

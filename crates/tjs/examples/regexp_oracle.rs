@@ -459,14 +459,14 @@ fn main() {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SETUP, "regexp_members") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "regexp_members") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     let mut table = String::new();
     table.push_str(HEADER);
     table.push('\n');
     for &(probe, script) in PROBES {
-        match engine.exec_script(script, "regexp_members") {
+        match engine.exec_script_cpp(script, "regexp_members") {
             Ok(TjsValue::String(text)) => match text.split_once(':') {
                 Some((kind, value)) => {
                     table.push_str(&format!("{probe}\t{kind}\t{}\n", escaped(value)));

@@ -1277,7 +1277,7 @@ fn the_index_rule_is_the_engines_on_a_live_script_and_on_the_model() {
     let _lock = vm_lock();
     let engine = Tjs2Engine::new().expect("the engine starts");
     engine
-        .exec_script_discard(INDEX_SETUP, "array_members")
+        .exec_script_discard_cpp(INDEX_SETUP, "array_members")
         .expect("the setup runs");
     let array = ArrayObject::new();
     for &(probe, expression) in INDEX_PROBES {
@@ -1746,7 +1746,7 @@ fn the_sort_comparator_is_the_engines_on_a_live_script_and_on_the_model() {
     let _lock = vm_lock();
     let engine = Tjs2Engine::new().expect("the engine starts");
     engine
-        .exec_script_discard(COMPARATOR_SETUP, "array_members")
+        .exec_script_discard_cpp(COMPARATOR_SETUP, "array_members")
         .expect("the setup runs");
     let array = ArrayObject::new();
     for &(probe, expression) in COMPARATOR_PROBES {

@@ -1059,7 +1059,7 @@ fn a_script_property_runs_its_getter_and_its_setter() {
     // the record: every row still answers what the engine answered
     for probe in PROPERTY_PROBES {
         let engine = common::Env::with_storage();
-        engine.run(probe.script);
+        engine.run_cpp(probe.script);
         assert_eq!(
             answer_of(&engine, probe.probe),
             probe.answer,

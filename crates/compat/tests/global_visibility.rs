@@ -29,7 +29,7 @@ fn scripts_exec_publishes_a_dictionary_to_the_engine() {
     let _lock = vm_lock();
     let env = Env::new();
     // the engine's own answer for the same shape
-    env.run("var plain = %[a: %[b: 3]];");
+    env.run_cpp("var plain = %[a: %[b: 3]];");
     assert_eq!(
         env.eval_int("plain.a.b"),
         3,
@@ -94,7 +94,7 @@ fn scripts_exec_publishes_an_array_and_a_function_to_the_engine() {
 fn the_two_script_entries_share_the_global_scope() {
     let _lock = vm_lock();
     let env = Env::new();
-    env.run("var fromEngine = %[x: 9];");
+    env.run_cpp("var fromEngine = %[x: 9];");
     assert_eq!(
         env.eval_int("Scripts.eval('fromEngine.x')"),
         9,
@@ -119,7 +119,7 @@ fn the_two_script_entries_share_the_global_scope() {
 fn a_context_write_outlives_the_call() {
     let _lock = vm_lock();
     let env = Env::new();
-    env.run("var c = %[x: 5];");
+    env.run_cpp("var c = %[x: 5];");
     env.run("Scripts.exec('this.d = %[y: 7];', '', 0, c);");
     assert_eq!(
         env.eval_int("c.d.y"),
@@ -147,7 +147,7 @@ fn a_method_reference_crosses_as_an_async_trigger_argument() {
     let _lock = vm_lock();
     let env = Env::new();
     // the engine's own answer for the same construction
-    env.run(
+    env.run_cpp(
         "class D { function onCleaning() { } } var d = new D(); \
          var t = new AsyncTrigger(d.onCleaning, '');",
     );

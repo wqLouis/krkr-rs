@@ -180,7 +180,7 @@ fn a_function_stored_on_an_instance_is_called_by_the_member_call() {
     for &(case, object, recorded) in INSTANCES {
         let script = stored_function_script(object);
 
-        env.run(&script);
+        env.run_cpp(&script);
         answers(&env).assert_recorded(&format!("{case} (engine)"), recorded.1);
 
         executor_run(&env, &script);
@@ -201,7 +201,7 @@ fn a_function_stored_on_an_instance_runs_on_every_call() {
     for &(case, object, _) in INSTANCES {
         let script = receiver_counter_script(object);
 
-        env.run(&script);
+        env.run_cpp(&script);
         assert_eq!(
             receiver_counter_answers(&env),
             (10, 20),
@@ -225,7 +225,7 @@ fn a_function_stored_on_an_instance_takes_its_arguments_twice() {
     for &(case, object, _) in INSTANCES {
         let script = stored_function_arguments_script(object);
 
-        env.run(&script);
+        env.run_cpp(&script);
         assert_eq!(
             argument_answers(&env),
             (6, 6),
@@ -247,17 +247,17 @@ fn a_function_stored_on_an_instance_takes_its_arguments_twice() {
 fn a_function_stored_on_a_layer_is_called_by_the_member_call() {
     let _lock = vm_lock();
     let env = Env::new();
-    env.run("var win = new Window(); var layer = new Layer(win, null);");
+    env.run_cpp("var win = new Window(); var layer = new Layer(win, null);");
     let script = stored_function_script("layer");
 
-    env.run(&script);
+    env.run_cpp(&script);
     answers(&env).assert_recorded("layer (engine)", 20);
 
     executor_run(&env, &script);
     answers(&env).assert_recorded("layer (executor)", 20);
 
     let counter = receiver_counter_script("layer");
-    env.run(&counter);
+    env.run_cpp(&counter);
     assert_eq!(
         receiver_counter_answers(&env),
         (10, 20),

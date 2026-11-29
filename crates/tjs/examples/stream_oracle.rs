@@ -482,7 +482,7 @@ fn main() {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SETUP, "stream_members") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "stream_members") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     let files = Files::new();
@@ -634,7 +634,7 @@ fn text(engine: &Tjs2Engine, expression: &str, probe: &str) -> String {
 
 /// Runs one statement script, which must compile and run.
 fn discard(engine: &Tjs2Engine, script: &str, probe: &str) {
-    if let Err(error) = engine.exec_script_discard(script, "stream_members") {
+    if let Err(error) = engine.exec_script_discard_cpp(script, "stream_members") {
         fail(format_args!(
             "probe {probe}: the engine rejected the script: {error}"
         ));

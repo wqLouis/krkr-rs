@@ -249,7 +249,7 @@ fn main() {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SETUP, "gc_rehash_setup") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "gc_rehash_setup") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     let mut table = String::new();
@@ -260,7 +260,7 @@ fn main() {
         for step in probe.steps {
             match step {
                 Step::Script(script) => {
-                    if let Err(error) = engine.exec_script_discard(script, "gc_rehash_probe") {
+                    if let Err(error) = engine.exec_script_discard_cpp(script, "gc_rehash_probe") {
                         fail(format_args!(
                             "probe {}: the script raised: {error}",
                             probe.id

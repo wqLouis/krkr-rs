@@ -11,7 +11,7 @@
 //!
 //! Each case drives the real surfaces: the Rust executor through
 //! [`run_with_members`], the engine's own machine through [`Tjs2Engine::eval`]
-//! and [`Tjs2Engine::exec_script`]. The reference lines sit above the assertion
+//! and [`Tjs2Engine::exec_script_cpp`]. The reference lines sit above the assertion
 //! they pin.
 
 use std::rc::Rc;
@@ -99,7 +99,7 @@ fn an_engine_write_reaches_a_member_the_scope_owns() {
     );
 
     engine
-        .exec_script("shared = 2;", "global_owner")
+        .exec_script_cpp("shared = 2;", "global_owner")
         .expect("the engine writes the name");
     assert_eq!(
         integer(run_scope(&engine, &globals, "return shared;")),
@@ -115,7 +115,7 @@ fn an_engine_write_reaches_a_member_the_scope_owns() {
     // a second engine write is seen again: the scope does not keep the first
     // adopted value for the life of the member
     engine
-        .exec_script("shared = 3;", "global_owner")
+        .exec_script_cpp("shared = 3;", "global_owner")
         .expect("the engine writes the name again");
     assert_eq!(
         integer(run_scope(&engine, &globals, "return shared;")),
@@ -144,7 +144,7 @@ fn a_scope_write_reaches_a_member_the_engine_owns() {
     let engine = engine();
     let globals = global_members();
     engine
-        .exec_script("var mine = %[x: 1];", "global_owner")
+        .exec_script_cpp("var mine = %[x: 1];", "global_owner")
         .expect("the engine creates the name");
     assert_eq!(
         integer(run_scope(&engine, &globals, "return mine.x;")),
@@ -167,7 +167,7 @@ fn a_scope_write_reaches_a_member_the_engine_owns() {
     // the engine's delete removes the name both sides read, so the scope keeps
     // no copy that would answer the value the engine dropped
     engine
-        .exec_script("delete global.mine;", "global_owner")
+        .exec_script_cpp("delete global.mine;", "global_owner")
         .expect("the engine deletes the name");
     assert_eq!(
         engine_text(&engine, "typeof global.mine"),
@@ -196,7 +196,7 @@ fn a_global_function_is_called_from_both_sides() {
     let engine = engine();
     let globals = global_members();
     engine
-        .exec_script("function double(x) { return x * 2; }", "global_owner")
+        .exec_script_cpp("function double(x) { return x * 2; }", "global_owner")
         .expect("the engine declares the function");
     assert_eq!(
         engine_int(&engine, "double(21)"),

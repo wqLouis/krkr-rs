@@ -40,7 +40,7 @@ return "none";
 /// The text the engine answers for `script`.
 fn engine_text(engine: &Tjs2Engine, script: &str) -> String {
     match engine
-        .exec_script(script, "pp_values_engine")
+        .exec_script_cpp(script, "pp_values_engine")
         .unwrap_or_else(|error| panic!("the engine failed: {error}"))
     {
         TjsValue::String(text) => text,
@@ -74,7 +74,7 @@ fn a_set_value_is_visible_to_the_next_compilation() {
         let engine = Tjs2Engine::new().expect("the engine starts");
         assert_eq!(engine_text(&engine, PROBE), "clear");
         engine
-            .exec_script(SET, "pp_values_engine")
+            .exec_script_cpp(SET, "pp_values_engine")
             .expect("the engine runs the set");
         assert_eq!(engine_text(&engine, PROBE), "set");
     }

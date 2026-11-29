@@ -10,7 +10,7 @@
 //!
 //! # Where the expectations come from
 //!
-//! The recorded answers were taken from the engine itself, one `exec_script` per
+//! The recorded answers were taken from the engine itself, one `exec_script_cpp` per
 //! text, with the text this file runs. They are the oracle for the cases that
 //! pin a language rule rather than a class's member table: what `typeof` makes
 //! of an absent bare name, of an absent member and of a member that holds
@@ -200,7 +200,7 @@ fn a_name_only_the_engine_holds_is_read_from_the_engine() {
     let _lock = vm_lock();
     let engine = engine();
     engine
-        .exec_script_discard("var engineOnly = 7;", "engine_only")
+        .exec_script_discard_cpp("var engineOnly = 7;", "engine_only")
         .expect("the engine's own script runs");
     // the same engine, two scopes: the first reads the name with a member this
     // script declared, the second asks the engine for it on its own
@@ -271,7 +271,8 @@ fn an_absent_name_and_a_void_member_are_three_answers() {
 fn a_bare_assignment_writes_a_name_that_exists_and_only_that() {
     let _lock = vm_lock();
     let engine = engine();
-    let engine_answer = |script: &str| match engine.exec_script_discard(script, "global_object") {
+    let engine_answer = |script: &str| match engine.exec_script_discard_cpp(script, "global_object")
+    {
         Ok(()) => String::from("written"),
         Err(error) => error.to_string(),
     };

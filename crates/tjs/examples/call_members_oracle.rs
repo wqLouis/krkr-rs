@@ -83,7 +83,7 @@ fn main() {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SETUP, "call_members") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "call_members") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     let mut table = String::new();
@@ -118,7 +118,7 @@ fn fixture_path() -> PathBuf {
 /// The kind and text one probe answers.
 fn answer(engine: &Tjs2Engine, expression: &str, probe: &str) -> (String, String) {
     let script = wrapped(expression);
-    let answer = match engine.exec_script(&script, probe) {
+    let answer = match engine.exec_script_cpp(&script, probe) {
         Ok(TjsValue::String(answer)) => answer,
         Ok(other) => fail(format_args!(
             "probe {probe}: the answer is not a text: {other:?}"

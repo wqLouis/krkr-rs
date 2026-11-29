@@ -58,7 +58,7 @@ fn main() {
     table.push_str(&format!("compile_date\t{}\n", escaped(&date)));
     table.push_str(&format!("compile_time\t{}\n", escaped(&time)));
     // The dump goes through the engine's console output.
-    let retained = match engine.exec_script_retained_with_context(
+    let retained = match engine.exec_script_retained_cpp_with_context(
         DUMPED_SCRIPT,
         "bytecode_probe",
         tjs::Tjs2ValueId::null(),

@@ -7,6 +7,43 @@
 
 mod common;
 
+thread_local! {
+    static CAPTURED_LOGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A `log` sink that records every record on the calling thread.
+struct CaptureLogger;
+
+impl log::Log for CaptureLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        CAPTURED_LOGS.with(|logs| {
+            logs.borrow_mut()
+                .push(format!("{} {}", record.level(), record.args()));
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+/// Install the capturing sink once, clear this thread's buffer, run `f`, and
+/// return its result plus the thread's log lines.
+fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        let _ = log::set_boxed_logger(Box::new(CaptureLogger));
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    CAPTURED_LOGS.with(|logs| logs.borrow_mut().clear());
+    let result = f();
+    let logs = CAPTURED_LOGS.with(|logs| logs.borrow().clone());
+    (result, logs)
+}
+
 use api::host::TouchPhase;
 use common::{Env, vm_lock};
 use platform::{InputEvent, MouseButton, PhysicalKey, PlatformEvent};
@@ -654,4 +691,95 @@ fn dispatch_skips_an_invalidated_window_target() {
     );
     env.dispatch_events(&[PlatformEvent::Input(InputEvent::PointerLeft)]);
     assert_eq!(env.eval_int("leaves"), 0);
+}
+
+/// An invalid subscriber reached from a window handler is dropped silently.
+///
+/// reference/krkr2/cpp/core/base/EventIntf.cpp:97-99 — event delivery drops an
+/// invalid target instead of calling it and instead of logging; a valid target
+/// still receives the event. The subscriber stays in the script's own list:
+/// the list is not edited, so its length and order stay observable, and the
+/// entry is skipped again on the next encounter.
+#[test]
+fn an_invalid_subscriber_is_dropped_silently_and_a_live_one_still_runs() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.run(
+        "class Listener { function Listener() {} function action(ev) {} } \
+         var w = new Window(); w.setSize(320, 240); \
+         global.dead = new Listener(); \
+         var live = 0; \
+         w.onKeyDown = function(key, shift, process) { live = live + 1; global.dead.action(%[type: 'onKeyDown']); }; \
+         invalidate global.dead;",
+    );
+    let (_, logs) = capture_logs(|| {
+        env.dispatch_events(&[PlatformEvent::Input(InputEvent::Key {
+            code: PhysicalKey::Enter,
+            pressed: true,
+        })]);
+    });
+    assert!(
+        logs.iter()
+            .all(|line| !line.contains("event adapter: onKeyDown dispatch failed")),
+        "the invalid subscriber produced a log line: {logs:?}"
+    );
+
+    assert_eq!(env.eval_int("live"), 1, "a live subscriber still runs");
+}
+
+/// An invalidated layer receives no `onKeyDown`, and the dropped subscriber
+/// produces no log line; a live layer still receives it.
+///
+/// reference/krkr2/cpp/core/base/EventIntf.cpp:97-99 — event delivery drops an
+/// invalid target before calling it and does not report it.
+#[test]
+fn dispatch_skips_an_invalidated_layer_on_key_down_without_a_log() {
+    let _lock = vm_lock();
+    {
+        let env = Env::new();
+        env.run(
+            "var w = new Window(); w.setSize(320, 240); \
+             var l = new Layer(w, null); l.focusable = true; l.visible = true; \
+             w.focusedLayer = l; \
+             var dead = 0; \
+             l.onKeyDown = function(key, shift) { dead = dead + 1; }; \
+             invalidate l;",
+        );
+        let (_, logs) = capture_logs(|| {
+            env.dispatch_events(&[PlatformEvent::Input(InputEvent::Key {
+                code: PhysicalKey::Enter,
+                pressed: true,
+            })]);
+        });
+        assert_eq!(env.eval_int("dead"), 0);
+        assert!(
+            logs.iter()
+                .all(|line| !line.contains("event adapter: onKeyDown dispatch failed")),
+            "the invalid layer produced a log line: {logs:?}"
+        );
+    }
+}
+
+/// A live window still receives the key event after the invalid-target rule.
+///
+/// reference/krkr2/cpp/core/base/EventIntf.cpp:97-99 — only an invalid target
+/// is dropped; a valid one is delivered normally.
+#[test]
+fn dispatch_delivers_key_down_to_a_live_window() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.run(
+        "class Listener { function Listener() {} function action(ev) {} } \
+         var w = new Window(); w.setSize(320, 240); \
+         global.liveListener = new Listener(); \
+         var live = 0; \
+         w.onKeyDown = function(key, shift, process) { \
+             live = live + 1; global.liveListener.action(%[type: 'onKeyDown']); \
+         };",
+    );
+    env.dispatch_events(&[PlatformEvent::Input(InputEvent::Key {
+        code: PhysicalKey::Enter,
+        pressed: true,
+    })]);
+    assert_eq!(env.eval_int("live"), 1);
 }

@@ -852,7 +852,7 @@ fn start_engine() -> Tjs2Engine {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SETUP, "interpreter_setup") {
+    if let Err(error) = engine.exec_script_discard_cpp(SETUP, "interpreter_setup") {
         fail(format_args!("the engine rejected the setup: {error}"));
     }
     engine
@@ -897,7 +897,7 @@ fn throw_table(engine: &Tjs2Engine, problems: &mut Vec<String>) -> Vec<String> {
     let mut table = Vec::with_capacity(THROW_PROBES.len());
     for &(probe, body) in THROW_PROBES {
         let script = throw_script(body);
-        match engine.exec_script(&script, "interpreter_throw") {
+        match engine.exec_script_cpp(&script, "interpreter_throw") {
             Ok(TjsValue::String(message)) if message == NO_CATCH => {
                 problems.push(format!("probe {probe}: the body did not raise"));
             }
@@ -935,7 +935,7 @@ fn throw_script(body: &str) -> String {
 /// problem: a raise belongs in the throw table, and an object or a byte string
 /// has no reproducible text.
 fn answer(engine: &Tjs2Engine, script: &str, table: &str) -> Result<(String, String), String> {
-    let text = match engine.exec_script(script, table) {
+    let text = match engine.exec_script_cpp(script, table) {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => return Err(format!("the answer is not a text: {other:?}")),
         Err(error) => return Err(format!("the script failed: {error}")),

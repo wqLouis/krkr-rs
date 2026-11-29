@@ -105,7 +105,7 @@ fn main() {
         Ok(engine) => engine,
         Err(error) => fail(format_args!("the engine did not start: {error}")),
     };
-    if let Err(error) = engine.exec_script_discard(SCRIPT, "object_members") {
+    if let Err(error) = engine.exec_script_discard_cpp(SCRIPT, "object_members") {
         fail(format_args!("the engine rejected the script: {error}"));
     }
     let mut table = String::new();

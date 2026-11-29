@@ -260,6 +260,13 @@ impl Env {
             .unwrap_or_else(|error| panic!("exec {script:?} failed: {error}"));
     }
 
+    /// Run one script through the vendored compiled VM, the engine's own entry.
+    pub fn run_cpp(&self, script: &str) {
+        self.engine
+            .exec_script_discard_cpp(script, "compat-test")
+            .unwrap_or_else(|error| panic!("exec {script:?} failed: {error}"));
+    }
+
     /// Run one mounted storage through the production Rust path.
     pub fn run_rust_storage(&self, name: &str) {
         let storage = self

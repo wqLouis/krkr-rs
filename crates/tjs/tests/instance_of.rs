@@ -58,7 +58,7 @@ fn vm_lock() -> MutexGuard<'static, ()> {
 
 /// The integer the engine answers for a script.
 fn engine_answer(engine: &Tjs2Engine, script: &str, what: &str) -> i64 {
-    match engine.exec_script(script, "instance_of") {
+    match engine.exec_script_cpp(script, "instance_of") {
         Ok(TjsValue::Integer(answer)) => answer,
         Ok(other) => panic!("{what}: the engine answered {other:?}"),
         Err(error) => panic!("{what}: the engine raised {error}"),
@@ -848,7 +848,7 @@ fn an_invalidated_array_refuses_its_class_name() {
     let script = "var value = new Array(); invalidate value; \
                   return value instanceof \"Array\";";
     assert!(
-        engine.exec_script(script, "instance_of").is_err(),
+        engine.exec_script_cpp(script, "instance_of").is_err(),
         "the engine raises for an invalidated array's class name"
     );
     assert!(

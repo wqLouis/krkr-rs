@@ -1,7 +1,8 @@
 //! The boot chain through both executors, script by script.
 //!
 //! The whole `startup.tjs` runs once through each executor: the Rust production
-//! path behind `Scripts.execStorage`, and the engine's own `exec_script` entry,
+//! path behind `Scripts.execStorage`, and the engine's own `exec_script_cpp`
+//! entry,
 //! each on a fresh engine with the same mount and the same compatibility
 //! services. A wrapper around `Scripts.execStorage` records every script the
 //! boot loads, in load order, with that script's outcome; the wrapper rethrows a
@@ -47,6 +48,12 @@ Scripts.execStorage = function (name, *) {
 } incontextof Scripts;
 "#;
 
+/// The executor each chain runs on, named on every record line.
+const RUST_SIDE: &str = "rust=rust";
+
+/// The vendored compiled VM, named on every record line.
+const ENGINE_SIDE: &str = "engine=cpp";
+
 fn main() {
     let options = match Options::parse() {
         Ok(options) => options,
@@ -65,7 +72,7 @@ fn main() {
         Err(message) => fail(format_args!("the C++ chain did not run: {message}")),
     };
     println!(
-        "# boot chain: rust {} script(s), engine {} script(s)",
+        "# boot chain: {RUST_SIDE} {} script(s), {ENGINE_SIDE} {} script(s)",
         rust.records.len(),
         engine.records.len()
     );
@@ -86,28 +93,34 @@ fn main() {
             .unwrap_or("!missing");
         if engine_record.is_some() && comparable(rust_outcome) == comparable(engine_outcome) {
             if rust_outcome.starts_with("raise:") {
-                println!("both-raise\t{index}\t{name}\t{}", comparable(rust_outcome));
+                println!(
+                    "both-raise\t{index}\t{name}\t{}\t{RUST_SIDE}\t{ENGINE_SIDE}",
+                    comparable(rust_outcome)
+                );
             } else {
-                println!("ok\t{index}\t{name}");
+                println!("ok\t{index}\t{name}\t{RUST_SIDE}\t{ENGINE_SIDE}");
             }
         } else {
-            println!("DIVERGE\t{index}\t{name}");
-            println!("  rust:   {rust_outcome}");
-            println!("  engine: {engine_outcome}");
+            println!("DIVERGE\t{index}\t{name}\t{RUST_SIDE}\t{ENGINE_SIDE}");
+            println!("  {RUST_SIDE}:   {rust_outcome}");
+            println!("  {ENGINE_SIDE}: {engine_outcome}");
             if first.is_none() {
                 first = Some((index, name.to_owned()));
             }
         }
     }
     if comparable(&rust.startup) != comparable(&engine.startup) {
-        println!("DIVERGE\tstartup");
-        println!("  rust:   {}", rust.startup);
-        println!("  engine: {}", engine.startup);
+        println!("DIVERGE\tstartup\t{RUST_SIDE}\t{ENGINE_SIDE}");
+        println!("  {RUST_SIDE}:   {}", rust.startup);
+        println!("  {ENGINE_SIDE}: {}", engine.startup);
         if first.is_none() {
             first = Some((count, String::from("startup.tjs")));
         }
     } else {
-        println!("startup {}", rust.startup);
+        println!(
+            "startup\t{RUST_SIDE}\t{}\t{ENGINE_SIDE}\t{}",
+            rust.startup, engine.startup
+        );
     }
     match first {
         Some((index, name)) => {
@@ -247,10 +260,10 @@ fn run_engine_chain(storage: &mut Storage) -> Result<Chain, String> {
     let mut services = HarnessServices::new()?;
     let host = host_for(&engine, storage, &mut services)?;
     engine
-        .exec_script_discard(RECORDER, "boot_diff_recorder")
+        .exec_script_discard_cpp(RECORDER, "boot_diff_recorder")
         .map_err(|error| format!("the recorder did not install: {error}"))?;
     let startup_text = read_script(storage, "startup.tjs")?;
-    let startup = match engine.exec_script(&startup_text, "startup.tjs") {
+    let startup = match engine.exec_script_cpp(&startup_text, "startup.tjs") {
         Ok(_) => String::from("ok"),
         Err(error) => format!("raise:{}", error_text(&error)),
     };

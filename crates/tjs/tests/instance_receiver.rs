@@ -192,7 +192,7 @@ fn the_constructor_and_the_methods_run_on_one_object() {
             .register_native_class_instance(&probe_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script(SCRIPT, "instance_receiver_engine")
+            .exec_script_cpp(SCRIPT, "instance_receiver_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), ENGINE_ANSWER);
     }

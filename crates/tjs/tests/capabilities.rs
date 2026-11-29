@@ -614,7 +614,7 @@ fn capability_disassemble() {
     unsafe { engine.set_log_cb(Some(record_disassembly), std::ptr::null_mut()) };
     DISASSEMBLY.with(|records| records.borrow_mut().clear());
     let error = engine
-        .exec_script(
+        .exec_script_cpp(
             "var zero = 0;\n\
              var numerator = 1;\n\
              var quotient = numerator \\ zero;\n\

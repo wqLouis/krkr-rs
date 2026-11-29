@@ -47,7 +47,7 @@ trigger.trigger();
 
 fn engine_hits(script: &str, poll: fn(&Env)) -> i64 {
     let env = Env::new();
-    env.run(script);
+    env.run_cpp(script);
     poll(&env);
     env.eval_int("counter.hits")
 }
@@ -178,7 +178,7 @@ fn a_timer_without_an_action_is_a_silent_no_op() {
     let _lock = vm_lock();
     {
         let env = Env::new();
-        env.run(TIMER_WITHOUT_ACTION);
+        env.run_cpp(TIMER_WITHOUT_ACTION);
         assert_eq!(env.eval_int("hits"), 0, "the engine's answer");
     }
     let env = Env::with_storage();
@@ -246,7 +246,7 @@ fn an_invalidated_sound_action_is_a_silent_no_op() {
     let _lock = vm_lock();
     {
         let env = Env::new();
-        env.run(SOUND_WITHOUT_ACTION);
+        env.run_cpp(SOUND_WITHOUT_ACTION);
         assert_eq!(env.eval_int("hits"), 0, "the engine's answer");
     }
     let env = Env::with_storage();

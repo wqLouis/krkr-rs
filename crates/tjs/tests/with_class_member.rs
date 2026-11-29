@@ -58,7 +58,7 @@ fn a_with_call_reaches_a_class_member_that_shadows_a_native_one() {
     {
         let engine = Tjs2Engine::new().expect("the engine starts");
         let answer = engine
-            .exec_script(SCRIPT, "with_class_member_engine")
+            .exec_script_cpp(SCRIPT, "with_class_member_engine")
             .expect("the engine runs the script");
         assert_eq!(
             answer,

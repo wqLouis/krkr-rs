@@ -114,7 +114,7 @@ fn a_bare_name_in_a_class_member_reaches_the_global_object() {
             .register_native_class_instance(&window_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script(SCRIPT, "this_proxy_engine")
+            .exec_script_cpp(SCRIPT, "this_proxy_engine")
             .expect("the engine runs the script");
         assert_eq!(
             answer,

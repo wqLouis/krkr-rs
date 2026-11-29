@@ -140,7 +140,7 @@ fn main() {
 
 /// Runs one statement script, which must compile and run.
 fn discard(engine: &Tjs2Engine, script: &str, id: &str) {
-    if let Err(error) = engine.exec_script_discard(script, "binary_form") {
+    if let Err(error) = engine.exec_script_discard_cpp(script, "binary_form") {
         fail(format_args!(
             "row {id}: the engine rejected the script: {error}"
         ));

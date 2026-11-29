@@ -200,7 +200,7 @@ fn a_three_base_chain_reaches_the_native_layer() {
         let env = Env::new();
         engine_text(
             env.engine()
-                .exec_script(GAME_SHAPE, "absolute_game_shape_engine")
+                .exec_script_cpp(GAME_SHAPE, "absolute_game_shape_engine")
                 .expect("the engine runs the game's shape"),
         )
     };

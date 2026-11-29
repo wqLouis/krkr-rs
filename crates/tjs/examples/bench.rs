@@ -890,7 +890,7 @@ fn rust_pass(source: &str) -> Result<Sample, String> {
 fn cpp_pass(source: &str) -> Result<Sample, String> {
     let engine = Tjs2Engine::new().map_err(|error| format!("no vendored engine: {error}"))?;
     engine
-        .exec_script(source, BLOCK)
+        .exec_script_cpp(source, BLOCK)
         .map_err(|error| format!("the vendored executor did not run the script: {error}"))?;
     let function = cpp_target(&engine)?;
     let started = Instant::now();
