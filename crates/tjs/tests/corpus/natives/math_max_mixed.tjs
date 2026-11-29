@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
+// Math.max keeps the widest kind of its arguments
+out = Math.max(3, 3.5) + ":" + typeof Math.max(3, 3.5);

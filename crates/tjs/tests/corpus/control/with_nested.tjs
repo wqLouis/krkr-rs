@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A nested with puts the inner object first and still reaches the outer
+var a = new Dictionary(); a.x = "ax"; a.y = "ay"; var b = new Dictionary(); b.x = "bx"; with (a) { with (b) { out = x + ":" + y; } }

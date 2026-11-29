@@ -1,0 +1,5 @@
+// Void is zero when compared as a number, so it is not below zero.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:858
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(void) < w(0);

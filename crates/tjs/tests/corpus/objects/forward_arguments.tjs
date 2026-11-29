@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// The `...` call form passes the arguments the function received
+function g(a, b, c) { return "" + a + b + c; } function f() { return g(...); } out = f(1, 2, 3);

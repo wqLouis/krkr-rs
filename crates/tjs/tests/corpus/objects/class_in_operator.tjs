@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// The in operator reports a member an instance holds
+class C { function C() { this.k = 1; } } var c = new C(); out = ("k" in c) + ":" + ("j" in c);

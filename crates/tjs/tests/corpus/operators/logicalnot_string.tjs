@@ -1,0 +1,5 @@
+// The logical not of a text reads the text as a number.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1069
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = !w("3") + !w("") ;

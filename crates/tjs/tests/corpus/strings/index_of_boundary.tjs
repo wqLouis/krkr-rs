@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+// A needle at the very end of the text
+out = "abcab".indexOf("ab", 1);

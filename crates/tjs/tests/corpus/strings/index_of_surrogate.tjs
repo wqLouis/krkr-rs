@@ -1,0 +1,3 @@
+// The index of a needle after a character outside the basic plane
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+out = "a😀b".indexOf("b");

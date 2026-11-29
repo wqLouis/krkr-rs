@@ -1,0 +1,5 @@
+// A compound logical or keeps the left value when it is true
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:912
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a = 5; a ||= w(7); var b = 0; b ||= w(7); out = a + ":" + b;

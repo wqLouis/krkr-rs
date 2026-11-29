@@ -1,0 +1,4 @@
+// A declared text conversion renders an integer.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:405
+function w(x) { return x; }
+out = (string)w(7);

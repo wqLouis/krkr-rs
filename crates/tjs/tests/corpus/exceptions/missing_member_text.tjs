@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
+// The text of a read of an absent member
+var r = ""; try { var d = new Dictionary(); var x = d.noSuchKey.length; } catch (e) { r = e.message; } out = r;

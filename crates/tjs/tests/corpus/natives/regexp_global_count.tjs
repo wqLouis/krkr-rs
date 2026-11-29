@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:1
+// A global pattern finds every match
+var r = /a/g; out = r.test("aa") + ":" + r.test("aa");

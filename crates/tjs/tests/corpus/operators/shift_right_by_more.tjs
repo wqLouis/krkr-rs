@@ -1,0 +1,5 @@
+// A right shift by more than the width.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:999
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(-8) >> w(68);

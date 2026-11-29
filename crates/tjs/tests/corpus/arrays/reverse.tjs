@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:726
+// reverse turns the order around in place
+var a = new Array(); a[0] = 1; a[1] = 2; a[2] = 3; a.reverse(); out = a[0] + ":" + a[1] + ":" + a[2];

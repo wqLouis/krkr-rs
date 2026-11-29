@@ -1,0 +1,5 @@
+// The sign change of a byte string has no numeric form.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1113
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = -w(<%01%>);

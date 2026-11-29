@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// A method that answers this answers the receiver
+class C { function C() { } function me() { return this; } } var c = new C(); out = (c.me() === c);

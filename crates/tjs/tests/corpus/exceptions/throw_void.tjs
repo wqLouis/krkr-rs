@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:25
+// A raised void arrives as void
+var r = ""; try { throw void; } catch (e) { r = typeof e; } out = r;

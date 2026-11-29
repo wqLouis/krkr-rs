@@ -1,0 +1,5 @@
+// The bitwise operators read a real as an integer, truncating.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:991
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(7.9) & w(3);

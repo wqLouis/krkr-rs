@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A case that breaks leaves the switch
+var r = ""; switch (2) { case 1: r += "a"; break; case 2: r += "b"; break; case 3: r += "c"; } out = r;

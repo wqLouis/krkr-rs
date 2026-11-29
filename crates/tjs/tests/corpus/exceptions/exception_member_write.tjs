@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28
+// The message of an exception is a plain member
+var e = new Exception("m"); e.message = "n"; out = e.message;

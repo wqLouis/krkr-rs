@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// continue steps only the loop it is in
+var r = ""; for (var i = 0; i < 2; i++) { for (var j = 0; j < 3; j++) { if (j == 1) { continue; } r += "" + i + j; } } out = r;

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A throw whose value is an expression computed first
+var r = ""; try { throw "a" + "b"; } catch (e) { r = e; } out = r;

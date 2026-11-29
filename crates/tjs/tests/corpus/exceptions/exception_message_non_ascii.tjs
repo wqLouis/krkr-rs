@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28
+// A message of non-ASCII text survives the raise
+var r = ""; try { throw new Exception("あ"); } catch (e) { r = e.message.length + ":" + e.message; } out = r;

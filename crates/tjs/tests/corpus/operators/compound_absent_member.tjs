@@ -1,0 +1,5 @@
+// A compound add to a member that is not there reads void as zero
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var d = new Dictionary(); d.k += w(2); out = d.k;

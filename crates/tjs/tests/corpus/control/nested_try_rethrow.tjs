@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
+// A catch that rethrows reaches the outer catch
+var r = ""; try { try { throw "x"; } catch (e) { throw "re" + e; } } catch (e2) { r = e2; } out = r;

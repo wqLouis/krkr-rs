@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:940
+// find answers -1 for a value it does not hold
+var a = new Array(); a[0] = "x"; out = a.find("z");

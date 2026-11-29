@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A do-while with a false condition still runs once
+var n = 0; do { n++; } while (false); out = n;

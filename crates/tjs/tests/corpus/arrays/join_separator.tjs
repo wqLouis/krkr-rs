@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:562
+// join puts the separator between the elements
+var a = new Array(); a[0] = 1; a[1] = "x"; out = a.join("-");

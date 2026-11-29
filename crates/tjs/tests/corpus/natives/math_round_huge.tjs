@@ -1,0 +1,3 @@
+// Math.round of a real far past the widest integer.
+// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
+out = Math.round(1e300);

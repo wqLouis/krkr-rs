@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+// The format of an object reads its text
+out = "%s".sprintf(new Dictionary());

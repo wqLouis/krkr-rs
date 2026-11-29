@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
+// A raise in a loop is caught by an outer try
+var r = ""; try { for (var i = 0; i < 3; i++) { if (i == 2) { throw "x"; } r += i; } } catch (e) { r += e; } out = r;

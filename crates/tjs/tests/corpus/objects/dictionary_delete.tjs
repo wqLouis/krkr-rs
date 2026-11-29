@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
+// Deleting a member a dictionary holds
+var d = new Dictionary(); d.k = 5; delete d.k; out = (d.k === void) + ":" + typeof d.k;

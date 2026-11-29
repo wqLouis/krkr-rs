@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1
+// unpacking one signed byte
+out = (<%ff%>).unpack("b");

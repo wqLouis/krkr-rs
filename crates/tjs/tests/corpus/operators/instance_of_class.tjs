@@ -1,0 +1,4 @@
+// An instance is an instance of its class.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2691
+function w(x) { return x; }
+class C { } var c = new C(); out = c instanceof C;

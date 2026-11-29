@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:780
+// clear empties the array and keeps its kind
+var a = new Array(); a[0] = 1; a.clear(); out = a.count + ":" + typeof a;

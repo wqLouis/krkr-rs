@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// return from inside a switch case
+function f(n) { switch (n) { case 1: return "one"; default: return "other"; } } out = f(1) + f(2);

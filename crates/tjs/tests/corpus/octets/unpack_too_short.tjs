@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1
+// unpacking a format the bytes do not fill raises
+out = (<%01%>).unpack("i");

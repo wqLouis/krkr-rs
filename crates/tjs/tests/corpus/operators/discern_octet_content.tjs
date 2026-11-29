@@ -1,0 +1,5 @@
+// Two byte strings of the same bytes strictly equal.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:818
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(<%01 02%>) === w(<%01 02%>);

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// A parameter the caller does not pass is void
+function f(a, b) { return typeof b; } out = f(1);

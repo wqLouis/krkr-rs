@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:925
+// unshift puts its arguments at the front and answers the new count
+var a = new Array(); a[0] = "x"; function w(v) { return v; } var n = a.unshift(w("p"), w("q")); out = n + ":" + a.count + ":" + a[0] + a[1] + a[2];

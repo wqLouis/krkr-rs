@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsLex.cpp:140
+// An escape the language does not define stands for its own character
+out = "\e".length + ":" + ("\e" == "e");

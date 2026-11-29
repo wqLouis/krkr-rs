@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
+// The text of a construction from a non-class value
+var r = ""; try { var x = 1; var y = new x(); } catch (e) { r = e.message; } out = r;

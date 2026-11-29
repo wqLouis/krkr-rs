@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:225
+// An array of arrays keeps the inner arrays by identity
+var inner = new Array(); inner[0] = 1; var outer = new Array(); outer[0] = inner; outer[0][0] = 2; out = inner[0] + ":" + outer[0][0];

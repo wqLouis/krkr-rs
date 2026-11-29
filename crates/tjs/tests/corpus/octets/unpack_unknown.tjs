@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1
+// an unknown unpack template character raises
+out = (<%01%>).unpack("q");

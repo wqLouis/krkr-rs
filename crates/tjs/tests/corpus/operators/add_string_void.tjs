@@ -1,0 +1,5 @@
+// A string plus void is the string, and the kind stays a string.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1140
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = (w("a") + w(void)) + ":" + typeof (w("a") + w(void));

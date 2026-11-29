@@ -1,0 +1,4 @@
+// A text past the real range reads as an infinity.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
+function w(x) { return x; }
+out = w("1e400") * 1;

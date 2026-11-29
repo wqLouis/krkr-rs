@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28
+// An exception publishes no name member
+var e = new Exception("m"); out = typeof e.name;

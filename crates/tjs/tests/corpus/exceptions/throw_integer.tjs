@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:25
+// A raised integer arrives as an integer
+var r = ""; try { throw 7; } catch (e) { r = typeof e + ":" + e; } out = r;

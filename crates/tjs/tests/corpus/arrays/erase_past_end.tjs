@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:790
+// erase past the end leaves the array alone
+var a = new Array(); a[0] = 1; a.erase(9); out = a.count;

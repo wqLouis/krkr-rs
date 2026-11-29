@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A switch with no default and no match runs nothing
+var r = "x"; switch (9) { case 1: r = "a"; } out = r;

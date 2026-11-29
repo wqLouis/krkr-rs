@@ -1,0 +1,5 @@
+// A real times an integer is a real.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1062
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(1.5) * w(2);

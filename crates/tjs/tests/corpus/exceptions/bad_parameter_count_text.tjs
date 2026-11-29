@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
+// The text of a member call with too few arguments
+var r = ""; try { var x = "a".charAt(); } catch (e) { r = e.message; } out = r;

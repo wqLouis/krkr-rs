@@ -1,0 +1,4 @@
+// The in operator reports a member the dictionary holds.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1160
+function w(x) { return x; }
+var d = new Dictionary(); d.k = 1; out = ("k" in d) + ":" + ("j" in d);

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
+// Two dictionaries compare by identity
+var a = new Dictionary(); var b = new Dictionary(); out = (a == a) + ":" + (a == b) + ":" (a === b);

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+// Indexing past the end is a raise
+var s = "abc"; out = s[3];

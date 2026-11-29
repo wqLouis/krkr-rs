@@ -1,0 +1,4 @@
+// A byte string has no integer form, so the conversion raises.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:460
+function w(x) { return x; }
+out = (int)w(<%01%>);

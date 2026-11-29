@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
+// A function a dictionary holds runs with the dictionary as this
+var d = new Dictionary(); d.n = 5; d.f = function () { return this.n; }; out = d.f();

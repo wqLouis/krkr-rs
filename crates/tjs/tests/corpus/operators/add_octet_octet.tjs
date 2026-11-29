@@ -1,0 +1,5 @@
+// Two byte strings add into one byte string.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1168
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = (w(<%01 02%>) + w(<%03%>)).length;

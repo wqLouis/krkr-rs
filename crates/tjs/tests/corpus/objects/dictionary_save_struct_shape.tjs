@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// A structured save of a dictionary names its members
+var d = new Dictionary(); d.k = 1; out = typeof d.saveStruct;

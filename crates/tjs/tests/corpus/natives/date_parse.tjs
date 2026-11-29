@@ -1,0 +1,3 @@
+// The date parser called on the class, with no object to read the context from.
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:1
+out = Date.parse("2000/01/02");

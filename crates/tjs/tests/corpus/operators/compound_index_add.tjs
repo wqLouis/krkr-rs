@@ -1,0 +1,5 @@
+// A compound add to an array element
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a = new Array(); a[0] = 1; a[0] += w(2); out = a[0];

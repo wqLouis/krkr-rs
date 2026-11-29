@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// A function that declares fewer parameters ignores the rest
+function f(a) { return a; } out = f(1, 2, 3);

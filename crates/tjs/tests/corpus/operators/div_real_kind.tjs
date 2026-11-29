@@ -1,0 +1,5 @@
+// The kind a slash division answers even when it divides exactly.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1036
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = typeof (w(6) / w(2));

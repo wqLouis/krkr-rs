@@ -1,0 +1,5 @@
+// A text added to an object reads the object as text.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1140
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var s = w("a") + w(new Dictionary()); out = s.length > 0;

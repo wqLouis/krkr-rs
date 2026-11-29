@@ -1,0 +1,5 @@
+// The strict comparison keeps the kind, so an integer and a real differ.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:806
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(1) === w(1.0);

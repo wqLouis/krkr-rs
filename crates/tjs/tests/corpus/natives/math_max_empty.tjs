@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
+// Math.max with no arguments
+out = Math.max();

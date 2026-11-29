@@ -1,0 +1,4 @@
+// A plain integer is not an instance of any class.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2691
+function w(x) { return x; }
+out = 1 instanceof Exception;

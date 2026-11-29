@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:906
+// shift takes the first element and answers it
+var a = new Array(); a[0] = "x"; a[1] = "y"; out = a.shift() + ":" + a.count + ":" + a[0];

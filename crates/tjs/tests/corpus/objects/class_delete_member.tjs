@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// delete removes an instance member the constructor wrote
+class C { function C() { this.k = 1; } } var c = new C(); delete c.k; out = typeof c.k;

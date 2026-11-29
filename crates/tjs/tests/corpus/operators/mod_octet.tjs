@@ -1,0 +1,5 @@
+// A byte string has no numeric form, so the remainder on it is a conversion error.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1021
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(<%07%>) % w(3);

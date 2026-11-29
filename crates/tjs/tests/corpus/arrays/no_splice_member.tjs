@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:225
+// An array publishes no splice member
+var a = new Array(); out = typeof a.splice;

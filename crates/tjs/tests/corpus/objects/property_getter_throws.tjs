@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// A raise inside a getter reaches the reader
+property p { getter { throw "g"; } } var r = ""; try { var x = p; } catch (e) { r = e; } out = r;

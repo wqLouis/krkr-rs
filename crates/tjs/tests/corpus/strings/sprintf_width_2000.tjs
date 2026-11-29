@@ -1,0 +1,3 @@
+// A width of two thousand pads the field.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+out = "%2000d".sprintf(1).length;

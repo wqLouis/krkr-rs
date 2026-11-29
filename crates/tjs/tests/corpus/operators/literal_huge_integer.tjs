@@ -1,0 +1,4 @@
+// An integer literal past the widest integer is read as a real by the lexer.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:638
+function w(x) { return x; }
+out = 9223372036854775808;

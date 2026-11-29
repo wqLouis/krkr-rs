@@ -1,0 +1,5 @@
+// The integer division reads its operands as integers first.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1047
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(7.9) \ w(2.1);

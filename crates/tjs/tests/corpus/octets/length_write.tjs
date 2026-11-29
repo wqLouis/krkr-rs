@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2593
+// A byte string refuses a write to its length
+var o = <%01%>; o.length = 4; out = o.length;

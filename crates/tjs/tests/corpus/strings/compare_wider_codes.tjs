@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsLex.cpp:206
+// Two texts of non-ASCII code units order by the code unit
+out = ("あ" < "い") + ":" + ("\xffff" < "\x01");

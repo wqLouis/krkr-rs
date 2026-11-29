@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// a for with no condition and a break
+var n = 0; for (;;) { n++; if (n == 3) { break; } } out = n;

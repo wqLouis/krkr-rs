@@ -1,0 +1,5 @@
+// A left shift by exactly the integer width: the count is not masked by the language, so the answer is the hardware rule.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1015
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(1) << w(64);

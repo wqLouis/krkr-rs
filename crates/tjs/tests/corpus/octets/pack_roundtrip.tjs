@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1
+// A value packed and unpacked is the value
+var a = new Array(); a[0] = 65; var o = a.pack("b"); out = o.length + ":" + o[0];

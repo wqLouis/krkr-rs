@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// An assignment inside a with block writes the object it names
+var d = new Dictionary(); with (d) { k = 5; } out = d.k;

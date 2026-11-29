@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:870
+// push answers the new count
+var a = new Array(); out = a.push("x") + ":" + a.push("y");

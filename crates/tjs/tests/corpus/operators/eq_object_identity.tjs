@@ -1,0 +1,5 @@
+// An object compares equal to itself and to nothing else.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:712
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a = new Dictionary(); var b = new Dictionary(); out = (w(a) == w(a)) + ":" + (w(a) == w(b));

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
+// A dictionary member holds the value written to it
+var d = new Dictionary(); d.k = 5; out = d.k + ":" + typeof d.k;

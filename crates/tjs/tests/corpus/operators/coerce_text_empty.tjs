@@ -1,0 +1,4 @@
+// The empty text reads as zero.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
+function w(x) { return x; }
+out = w("") * 1;

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:737
+// After assign the two arrays are separate
+var a = new Array(); a[0] = 1; var b = new Array(); b.assign(a); a[0] = 2; out = a[0] + ":" + b[0];

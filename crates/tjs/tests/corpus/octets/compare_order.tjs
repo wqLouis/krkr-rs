@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2593
+// A byte string has no numeric form, so ordering two of them raises
+out = <%01%> < <%02%>;

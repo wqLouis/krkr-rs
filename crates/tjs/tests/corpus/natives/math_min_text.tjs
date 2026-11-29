@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
+// Math.min reads a numeric text as a number
+out = Math.min("3", 2);

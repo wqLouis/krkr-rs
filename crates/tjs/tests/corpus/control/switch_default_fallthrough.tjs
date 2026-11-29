@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A default in the middle falls through like any other arm
+var r = ""; switch (9) { case 1: r += "a"; break; default: r += "d"; case 2: r += "b"; } out = r;

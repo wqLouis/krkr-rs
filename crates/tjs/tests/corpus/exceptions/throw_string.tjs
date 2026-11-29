@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:25
+// A raised text arrives as a text, and its message member is absent
+var r = ""; try { throw "x"; } catch (e) { r = typeof e + ":" + e + ":" + typeof e.message; } out = r;

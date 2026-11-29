@@ -1,0 +1,4 @@
+// A hexadecimal literal is one integer.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:638
+function w(x) { return x; }
+out = 0x2a;

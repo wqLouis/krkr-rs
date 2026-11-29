@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A case label of text matches a text
+var r = "x"; switch ("b") { case "a": r = "a"; break; case "b": r = "b"; } out = r;

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A switch on void
+var r = "x"; switch (void) { case 0: r = "zero"; break; default: r = "default"; } out = r;

@@ -1,0 +1,5 @@
+// Three tenths summed in written order, which pins the real rounding.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1216
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(0.1) + w(0.2);

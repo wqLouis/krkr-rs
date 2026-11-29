@@ -1,0 +1,4 @@
+// The in operator on an array reports an index the array holds.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1160
+function w(x) { return x; }
+var a = new Array(); a[1] = 1; out = (1 in a) + ":" + (0 in a);

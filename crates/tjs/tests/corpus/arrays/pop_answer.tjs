@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:886
+// pop answers the last element and shortens the array
+var a = new Array(); a[0] = "x"; a[1] = "y"; out = a.pop() + ":" + a.count;

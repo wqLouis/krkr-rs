@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:225
+// Writing at a negative index is a raise
+var a = new Array(); a[-1] = 1; out = a.count;

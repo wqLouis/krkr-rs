@@ -1,0 +1,4 @@
+// The kind of a class instance.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1152
+function w(x) { return x; }
+class C { } out = typeof (new C());

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:490
+// Splitting a text with a regular expression
+out = "a1b22c".split(/[0-9]+/).count;

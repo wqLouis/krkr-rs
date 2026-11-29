@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
+// The absolute value of a negative zero
+out = Math.abs(-0.0);

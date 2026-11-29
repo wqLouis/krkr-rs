@@ -1,0 +1,5 @@
+// Two numeric texts multiply, and both read as integers, so the product is one.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1054
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w("3") * w("4");

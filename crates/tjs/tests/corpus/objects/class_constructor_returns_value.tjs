@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// A constructor that returns a value still constructs the instance
+class C { function C() { this.k = 1; return "ignored"; } } var c = new C(); out = c.k + ":" + typeof c;

@@ -1,0 +1,4 @@
+// An absent member read is a raise, and the raise names the member.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1152
+function w(x) { return x; }
+out = noSuchMemberAnywhere;

@@ -1,0 +1,3 @@
+// The code stream behind switch: fallthrough
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+var r = ""; switch (2) { case 1: r += "a"; case 2: r += "b"; case 3: r += "c"; break; case 4: r += "d"; } out = r;

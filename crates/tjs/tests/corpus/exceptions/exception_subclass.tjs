@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28
+// A subclass of Exception is one too, and keeps the message
+class MyError extends Exception { } var e = new MyError("m"); out = (e instanceof Exception) + ":" + e.message;

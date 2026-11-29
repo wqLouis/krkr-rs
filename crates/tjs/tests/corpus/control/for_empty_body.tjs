@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// A for with an empty body still steps
+var n = 0; for (var i = 0; i < 4; i++); out = i;

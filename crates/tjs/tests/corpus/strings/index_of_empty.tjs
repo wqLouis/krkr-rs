@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+// The empty needle is found at the start and at the end
+out = ("abc".indexOf("")) + ":" + ("abc".indexOf("", 3));

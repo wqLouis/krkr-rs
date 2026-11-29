@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
+// An assignment used as a condition
+var n = 0; var r = ""; while ((n = n + 1) < 3) { r += n; } out = r;

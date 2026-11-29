@@ -1,0 +1,5 @@
+// An object strictly equals itself.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:810
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a = new Dictionary(); out = (w(a) === w(a)) + ":" + (w(a) === w(new Dictionary()));

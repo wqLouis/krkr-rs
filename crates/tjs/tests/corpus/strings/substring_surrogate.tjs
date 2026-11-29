@@ -1,0 +1,3 @@
+// A substring cutting a character outside the basic plane in half
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
+out = "😀".substring(0, 1).length;

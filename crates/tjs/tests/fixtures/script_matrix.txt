@@ -1,0 +1,24 @@
+# every case whose two executors disagree, recorded by `crates/tjs/examples/script_matrix`; the corpus test in `crates/tjs/tests/script_matrix.rs` compares this record with the live run
+DIVERGE	arrays/array_plus_array	rust=rust raise|Object/object|String|Cannot convert the variable type ((object)(object 0x<address>:0x<address>) to real)	engine=cpp raise|Object/object|String|Cannot convert the variable type ((object)(object 0x<address>[instance of class Array]:0x<address>[instance of class Array]) to real)
+DIVERGE	arrays/erase_past_end	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|The value is out of the range
+DIVERGE	arrays/insert_past_end	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|The value is out of the range
+DIVERGE	arrays/to_text	rust=rust ok|String|(object 0x<address>:0x<address>)	engine=cpp ok|String|(object 0x<address>[instance of class Array]:0x<address>[instance of class Array])
+DIVERGE	exceptions/exception_subclass	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|Member "message" does not exist
+DIVERGE	natives/date_parse	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|Invalid object context
+DIVERGE	natives/date_parse_instance	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|Invalid date format
+DIVERGE	natives/math_max_octet	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|Cannot convert the variable type ((octet)<% 01 %> to real)
+DIVERGE	natives/regexp_invalid_pattern	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|end pattern with unmatched parenthesis
+ERROR-ONE-SIDE	objects/extends_native_date	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
+ERROR-ONE-SIDE	objects/extends_native_dictionary	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
+ERROR-ONE-SIDE	objects/extends_native_exception	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
+ERROR-ONE-SIDE	objects/extends_native_math	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
+ERROR-ONE-SIDE	objects/extends_native_regexp	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
+DIVERGE	octets/pack_roundtrip	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|Unknown bit string charcter
+DIVERGE	operators/add_object_integer	rust=rust raise|Object/object|String|Cannot convert the variable type ((object)(object 0x<address>:0x<address>) to real)	engine=cpp raise|Object/object|String|Cannot convert the variable type ((object)(object 0x<address>[instance of class Dictionary]:0x<address>[instance of class Dictionary]) to real)
+ERROR-ONE-SIDE	operators/bitand_huge_real	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|0
+ERROR-ONE-SIDE	operators/compound_absent_member	rust=rust raise|Object/object|String|Member "k" does not exist	engine=cpp ok|Integer|2
+ERROR-ONE-SIDE	operators/cp_convert_int_huge_real	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|-9223372036854775808
+ERROR-ONE-SIDE	operators/cp_convert_int_infinity	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|-9223372036854775808
+ERROR-ONE-SIDE	operators/cp_convert_int_nan	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|-9223372036854775808
+DIVERGE	operators/mod_octet	rust=rust raise|Object/object|String|Cannot convert the variable type ((int)3 to int)	engine=cpp raise|Object/object|String|Cannot convert the variable type ((octet)<% 07 %> to int)
+DIVERGE	strings/sprintf_object	rust=rust ok|String|(object 0x<address>:0x<address>)	engine=cpp ok|String|(object 0x<address>[instance of class Dictionary]:0x<address>[instance of class Dictionary])

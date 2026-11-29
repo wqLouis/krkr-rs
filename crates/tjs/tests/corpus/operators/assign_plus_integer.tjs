@@ -1,0 +1,5 @@
+// A compound add to a local keeps the integer kind
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a = 2; a += w(3); out = a + ":" + typeof a;

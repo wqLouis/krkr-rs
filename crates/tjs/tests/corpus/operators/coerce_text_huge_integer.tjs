@@ -1,0 +1,4 @@
+// A text past the widest integer reads as a real.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
+function w(x) { return x; }
+out = w("9223372036854775808") * 1;

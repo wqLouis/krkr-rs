@@ -1,0 +1,3 @@
+// Math.floor of a numeric text.
+// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
+out = Math.floor("2.5");

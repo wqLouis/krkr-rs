@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
+// super of a name the base class does not declare
+class A { } class B extends A { function f() { return super.f(); } } var r = ""; try { var x = (new B()).f(); } catch (e) { r = e.message; } out = r;

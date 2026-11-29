@@ -1,0 +1,10 @@
+// A conversion failure the comparison makes is not a raise a handler can catch:
+// the script leaves through the host instead, so the answer never arrives.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:856
+var caught = "uncaught";
+try {
+    var ordered = <%01%> < <%02%>;
+} catch (e) {
+    caught = "caught";
+}
+out = caught;
