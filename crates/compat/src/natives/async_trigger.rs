@@ -332,7 +332,7 @@ fn invoke_action(
             binding.action = Some(action);
         }
     };
-    // A released action is the reference's empty `ActionOwner`: silent.
+    // A trigger whose action was released fires nothing and says nothing.
     if !object_is_valid(host, &action) {
         restore(action);
         return Ok(());

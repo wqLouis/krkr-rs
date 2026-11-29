@@ -1905,10 +1905,9 @@ fn dispatch_action_event(
         }
     }
     let event_id = event.raw_id().as_ptr() as u64;
-    // The reference native action members discard the `FuncCall` result
-    // (`EventIntf.h:227-234`): a plain value without `action`, a throwing
-    // callback, and a listener that was invalidated while it stayed in the
-    // script's input-notify list are all swallowed here.
+    // The result of the action call is discarded: a plain value without
+    // `action`, a throwing callback, and a listener invalidated while it
+    // stayed in the script's input-notify list all end here without a report.
     drop(host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)]));
     drop(event);
     Ok(())

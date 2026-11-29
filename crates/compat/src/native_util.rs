@@ -48,10 +48,9 @@ pub(crate) fn callback_args(argv: *const Value, argc: c_int) -> &'static [Value]
 
 /// Whether a retained script object is still valid and may be dispatched to.
 ///
-/// A callback value whose object was invalidated is a silent no-op: the
-/// reference event delivery drops a target that fails `TJSIsObjectValid`
-/// before calling it, and the native action members ignore the result of a
-/// call that reaches a released owner.
+/// A callback value whose object was invalidated is never dispatched to: it
+/// is dropped before the call, and a call that reaches an already released
+/// owner is ignored rather than reported.
 pub(crate) fn object_is_valid(host: &Tjs2Engine, value: &DetachedValue) -> bool {
     matches!(host.is_valid(value.raw_id()), Ok(true))
 }

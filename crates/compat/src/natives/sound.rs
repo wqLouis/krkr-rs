@@ -2155,8 +2155,7 @@ fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
             object.action_owner = Some(action);
         });
     };
-    // A released action owner is the reference's empty `AsObjectClosure`:
-    // the native member runs nothing and returns `TJS_S_OK`.
+    // A buffer whose action was released runs nothing and answers void.
     if !object_is_valid(host, &action) {
         restore(action);
         set_void(out);

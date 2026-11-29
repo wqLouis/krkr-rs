@@ -392,8 +392,8 @@ extern "C" fn timer_invalidate(engine: *mut c_void, instance: *mut c_void) {
     let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) else {
         return;
     };
-    // Reference `Owner = nullptr` (`TimerIntf.cpp:58-64`): the invalidated
-    // object cannot fire again even if a stale dispatch still names it.
+    // An invalidated timer cannot fire again, even if a stale dispatch still
+    // names it.
     inst.id = None;
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
