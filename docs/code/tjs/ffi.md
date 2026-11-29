@@ -151,6 +151,18 @@ Both `tTJS::ExecScript` and `tTJS::EvalExpression` route through
 `tTJSScriptCache` (`tjsScriptCache.cpp:37`, `:75`), so **the C++ script cache
 dies with the later of the two**, not with `tjs2_eval`.
 
+**The admission test for an eval site is object identity, not class.** A site
+whose result is handed to a native that writes through it needs the object that
+native already holds, and a lookup on the Rust evaluator answers a value of the
+same class without being that object. `scripts_ex` proved it: it resolves
+`Scripts` by evaluating the name, registers the `pf*` constants through
+`set_member` on the result, and once that lookup moved to the Rust evaluator the
+five members were written where the parity extractor cannot see them -- coverage
+fell to 99.5% while a script still read them correctly, which is exactly the
+kind of change a class-resolution probe cannot catch. Every migrated site's
+result was checked for this; the ones whose result a native holds stayed on the
+compiled VM, and the table above records them.
+
 ### 2.3 The class-object entries — 11 entries
 
 Reference anchors: `tTJSCustomObject::CreateNew`
