@@ -244,20 +244,23 @@ impl BlockStack {
                 Vec::with_capacity(PAGE)
             }
         };
-        block.clear();
+        // The page keeps the values the previous call left in it: a slot holds
+        // its last value until an instruction writes it again. Only the length
+        // has to be the one this call declares, so a page of another size grows
+        // or is cut back, and a page of the same size costs nothing.
         block.resize(len, Variant::Void);
         block
     }
 
     /// Takes a block back, to be handed to the next call of a pooled size.
     ///
-    /// The block's values are dropped first: a register that held an object must
-    /// not keep the object alive until the page is used again.
-    pub fn release(&mut self, mut block: Vec<Variant>) {
+    /// The values stay: dropping them here would make every call pay for the
+    /// registers it wrote, and a slot the next call does not write is a slot no
+    /// instruction may read.
+    pub fn release(&mut self, block: Vec<Variant>) {
         if block.len() >= PAGE || block.capacity() < PAGE {
             return;
         }
-        block.clear();
         self.pages.push(block);
     }
 }
