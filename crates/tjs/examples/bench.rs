@@ -167,6 +167,19 @@ struct Options {
     csv: Option<PathBuf>,
     /// Whether to name the corpus scripts and exit.
     list: bool,
+    /// Which side to run. A single side is for profiling, not for a record.
+    side: Side,
+}
+
+/// Which executor the harness runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// Both, alternately, so the record carries a ratio.
+    Both,
+    /// The Rust executor only, for a profile of it.
+    Rust,
+    /// The engine only.
+    Cpp,
 }
 
 /// How the measured passes of one side are brought to one number.
@@ -444,6 +457,11 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if options.side != Side::Both && (options.json.is_some() || options.csv.is_some()) {
+        return Err(String::from(
+            "a single side has no ratio to record; omit --json and --csv",
+        ));
+    }
     if let Some(cpu) = options.pin {
         apply_pin(cpu, arguments)?;
     }
@@ -544,6 +562,9 @@ OPTIONS
                         run by hand.
     --json PATH         write the machine-readable record to PATH.
     --csv PATH          write one CSV line per row to PATH.
+    --side WHICH        run both executors (default), or one of them alone.
+                        A single side is for profiling under `perf`: it has no
+                        ratio, so `--json` and `--csv` are refused with it.
     -h, --help          print this text.
 
 PROTOCOL
@@ -577,12 +598,21 @@ fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
         json: None,
         csv: None,
         list: false,
+        side: Side::Both,
     };
     let mut index = 0;
     while index < arguments.len() {
         let flag = arguments[index].as_str();
         match flag {
             "--list" => options.list = true,
+            "--side" => {
+                options.side = match take_value(arguments, &mut index, flag)?.as_str() {
+                    "both" => Side::Both,
+                    "rust" => Side::Rust,
+                    "cpp" => Side::Cpp,
+                    other => return Err(format!("{other} is not a side: both, rust, cpp")),
+                };
+            }
             "--corpus" => options
                 .corpora
                 .push(take_value(arguments, &mut index, flag)?),
@@ -771,22 +801,30 @@ fn measure(
     options: &Options,
 ) -> Result<Row, String> {
     for _ in 0..options.warmup {
-        rust_pass(source)?;
-        cpp_pass(source)?;
+        if options.side != Side::Cpp {
+            rust_pass(source)?;
+        }
+        if options.side != Side::Rust {
+            cpp_pass(source)?;
+        }
     }
     let mut rust_runs = Vec::with_capacity(options.runs);
     let mut cpp_runs = Vec::with_capacity(options.runs);
     let mut rust_answer = 0.0;
     let mut cpp_answer = 0.0;
     for _ in 0..options.runs {
-        let rust = rust_pass(source)?;
-        let cpp = cpp_pass(source)?;
-        rust_runs.push(rust.ns);
-        cpp_runs.push(cpp.ns);
-        rust_answer = rust.answer;
-        cpp_answer = cpp.answer;
+        if options.side != Side::Cpp {
+            let rust = rust_pass(source)?;
+            rust_runs.push(rust.ns);
+            rust_answer = rust.answer;
+        }
+        if options.side != Side::Rust {
+            let cpp = cpp_pass(source)?;
+            cpp_runs.push(cpp.ns);
+            cpp_answer = cpp.answer;
+        }
     }
-    let answers = if rust_answer == cpp_answer {
+    let answers = if options.side != Side::Both || rust_answer == cpp_answer {
         Answers::Same
     } else {
         Answers::Differ {
