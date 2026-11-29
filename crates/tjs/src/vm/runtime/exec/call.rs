@@ -75,7 +75,7 @@ use crate::vm::runtime::variant::{Closure, Variant};
 
 use super::frame::{Argv, Code, Frame};
 use super::instruction::{Argument, Arguments, Call, Name, Slot};
-use super::member::member_not_found;
+use super::member::{member_not_found, text_of};
 use super::super_class::MemberFault;
 use super::throw::Unwind;
 use super::{ContextObject, Fault, Machine, Raise};
@@ -203,7 +203,10 @@ fn dispatch(
     };
     let value = frame.slot(call.callee).clone();
     // a form that names no member passes the empty name
-    let named = name.as_ref().unwrap_or(machine.empty_name());
+    let named = match &name {
+        Some(name) => name.as_ref(),
+        None => machine.empty_name(),
+    };
     // the two member forms divert a text and a byte string to their own surface
     let diverted = match (&name, &value) {
         (Some(_), Variant::String(text)) => Some(string_call(machine, text, named, argv)?),
@@ -629,13 +632,6 @@ fn splice_caller(arguments: &mut Vec<Variant>, argv: Argv<'_>, code: &Code) -> R
         arguments.push(argv.at(index)?.clone());
     }
     Ok(())
-}
-
-/// The name a member call names, as text.
-fn text_of(value: &Variant) -> Result<TjsString, Unwind> {
-    value
-        .to_string()
-        .map_err(|error| super::op::refused_conversion(error, value))
 }
 
 /// The object a call reaches.

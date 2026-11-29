@@ -60,13 +60,14 @@ use crate::vm::runtime::dictionary::Dictionary;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
-use crate::vm::runtime::variant::{Closure, Variant, VariantError};
+use crate::vm::runtime::variant::{Closure, Variant};
 use crate::vm::{Generator, Lexer, Parser};
 
 use super::context::{ContextObject, PropertyAccessors};
 use super::frame::Code;
 use super::source::{ScriptText, source_position};
 use super::super_class::SuperClass;
+use super::throw::Unwind;
 
 /// A compiled script block: every context of the image, the relations a
 /// context has, and the line table.
@@ -262,7 +263,7 @@ pub enum BuildError {
         context: usize,
         /// The conversion that failed.
         #[source]
-        error: VariantError,
+        error: Unwind,
     },
 
     /// A relation names a context the block does not hold.
@@ -729,8 +730,7 @@ fn constant_of(
             let dictionary = Dictionary::new();
             for (key, item) in entries {
                 let key = constant_of(key, built, context)?;
-                let name = key
-                    .to_string()
+                let name = super::member::text_of(&key)
                     .map_err(|error| BuildError::Name { context, error })?;
                 let item = constant_of(item, built, context)?;
                 dictionary.prop_set(&name, MemberFlags::ENSURE, &item, None)?;

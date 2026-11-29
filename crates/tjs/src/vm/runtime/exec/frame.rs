@@ -1026,8 +1026,13 @@ impl Frame {
 
     /// The receiver the frame acts on, when it has one.
     pub fn receiver(&self) -> Option<Rc<dyn Dispatch>> {
+        self.receiver_ref().cloned()
+    }
+
+    /// The receiver the frame acts on, borrowed from the frame.
+    pub fn receiver_ref(&self) -> Option<&Rc<dyn Dispatch>> {
         match self.reg(REG_THIS) {
-            Ok(Variant::Object(closure)) => closure.object().cloned(),
+            Ok(Variant::Object(closure)) => closure.object(),
             _ => None,
         }
     }

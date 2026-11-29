@@ -30,13 +30,13 @@
 //!
 //! # The member seam
 //!
-//! A member read or write stops at the member part ([`member`]), a call at the
-//! call part ([`call`]), a protected region at the exception part ([`throw`]) and
-//! a context instruction at the context part ([`context`]): each takes the
-//! operands the stream already resolved and answers the failure of its own rule.
-//! The compound assignment on a member is not that seam: it reads, applies and
-//! writes through the object surface, which is the engine's own base-object
-//! behaviour, and the closure form asks the object's `operation` entry instead.
+//! A member read, write, delete, type or compound operation stops at the member
+//! part ([`member`]), a call at the call part ([`call`]), a protected region at
+//! the exception part ([`throw`]) and a context instruction at the context part
+//! ([`context`]): each takes the operands the stream already resolved and
+//! answers the failure of its own rule. A compound operation reads, applies and
+//! writes through the same object surface a plain access uses, and the closure
+//! form asks the object's `operation` entry instead.
 //!
 //! # The compile instructions
 //!
@@ -891,11 +891,12 @@ impl Machine {
                         let up = (tag - tag::STEPMEMBER_DU) & 1 != 0;
                         let name = member_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_STEPMEMBER_DU;
-                        attempt!('instruction, self.member_operation(
-                            frame,
+                        attempt!('instruction, member::operate(
+                            self,
                             code,
-                            MemberCall {
-                                what: MemberOperation::Step(up),
+                            frame,
+                            member::OperationCall {
+                                what: member::Operation::Step(up),
                                 form,
                                 target,
                                 object,
@@ -936,11 +937,12 @@ impl Machine {
                         let name = member_name(bytes, base + 5, form);
                         let parameter = slot(bytes, base + 9);
                         pc = at + tag::SIZE_OPERATEMEMBER_D;
-                        attempt!('instruction, self.member_operation(
-                            frame,
+                        attempt!('instruction, member::operate(
+                            self,
                             code,
-                            MemberCall {
-                                what: MemberOperation::Operator(operator),
+                            frame,
+                            member::OperationCall {
+                                what: member::Operation::Operator(operator),
                                 form,
                                 target,
                                 object,
@@ -1355,169 +1357,6 @@ impl Machine {
         )?;
         Ok(result_needed.then_some(answer))
     }
-
-    /// Applies an operation to a member.
-    ///
-    /// A member named by a constant or by a register is read, operated on and
-    /// written back, which is what the engine's base object does for a compound
-    /// assignment. The closure form — the object itself as the property — asks
-    /// the object's own `operation` entry first: an object that serves the
-    /// operator applied it, so its member already holds the answer, and one that
-    /// answers that it does not serve it takes the same three steps.
-    ///
-    /// # Why the named forms do not consult the object's own entry
-    ///
-    /// The surface the operation would reach through is the object's name-kind
-    /// entry, which this runtime's object surface does not have: it takes the
-    /// operator and the right operand only. So a named member takes the base
-    /// object's path. Every object that does not override the entry behaves
-    /// identically; an object that does override it is reached by the closure
-    /// form.
-    fn member_operation(
-        &self,
-        frame: &mut Frame,
-        code: &Code,
-        call: MemberCall<'_>,
-    ) -> Result<(), throw::Unwind> {
-        let MemberCall {
-            what,
-            form,
-            target,
-            object,
-            name,
-            parameter,
-        } = call;
-        let reached = frame.slot(object).clone();
-        let closure = match &reached {
-            Variant::Object(closure) => closure.clone(),
-            _ => {
-                return Err(Fault::Broken(
-                    "a property operation names a value that is not an object",
-                )
-                .into());
-            }
-        };
-        let holder = match closure.object() {
-            Some(holder) => holder.clone(),
-            None => {
-                return Err(Fault::Broken("a property operation names a null object").into());
-            }
-        };
-        // the receiver the surface is handed: the value's own, and the frame's
-        // while the value carries none
-        let frame_receiver = frame.receiver();
-        let receiver = closure.objthis().or(frame_receiver.as_ref());
-        let parameter = match parameter {
-            Some(slot) => frame.slot(slot).clone(),
-            None => Variant::Void,
-        };
-        let text = match name {
-            Name::Constant(index) => text_of(code.value(*index))?,
-            Name::Register(slot) => text_of(frame.slot(*slot))?,
-            Name::None => TjsString::new(),
-        };
-        if form == PropertyForm::Closure {
-            let operator = match what {
-                MemberOperation::Operator(operator) => operator.name(),
-                MemberOperation::Step(up) => {
-                    if up {
-                        "inc"
-                    } else {
-                        "dec"
-                    }
-                }
-            };
-            let operator = TjsString::from(operator);
-            let served =
-                holder.operation(&operator, &parameter, receiver.map(|handle| &**handle))?;
-            if !served {
-                let current = self
-                    .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
-                    .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
-                let answer = applied(what, &current.value, &parameter)?;
-                self.member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
-                    .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
-                frame.store(target, answer);
-                return Ok(());
-            }
-            let answer = self
-                .member_get(
-                    holder.as_ref(),
-                    &text,
-                    MemberFlags::IGNORE_PROPERTY,
-                    receiver,
-                )
-                .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
-            frame.store(target, answer.value);
-            return Ok(());
-        }
-        let current = self
-            .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
-            .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
-        let answer = applied(what, &current.value, &parameter)?;
-        self.member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
-            .map_err(|fault| member::surface_fault(fault, &text, &reached))?;
-        frame.store(target, answer);
-        Ok(())
-    }
-}
-
-/// The value a member operation produces from the member's current value.
-///
-/// The named forms and the closure form differ in where the member is; what the
-/// instruction computes from its current value and the right operand is one rule,
-/// the same one the plain instruction applies to a register.
-fn applied(
-    what: MemberOperation,
-    current: &Variant,
-    parameter: &Variant,
-) -> Result<Variant, throw::Unwind> {
-    let mut answer = Variant::Void;
-    match what {
-        MemberOperation::Operator(operator) => {
-            op::apply_into(operator, current, parameter, &mut answer)?;
-        }
-        MemberOperation::Step(up) => {
-            answer = if up {
-                op::step_up(current)?
-            } else {
-                op::step_down(current)?
-            };
-        }
-    }
-    Ok(answer)
-}
-
-/// One property operation, as the instruction spells it.
-struct MemberCall<'a> {
-    /// The operation the instruction applies.
-    what: MemberOperation,
-    /// The form the instruction takes.
-    form: PropertyForm,
-    /// The slot the result goes to, or none.
-    target: Slot,
-    /// The slot that holds the object.
-    object: Slot,
-    /// Where the member's name comes from.
-    name: &'a Name,
-    /// The slot that holds the right operand, when there is one.
-    parameter: Option<Slot>,
-}
-
-/// The text a value names a member with.
-fn text_of(value: &Variant) -> Result<TjsString, throw::Unwind> {
-    value
-        .to_string()
-        .map_err(|error| op::refused_conversion(error, value))
-}
-
-/// The operator a member operation applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemberOperation {
-    /// A compound assignment.
-    Operator(Operator),
-    /// An increment or a decrement; the flag says which.
-    Step(bool),
 }
 
 /// Whether `value` belongs to the class `class` names.

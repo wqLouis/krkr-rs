@@ -1,4 +1,4 @@
-//! Member access: the fifteen instructions that read, write, delete and type a
+//! Member access: the instructions that read, write, delete, type and compound a
 //! member.
 //!
 //! A member instruction names a value to reach into and a name to reach for.
@@ -53,6 +53,7 @@ use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Target, Variant};
 
 use super::Machine;
+use super::decode::{Operator, PropertyForm};
 use super::frame::{Code, Frame};
 use super::instruction::{Form, Name, Slot};
 use super::op;
@@ -109,7 +110,7 @@ pub fn read(
         Variant::Octet(octet) => octet_get(octet, name)?,
         _ => {
             let receiver = standing_receiver(value, frame);
-            match object_get(machine, value, form, name, flags, receiver.as_ref()) {
+            match object_get(machine, value, form, name, flags, receiver) {
                 Ok(read) => read,
                 Err(fault) => return Err(surface_fault(fault, name.text()?.as_ref(), value)),
             }
@@ -143,7 +144,7 @@ pub fn write(
         Variant::String(_) | Variant::Octet(_) => Err(write_refused(name)),
         _ => {
             let receiver = standing_receiver(target, frame);
-            match object_set(machine, target, form, name, value, flags, receiver.as_ref()) {
+            match object_set(machine, target, form, name, value, flags, receiver) {
                 Ok(()) => Ok(()),
                 Err(fault) => Err(surface_fault(fault, name.text()?.as_ref(), target)),
             }
@@ -173,7 +174,7 @@ pub fn read_property(
         Form::Direct,
         MemberName::Empty(name),
         MemberFlags::NONE,
-        receiver.as_ref(),
+        receiver,
     ) {
         Ok(read) => read,
         Err(fault) => return Err(surface_fault(fault, name, target)),
@@ -203,9 +204,156 @@ pub fn write_property(
         MemberName::Empty(name),
         value,
         MemberFlags::NONE,
-        receiver.as_ref(),
+        receiver,
     )
     .map_err(|fault| surface_fault(fault, name, target))
+}
+
+/// A compound operation on a member: a read, the operation, and the write back.
+///
+/// The named forms take the member's current value through the object surface,
+/// apply the operation into an answer of its own, and write the answer back
+/// through the same surface a plain write uses. The closure form asks the
+/// object's own `operation` entry first: an object that serves the operator has
+/// already applied it to its member, and one that answers that it does not serve
+/// it takes the same three steps.
+///
+/// # Why the named forms do not consult the object's own entry
+///
+/// The surface the operation would reach through is the object's name-kind
+/// entry, which this runtime's object surface does not have: it takes the
+/// operator and the right operand only. So a named member takes the base
+/// object's path. Every object that does not override the entry behaves
+/// identically; an object that does override it is reached by the closure form.
+pub(super) fn operate(
+    machine: &Machine,
+    code: &Code,
+    frame: &mut Frame,
+    call: OperationCall<'_>,
+) -> Result<(), Unwind> {
+    let OperationCall {
+        what,
+        form,
+        target,
+        object,
+        name,
+        parameter,
+    } = call;
+    let reached = frame.slot(object);
+    let closure = match reached {
+        Variant::Object(closure) => closure,
+        _ => {
+            return Err(
+                Fault::Broken("a property operation names a value that is not an object").into(),
+            );
+        }
+    };
+    let holder = match closure.object() {
+        Some(holder) => holder,
+        None => return Err(Fault::Broken("a property operation names a null object").into()),
+    };
+    // the receiver the surface is handed: the value's own, and the frame's
+    // while the value carries none
+    let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+    let void = Variant::Void;
+    let parameter = match parameter {
+        Some(slot) => frame.slot(slot),
+        None => &void,
+    };
+    let name = name_of(machine, code, frame, name);
+    let text = name.text()?;
+    if form == PropertyForm::Closure {
+        let operator = match what {
+            Operation::Operator(operator) => operator.name(),
+            Operation::Step(up) => {
+                if up {
+                    "inc"
+                } else {
+                    "dec"
+                }
+            }
+        };
+        let operator = TjsString::from(operator);
+        let served = holder.operation(&operator, parameter, receiver.map(|handle| &**handle))?;
+        if !served {
+            let current = machine
+                .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
+                .map_err(|fault| surface_fault(fault, &text, reached))?;
+            let mut answer = Variant::Void;
+            apply_operation(what, &current.value, parameter, &mut answer)?;
+            machine
+                .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
+                .map_err(|fault| surface_fault(fault, &text, reached))?;
+            frame.store(target, answer);
+            return Ok(());
+        }
+        let answer = machine
+            .member_get(
+                holder.as_ref(),
+                &text,
+                MemberFlags::IGNORE_PROPERTY,
+                receiver,
+            )
+            .map_err(|fault| surface_fault(fault, &text, reached))?;
+        frame.store(target, answer.value);
+        return Ok(());
+    }
+    let current = machine
+        .member_get(holder.as_ref(), &text, MemberFlags::NONE, receiver)
+        .map_err(|fault| surface_fault(fault, &text, reached))?;
+    let mut answer = Variant::Void;
+    apply_operation(what, &current.value, parameter, &mut answer)?;
+    machine
+        .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
+        .map_err(|fault| surface_fault(fault, &text, reached))?;
+    frame.store(target, answer);
+    Ok(())
+}
+
+/// Applies the operation to the member's current value and the right operand,
+/// writing the answer where the caller keeps it.
+fn apply_operation(
+    what: Operation,
+    current: &Variant,
+    parameter: &Variant,
+    answer: &mut Variant,
+) -> Result<(), Unwind> {
+    match what {
+        Operation::Operator(operator) => op::apply_into(operator, current, parameter, answer),
+        Operation::Step(up) => {
+            *answer = if up {
+                op::step_up(current)?
+            } else {
+                op::step_down(current)?
+            };
+            Ok(())
+        }
+    }
+}
+
+/// One compound member operation, as the instruction spells it.
+pub(super) struct OperationCall<'a> {
+    /// The operation the instruction applies.
+    pub(super) what: Operation,
+    /// The form the instruction takes.
+    pub(super) form: PropertyForm,
+    /// The slot the result goes to, or none.
+    pub(super) target: Slot,
+    /// The slot that holds the object.
+    pub(super) object: Slot,
+    /// Where the member's name comes from.
+    pub(super) name: &'a Name,
+    /// The slot that holds the right operand, when there is one.
+    pub(super) parameter: Option<Slot>,
+}
+
+/// The operation a compound member instruction applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Operation {
+    /// A compound assignment.
+    Operator(Operator),
+    /// An increment or a decrement; the flag says which.
+    Step(bool),
 }
 
 /// A delete: `%d = delete %o[@k]` and its indirect form.
@@ -230,17 +378,16 @@ pub fn delete(
     // the direct form hands the delete the frame's own receiver and the
     // indirect one the closure's
     let receiver = match form {
-        Form::Direct => frame.receiver(),
-        Form::Indirect => closure.objthis().cloned().or_else(|| frame.receiver()),
+        Form::Direct => frame.receiver_ref(),
+        Form::Indirect => closure.objthis().or_else(|| frame.receiver_ref()),
     };
-    let answer =
-        match machine.member_delete(object.as_ref(), &text, MemberFlags::NONE, receiver.as_ref()) {
-            Ok(()) => Variant::Integer(1),
-            // a refusal is the answer, not a failure the instruction reports; a
-            // raise out of the code that reaches a base class is the code's own
-            Err(MemberFault::Raised(unwind)) => return Err(unwind),
-            Err(MemberFault::Surface(_refused)) => Variant::Integer(0),
-        };
+    let answer = match machine.member_delete(object.as_ref(), &text, MemberFlags::NONE, receiver) {
+        Ok(()) => Variant::Integer(1),
+        // a refusal is the answer, not a failure the instruction reports; a
+        // raise out of the code that reaches a base class is the code's own
+        Err(MemberFault::Raised(unwind)) => return Err(unwind),
+        Err(MemberFault::Surface(_refused)) => Variant::Integer(0),
+    };
     frame.store(destination, answer);
     Ok(())
 }
@@ -279,7 +426,7 @@ pub fn type_of(
             form,
             name,
             flags,
-            standing_receiver(value, frame).as_ref(),
+            standing_receiver(value, frame),
         ) {
             Ok(read) => type_of_value(&read),
             // an absent member is the text `undefined`, and no other failure is
@@ -309,9 +456,9 @@ fn type_of_value(value: &Variant) -> Variant {
 /// frame's own, which is the receiver the instruction runs for. A value that is
 /// not an object has no surface to hand it to, and one whose closure carries a
 /// receiver keeps that one, so neither reads the frame's.
-fn standing_receiver(value: &Variant, frame: &Frame) -> Option<Rc<dyn Dispatch>> {
+fn standing_receiver<'a>(value: &'a Variant, frame: &'a Frame) -> Option<&'a Rc<dyn Dispatch>> {
     match value {
-        Variant::Object(closure) if closure.objthis().is_none() => frame.receiver(),
+        Variant::Object(closure) if closure.objthis().is_none() => frame.receiver_ref(),
         _ => None,
     }
 }
@@ -551,7 +698,7 @@ fn name_of<'a>(
 /// A text is the name itself, so a lookup reads the constant the instruction
 /// already holds; every other value is converted here and nowhere else, and an
 /// octet is the one value with no text at all.
-fn text_of(value: &Variant) -> Result<Cow<'_, TjsString>, Unwind> {
+pub(super) fn text_of(value: &Variant) -> Result<Cow<'_, TjsString>, Unwind> {
     match value {
         Variant::String(text) => Ok(Cow::Borrowed(text)),
         value => value
