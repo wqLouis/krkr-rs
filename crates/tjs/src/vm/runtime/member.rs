@@ -172,6 +172,7 @@ impl<V> MemberMap<V> {
     /// Finding the member moves it to the head of its chain when it lies more
     /// than two places down it, so a read can change the enumeration order;
     /// that is the lookup's own rule and it applies to every lookup.
+    #[inline(always)]
     pub fn get(&self, name: &TjsString) -> Option<&V> {
         match self.find(name.member_hash(), name)? {
             Found::Primary(bucket) => Some(&self.primary(bucket).value),
@@ -184,6 +185,7 @@ impl<V> MemberMap<V> {
     ///
     /// Finding the member moves it to the head of its chain when it lies more
     /// than two places down it, so the enumeration order can change.
+    #[inline(always)]
     pub fn get_mut(&mut self, name: &TjsString) -> Option<&mut V> {
         let found = self.find(name.member_hash(), name)?;
         Some(match found {
@@ -253,6 +255,7 @@ impl<V> MemberMap<V> {
     }
 
     /// The bucket a name with `hash` is filed in.
+    #[inline]
     fn bucket_of(&self, hash: u32) -> usize {
         // the bucket count is a power of two, so the count less one is the mask
         // the index is taken with
@@ -260,6 +263,7 @@ impl<V> MemberMap<V> {
     }
 
     /// The primary member of the bucket at `bucket`.
+    #[inline]
     fn primary(&self, bucket: usize) -> &Member<V> {
         self.buckets[bucket]
             .primary
@@ -276,6 +280,7 @@ impl<V> MemberMap<V> {
     }
 
     /// The overflow member at `index`.
+    #[inline]
     fn overflow(&self, index: u32) -> &Member<V> {
         self.overflow[index as usize]
             .as_ref()
@@ -294,6 +299,7 @@ impl<V> MemberMap<V> {
     /// The chain is probed from its head and the primary slot after it, which
     /// is the order a lookup uses. A member found more than two places down
     /// the chain moves to the chain's head before the answer is returned.
+    #[inline]
     fn find(&self, hash: u32, name: &TjsString) -> Option<Found> {
         let bucket = self.bucket_of(hash);
         let mut previous = NO_MEMBER;

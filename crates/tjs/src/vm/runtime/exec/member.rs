@@ -470,6 +470,7 @@ fn standing_receiver<'a>(value: &'a Variant, frame: &'a Frame) -> Option<&'a Rc<
 /// receiver is the one the value's own closure carries and, when it carries
 /// none, the frame's: a member surface is always handed a receiver, and an
 /// unbound value takes the one the instruction runs for.
+#[inline(always)]
 fn object_get(
     machine: &Machine,
     value: &Variant,
@@ -499,6 +500,7 @@ fn object_get(
 ///
 /// The receiver is the one the value's own closure carries and, when it carries
 /// none, the frame's, which is the receiver every member surface call is handed.
+#[inline(always)]
 fn object_set(
     machine: &Machine,
     value: &Variant,

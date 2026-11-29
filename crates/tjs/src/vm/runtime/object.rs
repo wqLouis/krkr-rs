@@ -604,6 +604,63 @@ impl CustomObject {
         }
         Ok(())
     }
+
+    /// Answers a read the member store does not hold: the fallback's answer,
+    /// or the member the flags create.
+    #[cold]
+    #[inline(never)]
+    fn prop_get_miss(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        let fallback = self.fallback.borrow().clone();
+        if let Some(fallback) = fallback {
+            return fallback.prop_get(name, flags, objthis);
+        }
+        Self::may_create(flags)?;
+        self.members
+            .borrow_mut()
+            .insert(name.clone(), Member::value(Variant::Void));
+        Ok(Variant::Void)
+    }
+
+    /// Answers a write the member store does not hold: the fallback's member,
+    /// or the member the flags create.
+    ///
+    /// The engine part owns the members its native base attached, and this
+    /// object owns the class body's. A name the engine part holds is written
+    /// there; every other write keeps its own flag rule on this object, so a
+    /// class-body member declared after the base attach is not stored on the
+    /// engine part.
+    #[cold]
+    #[inline(never)]
+    fn prop_set_miss(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        let fallback = self.fallback.borrow().clone();
+        if let Some(fallback) = fallback {
+            match fallback.prop_get(
+                name,
+                MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
+                objthis,
+            ) {
+                Ok(_) => return fallback.prop_set(name, flags, value, objthis),
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Self::may_create(flags)?;
+        let mut member = Member::value(value.clone());
+        member.flags = flags.bits() & CARRIED_FLAGS;
+        self.members.borrow_mut().insert(name.clone(), member);
+        Ok(())
+    }
 }
 
 impl Dispatch for CustomObject {
@@ -618,33 +675,23 @@ impl Dispatch for CustomObject {
         // asks the fallback or the flags. The value and the property are
         // cloned out so the borrow is gone before the getter runs, and the
         // getter may reach this object again.
-        let reached = {
-            let members = self.members.borrow();
-            members.get(name).map(|member| {
-                let property = match &member.property {
-                    Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
-                        Some(property.clone())
-                    }
-                    _ => None,
-                };
-                (member.value.clone(), property)
-            })
+        let members = self.members.borrow();
+        let Some(member) = members.get(name) else {
+            drop(members);
+            return self.prop_get_miss(name, flags, objthis);
         };
-        if let Some((value, property)) = reached {
-            return match property {
-                Some(property) => property.read(value, objthis),
-                None => Ok(value),
-            };
+        let property = match &member.property {
+            Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
+                Some(property.clone())
+            }
+            _ => None,
+        };
+        let value = member.value.clone();
+        drop(members);
+        match property {
+            Some(property) => property.read(value, objthis),
+            None => Ok(value),
         }
-        let fallback = self.fallback.borrow().clone();
-        if let Some(fallback) = fallback {
-            return fallback.prop_get(name, flags, objthis);
-        }
-        Self::may_create(flags)?;
-        self.members
-            .borrow_mut()
-            .insert(name.clone(), Member::value(Variant::Void));
-        Ok(Variant::Void)
     }
 
     fn prop_set(
@@ -658,28 +705,7 @@ impl Dispatch for CustomObject {
         let mut members = self.members.borrow_mut();
         let Some(member) = members.get_mut(name) else {
             drop(members);
-            let fallback = self.fallback.borrow().clone();
-            if let Some(fallback) = fallback {
-                // The engine part owns the members its native base attached,
-                // and this object owns the class body's. A name the engine part
-                // holds is written there; every other write keeps its own flag
-                // rule on this object, so a class-body member declared after the
-                // base attach is not stored on the engine part.
-                match fallback.prop_get(
-                    name,
-                    MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
-                    objthis,
-                ) {
-                    Ok(_) => return fallback.prop_set(name, flags, value, objthis),
-                    Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            Self::may_create(flags)?;
-            let mut member = Member::value(value.clone());
-            member.flags = flags.bits() & CARRIED_FLAGS;
-            self.members.borrow_mut().insert(name.clone(), member);
-            return Ok(());
+            return self.prop_set_miss(name, flags, value, objthis);
         };
         member.flags = flags.bits() & CARRIED_FLAGS;
         // Only a setter takes the write off this guard; a property with no
