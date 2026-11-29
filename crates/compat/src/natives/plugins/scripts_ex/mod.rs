@@ -47,7 +47,6 @@ use crate::collections::Map;
 use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
 use crate::natives::construct;
 use crate::natives::system::value_as_i64;
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -1484,11 +1483,7 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // onto the `Scripts` class object directly.
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    let class = match ScriptScope::new(engine, ctx).evaluate(
-        "Scripts",
-        "scripts_ex",
-        ScriptOptions::default(),
-    ) {
+    let class = match engine.eval_retained("Scripts", "scripts_ex") {
         Ok(RetainedValue::Object(class)) => class,
         Ok(_) => {
             return Err(CompatError::Register(
