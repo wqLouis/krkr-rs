@@ -3,11 +3,15 @@
 Source: `crates/tjs/src/lib.rs`, `crates/tjs/cpp/` · crate `tjs` · the L4 anchor
 
 `Tjs2Engine` is a thin handle over one vendored C++ `TJS::tTJS`: `inner` is a
-`*mut Engine` (`crates/tjs/src/lib.rs:971`), `new` calls `tjs2_create`
-(`:1392`), and its 64 public methods sit on a 74-entry C ABI
-(`crates/tjs/cpp/tjs2_abi.h`; `crates/tjs/cpp/tjs2_abi.cpp`, 4 237 lines). Every
-Rust caller reaches the VM through it, so the C++ cannot be deleted while the
-handle is a C pointer.
+`*mut Engine`, `new` calls `tjs2_create`, and its public methods sit on the C
+ABI the shim exports (`crates/tjs/cpp/tjs2_abi.h`; `crates/tjs/cpp/tjs2_abi.cpp`,
+4 505 lines). Every Rust caller reaches the VM through it, so the C++ cannot be
+deleted while the handle is a C pointer.
+
+The itemised census — every entry, its C++ implementer, its callers and the step
+that deletes it — is [`ffi.md`](ffi.md). Where the two pages disagree on a
+number, that page is the verified one: this page's tables are the shape of the
+migration, not the census.
 
 The runtime that replaces what the handle stands on is already in the tree: the
 front end (`crates/tjs/src/vm/{lexer,parser,codegen}`), the executor
@@ -52,7 +56,8 @@ bridge, a process-wide atomic naming the engine that receives the VM's records
 
 Column 2 decides the order. A count is production call sites under
 `crates/{compat,vm,app}/src` — tests are the proof (§3), not the dependency. The
-counts move as the migration lands; the ratio they show does not.
+counts move as the migration lands; the ratio they show does not. The verified
+per-entry counts are [`ffi.md`](ffi.md) §2.
 
 ### 2.1 Lifecycle, execution and services
 
@@ -63,7 +68,7 @@ counts move as the migration lands; the ratio they show does not.
 | `raw` | `compat` 3 (`binding.rs:92`, `natives/scripts.rs:789`, `native_util.rs:303`) | the pointer itself |
 | `set_log_cb` | `vm` 2 (`host.rs:380`, `:545`) | the engine's callback fields plus `g_log_engine` (`abi.cpp:1931`) |
 | `set_data_dir` | `compat` 1 (`host.rs:258`) | `g_data_dir` in `streams.cpp:77` |
-| `exec_script` | `compat` 9 src, and `ScriptScope` is the path that already replaces them (`compat/src/script.rs:102`) | `tjs2_exec_script` (`abi.cpp:2001`) → `tTJS::ExecScript` → the C++ script cache → `tTJSScriptBlock::SetText`/`Parse` (which compiles through the Rust front end, `cpp/tjs2/tjsScriptBlock.cpp:824`) → the C++ executor |
+| `exec_script` | 0 src on the C ABI: the wrapper runs `runtime::engine::run_with_members_options`. The C++ entry survives only as `exec_script_cpp*`, whose one caller is `script_diff` | `tjs2_exec_script` (`abi.cpp:2164`) → `tTJS::ExecScript` → the C++ script cache → `tTJSScriptBlock::SetText`/`Parse` (which compiles through the Rust front end, `cpp/tjs2/tjsScriptBlock.cpp:593`) → the C++ executor |
 | `exec_script_discard` | `compat` 0 src (tests only) | the same entry with a null result slot, then a variant-stack compact (`abi.cpp:1972`) |
 | `eval` | `compat` 2 (`plugins/motion_player/mod.rs:258`, `:272`); the other `eval`-shaped sites call `ScriptScope::eval` (`compat/src/script.rs:124`) | `tjs2_eval` (`abi.cpp:2086`) → `tTJS::Eval` |
 | `eval_retained` | `compat` 24 src (`natives/kag/mod.rs:536`, `plugins/fstat/mod.rs:283`, `plugins/layer_ex/draw.rs:2221`) | `tjs2_eval`, then the result retained out of `last_object` (`abi.cpp:86`) |
@@ -120,7 +125,8 @@ callers are compat's bootstrap and helper scripts — the TVP constant table
 | `member_ignore_prop` | `compat` 1 (`plugins/scripts_ex/mod.rs:427`) | `tjs2_prop_get` with `TJS_IGNOREPROP` |
 | `set_call_missing` | `compat` 1 (`natives/scripts.rs:1140`) | `tjs2_set_call_missing` (`abi.cpp:2563`) |
 | `set_arg` | `compat` 1 (`visual/window.rs:2145`) | `tjs2_set_arg` (`abi.cpp:4188`), which writes the caller's own argument slot from the `param_stack` frame (`abi.cpp:97`) |
-| `create_new`, `call_value`, `retain_value`, `release_value`, `is_instance_of`, `is_valid`, `operation`, `set_default_member`, `set_member_with_flags` | none outside `tjs` (tests only) | `tjs2_create_new`, `tjs2_call_value`, `tjs2_retain_value`, `tjs2_release_value`, `tjs2_is_instance_of`, `tjs2_is_valid`, `tjs2_operation`, `tjs2_prop_set_default` (`abi.cpp:3597`, `:3369`, `:3049`, `:3208`, `:4094`, `:4145`, `:4014`, `:3951`) |
+| `create_new`, `call_value`, `retain_value`, `release_value`, `operation`, `set_default_member`, `set_member_with_flags` | none: 0 call sites anywhere (`set_default_member` has one test file, `crates/tjs/tests/prop_default.rs`) | `tjs2_create_new`, `tjs2_call_value`, `tjs2_retain_value`, `tjs2_release_value`, `tjs2_operation`, `tjs2_prop_set_default` (`abi.cpp:3865`, `:3637`, `:3290`, `:3476`, `:4282`, `:4219`) |
+| `is_instance_of`, `is_valid` | `is_valid` 1 (`native_util.rs`) and 1 in the Rust runtime (`bridge/mod.rs`); `is_instance_of` 0 in `compat` and 1 in the Rust runtime | `tjs2_is_instance_of` (`abi.cpp:4362`), `tjs2_is_valid` (`:4413`) |
 
 The object and retained-value methods are **≈535** production call sites. That
 is more than ten times the execution group, and it is the whole ordering
@@ -205,16 +211,19 @@ uv run --project scripts krkr-gate surface-lock --no-regen   # byte-identical du
 
 ### Step 2 — `compat`'s scripts run on the Rust entry
 
-`ScriptScope` (`crates/compat/src/script.rs:74`) is the one path a native uses
-to run text: `run` compiles and runs a script, `eval` an expression, and the
-answer is a `RetainedValue` in the store the compat script entries share. Every
-`exec_script` / `eval` / `eval_retained` call site in `crates/compat/src`
-becomes a `ScriptScope` call.
+`ScriptScope` (`crates/compat/src/script.rs`) is the one path a native uses to
+run text: `run` compiles and runs a script, `evaluate` an expression, and the
+answer is a `RetainedValue` in the store the compat script entries share.
 
-Removes: the last production caller of the C++ executor's entries. The count
-that decides is in §2.1 — 9 `exec_script`, 2 `eval` and 24 `eval_retained`; when
-it reaches zero, `tjs2_exec_script` and `tjs2_eval` are entered
-only from the crate's own public methods.
+The script half has landed: the handle's `exec_script` runs
+`runtime::engine::run_with_members_options`, so `tjs2_exec_script` has no
+production caller left and survives only as `exec_script_cpp*`, the comparison
+side of `script_diff`. The expression half has not: `eval` still calls
+`tjs2_eval`, and the 28 sites that reach it are `eval_retained` 25, `eval` 2
+and `eval_retained_with_context` 1 (`ffi.md` §2.2). This step is now that move
+— `eval_with_context_result` calling
+`runtime::engine::eval_with_members_options` — and it is step 2 of
+[`ffi.md`](ffi.md) §4, not a compat sweep.
 
 ```sh
 cargo test -p compat
@@ -333,7 +342,7 @@ message table, `dump`, `do_gc` / `do_rehash`, and `compile_date_time` (§6).
 
 ### Step 7 — the ABI, the tree and the build chain
 
-`crates/tjs/cpp/` is deleted: `tjs2_abi.cpp` (4 237) and `tjs2_abi.h` (1 025),
+`crates/tjs/cpp/` is deleted: `tjs2_abi.cpp` (4 505) and `tjs2_abi.h` (1 072),
 `tjs2_codegen.h` (331), `streams.cpp` (1 556), `value_bench.cpp` (379),
 `hash_order_test.cpp` (120), and `tjs2/`'s remaining 21 003 lines. `build.rs`
 loses its compile step and `Cargo.toml` its `links = "tjs2"`
@@ -371,7 +380,7 @@ touches after Step 6.
 
 | risk | evidence | what the step must keep |
 |---|---|---|
-| **The retained-value API is how `compat` holds an object across calls.** Six of its methods alone take ≈265 production call sites (`retain_object_arg` 158, `duplicate_retained` 42, `retain_object_detached` 32, `retain_value_detached` 19, `invalidate_retained` 6, `global_object` 6). A release can run a script `finalize`, which can call a native, which can retain again — so a release mutates the registry it is walking | `abi.cpp:117` (the map), `:1913` and `:1925` (`tjs2_destroy` drains twice for exactly this), `lib.rs:1038` (`DetachedValue` drops through the engine) | release idempotent; an engine outlives every handle; a forgotten id cannot leak or crash at drop; `retained_count` stays a leak diagnostic; teardown runs the finalizers before the dispatch state goes (`crates/vm/src/host.rs:545`) |
+| **The retained-value API is how `compat` holds an object across calls.** Six of its methods alone take 190 production call sites (`retain_object_arg` 80, `duplicate_retained` 45, `retain_object_detached` 34, `retain_value_detached` 19, `invalidate_retained` 6, `global_object` 6 — `ffi.md` §2.4). A release can run a script `finalize`, which can call a native, which can retain again — so a release mutates the registry it is walking | `abi.cpp:117` (the map), `:1913` and `:1925` (`tjs2_destroy` drains twice for exactly this), `lib.rs:1038` (`DetachedValue` drops through the engine) | release idempotent; an engine outlives every handle; a forgotten id cannot leak or crash at drop; `retained_count` stays a leak diagnostic; teardown runs the finalizers before the dispatch state goes (`crates/vm/src/host.rs:545`) |
 | **The class registration is what the surface lock dumps.** 74 classes and 2 543 members are the committed baseline; the dump walks the live global, each class and one constructed instance | `crates/compat/tests/runtime_surface.rs:203`, `:113`; `docs/surface/runtime_surface.json` | the same names, the same members, the same nesting depth and the same constructibility — the dump is the review (`krkr-gate surface-lock`), and any diff is a deliberate baseline change |
 | **`Scripts.compileStorage` has no home for the writer.** The loader is gone, so the writer cannot be checked against the C++ reader; `compileStorage` is its only caller | `natives/scripts.rs:1087`; `tjsScriptBlock.cpp:1030`, `:922` | a `.tjsb` committed as the oracle, or a reference recording; `Scripts.compileStorage` must not become a silent no-op |
 | **`Array.save`/`load`/`saveStruct` are `std::fopen` behind a process-global data directory.** The stream is the one IO path the storage namespace cannot reach, and the save path itself is a script (`save_struct` installs a serializer through a script entry and keeps its namespace retained on the global) | `cpp/streams.cpp:75`, `:319`; `crates/compat/src/host.rs:246`; `natives/plugins/save_struct/mod.rs:534` | a write seam symmetric with `StorageReadFn`, and the `FE FE <mode>` container plus its zlib payload. `flate2` with `zlib-rs` is already a workspace dependency (`Cargo.toml:59`), so no C zlib has to stay |
@@ -424,6 +433,7 @@ and the Rust side uses `log` and its own text types.
 
 | topic | document |
 |---|---|
+| every FFI entry, its callers and the deletion steps | [`ffi.md`](ffi.md) |
 | the crate, the ABI groups and the value types | [`../tjs.md`](../tjs.md) |
 | the L4 layer, the columns and the per-column plan | [`../../arch/l4.md`](../../arch/l4.md) §8 |
 | the runtime parts that replace the handle's contents | [`runtime.md`](runtime.md) |
