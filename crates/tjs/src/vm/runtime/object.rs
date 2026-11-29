@@ -750,6 +750,27 @@ impl Dispatch for CustomObject {
         *self.fallback.borrow_mut() = fallback;
     }
 
+    /// A member whose call runs code is a value the engine cannot hold, so a
+    /// named call reaches it here rather than through the member surface. A
+    /// property is left to that surface, whose read invokes its getter.
+    fn rust_member(&self, name: &TjsString) -> Option<Variant> {
+        let members = self.members.borrow();
+        let member = members.get(name)?;
+        if member.property.is_some() {
+            return None;
+        }
+        match &member.value {
+            Variant::Object(closure)
+                if closure
+                    .object()
+                    .is_some_and(|object| object.context().is_some()) =>
+            {
+                Some(member.value.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn class_names(&self) -> Vec<TjsString> {
         self.class_names.borrow().clone()
     }

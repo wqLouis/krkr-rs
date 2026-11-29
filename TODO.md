@@ -1881,6 +1881,17 @@ the anchor stops being a dictionary — load-bearing: the host-token lookup keys
 it, and `tests/async_trigger.rs` relies on it — or an ABI entry that replaces the
 anchor's class-name list instead of adding to it.
 
+**Two handles over the same engine object are not `===` in the Rust executor.** A
+member read that crosses the engine answers a retained id, and the bridge builds a
+fresh `CHandle` for it, so `same_handle` compares `Rc::ptr_eq` on two different
+allocations and answers 0 where the engine answers 1. It is observable from a
+script that compares two values it obtained through different reads of one engine
+object (`a === b`), and it is why `crates/compat/tests/absolute_receiver.rs`
+checks `logo.parent === base` through an engine-facing evaluation rather than
+inside the script. The fix is identity on the engine's id rather than on the
+allocation, which means the comparison cannot be `Rc::ptr_eq`; it needs the same
+canonical id the host table already computes (`tjs2_canonical_retained_id`).
+
 **The argument registers are copies, not pointers.** `Frame::new` copies each
 declared argument once into the callee's block (`exec/frame.rs`), and the pool
 the guard-free path gathers into is likewise a copy, where the reference hands
