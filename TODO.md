@@ -1923,7 +1923,42 @@ same. The opcode table is `crates/compat/tests/scripts.rs`
 object is `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp` and for
 `invalidate` `reference/krkr2/cpp/core/tjs2/tjsObject.cpp`.
 
-## 13. GPU memory
+### 12.4 The C4 gate's game boot: what is evidence, and what is not
+
+The executor column's gate asked for "the game boots through `startup.tjs`".
+It does, on the game at `/mnt/DATA/Games/Others/test`, and the evidence is
+two measurements rather than a claim:
+
+- **The chain differential**: `crates/compat/examples/boot_diff.rs` runs the
+  boot's script sequence — in `startup.tjs` order, through
+  `Scripts.execStorage` — once per executor on the same mount and the same
+  services, and reports the first script whose outcome differs. Today: 40
+  scripts, both executors `ok` at every index, `startup ok`, no divergence.
+  This is the measurement that has teeth: the per-script audit
+  (`script_diff`) reports 55/55 on the same game and is **blind to the boot**,
+  because a script run in a fresh engine can fail identically on both sides.
+- **The frame run**: `--headless --frames 600` exits 0 with zero script
+  failures, zero timer dispatch failures, zero handler errors and zero action
+  failures, at a 16.7 ms median frame. A 60-frame run before the receiver fix
+  logged 55 of those four, and they are the class of failure that leaves a
+  visual novel looking alive while its transitions and tracking do nothing.
+
+The rules that closed it, each recorded against the engine's own answer before
+it was implemented:
+
+| what failed | the rule |
+|---|---|
+| `Title.tjs(54)` `.setSize(...)` inside `with` | a class body's member is **defined** on the constructed instance; a write that may reach a native fallback installs it on the anchor instead |
+| `k2compat.tjs(82)` `Member "require" does not exist` | a closure is an object **and** a receiver; a projection that names the same object must not drop the receiver |
+| `AffineLayer.tjs(63)` `super.Layer(win,par)` | a property runs no code, so a property context is not callable and must not overwrite a native member |
+| 55 timer/handler/trigger failures | a callable handed to an engine native keeps its receiver across the bridge |
+| `SoundBuffer.volume` through `super` | a native property **write** through `super` reaches the receiver's anchor, as the read already did |
+
+**What this is not.** A headless frame run is not a visual check: nothing here
+says the title screen draws correctly, and no window was opened. A real run on
+a real device with the log captured is still owed before any release claim
+(D36), and the two `script_diff`-only green rows stay green because they
+always were.## 13. GPU memory
 
 Open: the config-cycle growth is explained; the fixed descriptor pool is not.
 Symptom (windowed Vulkan, real title, after a while of play): `failed to upload
