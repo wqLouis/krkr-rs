@@ -29,8 +29,9 @@
 //! object model knows only that a read answers a value and a write takes one;
 //! the interpreter implements the trait in terms of a script closure. That is
 //! the one seam this part leaves open, and it is why a member whose *value* is
-//! an object is not served by that object's default member here: a property is
-//! a member record carrying calls, never a callable object.
+//! a property object is not served by that object's default member here: the
+//! store answers the object with the write it could not take
+//! ([`Dispatch::prop_set_through`]), and the machine that runs code serves it.
 
 use std::cell::{Cell, RefCell};
 use std::ops::BitOr;
@@ -39,8 +40,10 @@ use std::rc::Rc;
 use super::member::MemberMap;
 use super::number::Number;
 use super::string::TjsString;
-use super::variant::Variant;
+use super::variant::{Closure, Variant};
 use crate::Tjs2ValueId;
+use crate::vm::codegen::context::ContextType;
+use crate::vm::runtime::exec::ContextObject;
 
 /// What a member surface call is asked to do.
 ///
@@ -278,6 +281,42 @@ pub trait Dispatch {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError>;
+
+    /// Writes `value` to the member `name`, and answers the property object the
+    /// member holds instead when the write belongs to it.
+    ///
+    /// A member whose current value is a property object is written **through**
+    /// that object rather than over it, and running a property's setter is
+    /// running code: the store cannot serve it. So the write that finds such a
+    /// member writes nothing and answers the object, which the caller writes
+    /// with. `Ok(None)` is a write; `Ok(Some(held))` answers the property object
+    /// the member holds, and a member that is a property of its own takes the
+    /// write like any other. The flags are [`Self::prop_set`]'s: a write that
+    /// ignores properties takes the member itself.
+    ///
+    /// The default reads the member and then writes it. A store that owns its
+    /// members answers both from the one member it found, which is what keeps a
+    /// write to a member of a plain object to one lookup.
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        if !flags.contains(MemberFlags::IGNORE_PROPERTY) {
+            match self.prop_get(name, MemberFlags::IGNORE_PROPERTY, objthis) {
+                Ok(held) => {
+                    if let Some(property) = property_object(&held) {
+                        return Ok(Some(property.clone()));
+                    }
+                }
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.prop_set(name, flags, value, objthis).map(|()| None)
+    }
 
     /// Removes the member `name`.
     fn delete_member(
@@ -523,6 +562,31 @@ pub trait Dispatch {
     }
 }
 
+/// The property object a value is, when the value is one.
+///
+/// A property object is the one object that answers a *null* member name: its
+/// getter serves a read of that name and its setter serves a write, which is
+/// why a member whose value is one takes the read of the member itself and the
+/// write of one. Both are code, so neither is served here: the machine that
+/// runs code answers them, and this is how it is told what it is writing with.
+pub(crate) fn property_object(value: &Variant) -> Option<&Closure> {
+    let Variant::Object(closure) = value else {
+        return None;
+    };
+    property_context(closure.object()?.as_ref())?;
+    Some(closure)
+}
+
+/// The context an object is, when that context declares a property.
+///
+/// Every other context answers its member store alone, and an object that is
+/// not a context at all is not a property either.
+pub(crate) fn property_context(object: &dyn Dispatch) -> Option<&ContextObject> {
+    object
+        .context()
+        .filter(|context| context.kind() == ContextType::Property)
+}
+
 /// The object a script dictionary and a plain script object both are.
 ///
 /// The members are a [`MemberMap`], so enumeration follows the object's bucket
@@ -540,6 +604,45 @@ pub struct CustomObject {
     fallback: RefCell<Option<Rc<dyn Dispatch>>>,
     /// Whether the object has been invalidated.
     invalid: Cell<bool>,
+}
+
+/// What a write does with a member whose value is a property object.
+#[derive(Clone, Copy)]
+pub(crate) enum Through {
+    /// The write lands on the member: the value replaces the property object,
+    /// which is what a write of the member itself is.
+    Store,
+    /// The property object takes the write, so the member keeps its value and
+    /// the object is answered to the caller that runs its setter.
+    Held,
+}
+
+impl Through {
+    /// The property object `held` takes the write with, when this write is one a
+    /// member's value takes.
+    #[inline]
+    fn takes(self, held: &Variant, flags: MemberFlags) -> Option<Closure> {
+        match self {
+            Self::Store => None,
+            Self::Held if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
+                property_object(held).cloned()
+            }
+            Self::Held => None,
+        }
+    }
+}
+
+/// What a write makes of a name the member store does not hold.
+#[derive(Clone, Copy)]
+pub(crate) enum Missing {
+    /// The flags decide: [`MemberFlags::ENSURE`] makes the member with the
+    /// value being written, and a write that does not ask for it fails as its
+    /// flags say.
+    ByFlags,
+    /// The member is made whatever the flags say, because the name is the
+    /// object's own already and the store simply holds no member for it: the
+    /// object answers the name from a source in front of the store.
+    Always,
 }
 
 impl CustomObject {
@@ -633,33 +736,105 @@ impl CustomObject {
     /// object owns the class body's. A name the engine part holds is written
     /// there; every other write keeps its own flag rule on this object, so a
     /// class-body member declared after the base attach is not stored on the
-    /// engine part.
+    /// engine part. A member the engine part holds that is a property object
+    /// takes the write the way a member of this object's does.
     #[cold]
     #[inline(never)]
-    fn prop_set_miss(
+    fn write_miss(
         &self,
         name: &TjsString,
         flags: MemberFlags,
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
-    ) -> Result<(), ObjectError> {
-        let fallback = self.fallback.borrow().clone();
-        if let Some(fallback) = fallback {
-            match fallback.prop_get(
-                name,
-                MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
-                objthis,
-            ) {
-                Ok(_) => return fallback.prop_set(name, flags, value, objthis),
-                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
-                Err(error) => return Err(error),
+        through: Through,
+        missing: Missing,
+    ) -> Result<Option<Closure>, ObjectError> {
+        // a name the object's own is no one else's to hold, so nothing in front
+        // of the store is asked for it
+        if let Missing::ByFlags = missing {
+            let fallback = self.fallback.borrow().clone();
+            if let Some(fallback) = fallback {
+                match fallback.prop_get(
+                    name,
+                    MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
+                    objthis,
+                ) {
+                    Ok(held) => {
+                        if let Some(property) = through.takes(&held, flags) {
+                            return Ok(Some(property));
+                        }
+                        return fallback
+                            .prop_set(name, flags, value, objthis)
+                            .map(|()| None);
+                    }
+                    Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                    Err(error) => return Err(error),
+                }
             }
+            Self::may_create(flags)?;
         }
-        Self::may_create(flags)?;
         let mut member = Member::value(value.clone());
         member.flags = flags.bits() & CARRIED_FLAGS;
         self.members.borrow_mut().insert(name.clone(), member);
-        Ok(())
+        Ok(None)
+    }
+
+    /// Writes `value` to the member `name`: one lookup, which answers both the
+    /// write and the value it has to go through.
+    ///
+    /// `through` is what the write does with a member that holds a property
+    /// object, and `missing` what it makes of a name the store does not hold. A
+    /// member's declared property takes the write first, and a member whose
+    /// value is a property object takes it too when the caller routes the write
+    /// through that value: that object is answered rather than written over,
+    /// because running its setter is running code.
+    #[inline(always)]
+    pub(crate) fn write_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+        through: Through,
+        missing: Missing,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.check_valid()?;
+        let mut members = self.members.borrow_mut();
+        let Some(member) = members.get_mut(name) else {
+            drop(members);
+            return self.write_miss(name, flags, value, objthis, through, missing);
+        };
+        member.flags = flags.bits() & CARRIED_FLAGS;
+        // a member whose value is a property object takes the write through it
+        if let Some(property) = through.takes(&member.value, flags) {
+            return Ok(Some(property));
+        }
+        // Only a setter takes the write off this guard; a property with no
+        // setter stores the value like a plain member.
+        let property = match &member.property {
+            Some(property)
+                if !flags.contains(MemberFlags::IGNORE_PROPERTY) && property.setter.is_some() =>
+            {
+                Some(property.clone())
+            }
+            _ => None,
+        };
+        let Some(property) = property else {
+            member.value = value.clone();
+            return Ok(None);
+        };
+        // The setter runs with the map borrow gone: it may reach this object
+        // again, and the value reaches it without a copy.
+        drop(members);
+        if property.write(value, objthis)? {
+            return Ok(None);
+        }
+        // The setter declined, and may have changed the members while it ran:
+        // the member is looked up again to take the value.
+        let mut members = self.members.borrow_mut();
+        let member = members.get_mut(name).ok_or(ObjectError::MemberNotFound)?;
+        member.value = value.clone();
+        Ok(None)
     }
 }
 
@@ -701,39 +876,26 @@ impl Dispatch for CustomObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
-        self.check_valid()?;
-        let mut members = self.members.borrow_mut();
-        let Some(member) = members.get_mut(name) else {
-            drop(members);
-            return self.prop_set_miss(name, flags, value, objthis);
-        };
-        member.flags = flags.bits() & CARRIED_FLAGS;
-        // Only a setter takes the write off this guard; a property with no
-        // setter stores the value like a plain member.
-        let property = match &member.property {
-            Some(property)
-                if !flags.contains(MemberFlags::IGNORE_PROPERTY) && property.setter.is_some() =>
-            {
-                Some(property.clone())
-            }
-            _ => None,
-        };
-        let Some(property) = property else {
-            member.value = value.clone();
-            return Ok(());
-        };
-        // The setter runs with the map borrow gone: it may reach this object
-        // again, and the value reaches it without a copy.
-        drop(members);
-        if property.write(value, objthis)? {
-            return Ok(());
-        }
-        // The setter declined, and may have changed the members while it ran:
-        // the member is looked up again to take the value.
-        let mut members = self.members.borrow_mut();
-        let member = members.get_mut(name).ok_or(ObjectError::MemberNotFound)?;
-        member.value = value.clone();
-        Ok(())
+        // a plain write lands on the member, whatever the member holds
+        self.write_member(
+            name,
+            flags,
+            value,
+            objthis,
+            Through::Store,
+            Missing::ByFlags,
+        )
+        .map(|_taken| ())
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.write_member(name, flags, value, objthis, Through::Held, Missing::ByFlags)
     }
 
     fn delete_member(

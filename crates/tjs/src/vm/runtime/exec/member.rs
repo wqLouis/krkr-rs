@@ -45,9 +45,8 @@
 //! and therefore wrong.
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
-use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Target, Variant};
@@ -108,16 +107,25 @@ pub fn read(
     let answer = match value {
         Variant::String(text) => string_get(text, name)?,
         Variant::Octet(octet) => octet_get(octet, name)?,
-        _ => {
-            let receiver = standing_receiver(value, frame);
-            match object_get(machine, value, form, name, flags, receiver) {
-                Ok(read) => read,
-                Err(fault) => return Err(surface_fault(fault, name.text()?.as_ref(), value)),
-            }
-        }
+        _ => match object_get(machine, value, form, name, flags, frame) {
+            Ok(read) => read,
+            // only a raise builds a failure: it keeps the name the surface
+            // answered with and the class of the value it was reached on
+            Err(fault) => return Err(read_fault(fault, name, value)),
+        },
     };
     frame.store(destination, answer);
     Ok(())
+}
+
+/// The failure a member read becomes for the instruction.
+#[cold]
+#[inline(never)]
+fn read_fault(fault: MemberFault, name: MemberName<'_>, value: &Variant) -> Unwind {
+    match name.text() {
+        Ok(text) => surface_fault(fault, text.as_ref(), value),
+        Err(unwind) => unwind,
+    }
 }
 
 /// A write: `%o[@k] = %v` or `%o[%n] = %v`, and the four spellings that decide
@@ -142,13 +150,20 @@ pub fn write(
         // a text and a byte string cannot grow, and the refusal is an access
         // denial rather than a missing member
         Variant::String(_) | Variant::Octet(_) => Err(write_refused(name)),
-        _ => {
-            let receiver = standing_receiver(target, frame);
-            match object_set(machine, target, form, name, value, flags, receiver) {
-                Ok(()) => Ok(()),
-                Err(fault) => Err(surface_fault(fault, name.text()?.as_ref(), target)),
-            }
-        }
+        _ => match object_set(machine, target, form, name, value, flags, frame) {
+            Ok(()) => Ok(()),
+            Err(fault) => Err(write_fault(fault, name, target)),
+        },
+    }
+}
+
+/// The failure a member write becomes for the instruction.
+#[cold]
+#[inline(never)]
+fn write_fault(fault: MemberFault, name: MemberName<'_>, target: &Variant) -> Unwind {
+    match name.text() {
+        Ok(text) => surface_fault(fault, text.as_ref(), target),
+        Err(unwind) => unwind,
     }
 }
 
@@ -166,7 +181,6 @@ pub fn read_property(
     holder: Slot,
 ) -> Result<(), Unwind> {
     let target = frame.slot(holder);
-    let receiver = standing_receiver(target, frame);
     let name = machine.empty_name();
     let answer = match object_get(
         machine,
@@ -174,7 +188,7 @@ pub fn read_property(
         Form::Direct,
         MemberName::Empty(name),
         MemberFlags::NONE,
-        receiver,
+        frame,
     ) {
         Ok(read) => read,
         Err(fault) => return Err(surface_fault(fault, name, target)),
@@ -195,7 +209,6 @@ pub fn write_property(
 ) -> Result<(), Unwind> {
     let target = frame.slot(holder);
     let value = frame.slot(written);
-    let receiver = standing_receiver(target, frame);
     let name = machine.empty_name();
     object_set(
         machine,
@@ -204,7 +217,7 @@ pub fn write_property(
         MemberName::Empty(name),
         value,
         MemberFlags::NONE,
-        receiver,
+        frame,
     )
     .map_err(|fault| surface_fault(fault, name, target))
 }
@@ -420,14 +433,7 @@ pub fn type_of(
         }
         // the byte string's branch applies the type in both forms
         Variant::Octet(octet) => type_of_value(&octet_get(octet, name)?),
-        _ => match object_get(
-            machine,
-            value,
-            form,
-            name,
-            flags,
-            standing_receiver(value, frame),
-        ) {
+        _ => match object_get(machine, value, form, name, flags, frame) {
             Ok(read) => type_of_value(&read),
             // an absent member is the text `undefined`, and no other failure is
             Err(MemberFault::Surface(
@@ -449,27 +455,14 @@ fn type_of_value(value: &Variant) -> Variant {
     Variant::String(TjsString::from(value.type_name()))
 }
 
-/// The receiver a member surface call is handed when the value the instruction
-/// reached through carries none of its own.
-///
-/// A member surface is always handed a receiver, and an unbound value takes the
-/// frame's own, which is the receiver the instruction runs for. A value that is
-/// not an object has no surface to hand it to, and one whose closure carries a
-/// receiver keeps that one, so neither reads the frame's.
-fn standing_receiver<'a>(value: &'a Variant, frame: &'a Frame) -> Option<&'a Rc<dyn Dispatch>> {
-    match value {
-        Variant::Object(closure) if closure.objthis().is_none() => frame.receiver_ref(),
-        _ => None,
-    }
-}
-
 /// The member surface of an object, read.
 ///
 /// A class object's base classes answer a name its own store does not hold, so
 /// the read goes through the machine, which is what runs their proxies. The
 /// receiver is the one the value's own closure carries and, when it carries
 /// none, the frame's: a member surface is always handed a receiver, and an
-/// unbound value takes the one the instruction runs for.
+/// unbound value takes the one the instruction runs for. Both are read here,
+/// from the one closure the read already holds.
 #[inline(always)]
 fn object_get(
     machine: &Machine,
@@ -477,11 +470,11 @@ fn object_get(
     form: Form,
     name: MemberName<'_>,
     flags: MemberFlags,
-    receiver: Option<&Rc<dyn Dispatch>>,
+    frame: &Frame,
 ) -> Result<Variant, MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().or(receiver);
+    let objthis = closure.objthis().or_else(|| frame.receiver_ref());
     match (form, name.value()) {
         // the indirect form takes an integer subscript to the by-number entry
         (Form::Indirect, Some(Variant::Integer(index))) => object
@@ -508,11 +501,11 @@ fn object_set(
     name: MemberName<'_>,
     written: &Variant,
     flags: MemberFlags,
-    receiver: Option<&Rc<dyn Dispatch>>,
+    frame: &Frame,
 ) -> Result<(), MemberFault> {
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().or(receiver);
+    let objthis = closure.objthis().or_else(|| frame.receiver_ref());
     match (form, name.value()) {
         (Form::Indirect, Some(Variant::Integer(index))) => object
             .prop_set_by_num(*index, flags, written, objthis.map(|handle| &**handle))
@@ -546,6 +539,8 @@ fn string_get(text: &TjsString, name: MemberName<'_>) -> Result<Variant, Unwind>
 /// A text's member write: every name is refused, and the two that name a
 /// position or the count are refused *as an access* rather than as a missing
 /// member.
+#[cold]
+#[inline(never)]
 fn write_refused(name: MemberName<'_>) -> Unwind {
     if index_of(name).is_some() {
         return access_denied();
@@ -703,11 +698,19 @@ fn name_of<'a>(
 pub(super) fn text_of(value: &Variant) -> Result<Cow<'_, TjsString>, Unwind> {
     match value {
         Variant::String(text) => Ok(Cow::Borrowed(text)),
-        value => value
-            .to_string()
-            .map(Cow::Owned)
-            .map_err(|error| op::refused_conversion(error, value)),
+        value => converted(value),
     }
+}
+
+/// The text a value that is not one converts to, which is the only place a name
+/// is built.
+#[cold]
+#[inline(never)]
+fn converted(value: &Variant) -> Result<Cow<'_, TjsString>, Unwind> {
+    value
+        .to_string()
+        .map(Cow::Owned)
+        .map_err(|error| op::refused_conversion(error, value))
 }
 
 /// Whether the name begins with a decimal digit, which is the test for a
@@ -755,11 +758,19 @@ fn length_of_usize(length: usize) -> Result<i64, Fault> {
 fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
     match value {
         Variant::Object(closure) => Ok(closure),
-        _ => Err(Unwind::raised(Raise::Convert {
-            to: Target::Object.name(),
-        })
-        .with_value(value)),
+        _ => Err(not_an_object(value)),
     }
+}
+
+/// The failure a value that is not an object raises when a member is reached
+/// through it.
+#[cold]
+#[inline(never)]
+fn not_an_object(value: &Variant) -> Unwind {
+    Unwind::raised(Raise::Convert {
+        to: Target::Object.name(),
+    })
+    .with_value(value)
 }
 
 /// The failure that says the value names no object to reach into.
@@ -767,6 +778,8 @@ fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
 /// The engine reaches every member through the value's closure, and a null
 /// closure refuses before it reads anything: the failure is the null access,
 /// whatever member the instruction named.
+#[cold]
+#[inline(never)]
 fn null_object() -> Unwind {
     Raise::NullAccess.into()
 }
@@ -777,6 +790,8 @@ fn null_object() -> Unwind {
 /// code that reaches a base class is the code's own failure and travels as it
 /// is, because the code that names a base class failed and the base is not
 /// thereby absent.
+#[cold]
+#[inline(never)]
 pub(super) fn surface_fault(fault: MemberFault, name: &TjsString, receiver: &Variant) -> Unwind {
     match fault {
         MemberFault::Raised(unwind) => unwind,
@@ -786,6 +801,8 @@ pub(super) fn surface_fault(fault: MemberFault, name: &TjsString, receiver: &Var
 
 /// The raise a failed member call becomes, keeping the name the engine's own
 /// message carries and the class of the object the member was reached on.
+#[cold]
+#[inline(never)]
 fn member_fault(error: ObjectError, name: &TjsString, receiver: &Variant) -> Unwind {
     match error {
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => {
@@ -805,6 +822,8 @@ fn member_fault(error: ObjectError, name: &TjsString, receiver: &Variant) -> Unw
 }
 
 /// The most-derived class name the object a member was reached on carries.
+#[cold]
+#[inline(never)]
 fn receiver_class(receiver: &Variant) -> Option<TjsString> {
     let closure = match receiver {
         Variant::Object(closure) => closure,
@@ -1020,43 +1039,27 @@ mod tests {
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1468-1491`).
     #[test]
     fn a_property_object_is_read_and_written_by_its_default_member() {
-        let object: std::rc::Rc<dyn Dispatch> =
-            std::rc::Rc::new(CustomObject::new(vec![TjsString::from("Object")]));
-        let target = Variant::Object(Closure::new(object));
+        let object: Rc<dyn Dispatch> = Rc::new(CustomObject::new(vec![TjsString::from("Object")]));
         let machine = Machine::new();
-        let name = text("");
+        let name = TjsString::new();
         // nothing answers the default member yet, so the read refuses
         assert!(matches!(
-            object_get(
-                &machine,
-                &target,
-                Form::Direct,
-                named(&name),
-                MemberFlags::NONE,
-                None,
-            ),
+            machine.member_get(object.as_ref(), &name, MemberFlags::NONE, None),
             Err(MemberFault::Surface(ObjectError::MemberNotFound))
         ));
-        object_set(
-            &machine,
-            &target,
-            Form::Direct,
-            named(&name),
-            &integer(7),
-            MemberFlags::ENSURE,
-            None,
-        )
-        .expect("a default-member write");
-        let answer = object_get(
-            &machine,
-            &target,
-            Form::Direct,
-            named(&name),
-            MemberFlags::NONE,
-            None,
-        )
-        .expect("a read");
-        assert!(same(&answer, &integer(7)));
+        machine
+            .member_set(
+                object.as_ref(),
+                &name,
+                MemberFlags::ENSURE,
+                &integer(7),
+                None,
+            )
+            .expect("a default-member write");
+        let answer = machine
+            .member_get(object.as_ref(), &name, MemberFlags::NONE, None)
+            .expect("a read");
+        assert!(same(&answer.value, &integer(7)));
     }
 
     /// A value that is not an object has no member surface of its own

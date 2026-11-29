@@ -33,7 +33,9 @@
 //! answer is code: the getter for a read and the setter for a write. That is why
 //! the answer is here as well — and why a member whose **value** is a property
 //! object is served by it, which is what a plain read or write of a property
-//! does. An operation the property declares no accessor for is the language's
+//! does. A write finds that value in the same lookup that would have written the
+//! member ([`Dispatch::prop_set_through`]), so the test for it costs no second
+//! lookup. An operation the property declares no accessor for is the language's
 //! access denial, not a miss, so it travels as the raise it is.
 //!
 //! # The two operations that are not a plain walk
@@ -46,7 +48,7 @@
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
-use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError, property_context};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 
@@ -185,7 +187,9 @@ impl Machine {
     ///
     /// A write of a property object's null member name runs its setter, and a
     /// member whose value is a property object takes the write through that
-    /// object's setter, which is what a plain write of a property is.
+    /// object's setter, which is what a plain write of a property is. The object
+    /// answers that value with the write it could not take, so the test and the
+    /// write share one lookup of the member.
     pub(crate) fn member_set(
         &self,
         object: &dyn Dispatch,
@@ -199,22 +203,15 @@ impl Machine {
         {
             return self.property_write(property, receiver, value);
         }
-        if !flags.contains(MemberFlags::IGNORE_PROPERTY)
-            && self.property_member_write(object, name, value, receiver)?
-        {
-            return Ok(());
-        }
         let objthis = receiver.map(|handle| &**handle);
         let Some(proxy) = class_with_bases(object) else {
-            return object
-                .prop_set(name, flags, value, objthis)
-                .map_err(MemberFault::Surface);
+            return self.write_member(object, name, flags, value, receiver, objthis);
         };
         let reach = reach_flags(flags);
-        match object.prop_set(name, reach, value, objthis) {
+        match self.write_member(object, name, reach, value, receiver, objthis) {
             Ok(()) => return Ok(()),
-            Err(error) if is_absent(&error) => {}
-            Err(error) => return Err(MemberFault::Surface(error)),
+            Err(fault) if fault.is_absent() => {}
+            Err(fault) => return Err(fault),
         }
         let taken = self.base_answer(&proxy, &mut |base| {
             let held = base_object(base)?;
@@ -227,6 +224,39 @@ impl Machine {
                 .prop_set(name, flags, value, objthis)
                 .map_err(MemberFault::Surface),
             Err(fault) => Err(fault),
+        }
+    }
+
+    /// Writes `name` on `object`, and hands the write to the property object the
+    /// member holds when it holds one.
+    ///
+    /// A member whose value is a property object is written through that object's
+    /// setter, which is what a plain write of a property is: the object answers
+    /// the value it could not write, and the receiver it takes is the one its own
+    /// closure carries, or the one the write was handed while it carries none.
+    #[inline]
+    fn write_member(
+        &self,
+        object: &dyn Dispatch,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), MemberFault> {
+        match object.prop_set_through(name, flags, value, objthis) {
+            Ok(None) => Ok(()),
+            Ok(Some(held)) => {
+                let reached = held.objthis().cloned().or_else(|| receiver.cloned());
+                let Some(property) = held
+                    .object()
+                    .and_then(|object| property_context(object.as_ref()))
+                else {
+                    return Err(not_a_property());
+                };
+                self.property_write(property, reached.as_ref(), value)
+            }
+            Err(error) => Err(MemberFault::Surface(error)),
         }
     }
 
@@ -304,43 +334,6 @@ impl Machine {
         .map_err(MemberFault::Raised)
     }
 
-    /// Writes through the property object a member holds, when the member's value
-    /// is one.
-    ///
-    /// Answers whether the member holds a property object: a name the object does
-    /// not hold, and a value that is not a property object, are the write's own.
-    /// The member is read without creating it and without invoking a property, so
-    /// the write sees the value the member holds.
-    fn property_member_write(
-        &self,
-        object: &dyn Dispatch,
-        name: &TjsString,
-        value: &Variant,
-        receiver: Option<&Rc<dyn Dispatch>>,
-    ) -> Result<bool, MemberFault> {
-        let held = match object.prop_get(
-            name,
-            MemberFlags::IGNORE_PROPERTY,
-            receiver.map(|handle| &**handle),
-        ) {
-            Ok(held) => held,
-            Err(absent) if is_absent(&absent) => return Ok(false),
-            Err(error) => return Err(MemberFault::Surface(error)),
-        };
-        let Variant::Object(closure) = &held else {
-            return Ok(false);
-        };
-        let Some(property) = closure
-            .object()
-            .and_then(|held| property_context(held.as_ref()))
-        else {
-            return Ok(false);
-        };
-        let reached = closure.objthis().cloned().or_else(|| receiver.cloned());
-        self.property_write(property, reached.as_ref(), value)?;
-        Ok(true)
-    }
-
     /// Asks each base class a proxy evaluates, from the last one in source
     /// order to the first, and answers the first answer that is not the miss of
     /// an absent member.
@@ -367,6 +360,19 @@ impl Machine {
     }
 }
 
+/// The failure a write answers with when the value it was told to write through
+/// is not a property object at all.
+///
+/// A store answers only a value its own member held, so this is a store that
+/// broke its word rather than a script's failure: it raises where it happened.
+#[cold]
+#[inline(never)]
+fn not_a_property() -> MemberFault {
+    MemberFault::Raised(
+        super::Fault::Broken("a write answered a value that is not a property").into(),
+    )
+}
+
 /// The base classes `object` answers members through, when `object` is a class
 /// whose base classes can answer for it.
 fn class_with_bases(object: &dyn Dispatch) -> Option<Rc<SuperClass>> {
@@ -375,16 +381,6 @@ fn class_with_bases(object: &dyn Dispatch) -> Option<Rc<SuperClass>> {
         return None;
     }
     class.super_class()
-}
-
-/// The context a value names, when that context is a property declaration.
-///
-/// A property object is the only object that answers a null member name, and it
-/// answers it with its accessor pair; every other context answers its member store
-/// alone.
-fn property_context(object: &dyn Dispatch) -> Option<&ContextObject> {
-    let context = object.context()?;
-    (context.kind() == ContextType::Property).then_some(context)
 }
 
 /// Whether a surface's error says the member is not there.

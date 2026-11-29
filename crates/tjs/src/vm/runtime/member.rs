@@ -299,7 +299,7 @@ impl<V> MemberMap<V> {
     /// The chain is probed from its head and the primary slot after it, which
     /// is the order a lookup uses. A member found more than two places down
     /// the chain moves to the chain's head before the answer is returned.
-    #[inline]
+    #[inline(always)]
     fn find(&self, hash: u32, name: &TjsString) -> Option<Found> {
         let bucket = self.bucket_of(hash);
         let mut previous = NO_MEMBER;

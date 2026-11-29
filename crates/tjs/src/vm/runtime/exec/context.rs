@@ -475,6 +475,21 @@ impl Dispatch for ContextObject {
         self.members.prop_set(name, flags, value, objthis)
     }
 
+    /// Writes a member of the context's own store, and answers the property
+    /// object it holds when the write belongs to it.
+    ///
+    /// A class's base classes take no write here either: the write a base class
+    /// takes is the machine's ([`super::super_class`]).
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.members.prop_set_through(name, flags, value, objthis)
+    }
+
     fn delete_member(
         &self,
         name: &TjsString,

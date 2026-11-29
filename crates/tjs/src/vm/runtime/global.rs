@@ -104,9 +104,9 @@ use std::rc::Rc;
 use super::bridge::CHandle;
 use super::member::MemberMap;
 use super::natives::registry::NativeRegistry;
-use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use super::object::{CustomObject, Dispatch, MemberFlags, Missing, ObjectError, Through};
 use super::string::TjsString;
-use super::variant::Variant;
+use super::variant::{Closure, Variant};
 use crate::Tjs2ValueId;
 
 /// Whether `projected` is the engine copy of `owned`, whose receiver the
@@ -323,27 +323,100 @@ impl GlobalObject {
         }
     }
 
-    /// Writes `value` to a name the registry publishes, which the class object
-    /// is the first value of.
+    /// Writes `name`, and answers the property object a member of that name
+    /// holds when the write belongs to it.
     ///
-    /// The name is this object's member from then on, and the engine is never
-    /// given a copy of it: the engine's member of that name is the class it
-    /// publishes, and not this member.
-    fn shadow(
+    /// `through` is the store's rule for a member whose value is a property
+    /// object: a write that goes through the value answers it instead of
+    /// overwriting it, and a write of the member itself lands on the member. A
+    /// write of the member records the name for the engine's copy, and a write
+    /// the value takes records nothing because the member kept its value.
+    fn write(
         &self,
         name: &TjsString,
-        class: &Variant,
         flags: MemberFlags,
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
-    ) -> Result<(), ObjectError> {
-        self.members
-            .prop_set(name, MemberFlags::ENSURE, class, objthis)?;
-        self.mirror
-            .borrow_mut()
-            .insert(name.clone(), Mirror::Private);
-        self.pending.borrow_mut().remove(name);
-        self.members.prop_set(name, flags, value, objthis)
+        through: Through,
+    ) -> Result<Option<Closure>, ObjectError> {
+        // the object is the one every source is read through, so a write it
+        // cannot take is refused before any source changes
+        if !self.members.is_valid() {
+            return Err(ObjectError::InvalidObject);
+        }
+        // a write that creates the member it names may name a class the object
+        // publishes: the member it makes is this object's own, and the engine is
+        // never given a copy of it
+        if flags.contains(MemberFlags::ENSURE) && self.is_published(name) {
+            return self.write_published(name, flags, value, objthis, through);
+        }
+        match self
+            .members
+            .write_member(name, flags, value, objthis, through, Missing::ByFlags)
+        {
+            Ok(Some(held)) => Ok(Some(held)),
+            Ok(None) => {
+                self.record_write(name);
+                Ok(None)
+            }
+            // the name is not a member yet: a class name the object publishes is
+            // the member this write makes, whatever the flags say about creating
+            // one, and any other name is the engine's. A write that does not ask
+            // for the member to be created reaches the member the engine holds,
+            // and only that one: an absent name is refused rather than made here
+            // or there.
+            Err(error @ (ObjectError::MemberNotFound | ObjectError::MemberMustExist))
+                if !flags.contains(MemberFlags::ENSURE) =>
+            {
+                if self.is_published(name) {
+                    return self.write_published(name, flags, value, objthis, through);
+                }
+                let flags = flags | MemberFlags::MUST_EXIST;
+                match &self.fallback {
+                    Some(fallback) => fallback
+                        .prop_set(name, flags, value, objthis)
+                        .map(|()| None),
+                    // no engine holds the name: the write reached nothing
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes `name` as a member of this object, for a name a class the object
+    /// publishes stands for.
+    ///
+    /// The name is this object's from the write on, so the engine is never given
+    /// a copy of it: the engine's member of that name is the class it publishes,
+    /// and not this member. The write is the store's — the one seam, which finds
+    /// the member and answers the property object it holds — and the class object
+    /// the name stands for is never written into the member, so a member that
+    /// holds a property object takes the write instead of being replaced.
+    fn write_published(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+        through: Through,
+    ) -> Result<Option<Closure>, ObjectError> {
+        match self
+            .members
+            .write_member(name, flags, value, objthis, through, Missing::Always)
+        {
+            // the property object the member holds takes the write, and the
+            // member keeps it: nothing was written, so no record changes
+            Ok(Some(held)) => Ok(Some(held)),
+            Ok(None) => {
+                self.mirror
+                    .borrow_mut()
+                    .insert(name.clone(), Mirror::Private);
+                self.pending.borrow_mut().remove(name);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Records that the engine's copy of `name` is still behind the member's
@@ -568,45 +641,21 @@ impl Dispatch for GlobalObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
-        // the object is the one every source is read through, so a write it
-        // cannot take is refused before any source changes
-        if !self.members.is_valid() {
-            return Err(ObjectError::InvalidObject);
-        }
-        // a write that creates the member it names may name a class the object
-        // publishes: the member it makes is the class object the name stands
-        // for, and it is this object's own from then on
-        if flags.contains(MemberFlags::ENSURE)
-            && let Some(class) = self.published(name)
-        {
-            return self.shadow(name, &class, flags, value, objthis);
-        }
-        match self.members.prop_set(name, flags, value, objthis) {
-            Ok(()) => {
-                self.record_write(name);
-                Ok(())
-            }
-            // the name is not a member yet: a class name the object publishes
-            // is the member this write makes, whatever the flags say about
-            // creating one, and any other name is the engine's. A write that
-            // does not ask for the member to be created reaches the member the
-            // engine holds, and only that one: an absent name is refused rather
-            // than made here or there.
-            Err(error @ (ObjectError::MemberNotFound | ObjectError::MemberMustExist))
-                if !flags.contains(MemberFlags::ENSURE) =>
-            {
-                if let Some(class) = self.published(name) {
-                    return self.shadow(name, &class, flags, value, objthis);
-                }
-                let flags = flags | MemberFlags::MUST_EXIST;
-                match &self.fallback {
-                    Some(fallback) => fallback.prop_set(name, flags, value, objthis),
-                    // no engine holds the name: the write reached nothing
-                    None => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        }
+        // a write of the member lands on the member, whatever it holds
+        self.write(name, flags, value, objthis, Through::Store)
+            .map(|_held| ())
+    }
+
+    /// Writes a member, and answers the property object it holds when the write
+    /// belongs to it.
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.write(name, flags, value, objthis, Through::Held)
     }
 
     fn delete_member(
