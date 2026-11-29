@@ -49,7 +49,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Ref, RefCell};
-use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
@@ -635,13 +634,13 @@ impl Machine {
                         let left = slot(bytes, base);
                         let right = slot(bytes, base + 2);
                         pc = at + tag::SIZE_LESS;
-                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
+                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
                     }
                     tag::GREATER => {
                         let left = slot(bytes, base);
                         let right = slot(bytes, base + 2);
                         pc = at + tag::SIZE_GREATER;
-                        flag = attempt!('instruction, greater(registers.slot(left), registers.slot(right)));
+                        flag = attempt!('instruction, op::greater(registers.slot(left), registers.slot(right)));
                     }
                     tag::STORE_FLAG => {
                         let dst = slot(bytes, base);
@@ -1120,7 +1119,7 @@ impl Machine {
                             } else {
                                 tag::SIZE_LESS_JNF
                             };
-                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
+                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
                         if !flag {
                             pc = landed(pc, distance);
                         }
@@ -1132,7 +1131,7 @@ impl Machine {
                         let right = slot(bytes, base + 8);
                         pc = at + tag::SIZE_CONST_LESS;
                         registers.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
+                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
                     }
                     tag::CONST_LESS_JNF | tag::CONST_LESS_JNF_WIDE => {
                         let dst = slot(bytes, base);
@@ -1152,7 +1151,7 @@ impl Machine {
                                 tag::SIZE_CONST_LESS_JNF
                             };
                         registers.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, less(registers.slot(left), registers.slot(right)));
+                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
                         if !flag {
                             pc = landed(pc, distance);
                         }
@@ -1441,31 +1440,6 @@ enum MemberOperation {
     Operator(Operator),
     /// An increment or a decrement; the flag says which.
     Step(bool),
-}
-
-/// The comparison the less-than instruction asks for.
-///
-/// The comparison answers whether the *other* operand is greater, which is the
-/// same question as whether this one is less.
-pub fn less(left: &Variant, right: &Variant) -> Result<bool, throw::Unwind> {
-    ordering(left, right, Ordering::Less)
-}
-
-/// The comparison the greater-than instruction asks for.
-pub fn greater(left: &Variant, right: &Variant) -> Result<bool, throw::Unwind> {
-    ordering(left, right, Ordering::Greater)
-}
-
-/// Whether the comparison of the two values is `wanted`.
-///
-/// An unordered pair — one operand is a not-a-number — is false for both
-/// operators, and a value with no ordering at all is refused.
-fn ordering(left: &Variant, right: &Variant, wanted: Ordering) -> Result<bool, throw::Unwind> {
-    match left.compare(right) {
-        Ok(Some(order)) => Ok(order == wanted),
-        Ok(None) => Ok(false),
-        Err(error) => Err(op::refused_conversion(error, left)),
-    }
 }
 
 /// Whether `value` belongs to the class `class` names.

@@ -220,11 +220,13 @@ pub fn logical_shift_right(left: &Variant, right: &Variant) -> Result<Variant, U
 ///
 /// The comparison answers whether the *other* operand is greater, which is the
 /// same question as whether this one is less.
+#[inline(always)]
 pub fn less(left: &Variant, right: &Variant) -> Result<bool, Unwind> {
     ordering(left, right, Ordering::Less)
 }
 
 /// The comparison the greater-than instruction asks for.
+#[inline(always)]
 pub fn greater(left: &Variant, right: &Variant) -> Result<bool, Unwind> {
     ordering(left, right, Ordering::Greater)
 }
@@ -233,6 +235,7 @@ pub fn greater(left: &Variant, right: &Variant) -> Result<bool, Unwind> {
 ///
 /// An unordered pair — one operand is a not-a-number — is false for both
 /// operators, and a value with no ordering at all is refused.
+#[inline(always)]
 fn ordering(left: &Variant, right: &Variant, wanted: Ordering) -> Result<bool, Unwind> {
     match left.compare(right) {
         Ok(Some(order)) => Ok(order == wanted),

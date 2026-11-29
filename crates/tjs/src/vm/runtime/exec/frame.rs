@@ -758,11 +758,8 @@ impl Registers {
         if slot == Slot::DISCARD {
             return;
         }
-        // the register is written before the value it held is dropped: the drop
-        // reads only the value it was handed, so nothing that reads this
-        // register has to wait for it
-        let previous = std::mem::replace(self.slot_mut(slot), value);
-        drop(previous);
+        // the slot writes the new value and then releases the value it held
+        self.slot_mut(slot).replace(value);
     }
 }
 
@@ -882,7 +879,7 @@ impl Frame {
             return;
         };
         if let Some(cell) = self.block.get_mut(index) {
-            *cell = value;
+            cell.replace(value);
         }
     }
 
@@ -1029,7 +1026,7 @@ impl Frame {
             .get_mut(start..end)
             .ok_or(Fault::Broken("a clear run is outside the frame"))?;
         for value in run {
-            *value = Variant::Void;
+            value.replace(Variant::Void);
         }
         Ok(())
     }
@@ -1363,9 +1360,18 @@ mod tests {
         .expect("the stream decodes");
         let mut frame =
             Frame::new(block_of(&code), &code, None, None, Argv::values(&[])).expect("a frame");
-        *frame.reg_mut(0).expect("a register") = Variant::Integer(1);
-        *frame.reg_mut(20).expect("a register") = Variant::Integer(2);
-        *frame.reg_mut(40).expect("a register") = Variant::Integer(3);
+        frame
+            .reg_mut(0)
+            .expect("a register")
+            .replace(Variant::Integer(1));
+        frame
+            .reg_mut(20)
+            .expect("a register")
+            .replace(Variant::Integer(2));
+        frame
+            .reg_mut(40)
+            .expect("a register")
+            .replace(Variant::Integer(3));
         let start = Slot::of(u16::try_from(frame.base()).expect("a frame base is a slot"));
         frame
             .clear_run(start, 3)
