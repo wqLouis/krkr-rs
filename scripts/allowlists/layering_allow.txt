@@ -28,6 +28,9 @@
 # --- reviewed unsafe ownership transfer around the C ABI ------------------
 crates/tjs/src/vm/runtime/bridge/host_function.rs:1:unsafe-allow-outside-ffi — the C++ side owns the box and releases it exactly once, so the ownership transfer is a raw pointer
 
+# --- reviewed unsafe placement in the interpreter's operand reads ---------
+crates/tjs/src/vm/runtime/exec/mod.rs:49:unsafe-allow-outside-ffi — the run loop's operand reads: the decoder proved each instruction's length and every jump and entry target, so the per-operand bounds check only repeats that proof, and the debug build keeps the check
+
 # --- KNOWN DEBT: AGENTS §5 SAFETY-comment gaps -----------------------------
 # docs.old/audits/unsafe-inventory.md §2.6 already records that the compat crate
 # does not meet "every unsafe block carries a // SAFETY: note".  These entries
