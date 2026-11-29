@@ -128,7 +128,7 @@ is named; `rt` counts call sites inside the Rust runtime
 | entry | C++ | wrapper | callers | what it does |
 |---|---|---|---|---|
 | `tjs2_eval` | `:2249` (`eval_decoded` `:2193`) | `eval_with_context_result` | **28** = `eval_retained` 25 + `eval` 2 (`motion_player/mod.rs`) + `eval_retained_with_context` 1; plus 17 examples | `tTJS::EvalExpression` → the C++ script cache → the C++ executor, which runs the image the Rust front end built |
-| `tjs2_exec_script` | `:2164` (`exec_script_decoded` `:2109`) | `exec_script_cpp_with_context`, `exec_script_discard_cpp`, `exec_script_retained_cpp_with_context` | **0 in `src`**; 1 example (`script_diff`) | The same path for a script; today the *comparison* side of the differential audit, because `exec_script` itself already runs the Rust executor |
+| `tjs2_exec_script` | `:2164` (`exec_script_decoded` `:2109`) | `exec_script`, `exec_script_discard`, `exec_script_retained_with_context` (production); `exec_script_cpp_with_context` and its siblings (comparison) | production and 1 example (`script_diff`) | The same path for a script. The Rust executor is reachable under the explicit `exec_script_rust*` entries; the plain names stay on this entry until step 6 gives a Rust object a script-visible identity |
 | `tjs2_exec_script_wide` | `:2177` | `exec_script_wide_cpp_with_context` | 0 | `tjs2_exec_script` from UTF-16 code units |
 | `tjs2_eval_wide` | `:2262` | `eval_wide_with_context`, `eval_retained_wide_with_context` | 0 | `tjs2_eval` from UTF-16 code units |
 | `tjs2_compile_script` | `:2356` | `compile_script` | 1 (`Scripts.compileStorage`, `natives/scripts.rs`) | `tTJS::CompileScript` → `tTJSScriptBlock::Compile` + `ExportByteCode`, writing a `TJS2100` container to a storage |
@@ -140,9 +140,10 @@ is named; `rt` counts call sites inside the Rust runtime
 | `tjs2_compile_time` | `:2354` | `compile_date_time` | 1 (`System.getAboutString`) | `__TIME__` of the translation unit |
 
 `tjs2_eval` is the heaviest remaining executor dependency, and it is the one
-that is easy to miss: `exec_script` was moved to the Rust executor, `eval` was
-not, so every `eval_retained` in `compat` still runs a C++ block. §4 step 2 is
-that move.
+that is easy to miss: `eval` still takes the C++ entry, so every
+`eval_retained` in `compat` runs a C++ block. Production `exec_script` stays on
+the compiled VM for the same reason the flip is blocked (§5): a Rust object has
+no script-visible identity yet. §4 step 2 is the `eval` move.
 
 Both `tTJS::ExecScript` and `tTJS::EvalExpression` route through
 `tTJSScriptCache` (`tjsScriptCache.cpp:37`, `:75`), so **the C++ script cache
@@ -274,7 +275,7 @@ leftovers.
 | object model | `vm/runtime/object.rs::Dispatch`, `CustomObject` | `tests/object_members.rs`, `tests/engine_core.rs` | nothing script-side; the identity is still the C id |
 | retained ids | `vm/runtime/retained.rs::{RetainedTable, RetainedId}` — slot + generation, `RetainError::Stale` on reuse | `tests/engine_core.rs` drives `EngineCore`'s full retained API | **not on the production path**: `runtime/engine.rs` runs through `bridge::CHandle`, whose identity is a C++ anchor; `EngineCore`'s only callers are the `tjs` tests and two benches |
 | compile | `vm::compile`, `vm::compile_expression_result` (`vm/mod.rs`) | `tests/vm_pipeline.rs`, `fixtures/corpus_digest.txt` (297 rows) | — |
-| execute | `vm/runtime/engine.rs::{run, run_with_members_options, eval_with_members_options}` over `runtime/exec::build::Block` and `Machine` | `tests/rust_engine.rs`, `tests/interpreter_answers.rs`; production through `Scripts.execStorage` and `Tjs2Engine::exec_script` | `eval` still takes the C++ entry (28 sites) |
+| execute | `vm/runtime/engine.rs::{run, run_with_members_options, eval_with_members_options}` over `runtime/exec::build::Block` and `Machine` | `tests/rust_engine.rs`, `tests/interpreter_answers.rs`; production through `Scripts.execStorage` and the explicit `Tjs2Engine::exec_script_rust*` entries | the production `exec_script` flip is blocked on step 6 (see §5); `eval` still takes the C++ entry (28 sites) |
 | bytecode **writer** | — | `tests/bytecode.rs` reads and checks the container; nothing writes it | the writer `Scripts.compileStorage` needs (§4 step 3) |
 | disassembler | — | `dump` prints the C++ blocks | a Rust walk over the image (`exec/decode.rs` has the layout table) |
 | cycle collector | — | — | `RetainedTable` is reference-counted only |
@@ -554,7 +555,8 @@ cargo run -p compat --example script_diff -- --base-dir "$KRKR_TEST_GAME"   # 55
 
 ### Step 7 — the differential path, the remaining C++, and the ABI
 
-**Dies.** `tjs2_exec_script` (`:2164`) — its last caller is `script_diff`'s
+**Dies.** `tjs2_exec_script` (`:2164`) — after step 6 moves the production
+`exec_script` entries to the Rust path, its last caller is `script_diff`'s
 comparison side — and with it `exec_script_decoded`, `tjsScriptCache.cpp`,
 `tjsScriptBlock.cpp`, `tjsInterCodeContext.cpp`, `tjsInterCodeExec.cpp`,
 `tjs.cpp`'s `ExecScript`/`EvalExpression`/`Dump`/`CompileScript`, the whole
@@ -631,6 +633,7 @@ cargo run -p compat --example script_diff -- --base-dir "$KRKR_TEST_GAME"   # th
 
 | blocked | the evidence | what it must become |
 |---|---|---|
+| **putting production `exec_script` on the Rust executor** | with the plain `exec_script`/`exec_script_discard` on the Rust path, `cargo test -p compat --test event_dispatch` is 6 passed / 13 failed and every failure is `left: -1` — the handler never ran. A compat native holds a script object and calls it through the FFI (`call_member`/`tjs2_*`) on a C++ handle; a Rust object has no script-visible identity, so the handle does not name a live object and the callback is dropped | step 6 first: `RetainedTable`/`RetainedId` on the production path and `compat` holding that id. Until then production `exec_script` stays on the compiled VM; the Rust path is `exec_script_rust*` and must not be made the default |
 | **`tjs2_retain_value` and the whole §2.4 group** | a Rust object has no script-visible identity: `bridge::retain_host_object` anchors it on a C++ dictionary and keys the Rust object by its *address*; `Tjs2ValueId` is a C id, `DetachedValue` holds a C engine pointer | the Rust engine owns value identity first: `RetainedTable`/`RetainedId` on the production path, `EngineCore` as the engine, `compat` holding `RetainedId`. Until then the bridge cannot go — and the bridge is what every `Dispatch` call crosses |
 | **`tjs2_compile_script`** | a **bytecode writer** does not exist; `tests/bytecode.rs` is a reader, `bytecode_oracle.rs` records through this entry, and `Scripts.compileStorage` is its only caller | `vm::codegen::Image → TJS2100` writer in the library, checked against the committed `fixtures/bytecode.txt` and the reference loader (`tjsByteCodeLoader.cpp:387`). It must not become a no-op |
 | **`tjs2_dump`** | no Rust disassembler; the walk exists only in `tests/bytecode.rs` | the walk promoted from the test into the library, over the same layout table |
@@ -661,10 +664,10 @@ missing:
   release — `ValueId`/`DetachedValue` drop, `Tjs2Engine` drop, and the
   `release_retained` helper. A grep for it undercounts it by the whole
   retention traffic of the tree.
-* `tjs2_exec_script` shows 0 production call sites and is still needed, because
-  the one caller is an example (`script_diff`) that the gate compiles. An entry
-  whose only caller is an example still has to be deleted in the step that
-  deletes the example's C++ side.
+* `tjs2_exec_script` has the production `exec_script*` entries and the
+  `script_diff` comparison side as callers. It is deleted in step 7, after the
+  Rust path has the retained-id identity step 6 requires; the comparison side
+  keeps it alive until then.
 
 ---
 

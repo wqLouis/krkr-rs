@@ -658,6 +658,7 @@ pub(crate) fn run_text(
     options: runtime_engine::ScriptOptions,
     globals: &SharedGlobals,
 ) -> Result<RetainedValue, TextScriptError> {
+    attach_script_globals(engine, globals);
     let shared = std::rc::Rc::new(engine.share());
     let answer = if expression {
         runtime_engine::eval_with_members_options(
@@ -1379,6 +1380,15 @@ extern "C" fn native_text_encoding_set(
     };
     services.state::<ScriptsState>().text_encoding = Some(reference_read_encoding(&name));
     0
+}
+
+/// Attach `globals` to the engine a Rust-executed script runs on.
+///
+/// The C++ executor keeps its globals on the engine's global object; the Rust
+/// executor keeps them in the store, so a later Rust script entry must use the
+/// same store as the one this entry ran with.
+pub(crate) fn attach_script_globals(engine: &Tjs2Engine, globals: &SharedGlobals) {
+    engine.attach_script_globals(std::rc::Rc::clone(globals));
 }
 
 /// Register the `Scripts` native class (static members plus the

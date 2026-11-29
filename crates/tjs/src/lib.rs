@@ -24,6 +24,10 @@ pub mod vm;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
+use crate::vm::runtime::bridge::{SharedGlobals, global_members};
+use crate::vm::runtime::engine as runtime_engine;
+use crate::vm::runtime::variant::Variant;
+
 // ---------------------------------------------------------------------------
 // C ABI mirror of the VM's exported entry points
 // ---------------------------------------------------------------------------
@@ -1021,6 +1025,12 @@ pub struct Tjs2Engine {
 /// One VM's lifetime, shared by every [`Tjs2Engine`] handle that names it.
 struct EngineLife {
     inner: *mut Engine,
+    /// The global-member store the engine's script entries share.
+    ///
+    /// It is kept here so every handle to the VM uses the same scope. The
+    /// store is taken before the VM is destroyed: the objects it publishes
+    /// hold values retained on that VM.
+    script_globals: std::cell::RefCell<Option<SharedGlobals>>,
 }
 
 /// A non-owning handle to a VM, for a value whose lifetime the VM itself
@@ -1056,6 +1066,9 @@ impl EngineHandle {
 
 impl Drop for EngineLife {
     fn drop(&mut self) {
+        // Release the scope's published objects while the VM still exists:
+        // their handles release values retained on it.
+        self.script_globals.borrow_mut().take();
         // SAFETY: the last handle is gone and `inner` is a valid engine
         // created by `tjs2_create`; every retained value was released by
         // the handles' own drops before this field was dropped.
@@ -1460,7 +1473,10 @@ impl Tjs2Engine {
             inner,
             retained: std::cell::RefCell::new(Vec::new()),
             evaluations: std::cell::Cell::new(0),
-            life: std::rc::Rc::new(EngineLife { inner }),
+            life: std::rc::Rc::new(EngineLife {
+                inner,
+                script_globals: std::cell::RefCell::new(Some(global_members())),
+            }),
         })
     }
 
@@ -1496,9 +1512,22 @@ impl Tjs2Engine {
         unsafe { tjs2_set_log_cb(self.inner, cb.unwrap_or(noop_log), user) }
     }
 
-    /// Execute a TJS script given as UTF-8 text.
+    /// Execute a TJS script given as UTF-8 text through the compiled VM.
     pub fn exec_script(&self, script: &str, name: &str) -> Result<TjsValue, TjsError> {
-        self.exec_script_with_context(script, name, Tjs2ValueId::null(), 0)
+        self.exec_script_cpp_with_context(script, name, Tjs2ValueId::null(), 0)
+    }
+
+    /// Execute a TJS script given as UTF-8 text through the Rust executor.
+    pub fn exec_script_rust(&self, script: &str, name: &str) -> Result<TjsValue, TjsError> {
+        self.exec_script_rust_with_context(script, name, Tjs2ValueId::null(), 0)
+    }
+
+    /// Execute a TJS script through the compiled VM entry.
+    ///
+    /// This is the comparison path for the differential tools; production
+    /// scripts use [`Self::exec_script`].
+    pub fn exec_script_cpp(&self, script: &str, name: &str) -> Result<TjsValue, TjsError> {
+        self.exec_script_cpp_with_context(script, name, Tjs2ValueId::null(), 0)
     }
 
     /// Returns the number of live retained-value entries.
@@ -1525,14 +1554,69 @@ impl Tjs2Engine {
         self.evaluations.set(self.evaluations.get() + 1);
     }
 
-    /// Execute a TJS script and discard its result.
+    /// The global-member store the Rust executor's scripts share.
+    fn script_globals(&self) -> SharedGlobals {
+        match self.life.script_globals.borrow().as_ref() {
+            Some(globals) => std::rc::Rc::clone(globals),
+            None => global_members(),
+        }
+    }
+
+    /// Use `globals` as the global-member store for this engine's Rust
+    /// scripts.
     ///
-    /// The C ABI receives a null result slot, so the VM materialises no
-    /// result value: an object produced by the script's last expression is
-    /// neither left in the interpreter's result register nor recorded in the
-    /// engine's last-object slot. Use this for scripts whose value is
-    /// ignored.
+    /// A Rust script entry attaches the store its host shares before it runs,
+    /// so the next entry reads the same globals. A compiled-VM script keeps
+    /// its globals on the engine's global object and does not use this store.
+    pub fn attach_script_globals(&self, globals: SharedGlobals) {
+        *self.life.script_globals.borrow_mut() = Some(globals);
+    }
+
+    /// Run a script through the Rust executor in the engine's global scope.
+    fn run_script_variant_rust(
+        &self,
+        script: &str,
+        name: &str,
+        context: Tjs2ValueId,
+        lineofs: i32,
+        result_needed: bool,
+    ) -> Result<(Variant, SharedGlobals), TjsError> {
+        self.note_evaluation();
+        let globals = self.script_globals();
+        let options = runtime_engine::ScriptOptions {
+            context: (!context.is_null()).then_some(context),
+            lineofs,
+            result_needed,
+        };
+        let shared = std::rc::Rc::new(self.share());
+        let answer = runtime_engine::run_with_members_options(
+            shared,
+            script,
+            name,
+            std::rc::Rc::clone(&globals),
+            options,
+        )
+        .map_err(|failure| TjsError(failure.diagnostic()))?;
+        Ok((answer, globals))
+    }
+
+    /// Execute a TJS script and discard its result through the compiled VM.
     pub fn exec_script_discard(&self, script: &str, name: &str) -> Result<(), TjsError> {
+        self.exec_script_discard_cpp(script, name)
+    }
+
+    /// Execute a TJS script and discard its result through the Rust executor.
+    pub fn exec_script_discard_rust(&self, script: &str, name: &str) -> Result<(), TjsError> {
+        self.run_script_variant_rust(script, name, Tjs2ValueId::null(), 0, false)?;
+        Ok(())
+    }
+
+    /// Execute a TJS script and discard its result through the compiled VM
+    /// entry.
+    ///
+    /// This is the comparison path for the differential tools; production
+    /// scripts use [`Self::exec_script_discard`].
+    pub fn exec_script_discard_cpp(&self, script: &str, name: &str) -> Result<(), TjsError> {
         let name = CString::new(name).map_err(|_| TjsError("name contains NUL".into()))?;
         let mut error: *mut c_char = ptr::null_mut();
         self.note_evaluation();
@@ -1558,12 +1642,38 @@ impl Tjs2Engine {
     }
 
     /// Execute a TJS script with an explicit `this` (`context`) and a reported
-    /// line-number offset (`lineofs`).
+    /// line-number offset (`lineofs`) through the Rust executor.
     ///
     /// `context` is a raw object pointer obtained from an object argument's
     /// [`Value::object_handle`]; it is only dereferenced on the VM side while
     /// the argument is alive.
-    fn exec_script_with_context(
+    fn exec_script_rust_with_context(
+        &self,
+        script: &str,
+        name: &str,
+        context: impl Into<Tjs2ValueId>,
+        lineofs: i32,
+    ) -> Result<TjsValue, TjsError> {
+        let context = context.into();
+        let (answer, globals) =
+            self.run_script_variant_rust(script, name, context, lineofs, true)?;
+        match runtime_engine::retained_value_with_members(self, answer, &globals) {
+            Ok(RetainedValue::Value(value)) => Ok(value),
+            Ok(RetainedValue::Object(value)) => {
+                drop(value);
+                Ok(TjsValue::Object)
+            }
+            Err(error) => Err(TjsError(error.to_string())),
+        }
+    }
+
+    /// Execute a TJS script with an explicit `this` and line offset through
+    /// the compiled VM entry.
+    ///
+    /// `context` is a raw object pointer obtained from an object argument's
+    /// [`Value::object_handle`]; it is only dereferenced on the VM side while
+    /// the argument is alive.
+    fn exec_script_cpp_with_context(
         &self,
         script: &str,
         name: &str,
@@ -1640,7 +1750,7 @@ impl Tjs2Engine {
         need_result: bool,
     ) -> Result<TjsValue, TjsError> {
         let context = context.into();
-        // Length-aware hand-off, as in `exec_script_with_context`.
+        // Length-aware hand-off, as in `exec_script_cpp_with_context`.
         let name = CString::new(name).map_err(|_| TjsError("name contains NUL".into()))?;
         let mut result = Value {
             ty: VAL_VOID,
@@ -1800,17 +1910,25 @@ impl Tjs2Engine {
         Ok(())
     }
 
-    /// Execute a script like [`Self::exec_script`], but retain an object
-    /// result instead of losing it across the ABI.
-    ///
-    /// The VM records the most recent object-valued result when
-    /// `tjs2_exec_script` returns, so [`Self::retain_value_detached`] can
-    /// resolve an [`TjsValue::Object`] to the freshly produced object. Only
-    /// the object arm is retained; void/integer/real/string/octet results are
-    /// returned as [`RetainedValue::Value`] and never allocate a retention.
+    /// The compiled-VM retained-script entry, for tests that exercise the
+    /// ABI rather than the Rust path.
     #[cfg(test)]
-    fn exec_script_retained(&self, script: &str, name: &str) -> Result<RetainedValue, TjsError> {
-        self.exec_script_retained_with_context(script, name, Tjs2ValueId::null(), 0)
+    fn exec_script_retained_cpp(
+        &self,
+        script: &str,
+        name: &str,
+    ) -> Result<RetainedValue, TjsError> {
+        self.exec_script_retained_cpp_with_context(script, name, Tjs2ValueId::null(), 0)
+    }
+
+    /// Execute a script like [`Self::exec_script`], retaining an object result
+    /// through the Rust executor.
+    pub fn exec_script_retained_rust(
+        &self,
+        script: &str,
+        name: &str,
+    ) -> Result<RetainedValue, TjsError> {
+        self.exec_script_retained_rust_with_context(script, name, Tjs2ValueId::null(), 0)
     }
 
     /// Execute a script with an explicit `this` and line offset; see
@@ -1822,8 +1940,39 @@ impl Tjs2Engine {
         context: impl Into<Tjs2ValueId>,
         lineofs: i32,
     ) -> Result<RetainedValue, TjsError> {
+        self.exec_script_retained_cpp_with_context(script, name, context, lineofs)
+    }
+
+    /// Execute a script with an explicit `this` and line offset through the
+    /// Rust executor, retaining an object result.
+    pub fn exec_script_retained_rust_with_context(
+        &self,
+        script: &str,
+        name: &str,
+        context: impl Into<Tjs2ValueId>,
+        lineofs: i32,
+    ) -> Result<RetainedValue, TjsError> {
         let context = context.into();
-        let v = self.exec_script_with_context(script, name, context, lineofs)?;
+        let (answer, globals) =
+            self.run_script_variant_rust(script, name, context, lineofs, true)?;
+        runtime_engine::retained_value_with_members(self, answer, &globals)
+            .map_err(|error| TjsError(error.to_string()))
+    }
+
+    /// Execute a script with an explicit `this` and line offset through the
+    /// compiled VM entry, retaining an object result.
+    ///
+    /// This is the comparison path for the differential tools; production
+    /// scripts use [`Self::exec_script_retained_with_context`].
+    pub fn exec_script_retained_cpp_with_context(
+        &self,
+        script: &str,
+        name: &str,
+        context: impl Into<Tjs2ValueId>,
+        lineofs: i32,
+    ) -> Result<RetainedValue, TjsError> {
+        let context = context.into();
+        let v = self.exec_script_cpp_with_context(script, name, context, lineofs)?;
         self.retain_object_result(v)
     }
 
@@ -1913,10 +2062,10 @@ impl Tjs2Engine {
     /// Execute a TJS script given as UTF-16 code units, keeping every unit
     /// exactly as the text stream does.
     ///
-    /// This is the lossless counterpart of [`Self::exec_script`]:
+    /// This is the lossless counterpart of [`Self::exec_script_cpp`]:
     /// `script` is a code-unit slice, so an unpaired surrogate survives the
     /// boundary instead of being dropped by a UTF-8 round trip.
-    fn exec_script_wide_with_context(
+    fn exec_script_wide_cpp_with_context(
         &self,
         script: &[u16],
         name: &str,
@@ -1957,8 +2106,8 @@ impl Tjs2Engine {
     }
 
     /// Execute a UTF-16 script with an explicit `this`, retaining an
-    /// object result.
-    pub fn exec_script_retained_wide_with_context(
+    /// object result through the compiled VM entry.
+    pub fn exec_script_retained_wide_cpp_with_context(
         &self,
         script: &[u16],
         name: &str,
@@ -1966,7 +2115,7 @@ impl Tjs2Engine {
         lineofs: i32,
     ) -> Result<RetainedValue, TjsError> {
         let context = context.into();
-        let v = self.exec_script_wide_with_context(script, name, context, lineofs)?;
+        let v = self.exec_script_wide_cpp_with_context(script, name, context, lineofs)?;
         self.retain_object_result(v)
     }
 
@@ -4433,7 +4582,7 @@ mod tests {
 
         // ... and catchable from a script via try/catch (TJS requires `;`
         // after expression statements inside blocks).
-        e.exec_script(
+        e.exec_script_cpp(
             "var r = ''; try { TestNatives.add(1); } catch(e) { r = 'caught'; }",
             "test",
         )
@@ -4477,7 +4626,7 @@ mod tests {
         unsafe { e.set_log_cb(Some(record_vm_log), ptr::null_mut()) };
         VM_LOG_RECORDS.with(|logs| logs.borrow_mut().clear());
 
-        e.exec_script(
+        e.exec_script_cpp(
             "var r = ''; try { TestNatives.add(1); } catch(e) { r = 'caught'; }",
             "test",
         )
@@ -4975,7 +5124,7 @@ mod tests {
         // argument slot, not the callback's copy. TJS2 only passes **local**
         // variables by reference; a global is a property read compiled into a
         // temporary, so the test uses a function-local variable and returns it.
-        e.exec_script(
+        e.exec_script_cpp(
             "function probe() { var c = new Counter(); c.add(21); var v = 0; \
              var ok = c.out(v); return [v, ok]; } \
              var r = probe(); var probe_v = r[0]; var probe_ok = r[1];",
@@ -5108,7 +5257,7 @@ var ra = a.get(); var rb = b.get();",
         let e = Tjs2Engine::new().unwrap();
         e.register_native_class_instance(&counter_builder())
             .unwrap();
-        e.exec_script(
+        e.exec_script_cpp(
             "var c = new Counter(); c.inc(); var p = c.get(); c = null;",
             "test",
         )
@@ -5166,7 +5315,7 @@ var ra = a.get(); var rb = b.get();",
             .unwrap();
         // `var m = c.inc` stores the method closure with ObjThis = c, so it
         // keeps `c` alive across `invalidate c`.
-        e.exec_script(
+        e.exec_script_cpp(
             "var c = new Counter(); c.inc(); var m = c.inc; invalidate c;",
             "test",
         )
@@ -5183,7 +5332,7 @@ var ra = a.get(); var rb = b.get();",
         );
         // Direct dispatch on a finalized object is still refused (catchable),
         // rather than running on a torn-down instance.
-        let err = e.exec_script("m();", "test").unwrap_err();
+        let err = e.exec_script_cpp("m();", "test").unwrap_err();
         assert!(
             err.to_string().contains("invalidated"),
             "expected an invalidated-instance error, got: {err}"
@@ -5303,7 +5452,7 @@ var ra = a.get(); var rb = b.get();",
     fn eval_retained_returns_callable_function_and_scalars() {
         let _vm_lock = vm_lock();
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script("var f = function(a, b) { return a + b; };", "test")
+        e.exec_script_cpp("var f = function(a, b) { return a + b; };", "test")
             .unwrap();
 
         // Object/function result: retained (RAII) and callable.
@@ -5329,7 +5478,7 @@ var ra = a.get(); var rb = b.get();",
             e.eval_retained("'a' + 'b'", "test").unwrap(),
             RetainedValue::Value(TjsValue::String(s)) if s == "ab"
         ));
-        e.exec_script("function nothing() { }", "test").unwrap();
+        e.exec_script_cpp("function nothing() { }", "test").unwrap();
         assert!(matches!(
             e.eval_retained("nothing()", "test").unwrap(),
             RetainedValue::Value(TjsValue::Void)
@@ -5351,7 +5500,7 @@ var ra = a.get(); var rb = b.get();",
         let e = Tjs2Engine::new().unwrap();
 
         let r = e
-            .exec_script_retained("return %[a: 1, b: 'x'];", "test")
+            .exec_script_retained_cpp("return %[a: 1, b: 'x'];", "test")
             .unwrap();
         let RetainedValue::Object(dv) = r else {
             panic!("exec_script_retained must return an object")
@@ -5366,7 +5515,7 @@ var ra = a.get(); var rb = b.get();",
 
         // A void script returns a scalar value, not a retention.
         assert!(matches!(
-            e.exec_script_retained("var x = 1;", "test").unwrap(),
+            e.exec_script_retained_cpp("var x = 1;", "test").unwrap(),
             RetainedValue::Value(TjsValue::Void)
         ));
         assert_eq!(unsafe { tjs2_retained_count(e.inner) }, 0);
@@ -6137,7 +6286,7 @@ var ra = a.get(); var rb = b.get();",
         // ORIGINAL (not a placeholder) and stay usable/mutable.
         let e = Tjs2Engine::new().unwrap();
         e.register_native_class(&retain_builder()).unwrap();
-        e.exec_script(
+        e.exec_script_cpp(
             "var r = RetainNatives.retainFirst(%[a: 1]); var a = r.a; r.b = 42; var b = r.b;",
             "test",
         )
@@ -6145,7 +6294,7 @@ var ra = a.get(); var rb = b.get();",
         assert_eq!(e.eval("a", "test").unwrap(), TjsValue::Integer(1));
         assert_eq!(e.eval("b", "test").unwrap(), TjsValue::Integer(42));
         // still the same object across engine calls
-        e.exec_script("r.c = 7;", "test").unwrap();
+        e.exec_script_cpp("r.c = 7;", "test").unwrap();
         assert_eq!(e.eval("r.c", "test").unwrap(), TjsValue::Integer(7));
     }
 
@@ -6158,7 +6307,7 @@ var ra = a.get(); var rb = b.get();",
         // carries its own raw object handle.
         let e = Tjs2Engine::new().unwrap();
         e.register_native_class(&arg_builder()).unwrap();
-        e.exec_script(
+        e.exec_script_cpp(
             "var first = %[id: 1]; var second = %[id: 2]; \
              var fa = ArgNatives.pickFirst(first, second); \
              var la = ArgNatives.pickLast(first, second);",
@@ -6169,7 +6318,7 @@ var ra = a.get(); var rb = b.get();",
         assert_eq!(e.eval("fa.id", "test").unwrap(), TjsValue::Integer(1));
         assert_eq!(e.eval("la.id", "test").unwrap(), TjsValue::Integer(2));
         // The returned handle is the ORIGINAL object, not a copy.
-        e.exec_script("fa.id = 11;", "test").unwrap();
+        e.exec_script_cpp("fa.id = 11;", "test").unwrap();
         assert_eq!(e.eval("first.id", "test").unwrap(), TjsValue::Integer(11));
         assert_eq!(e.eval("second.id", "test").unwrap(), TjsValue::Integer(2));
     }
@@ -6225,7 +6374,7 @@ var ra = a.get(); var rb = b.get();",
         e.register_native_class(&retain_builder()).unwrap();
         e.register_native_class_instance(&array_builder()).unwrap();
         // Assigned result: consumed by the conversion.
-        e.exec_script(
+        e.exec_script_cpp(
             "var r = RetainNatives.retainFirst(%[a: 1]); r = null; %[];",
             "test",
         )
@@ -6237,7 +6386,7 @@ var ra = a.get(); var rb = b.get();",
         );
         // Bare statement (static method): the VM discards the result.
         for _ in 0..100 {
-            e.exec_script("RetainNatives.retainFirst(%[b: 2]);", "test")
+            e.exec_script_cpp("RetainNatives.retainFirst(%[b: 2]);", "test")
                 .unwrap();
             assert_eq!(
                 unsafe { tjs2_retained_count(e.inner) },
@@ -6247,7 +6396,8 @@ var ra = a.get(); var rb = b.get();",
         }
         // Bare statement (static property getter; Layer.font pattern).
         for _ in 0..100 {
-            e.exec_script("RetainNatives.retainProp;", "test").unwrap();
+            e.exec_script_cpp("RetainNatives.retainProp;", "test")
+                .unwrap();
             assert_eq!(
                 unsafe { tjs2_retained_count(e.inner) },
                 0,
@@ -6255,10 +6405,10 @@ var ra = a.get(); var rb = b.get();",
             );
         }
         // Bare statement (instance property getter; primaryLayer pattern).
-        e.exec_script("var a = new ArrayNatives();", "test")
+        e.exec_script_cpp("var a = new ArrayNatives();", "test")
             .unwrap();
         for _ in 0..100 {
-            e.exec_script("a.ret;", "test").unwrap();
+            e.exec_script_cpp("a.ret;", "test").unwrap();
             assert_eq!(
                 unsafe { tjs2_retained_count(e.inner) },
                 0,
@@ -6266,7 +6416,7 @@ var ra = a.get(); var rb = b.get();",
             );
         }
         // The map still works for live retentions afterwards.
-        e.exec_script("var f = function() { return 3; };", "test")
+        e.exec_script_cpp("var f = function() { return 3; };", "test")
             .unwrap();
         let f = e.eval("f", "test").unwrap();
         let id = e.retain_value(&f).unwrap();
@@ -6284,7 +6434,7 @@ var ra = a.get(); var rb = b.get();",
         // consumed it, and completely bogus ids must not crash or corrupt
         // the engine.
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script("var f = function() { return 1; };", "test")
+        e.exec_script_cpp("var f = function() { return 1; };", "test")
             .unwrap();
         let f = e.eval("f", "test").unwrap();
         let id = e.retain_value(&f).unwrap();
@@ -6302,7 +6452,7 @@ var ra = a.get(); var rb = b.get();",
         unsafe { tjs2_release_value(e.inner, Tjs2ValueId::null()) };
         // engine still fully usable, and retains still work
         assert_eq!(e.eval("1 + 1", "test").unwrap(), TjsValue::Integer(2));
-        e.exec_script("var g = function() { return 5; };", "test")
+        e.exec_script_cpp("var g = function() { return 5; };", "test")
             .unwrap();
         let g = e.eval("g", "test").unwrap();
         let id2 = e.retain_value(&g).unwrap();
@@ -6593,7 +6743,7 @@ var ra = a.get(); var rb = b.get();",
     fn prop_set_creates_and_reads_back_members_on_plain_object() {
         let _vm_lock = vm_lock();
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script("var o = %[];", "test").unwrap();
+        e.exec_script_cpp("var o = %[];", "test").unwrap();
         let v = e.eval("o", "test").unwrap();
         let id = e.retain_value_detached(&v).unwrap();
         // New members are created (TJS_MEMBERENSURE); scalars and strings.
@@ -6610,7 +6760,7 @@ var ra = a.get(); var rb = b.get();",
         );
         assert_eq!(e.member(id.raw_id(), "r").unwrap(), TjsValue::Real(1.5));
         // The writes are visible to the script's own reference to the object.
-        e.exec_script("var got = o.x; var gotname = o.name;", "test")
+        e.exec_script_cpp("var got = o.x; var gotname = o.name;", "test")
             .unwrap();
         assert_eq!(e.eval("got", "test").unwrap(), TjsValue::Integer(42));
         assert_eq!(
@@ -6648,7 +6798,7 @@ var ra = a.get(); var rb = b.get();",
     fn prop_set_accepts_retained_object_values() {
         let _vm_lock = vm_lock();
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script("var parent = %[]; var child = %[]; child.flag = 9;", "test")
+        e.exec_script_cpp("var parent = %[]; var child = %[]; child.flag = 9;", "test")
             .unwrap();
         let p = e.eval("parent", "test").unwrap();
         let pid = e.retain_value_detached(&p).unwrap();
@@ -6662,7 +6812,8 @@ var ra = a.get(); var rb = b.get();",
             &TjsValue::Retained(cid.raw_id().as_ptr() as u64),
         )
         .unwrap();
-        e.exec_script("var f = parent.child.flag;", "test").unwrap();
+        e.exec_script_cpp("var f = parent.child.flag;", "test")
+            .unwrap();
         assert_eq!(e.eval("f", "test").unwrap(), TjsValue::Integer(9));
     }
 
@@ -6767,7 +6918,7 @@ var ra = a.get(); var rb = b.get();",
         let _vm_lock = vm_lock();
         let e = Tjs2Engine::new().unwrap();
         e.register_native_class(&callback_builder()).unwrap();
-        e.exec_script(
+        e.exec_script_cpp(
             "class Holder { \
                  var n; \
                  function Holder(v) { n = v; } \
@@ -6779,11 +6930,11 @@ var ra = a.get(); var rb = b.get();",
         .unwrap();
         // A method reference carries ObjThis = h. The native retains it and
         // calls it: `n` resolves on h, not on the function object.
-        e.exec_script("var r = CallbackNatives.callWithSelf(h.bump);", "test")
+        e.exec_script_cpp("var r = CallbackNatives.callWithSelf(h.bump);", "test")
             .unwrap();
         assert_eq!(e.eval("r", "test").unwrap(), TjsValue::Integer(42));
         // A plain global function (no receiver) still works.
-        e.exec_script(
+        e.exec_script_cpp(
             "function plain() { return 7; } \
              var p = CallbackNatives.callWithSelf(plain);",
             "test",
@@ -6890,7 +7041,7 @@ var ra = a.get(); var rb = b.get();",
         // and the reference `Invalidate` does not destroy the native instance
         // (tjsNative.h:35-49). A finalize-time native property write must
         // therefore reach a live payload.
-        e.exec_script(
+        e.exec_script_cpp(
             "class FinalizeCounter extends Counter { \
                  function FinalizeCounter() { super.Counter(); } \
                  function finalize() { value = 123; super.finalize(); } \
@@ -6933,7 +7084,7 @@ var ra = a.get(); var rb = b.get();",
             .unwrap();
         e.register_native_class_instance(&child_like_builder())
             .unwrap();
-        e.exec_script(
+        e.exec_script_cpp(
             "class ChildSub extends ChildLike { \
                  function ChildSub() { super.ChildLike(); } \
                  function finalize() { childProbe = 1; super.finalize(); } \
@@ -7117,7 +7268,7 @@ var ra = a.get(); var rb = b.get();",
     fn set_call_missing_installs_a_missing_member_handler() {
         let _vm_lock = vm_lock();
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script(
+        e.exec_script_cpp(
             "var probe = '';\
              var o = %[missing: function(getorset, name, value) { probe = name; return true; }];\
              o.known = 5;",
@@ -7510,7 +7661,7 @@ var ra = a.get(); var rb = b.get();",
         let path_lit = format!("{:?}", path.to_string_lossy());
         let setup = format!("var a = ['x']; a.save({path_lit}, 'o8c0');");
         let error = e
-            .exec_script(&setup, "mode0")
+            .exec_script_cpp(&setup, "mode0")
             .expect_err("cipher mode 0 must raise");
         assert!(
             error

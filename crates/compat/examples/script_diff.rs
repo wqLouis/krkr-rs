@@ -2,11 +2,11 @@
 //!
 //! The tree carries two executors over one front end. The production path is
 //! the Rust executor behind `Scripts.execStorage`; the comparison side is the
-//! vendored engine's own entry, the handle's `exec_script`, which compiles and
-//! runs the script through `tjs2_exec_script`. Both are reachable from the compat
-//! crate, so the audit is a plain A/B: mount the game the way the app does,
-//! read one script from the mounted storage, decode it once with the storage
-//! text decoder, and run that text twice.
+//! vendored engine's own entry, the handle's `exec_script_cpp`, which compiles
+//! and runs the script through `tjs2_exec_script`. Both are reachable from the
+//! compat crate, so the audit is a plain A/B: mount the game the way the app
+//! does, read one script from the mounted storage, decode it once with the
+//! storage text decoder, and run that text twice.
 //!
 //! Each run gets a fresh engine and a fresh compatibility host, and both are
 //! dropped before the next run, so the global object, the registered classes
@@ -14,9 +14,11 @@
 //! and shared, because it is the game's data and not VM state.
 //!
 //! One line is printed per script: `ok` when the outcomes agree, and
-//! `DIVERGE <script>: rust=<outcome> engine=<outcome>` when they do not. A
-//! raise's leading `name(line):` frame is kept in the report and ignored by the
-//! comparison, because each side names the failure from its own frames.
+//! `DIVERGE <script>: rust=rust <outcome> engine=cpp <outcome>` when they do
+//! not. Every line names the executor each side ran on, so the report says
+//! which executors produced the outcomes. A raise's leading `name(line):` frame
+//! is kept in the report and ignored by the comparison, because each side names
+//! the failure from its own frames.
 //!
 //! ```sh
 //! cargo run -p compat --example script_diff -- --base-dir /path/to/game
@@ -59,6 +61,12 @@ const DRIVER: &str = r#"function scriptDiffRun(name) {
 
 /// The block name a standalone run of a script carries.
 const BLOCK_NAME: &str = "script_diff";
+
+/// The production executor, named on every result line.
+const RUST_SIDE: &str = "rust=rust";
+
+/// The vendored compiled VM, named on every result line.
+const ENGINE_SIDE: &str = "engine=cpp";
 
 fn main() {
     let options = match Options::parse() {
@@ -117,11 +125,11 @@ fn main() {
         if comparable(&rust) == comparable(&engine) {
             agreed += 1;
             if options.verbose {
-                println!("ok {name} [{rust}]");
+                println!("ok {name}: {RUST_SIDE} [{rust}] {ENGINE_SIDE} [{engine}]");
             }
         } else {
             diverged += 1;
-            let line = format!("DIVERGE {name}: rust={rust} engine={engine}");
+            let line = format!("DIVERGE {name}: {RUST_SIDE} {rust} {ENGINE_SIDE} {engine}");
             if first.len() < 10 {
                 first.push(line.clone());
             }
@@ -130,7 +138,7 @@ fn main() {
     }
     println!();
     println!(
-        "{} scripts: {agreed} ok, {diverged} diverge, {skipped} skipped",
+        "{} scripts: {agreed} ok, {diverged} diverge, {skipped} skipped ({RUST_SIDE} vs {ENGINE_SIDE})",
         scripts.len()
     );
     if !first.is_empty() {
@@ -385,8 +393,8 @@ fn run_rust(storage: &mut Storage, name: &str) -> String {
 }
 
 /// Runs the script through the engine's own entry — the handle's
-/// `exec_script` — on a fresh engine and a fresh compatibility host, over the
-/// same decoded text.
+/// `exec_script_cpp` — on a fresh engine and a fresh compatibility host, over
+/// the same decoded text.
 fn run_engine(storage: &mut Storage, text: &str) -> String {
     let engine = match Tjs2Engine::new() {
         Ok(engine) => engine,
@@ -396,7 +404,7 @@ fn run_engine(storage: &mut Storage, text: &str) -> String {
         Ok(host) => host,
         Err(error) => return format!("!install:{error}"),
     };
-    let answer = match engine.exec_script(text, BLOCK_NAME) {
+    let answer = match engine.exec_script_cpp(text, BLOCK_NAME) {
         Ok(TjsValue::Void) => String::from("ok:void:"),
         Ok(TjsValue::Integer(value)) => format!("ok:Integer:{value}"),
         // the script language's real-to-text rule, so the two sides compare
