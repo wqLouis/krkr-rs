@@ -34,6 +34,7 @@ use crate::collections::Map;
 use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
 use crate::natives::system::{value_as_bool, value_as_i64};
 use crate::resource::{PrerenderedBody, PrerenderedKey};
+use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// `Font` payload: the scene font id. `owns_state` is true while this object
@@ -786,7 +787,7 @@ extern "C" fn font_get_glyph_draw_rect(
         Ok(font) => font,
         Err(error) => return report_error(out_error, &error),
     };
-    let Ok((resolved, ctx)) = bound(engine) else {
+    let Ok((_resolved, ctx)) = bound(engine) else {
         return report_error(
             out_error,
             "Font.getGlyphDrawRect: compat context is not bound",
@@ -808,7 +809,7 @@ extern "C" fn font_get_glyph_draw_rect(
     };
     match result {
         Ok(rect) => {
-            set_glyph_rect_out(resolved.engine(), out, rect.unwrap_or((0, 0, 0, 0)));
+            set_glyph_rect_out(&ctx, out, rect.unwrap_or((0, 0, 0, 0)));
             0
         }
         Err(error) => report_error(out_error, &format!("Font.getGlyphDrawRect: {error}")),
@@ -949,12 +950,18 @@ extern "C" fn font_unmap_prerendered_font(
 // --- Font static members ---------------------------------------------------
 
 /// Marshal a glyph bounding rectangle into a fresh `Rect` object.
-fn set_glyph_rect_out(host: &Tjs2Engine, out: *mut Value, rect: (i32, i32, i32, i32)) {
+fn set_glyph_rect_out(ctx: &CompatCtx, out: *mut Value, rect: (i32, i32, i32, i32)) {
     if out.is_null() {
         return;
     }
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let host = unsafe { ctx.engine() };
     let (left, top, right, bottom) = rect;
-    let object = match host.eval_retained("new Rect()", "Font.rect") {
+    let object = match ScriptScope::new(host, ctx).evaluate(
+        "new Rect()",
+        "Font.rect",
+        ScriptOptions::default(),
+    ) {
         Ok(tjs::RetainedValue::Object(object)) => object,
         Ok(tjs::RetainedValue::Value(_)) => {
             log::warn!("Font: `new Rect()` did not return an object");

@@ -17,6 +17,7 @@ use crate::native_util::{
 };
 use crate::natives::construct;
 use crate::natives::system::{resolve, value_as_bool, value_as_i64};
+use crate::script::{ScriptOptions, ScriptScope};
 
 /// Error message used whenever the compat binding has gone away.
 pub(crate) const NO_BINDING: &str = "motionplayer: compat context is not bound";
@@ -661,7 +662,11 @@ pub(crate) fn eval_object(
     expression: &str,
 ) -> Result<tjs::DetachedValue, String> {
     // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `eval_object`.
-    match unsafe { ctx.engine() }.eval_retained(expression, "motion_player") {
+    match ScriptScope::new(unsafe { ctx.engine() }, ctx).evaluate(
+        expression,
+        "motion_player",
+        ScriptOptions::default(),
+    ) {
         Ok(tjs::RetainedValue::Object(value)) => Ok(value),
         Ok(_) => Err("motionplayer: expression did not yield an object".into()),
         Err(error) => Err(error.to_string()),

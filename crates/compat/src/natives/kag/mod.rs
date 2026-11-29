@@ -185,8 +185,13 @@ const PARAM_MACRO_ELEMENT_SRC: &str = "(function(d,k,i){ var a=d[k]; return a[i]
 /// The string form of an already-evaluated TJS object. The object is passed
 /// to a helper closure as a retained argument, so the expression that produced
 /// it is never evaluated a second time.
-fn object_to_string(engine: &Tjs2Engine, object: &DetachedValue) -> Result<String, String> {
-    let helper = match engine.eval_retained(OBJECT_TO_STRING_SRC, "KAGParser.to_string") {
+fn object_to_string(scripts: &ScriptScope<'_>, object: &DetachedValue) -> Result<String, String> {
+    let engine = scripts.engine();
+    let helper = match scripts.evaluate(
+        OBJECT_TO_STRING_SRC,
+        "KAGParser.to_string",
+        ScriptOptions::default(),
+    ) {
         Ok(RetainedValue::Object(helper)) => helper,
         Ok(RetainedValue::Value(value)) => {
             return Err(format!("KAGParser: object-to-string helper is {value:?}"));
@@ -248,7 +253,7 @@ impl KagEnv {
                     // object with no dispatch target), so it tells null apart
                     // from a real object.
                     let truthy = engine.class_names(object.raw_id()).is_ok();
-                    let text = object_to_string(engine, &object)?;
+                    let text = object_to_string(&scripts, &object)?;
                     Ok(EvalResult::Object { text, truthy })
                 }
             }
@@ -530,9 +535,9 @@ fn set_retained_object(out: *mut Value, object: DetachedValue) {
 
 /// Evaluate a small object expression (a TJS helper) and retain the
 /// resulting object.
-fn retained_object(engine: &Tjs2Engine, expression: &str) -> Result<DetachedValue, String> {
-    match engine
-        .eval_retained(expression, "KAGParser")
+fn retained_object(scripts: &ScriptScope<'_>, expression: &str) -> Result<DetachedValue, String> {
+    match scripts
+        .evaluate(expression, "KAGParser", ScriptOptions::default())
         .map_err(|e| e.to_string())?
     {
         RetainedValue::Object(object) => Ok(object),
@@ -1710,12 +1715,13 @@ type ParamMacroEntry = (String, Vec<(String, String)>);
 
 fn read_param_macros_dict(
     host: &Tjs2Engine,
+    scripts: &ScriptScope<'_>,
     dict: Tjs2ValueId,
 ) -> Result<Vec<ParamMacroEntry>, String> {
     let view = host.duplicate_retained(dict)?;
     let names = crate::natives::plugins::scripts_ex::data_member_names(host, &view)?;
-    let count_helper = retained_object(host, PARAM_MACRO_COUNT_SRC)?;
-    let element_helper = retained_object(host, PARAM_MACRO_ELEMENT_SRC)?;
+    let count_helper = retained_object(scripts, PARAM_MACRO_COUNT_SRC)?;
+    let element_helper = retained_object(scripts, PARAM_MACRO_ELEMENT_SRC)?;
     let mut entries = Vec::with_capacity(names.len());
     for name in names {
         let count = match call_param_macro_helper(host, &count_helper, dict, &name, None)? {
@@ -1842,7 +1848,13 @@ extern "C" fn prop_param_macros_set(
         Ok(object) => object,
         Err(e) => return report_error(out_error, &e),
     };
-    match read_param_macros_dict(host, object.raw_id()) {
+    let resolved = match binding::resolve(engine as *mut Engine) {
+        Some(resolved) => resolved,
+        None => return report_error(out_error, "KAGParser: compat context is not bound"),
+    };
+    let ctx = resolved.ctx();
+    let scripts = ScriptScope::new(resolved.engine(), &ctx);
+    match read_param_macros_dict(host, &scripts, object.raw_id()) {
         Ok(entries) => {
             state_of(instance).set_param_macros(entries);
             0

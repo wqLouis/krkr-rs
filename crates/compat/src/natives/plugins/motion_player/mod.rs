@@ -53,6 +53,7 @@ use tjs::{
 
 use crate::native_util::value_as_string;
 use crate::natives::construct;
+use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// Per-engine scratch state shared by the `motion_player` callbacks.
@@ -288,7 +289,9 @@ fn attach_named(
 ) -> Result<bool, String> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    let Ok(RetainedValue::Object(class)) = engine.eval_retained(internal, "motion_player") else {
+    let Ok(RetainedValue::Object(class)) =
+        ScriptScope::new(engine, ctx).evaluate(internal, "motion_player", ScriptOptions::default())
+    else {
         return Ok(false);
     };
     let id = class.raw_id().as_ptr() as usize as u64;
@@ -360,7 +363,11 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     let (motion_handle, global_handle) = {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
         let engine = unsafe { ctx.engine() };
-        let motion = match engine.eval_retained("Motion", "motion_player") {
+        let motion = match ScriptScope::new(engine, ctx).evaluate(
+            "Motion",
+            "motion_player",
+            ScriptOptions::default(),
+        ) {
             Ok(RetainedValue::Object(object)) => Some(object),
             _ => None,
         };

@@ -33,6 +33,7 @@ use crate::collections::Map;
 use crate::native_util::{
     args, report_error, set_bool, set_int, set_null, set_void, value_as_string,
 };
+use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 use super::notifications;
@@ -858,11 +859,17 @@ int_property_getter!(ncht_border_get, 18);
 
 /// Install `Window._Notifications`, the two-way bare-name/value dictionary
 /// (`#key` from `windowEx.cpp:801`, e.g. `"PAINT" => 15`).
-pub(super) fn install_notifications(engine: &Tjs2Engine) -> Result<(), CompatError> {
+pub(super) fn install_notifications(ctx: &CompatCtx) -> Result<(), CompatError> {
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
     let dict = notifications::build_dictionary(engine)
         .map_err(|error| CompatError::Register(error.to_string()))?;
-    let class = match engine
-        .eval_retained("Window", "windowEx._Notifications")
+    let class = match ScriptScope::new(engine, ctx)
+        .evaluate(
+            "Window",
+            "windowEx._Notifications",
+            ScriptOptions::default(),
+        )
         .map_err(|error| CompatError::Register(error.to_string()))?
     {
         RetainedValue::Object(object) => object,
@@ -1027,8 +1034,7 @@ pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ],
     })?;
 
-    // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `register`.
-    install_notifications(unsafe { ctx.engine() })?;
+    install_notifications(ctx)?;
     Ok(())
 }
 

@@ -45,7 +45,9 @@ use tjs::{
     VAL_INTEGER, VAL_OBJECT, VAL_REAL, VAL_STRING, Value,
 };
 
+use crate::binding;
 use crate::natives::system::resolve;
+use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 pub use crate::natives::video::VideoSource;
@@ -257,7 +259,10 @@ pub(super) fn eval_object(
     expression: &str,
     what: &str,
 ) -> Result<DetachedValue, String> {
-    match host.eval_retained(expression, what) {
+    let resolved = binding::resolve(host.raw())
+        .ok_or_else(|| format!("{what}: compat context is not bound"))?;
+    let ctx = resolved.ctx();
+    match ScriptScope::new(host, &ctx).evaluate(expression, what, ScriptOptions::default()) {
         Ok(RetainedValue::Object(object)) => Ok(object),
         Ok(RetainedValue::Value(value)) => Err(format!(
             "{what}: `{expression}` returned {value:?}, not an object"

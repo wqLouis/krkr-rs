@@ -28,6 +28,7 @@ use tjs::{
 
 use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::construct;
+use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 use super::host;
@@ -68,18 +69,22 @@ fn monitors_to_array(
 /// key with `getIntValue(key, -1)` and treats a negative reading as
 /// `TJS_E_INVALIDPARAM` (`windowEx.cpp:1478-1481`). A missing key reads as
 /// `Ok(None)` so the caller can fall through to the host seam.
-fn metrics_lookup(engine: &Tjs2Engine, key: &str, what: &str) -> Result<Option<i64>, String> {
+fn metrics_lookup(ctx: &CompatCtx, key: &str, what: &str) -> Result<Option<i64>, String> {
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
     // Distinguish "absent" (create it, like `PropGet(MEMBERMUSTEXIST)`
     // failing at `windowEx.cpp:1468-1476`) from "present but not a
     // dictionary" (the reference leaves it alone and the key misses).
-    let (present, existing) = match engine.eval_retained("System.metrics", what) {
-        Ok(RetainedValue::Object(object)) => (true, Some(object)),
-        Ok(RetainedValue::Value(_)) => (true, None),
-        Err(_) => (false, None),
-    };
+    let scripts = ScriptScope::new(engine, ctx);
+    let (present, existing) =
+        match scripts.evaluate("System.metrics", what, ScriptOptions::default()) {
+            Ok(RetainedValue::Object(object)) => (true, Some(object)),
+            Ok(RetainedValue::Value(_)) => (true, None),
+            Err(_) => (false, None),
+        };
     if !present {
-        let system = match engine
-            .eval_retained("System", what)
+        let system = match scripts
+            .evaluate("System", what, ScriptOptions::default())
             .map_err(|error| error.to_string())?
         {
             RetainedValue::Object(object) => object,
@@ -605,7 +610,7 @@ extern "C" fn sys_get_system_metrics(
     let services = unsafe { ctx.services() };
     // The reference path: ensure `System.metrics` and read the uppercased
     // key (`windowEx.cpp:1466-1481`).
-    match metrics_lookup(resolved.engine(), &name, "System.getSystemMetrics") {
+    match metrics_lookup(&ctx, &name, "System.getSystemMetrics") {
         Ok(Some(value)) => {
             set_int(out, value);
             return 0;

@@ -33,6 +33,7 @@ use tjs::{
 
 use crate::native_util::{args, report_error, set_int, set_void};
 use crate::natives::system::value_as_i64;
+use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// Reference `tTVPDrawDevice::tDrawerType` (`BasicDrawDevice.h`): `dtNone`.
@@ -302,8 +303,9 @@ draw_device_constant_prop!(dt_db_d3d_get, DT_DB_D3D);
 fn attach_class(ctx: &CompatCtx, target: &str, name: &str) -> Result<(), CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
+    let scripts = ScriptScope::new(engine, ctx);
     let resolve = |member: &str| -> Result<tjs::DetachedValue, CompatError> {
-        match engine.eval_retained(member, "draw_device.attach") {
+        match scripts.evaluate(member, "draw_device.attach", ScriptOptions::default()) {
             Ok(RetainedValue::Object(object)) => Ok(object),
             Ok(RetainedValue::Value(_)) => Err(CompatError::Engine(format!(
                 "draw_device: {member} is not a class object"
