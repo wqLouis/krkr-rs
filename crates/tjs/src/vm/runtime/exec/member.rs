@@ -62,17 +62,40 @@ const NO_NAME: &str = "";
 /// The member a text and a byte string answer their count with.
 const LENGTH: &str = "length";
 
+/// The operands one member instruction carries: the register that holds the
+/// value the member is reached on, the name it reaches for, the form that name
+/// takes and the flags the instruction was encoded with.
+///
+/// The four named-member instructions — a read, a write, a delete and a
+/// `typeof` — differ only in what they do with the member once it is reached.
+/// Which member it is, is these four values, so they travel as one and the
+/// instruction that runs them keeps its own answer slot beside them.
+pub struct Operands<'a> {
+    /// The register that holds the value the member is reached on.
+    pub holder: Slot,
+    /// Where the member's name comes from: a constant-area index for the direct
+    /// form and a register for the indirect one.
+    pub name: &'a Name,
+    /// The form the name takes.
+    pub form: Form,
+    /// The flags the instruction carries. A delete carries none.
+    pub flags: MemberFlags,
+}
+
 /// A read: `%d = %o[@k]` or `%d = %o[%n]`.
 pub fn read(
     machine: &Machine,
     code: &Code,
     frame: &mut Frame,
-    form: Form,
-    flags: MemberFlags,
+    operands: Operands<'_>,
     destination: Slot,
-    holder: Slot,
-    name: &Name,
 ) -> Result<(), Unwind> {
+    let Operands {
+        holder,
+        name,
+        form,
+        flags,
+    } = operands;
     let name = value_of(code, frame, name);
     let value = frame.slot(holder);
     let answer = match value {
@@ -93,12 +116,15 @@ pub fn write(
     machine: &Machine,
     code: &Code,
     frame: &mut Frame,
-    form: Form,
-    flags: MemberFlags,
-    holder: Slot,
-    name: &Name,
+    operands: Operands<'_>,
     written: Slot,
 ) -> Result<(), Unwind> {
+    let Operands {
+        holder,
+        name,
+        form,
+        flags,
+    } = operands;
     let name = value_of(code, frame, name);
     let value = frame.slot(written);
     let target = frame.slot(holder);
@@ -163,11 +189,12 @@ pub fn delete(
     machine: &Machine,
     code: &Code,
     frame: &mut Frame,
-    form: Form,
+    operands: Operands<'_>,
     destination: Slot,
-    holder: Slot,
-    name: &Name,
 ) -> Result<(), Unwind> {
+    let Operands {
+        holder, name, form, ..
+    } = operands;
     let name = value_of(code, frame, name);
     let value = frame.slot(holder);
     let closure = as_closure(value)?;
@@ -200,12 +227,15 @@ pub fn type_of(
     machine: &Machine,
     code: &Code,
     frame: &mut Frame,
-    form: Form,
-    flags: MemberFlags,
+    operands: Operands<'_>,
     destination: Slot,
-    holder: Slot,
-    name: &Name,
 ) -> Result<(), Unwind> {
+    let Operands {
+        holder,
+        name,
+        form,
+        flags,
+    } = operands;
     let name = value_of(code, frame, name);
     let value = frame.slot(holder);
     let answer = match value {

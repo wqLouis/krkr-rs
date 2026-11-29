@@ -892,7 +892,18 @@ impl Machine {
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_READMEMBER_D;
-                        attempt!('instruction, member::read(self, code, frame, form, flags, dst, object, &name))
+                        attempt!('instruction, member::read(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form,
+                                flags,
+                            },
+                            dst,
+                        ))
                     }
                     tag @ (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI) => {
                         let code_of = tag - tag::WRITEMEMBER_D;
@@ -902,7 +913,18 @@ impl Machine {
                         let value = slot(bytes, base + 6);
                         let name = form_name(bytes, base + 2, form);
                         pc = at + tag::SIZE_WRITEMEMBER_D;
-                        attempt!('instruction, member::write(self, code, frame, form, flags, object, &name, value))
+                        attempt!('instruction, member::write(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form,
+                                flags,
+                            },
+                            value,
+                        ))
                     }
                     (tag::DELETEMEMBER_D..=tag::DELETEMEMBER_I) => {
                         let form = if tag_byte == tag::DELETEMEMBER_D {
@@ -914,7 +936,18 @@ impl Machine {
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_DELETEMEMBER_D;
-                        attempt!('instruction, member::delete(self, code, frame, form, dst, object, &name))
+                        attempt!('instruction, member::delete(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form,
+                                flags: MemberFlags::NONE,
+                            },
+                            dst,
+                        ))
                     }
                     (tag::TYPEOFMEMBER_D..=tag::TYPEOFMEMBER_I) => {
                         let form = if tag_byte == tag::TYPEOFMEMBER_D {
@@ -926,7 +959,18 @@ impl Machine {
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
                         pc = at + tag::SIZE_TYPEOFMEMBER_D;
-                        attempt!('instruction, member::type_of(self, code, frame, form, MemberFlags::MUST_EXIST, dst, object, &name))
+                        attempt!('instruction, member::type_of(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form,
+                                flags: MemberFlags::MUST_EXIST,
+                            },
+                            dst,
+                        ))
                     }
                     tag::READPROPERTY => {
                         let dst = slot(bytes, base);
