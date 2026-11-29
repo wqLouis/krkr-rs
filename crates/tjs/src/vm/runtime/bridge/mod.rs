@@ -1127,6 +1127,33 @@ fn anchor_object(
         .map_err(|_| ObjectError::CallNotServed)
 }
 
+/// The receiver a mirrored callable member is published with.
+///
+/// A member whose value is code belongs to the object that holds it, so the
+/// engine's copy of that member must carry the holder as its receiver. A
+/// value that already carries a receiver of its own keeps it: a script can
+/// store `other.method` on this object, and the bound method still runs with
+/// `other` as `this`.
+///
+/// `None` is a value that is not code, which is mirrored as itself.
+fn mirrored_receiver(
+    value: &Variant,
+    holder: &Rc<dyn Dispatch>,
+) -> Result<Option<Rc<dyn Dispatch>>, ObjectError> {
+    let Variant::Object(closure) = value else {
+        return Ok(None);
+    };
+    if !is_rust_callable(value)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        closure
+            .objthis()
+            .cloned()
+            .unwrap_or_else(|| Rc::clone(holder)),
+    ))
+}
+
 /// Whether a Rust object is a function value the engine can call.
 ///
 /// A context is code, so its call needs a machine and the object cannot be
@@ -1248,12 +1275,12 @@ fn mirror_object(
         })
         .map_err(|_| ObjectError::CallNotServed)?;
     for (name, value) in members {
-        if preserve_properties
-            && anchor_member_is_property(engine, anchor, &name, is_rust_callable(&value)?)?
-        {
+        let receiver = mirrored_receiver(&value, object)?;
+        let callable = receiver.is_some();
+        if preserve_properties && anchor_member_is_property(engine, anchor, &name, callable)? {
             continue;
         }
-        mirror_member(engine, anchor, &name, &value, globals, stack)?;
+        mirror_member(engine, anchor, &name, &value, globals, stack, receiver)?;
     }
     stack.pop();
     Ok(())
@@ -1384,6 +1411,7 @@ fn mirror_member(
     value: &Variant,
     globals: &SharedGlobals,
     stack: &mut Vec<*const ()>,
+    receiver: Option<Rc<dyn Dispatch>>,
 ) -> Result<(), ObjectError> {
     let member = name.to_string();
     match value {
@@ -1401,7 +1429,7 @@ fn mirror_member(
                         .map_err(|_| ObjectError::CallNotServed)?;
                     set_retained_member(engine, anchor, &member, duplicate)
                 } else {
-                    let nested = anchor_object(engine, object, globals, stack, None)?;
+                    let nested = anchor_object(engine, object, globals, stack, receiver.as_ref())?;
                     set_retained_member(engine, anchor, &member, nested)
                 }
             }
@@ -1451,8 +1479,17 @@ impl Dispatch for CHandle {
         self.live()?;
         if let Some(host) = &self.host {
             let root = self.root()?;
+            let receiver = mirrored_receiver(value, host)?;
             host.prop_set(name, flags, value, objthis)?;
-            mirror_member(&self.engine, self.id(), name, value, &root, &mut Vec::new())?;
+            mirror_member(
+                &self.engine,
+                self.id(),
+                name,
+                value,
+                &root,
+                &mut Vec::new(),
+                receiver,
+            )?;
             return Ok(());
         }
         self.enter()?;
@@ -1786,5 +1823,181 @@ impl Dispatch for CHandle {
         }
         let name = TjsString::from(&Number::Integer(index));
         self.prop_set(&name, flags, value, objthis)
+    }
+}
+
+#[cfg(test)]
+mod mirror_receiver_tests {
+    use std::rc::Rc;
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::*;
+    use crate::vm::runtime::engine::{ScriptOptions, eval_with_members_options};
+    use crate::vm::runtime::object::CustomObject;
+
+    /// The engine keeps process-global state; serialize the tests.
+    static VM_LOCK: Mutex<()> = Mutex::new(());
+
+    fn vm_lock() -> MutexGuard<'static, ()> {
+        VM_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A function value compiled in `globals`.
+    fn function(engine: &Rc<Tjs2Engine>, globals: &SharedGlobals, body: &str) -> Variant {
+        eval_with_members_options(
+            Rc::clone(engine),
+            body,
+            "mirror-test",
+            Rc::clone(globals),
+            ScriptOptions {
+                result_needed: true,
+                ..ScriptOptions::default()
+            },
+        )
+        .expect("the function compiles")
+    }
+
+    /// An object with a zeroed `hits` member.
+    fn object_with_hits() -> Rc<dyn Dispatch> {
+        let object: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        object
+            .prop_set(
+                &TjsString::from("hits"),
+                MemberFlags::ENSURE,
+                &Variant::Integer(0),
+                None,
+            )
+            .expect("hits");
+        object
+    }
+
+    fn set_member(object: &Rc<dyn Dispatch>, name: &str, value: &Variant) {
+        object
+            .prop_set(&TjsString::from(name), MemberFlags::ENSURE, value, None)
+            .expect("member");
+    }
+
+    fn hits(object: &Rc<dyn Dispatch>) -> i64 {
+        match object
+            .prop_get(&TjsString::from("hits"), MemberFlags::NONE, None)
+            .expect("hits")
+        {
+            Variant::Integer(hits) => hits,
+            other => panic!("hits is not an integer: {other:?}"),
+        }
+    }
+
+    /// The callable the engine anchor holds under `name`.
+    fn mirrored_member(engine: &Tjs2Engine, anchor: Tjs2ValueId, name: &str) -> DetachedValue {
+        let MemberShape::Object(mirrored) =
+            engine.member_read_exact(anchor, name, 0).expect("read")
+        else {
+            panic!("the anchor did not hold {name}");
+        };
+        mirrored
+    }
+
+    /// A callable member mirrored onto an engine anchor runs with the object
+    /// that holds it as its receiver.
+    ///
+    /// The engine reaches a Rust object through the anchor its members were
+    /// mirrored onto, so a member that is code must be published bound to that
+    /// object. An unbound mirror runs `this`-relative code with no `this`, and
+    /// the call is the one the native side made:
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:659-707` lays the
+    /// receiver into the frame before the member's code runs.
+    #[test]
+    fn a_mirrored_callable_keeps_the_object_as_its_receiver() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let globals = global_members();
+        let object = object_with_hits();
+        set_member(
+            &object,
+            "tick",
+            &function(
+                &engine,
+                &globals,
+                "function() { this.hits = this.hits + 1; }",
+            ),
+        );
+        let anchor = retain_host_object(&engine, &object, &globals).expect("anchor");
+        let mirrored = mirrored_member(&engine, anchor.raw_id(), "tick");
+        engine
+            .call_detached(&mirrored, &[])
+            .expect("the mirrored call");
+        assert_eq!(hits(&object), 1, "the member ran on its object");
+    }
+
+    /// A callable written through a handle is mirrored by the same rule as one
+    /// written by the anchor's own mirror walk.
+    ///
+    /// A native member write reaches the anchor through `CHandle::prop_set`,
+    /// and the member it publishes is code that later reaches the same engine
+    /// dictionary.
+    #[test]
+    fn a_callable_written_through_the_anchor_keeps_the_object_as_its_receiver() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let globals = global_members();
+        let object = object_with_hits();
+        let anchor = retain_host_object(&engine, &object, &globals).expect("anchor");
+        let handle = CHandle::with_root(
+            Rc::clone(&engine),
+            engine
+                .duplicate_retained(anchor.raw_id())
+                .expect("retain the anchor"),
+            Rc::clone(&globals),
+        )
+        .expect("handle");
+        handle
+            .prop_set(
+                &TjsString::from("poke"),
+                MemberFlags::ENSURE,
+                &function(
+                    &engine,
+                    &globals,
+                    "function() { this.hits = this.hits + 2; }",
+                ),
+                None,
+            )
+            .expect("write");
+        let mirrored = mirrored_member(&engine, anchor.raw_id(), "poke");
+        engine
+            .call_detached(&mirrored, &[])
+            .expect("the mirrored call");
+        assert_eq!(hits(&object), 2, "the written member ran on its object");
+    }
+
+    /// A callable that already carries a receiver keeps it when mirrored.
+    ///
+    /// A script stores `other.method` on this object, so the member's value is
+    /// bound to `other`; mirroring must not rebind it to the holder.
+    #[test]
+    fn a_mirrored_callable_keeps_its_own_receiver() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let globals = global_members();
+        let owner = object_with_hits();
+        let holder = object_with_hits();
+        let Variant::Object(function) = function(
+            &engine,
+            &globals,
+            "function() { this.hits = this.hits + 1; }",
+        ) else {
+            panic!("the expression did not answer a function");
+        };
+        set_member(
+            &holder,
+            "tick",
+            &Variant::Object(function.rebind(Some(Rc::clone(&owner)))),
+        );
+        let anchor = retain_host_object(&engine, &holder, &globals).expect("anchor");
+        let mirrored = mirrored_member(&engine, anchor.raw_id(), "tick");
+        engine
+            .call_detached(&mirrored, &[])
+            .expect("the mirrored call");
+        assert_eq!(hits(&owner), 1, "the value's own receiver ran the member");
+        assert_eq!(hits(&holder), 0, "the holder did not take the call");
     }
 }
