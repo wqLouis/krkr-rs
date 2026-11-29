@@ -19,7 +19,6 @@
 //! stays in the global handle's own store.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +33,7 @@ use crate::vm::runtime::bridge::CHandle;
 use crate::vm::runtime::dictionary::{
     CLASS_NAME as DICTIONARY, Dictionary, DictionaryMember, DictionaryReceiver, identity,
 };
+use crate::vm::runtime::hash::HashTable;
 use crate::vm::runtime::member::MemberMap;
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
@@ -48,13 +48,21 @@ const RANDOM_GENERATOR: &str = "RandomGenerator";
 /// The call a method value makes.
 type MethodCall = dyn Fn(&[Variant], Option<&dyn Dispatch>) -> Result<Variant, ObjectError>;
 
+/// One class the registry publishes: its global spelling and its object.
+struct PublishedClass {
+    /// The spelling the class is listed under.
+    name: &'static str,
+    /// The class object.
+    object: Rc<dyn Dispatch>,
+}
+
 /// The classes the Rust side publishes, by the global name each is read from.
 ///
 /// One registry belongs to one global scope. Its classes are made once, so a
 /// name answers one object for the life of the scope.
 pub struct NativeRegistry {
     /// The class objects, by the name the global object publishes them under.
-    classes: BTreeMap<&'static str, Rc<dyn Dispatch>>,
+    classes: HashTable<TjsString, PublishedClass>,
 }
 
 impl NativeRegistry {
@@ -90,19 +98,46 @@ impl NativeRegistry {
             fallback.clone(),
         );
 
-        let mut classes = BTreeMap::new();
-        classes.insert(MATH, math);
-        classes.insert(EXCEPTION, exception);
-        classes.insert(REGEXP, regexp);
-        classes.insert(date::CLASS_NAME, date);
+        let mut classes = HashTable::new();
         classes.insert(
-            DICTIONARY,
-            class_object(
-                DictionaryClass {
-                    instances: Rc::new(RefCell::new(Vec::new())),
-                },
-                fallback,
-            ),
+            TjsString::from(MATH),
+            PublishedClass {
+                name: MATH,
+                object: math,
+            },
+        );
+        classes.insert(
+            TjsString::from(EXCEPTION),
+            PublishedClass {
+                name: EXCEPTION,
+                object: exception,
+            },
+        );
+        classes.insert(
+            TjsString::from(REGEXP),
+            PublishedClass {
+                name: REGEXP,
+                object: regexp,
+            },
+        );
+        classes.insert(
+            TjsString::from(date::CLASS_NAME),
+            PublishedClass {
+                name: date::CLASS_NAME,
+                object: date,
+            },
+        );
+        classes.insert(
+            TjsString::from(DICTIONARY),
+            PublishedClass {
+                name: DICTIONARY,
+                object: class_object(
+                    DictionaryClass {
+                        instances: Rc::new(RefCell::new(Vec::new())),
+                    },
+                    fallback,
+                ),
+            },
         );
         // An engine-backed global keeps the engine's array class: the array a
         // script builds is the array a native reads, so both are one object.
@@ -111,13 +146,16 @@ impl NativeRegistry {
         // answer that construction.
         if !engine_backed {
             classes.insert(
-                ARRAY,
-                class_object(
-                    ArrayClass {
-                        instances: Rc::new(RefCell::new(Vec::new())),
-                    },
-                    None,
-                ),
+                TjsString::from(ARRAY),
+                PublishedClass {
+                    name: ARRAY,
+                    object: class_object(
+                        ArrayClass {
+                            instances: Rc::new(RefCell::new(Vec::new())),
+                        },
+                        None,
+                    ),
+                },
             );
         }
         Self { classes }
@@ -125,31 +163,22 @@ impl NativeRegistry {
 
     /// The class object the global name denotes, when it denotes one.
     pub fn get(&self, name: &TjsString) -> Option<Variant> {
-        let key = self.class_key(name)?;
         self.classes
-            .get(key)
-            .map(|object| object_value(Rc::clone(object)))
+            .get(name)
+            .map(|class| object_value(Rc::clone(&class.object)))
     }
 
     /// Whether the global name denotes a class this registry publishes.
     pub fn contains(&self, name: &TjsString) -> bool {
-        self.class_key(name).is_some()
+        self.classes.get(name).is_some()
     }
 
     /// The names the registry publishes.
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.classes.keys().copied()
-    }
-
-    /// The registry key a name denotes, when the name is one of the classes.
-    ///
-    /// The key is the map's own: a class cannot be listed by [`Self::names`]
-    /// without also being resolvable here.
-    fn class_key(&self, name: &TjsString) -> Option<&'static str> {
-        self.classes
-            .keys()
-            .copied()
-            .find(|candidate| name.len() == candidate.len() && name.eq_str(candidate))
+        let mut names: Vec<&'static str> =
+            self.classes.iter().map(|(_, class)| class.name).collect();
+        names.sort_unstable();
+        names.into_iter()
     }
 }
 
@@ -160,17 +189,16 @@ impl Default for NativeRegistry {
 }
 
 /// A class object: the members a class publishes and the instances it makes.
-struct ClassObject {
+struct ClassObject<C: Class> {
     /// The name the class object answers for.
     name: TjsString,
     /// The class's own rules.
-    class: Box<dyn Class>,
-    /// The names the class publishes, read from the class once.
+    class: C,
+    /// The members the class publishes, by name.
     ///
-    /// A member read asks whether the class object publishes a name, and a
-    /// member walk lists the names; the class answers them from a table it
-    /// derives, so the answer is fixed and is asked once rather than per read.
-    names: MemberMap<()>,
+    /// One entry answers both whether the class object publishes a name and
+    /// which rule implements it, so a read and a call resolve the name once.
+    names: MemberMap<C::Member>,
     /// Members a script added to the class object, and the object's class
     /// names.
     members: CustomObject,
@@ -182,19 +210,22 @@ struct ClassObject {
 
 /// The rules one class contributes to its class object.
 trait Class {
+    /// The rule a published member maps to.
+    type Member: Copy + 'static;
+
     /// The name the class object carries.
     fn name(&self) -> &'static str;
 
-    /// The member names the class object publishes.
-    fn members(&self) -> Vec<&'static str>;
+    /// The members the class object publishes, with the rule behind each.
+    fn members(&self) -> Vec<(&'static str, Self::Member)>;
 
     /// The value a member read answers, when the class publishes the member.
-    fn get(&self, name: &TjsString) -> Option<Variant>;
+    fn get(&self, member: Self::Member) -> Option<Variant>;
 
-    /// Calls the member `name`.
+    /// Calls the member `member`.
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         arguments: &[Variant],
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError>;
@@ -209,20 +240,20 @@ trait Class {
 fn class_object<T: Class + 'static>(class: T, fallback: Option<Rc<CHandle>>) -> Rc<dyn Dispatch> {
     let name = TjsString::from(class.name());
     let mut names = MemberMap::new();
-    for member in class.members() {
-        names.insert(TjsString::from(member), ());
+    for (member, rule) in class.members() {
+        names.insert(TjsString::from(member), rule);
     }
     Rc::new(ClassObject {
         name: name.clone(),
         names,
-        class: Box::new(class),
+        class,
         members: CustomObject::new([name]),
         fallback,
         engine: RefCell::new(None),
     })
 }
 
-impl ClassObject {
+impl<C: Class + 'static> ClassObject<C> {
     /// The engine's class object of this name, once it is needed.
     ///
     /// The engine's global object is the one source of the class: a global
@@ -268,17 +299,9 @@ impl ClassObject {
             )
             .is_ok()
     }
-
-    /// The engine class that answers `name`, when the Rust class does not.
-    fn engine_member(&self, name: &TjsString) -> Result<Option<Rc<dyn Dispatch>>, ObjectError> {
-        if self.publishes(name) {
-            return Ok(None);
-        }
-        self.engine_class()
-    }
 }
 
-impl Dispatch for ClassObject {
+impl<C: Class + 'static> Dispatch for ClassObject<C> {
     fn prop_get(
         &self,
         name: &TjsString,
@@ -293,10 +316,10 @@ impl Dispatch for ClassObject {
         if name == &self.name {
             return Ok(refused_method());
         }
-        if let Some(value) = self.class.get(name) {
-            return Ok(value);
+        if let Some(member) = self.names.get(name) {
+            return self.class.get(*member).ok_or(ObjectError::MemberNotFound);
         }
-        match self.engine_member(name)? {
+        match self.engine_class()? {
             Some(engine) => engine.prop_get(name, flags, objthis),
             None => Err(ObjectError::MemberNotFound),
         }
@@ -350,14 +373,14 @@ impl Dispatch for ClassObject {
         if stopped {
             return Ok(());
         }
-        for (name, ()) in self.names.iter() {
+        for (name, member) in self.names.iter() {
             if seen.get(name).is_some() {
                 continue;
             }
             let value = if flags.contains(MemberFlags::ENUM_NO_VALUE) {
                 Variant::Void
             } else {
-                self.class.get(name).unwrap_or(Variant::Void)
+                self.class.get(*member).unwrap_or(Variant::Void)
             };
             if !callback(name, 0, &value) {
                 return Ok(());
@@ -434,8 +457,8 @@ impl Dispatch for ClassObject {
                 self as *const Self as *const (),
             )
         });
-        if self.publishes(name) {
-            return self.class.call(name, argv.unwrap_or(&[]), objthis);
+        if let Some(member) = self.names.get(name) {
+            return self.class.call(*member, argv.unwrap_or(&[]), objthis);
         }
         let Some(engine) = self.engine_class()? else {
             return Err(ObjectError::CallNotServed);
@@ -465,66 +488,79 @@ struct MathClass {
     random_generator: Rc<dyn Dispatch>,
 }
 
+/// The rules the arithmetic class publishes.
+#[derive(Clone, Copy)]
+enum MathRule {
+    /// A member of the arithmetic table.
+    Member(MathMember),
+    /// The generator behind `Math.random`.
+    Random,
+    /// The generator class `Math.RandomGenerator` reads.
+    RandomGenerator,
+    /// The empty finalizer.
+    Finalize,
+}
+
 impl Class for MathClass {
+    type Member = MathRule;
+
     fn name(&self) -> &'static str {
         MATH
     }
 
-    fn members(&self) -> Vec<&'static str> {
-        let mut names: Vec<&'static str> =
-            MathMember::ALL.iter().map(|member| member.name()).collect();
-        names.extend(["random", RANDOM_GENERATOR, "finalize"]);
-        names
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
+        let mut members: Vec<(&'static str, MathRule)> = MathMember::ALL
+            .iter()
+            .map(|&member| (member.name(), MathRule::Member(member)))
+            .collect();
+        members.push(("random", MathRule::Random));
+        members.push((RANDOM_GENERATOR, MathRule::RandomGenerator));
+        members.push(("finalize", MathRule::Finalize));
+        members
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        if name.len() == "random".len() && name.eq_str("random") {
-            let random = Rc::clone(&self.random);
-            return Some(method(move |_arguments, _objthis| {
-                Ok(Variant::Real(random.borrow_mut().next_real()))
-            }));
+    fn get(&self, member: Self::Member) -> Option<Variant> {
+        match member {
+            MathRule::Member(member) => {
+                if let Some(value) = member.value() {
+                    return Some(value);
+                }
+                Some(method(move |arguments, _objthis| {
+                    member
+                        .call(arguments)
+                        .map_err(|_| ObjectError::CallNotServed)
+                }))
+            }
+            MathRule::Random => {
+                let random = Rc::clone(&self.random);
+                Some(method(move |_arguments, _objthis| {
+                    Ok(Variant::Real(random.borrow_mut().next_real()))
+                }))
+            }
+            MathRule::RandomGenerator => Some(object_value(Rc::clone(&self.random_generator))),
+            MathRule::Finalize => Some(empty_method()),
         }
-        if name.len() == RANDOM_GENERATOR.len() && name.eq_str(RANDOM_GENERATOR) {
-            return Some(object_value(Rc::clone(&self.random_generator)));
-        }
-        if name.len() == "finalize".len() && name.eq_str("finalize") {
-            return Some(empty_method());
-        }
-        let member = MathMember::lookup(name)?;
-        if let Some(value) = member.value() {
-            return Some(value);
-        }
-        Some(method(move |arguments, _objthis| {
-            member
-                .call(arguments)
-                .map_err(|_| ObjectError::CallNotServed)
-        }))
     }
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         arguments: &[Variant],
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        if name.len() == "random".len() && name.eq_str("random") {
-            return Ok(Variant::Real(self.random.borrow_mut().next_real()));
+        match member {
+            MathRule::Member(member) => {
+                if member.constant().is_some() {
+                    return Err(ObjectError::CallNotServed);
+                }
+                member
+                    .call(arguments)
+                    .map_err(|_| ObjectError::CallNotServed)
+            }
+            MathRule::Random => Ok(Variant::Real(self.random.borrow_mut().next_real())),
+            MathRule::RandomGenerator => Err(ObjectError::CallNotServed),
+            MathRule::Finalize => Ok(Variant::Void),
         }
-        if name.len() == "finalize".len() && name.eq_str("finalize") {
-            return Ok(Variant::Void);
-        }
-        if name.len() == RANDOM_GENERATOR.len() && name.eq_str(RANDOM_GENERATOR) {
-            return Err(ObjectError::CallNotServed);
-        }
-        let Some(member) = MathMember::lookup(name) else {
-            return Err(ObjectError::CallNotServed);
-        };
-        if member.constant().is_some() {
-            return Err(ObjectError::CallNotServed);
-        }
-        member
-            .call(arguments)
-            .map_err(|_| ObjectError::CallNotServed)
     }
 }
 
@@ -532,19 +568,20 @@ impl Class for MathClass {
 struct RandomGeneratorClass;
 
 impl Class for RandomGeneratorClass {
+    type Member = RandomGeneratorMember;
+
     fn name(&self) -> &'static str {
         RANDOM_GENERATOR
     }
 
-    fn members(&self) -> Vec<&'static str> {
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
         RandomGeneratorMember::ALL
             .iter()
-            .map(|member| member.name())
+            .map(|&member| (member.name(), member))
             .collect()
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        let member = RandomGeneratorMember::lookup(name)?;
+    fn get(&self, member: Self::Member) -> Option<Variant> {
         Some(if member == RandomGeneratorMember::Finalize {
             empty_method()
         } else {
@@ -554,11 +591,11 @@ impl Class for RandomGeneratorClass {
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         _arguments: &[Variant],
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        if RandomGeneratorMember::lookup(name) == Some(RandomGeneratorMember::Finalize) {
+        if member == RandomGeneratorMember::Finalize {
             return Ok(Variant::Void);
         }
         Err(ObjectError::CallNotServed)
@@ -575,20 +612,21 @@ impl Class for RandomGeneratorClass {
 struct ExceptionClass;
 
 impl Class for ExceptionClass {
+    type Member = ExceptionMember;
+
     fn name(&self) -> &'static str {
         EXCEPTION
     }
 
-    fn members(&self) -> Vec<&'static str> {
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
         ExceptionMember::ALL
             .iter()
             .filter(|member| member.is_class_member())
-            .map(|member| member.name())
+            .map(|&member| (member.name(), member))
             .collect()
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        let member = ExceptionMember::lookup(name)?;
+    fn get(&self, member: Self::Member) -> Option<Variant> {
         if member.is_class_member() {
             return Some(empty_method());
         }
@@ -597,11 +635,11 @@ impl Class for ExceptionClass {
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         _arguments: &[Variant],
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        if ExceptionMember::lookup(name).is_some_and(|member| member.is_class_member()) {
+        if member.is_class_member() {
             return Ok(Variant::Void);
         }
         Err(ObjectError::CallNotServed)
@@ -619,19 +657,20 @@ struct RegExpClass {
 }
 
 impl Class for RegExpClass {
+    type Member = RegExpMember;
+
     fn name(&self) -> &'static str {
         REGEXP
     }
 
-    fn members(&self) -> Vec<&'static str> {
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
         RegExpMember::ALL
             .iter()
-            .map(|member| member.name())
+            .map(|&member| (member.name(), member))
             .collect()
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        let member = RegExpMember::lookup(name)?;
+    fn get(&self, member: Self::Member) -> Option<Variant> {
         if member == RegExpMember::Last {
             return Some(self.last.read());
         }
@@ -646,11 +685,11 @@ impl Class for RegExpClass {
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         _arguments: &[Variant],
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        if RegExpMember::lookup(name) == Some(RegExpMember::Finalize) {
+        if member == RegExpMember::Finalize {
             return Ok(Variant::Void);
         }
         Err(ObjectError::CallNotServed)
@@ -675,16 +714,20 @@ impl DateClass {
 }
 
 impl Class for DateClass {
+    type Member = DateMember;
+
     fn name(&self) -> &'static str {
         date::CLASS_NAME
     }
 
-    fn members(&self) -> Vec<&'static str> {
-        DateMember::ALL.iter().map(|member| member.name()).collect()
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
+        DateMember::ALL
+            .iter()
+            .map(|&member| (member.name(), member))
+            .collect()
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        let member = DateMember::lookup(name)?;
+    fn get(&self, member: Self::Member) -> Option<Variant> {
         if member == DateMember::Finalize {
             return Some(empty_method());
         }
@@ -703,13 +746,10 @@ impl Class for DateClass {
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         arguments: &[Variant],
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        let Some(member) = DateMember::lookup(name) else {
-            return Err(ObjectError::CallNotServed);
-        };
         match member {
             DateMember::Finalize => Ok(Variant::Void),
             DateMember::GetTimezoneOffset => {
@@ -739,18 +779,19 @@ struct DictionaryClass {
 }
 
 impl Class for DictionaryClass {
+    type Member = DictionaryMember;
+
     fn name(&self) -> &'static str {
         DICTIONARY
     }
 
-    fn members(&self) -> Vec<&'static str> {
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
         DictionaryMember::all()
-            .map(DictionaryMember::name)
+            .map(|member| (member.name(), member))
             .collect()
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        let member = DictionaryMember::lookup(name)?;
+    fn get(&self, member: Self::Member) -> Option<Variant> {
         let instances = Rc::clone(&self.instances);
         Some(method(move |arguments, objthis| {
             let receiver = dictionary_receiver(&instances, objthis);
@@ -760,13 +801,10 @@ impl Class for DictionaryClass {
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         arguments: &[Variant],
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        let Some(member) = DictionaryMember::lookup(name) else {
-            return Err(ObjectError::CallNotServed);
-        };
         let receiver = dictionary_receiver(&self.instances, objthis);
         member.call(arguments, receiver.as_ref())
     }
@@ -829,16 +867,23 @@ struct ArrayClass {
 }
 
 impl Class for ArrayClass {
+    type Member = ArrayMember;
+
     fn name(&self) -> &'static str {
         ARRAY
     }
 
-    fn members(&self) -> Vec<&'static str> {
-        ArrayMember::names().collect()
+    fn members(&self) -> Vec<(&'static str, Self::Member)> {
+        ArrayMember::names()
+            .map(|name| {
+                let member = ArrayMember::lookup(&TjsString::from(name))
+                    .expect("every published array name has a member");
+                (name, member)
+            })
+            .collect()
     }
 
-    fn get(&self, name: &TjsString) -> Option<Variant> {
-        let member = ArrayMember::lookup(name)?;
+    fn get(&self, member: Self::Member) -> Option<Variant> {
         // the class object is no instance, so a property has no value there;
         // the engine's class object cannot answer one either
         member.min_params()?;
@@ -851,13 +896,10 @@ impl Class for ArrayClass {
 
     fn call(
         &self,
-        name: &TjsString,
+        member: Self::Member,
         arguments: &[Variant],
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        let Some(member) = ArrayMember::lookup(name) else {
-            return Err(ObjectError::CallNotServed);
-        };
         let array = array_receiver(&self.instances, objthis).ok_or(ObjectError::CallNotServed)?;
         member.call(&array, arguments)
     }
