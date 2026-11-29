@@ -98,15 +98,8 @@ impl<V> Bucket<V> {
 enum Found {
     /// The primary slot of the bucket at the index.
     Primary(usize),
-    /// A member of a bucket's chain.
-    Chain {
-        /// The link that points at the member, or `None` when it is the head.
-        previous: Option<u32>,
-        /// The member's slot in the overflow arena.
-        index: u32,
-        /// How many members lie between the chain's head and the member.
-        distance: usize,
-    },
+    /// The member at the index of the overflow arena.
+    Chain(u32),
 }
 
 /// The members of one script object, in the object's enumeration order.
@@ -155,7 +148,11 @@ impl<V> MemberMap<V> {
     pub fn insert(&mut self, name: TjsString, value: V) -> Option<V> {
         let hash = name.member_hash();
         if let Some(found) = self.find(hash, &name) {
-            return Some(std::mem::replace(self.value_mut(found), value));
+            let slot = match found {
+                Found::Primary(bucket) => &mut self.primary_mut(bucket).value,
+                Found::Chain(index) => &mut self.overflow_mut(index).value,
+            };
+            return Some(std::mem::replace(slot, value));
         }
         if self.len >= self.buckets.len() {
             self.grow();
@@ -176,9 +173,10 @@ impl<V> MemberMap<V> {
     /// than two places down it, so a read can change the enumeration order;
     /// that is the lookup's own rule and it applies to every lookup.
     pub fn get(&self, name: &TjsString) -> Option<&V> {
-        let hash = name.member_hash();
-        let found = self.find(hash, name)?;
-        Some(self.value(found))
+        match self.find(name.member_hash(), name)? {
+            Found::Primary(bucket) => Some(&self.primary(bucket).value),
+            Found::Chain(index) => Some(&self.overflow(index).value),
+        }
     }
 
     /// The value stored under `name` for change, or `None` when the name is
@@ -187,9 +185,11 @@ impl<V> MemberMap<V> {
     /// Finding the member moves it to the head of its chain when it lies more
     /// than two places down it, so the enumeration order can change.
     pub fn get_mut(&mut self, name: &TjsString) -> Option<&mut V> {
-        let hash = name.member_hash();
-        let found = self.find(hash, name)?;
-        Some(self.value_mut(found))
+        let found = self.find(name.member_hash(), name)?;
+        Some(match found {
+            Found::Primary(bucket) => &mut self.primary_mut(bucket).value,
+            Found::Chain(index) => &mut self.overflow_mut(index).value,
+        })
     }
 
     /// Removes `name` and answers whether it was present.
@@ -254,8 +254,25 @@ impl<V> MemberMap<V> {
 
     /// The bucket a name with `hash` is filed in.
     fn bucket_of(&self, hash: u32) -> usize {
-        let mask = u32::try_from(self.buckets.len() - 1).expect("a bucket mask fits a u32");
-        (hash & mask) as usize
+        // the bucket count is a power of two, so the count less one is the mask
+        // the index is taken with
+        (hash as usize) & (self.buckets.len() - 1)
+    }
+
+    /// The primary member of the bucket at `bucket`.
+    fn primary(&self, bucket: usize) -> &Member<V> {
+        self.buckets[bucket]
+            .primary
+            .as_ref()
+            .expect("a found member is present")
+    }
+
+    /// The primary member of the bucket at `bucket`, for change.
+    fn primary_mut(&mut self, bucket: usize) -> &mut Member<V> {
+        self.buckets[bucket]
+            .primary
+            .as_mut()
+            .expect("a found member is present")
     }
 
     /// The overflow member at `index`.
@@ -272,34 +289,6 @@ impl<V> MemberMap<V> {
             .expect("a chain link names a member")
     }
 
-    /// The value of the member a lookup found.
-    fn value(&self, found: Found) -> &V {
-        match found {
-            Found::Primary(bucket) => {
-                &self.buckets[bucket]
-                    .primary
-                    .as_ref()
-                    .expect("a found member is present")
-                    .value
-            }
-            Found::Chain { index, .. } => &self.overflow(index).value,
-        }
-    }
-
-    /// The value of the member a lookup found, for change.
-    fn value_mut(&mut self, found: Found) -> &mut V {
-        match found {
-            Found::Primary(bucket) => {
-                &mut self.buckets[bucket]
-                    .primary
-                    .as_mut()
-                    .expect("a found member is present")
-                    .value
-            }
-            Found::Chain { index, .. } => &mut self.overflow_mut(index).value,
-        }
-    }
-
     /// Where the member filed under `name` with `hash` sits, if it is present.
     ///
     /// The chain is probed from its head and the primary slot after it, which
@@ -307,29 +296,19 @@ impl<V> MemberMap<V> {
     /// the chain moves to the chain's head before the answer is returned.
     fn find(&self, hash: u32, name: &TjsString) -> Option<Found> {
         let bucket = self.bucket_of(hash);
-        let mut previous = None;
+        let mut previous = NO_MEMBER;
         let mut distance = 0;
         let mut index = self.buckets[bucket].chain.get();
         while index != NO_MEMBER {
             let member = self.overflow(index);
             if member.matches(hash, name) {
-                let found = Found::Chain {
-                    previous,
-                    index,
-                    distance,
-                };
-                if let Found::Chain {
-                    previous: Some(previous),
-                    index,
-                    distance,
-                } = found
-                    && distance > 2
-                {
+                if distance > 2 {
+                    // three links down, so the member before it is a real one
                     self.move_to_chain_head(bucket, previous, index);
                 }
-                return Some(found);
+                return Some(Found::Chain(index));
             }
-            previous = Some(index);
+            previous = index;
             distance += 1;
             index = member.next.get();
         }

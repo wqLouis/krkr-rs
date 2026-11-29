@@ -241,21 +241,20 @@ impl GlobalObject {
         }
     }
 
-    /// The state of `name`'s copy on the engine's global object.
-    fn mirror_of(&self, name: &TjsString) -> Option<Mirror> {
-        self.mirror.borrow().get(name).copied()
-    }
-
     /// Whether the engine may hold a different value for `name` than this
     /// object does.
     ///
     /// Only a copy the engine holds is one that can have moved since it was
     /// written; a name the engine is never given, and one it has not been
-    /// given yet, are answered from this object alone, which is also why the
-    /// moment is read for one and not the others.
+    /// given yet, are answered from this object alone. An object with no engine
+    /// behind it holds no copy that could move, which is why the moment is read
+    /// for a held copy and never otherwise.
     fn engine_copy_moved(&self, name: &TjsString) -> bool {
-        match self.mirror_of(name) {
-            Some(Mirror::Held(stamp)) => stamp != self.epoch(),
+        if self.fallback.is_none() {
+            return false;
+        }
+        match self.mirror.borrow().get(name) {
+            Some(Mirror::Held(stamp)) => *stamp != self.epoch(),
             _ => false,
         }
     }

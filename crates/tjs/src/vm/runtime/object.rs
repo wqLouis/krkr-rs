@@ -77,7 +77,7 @@ impl MemberFlags {
     }
 
     /// The bits.
-    pub fn bits(self) -> u32 {
+    pub const fn bits(self) -> u32 {
         self.0
     }
 
@@ -215,6 +215,10 @@ impl Property {
     }
 }
 
+/// The member flags a member carries, in the bits an enumeration reports them
+/// in: the ones a write sets and a read never touches.
+const CARRIED_FLAGS: u32 = MemberFlags::HIDDEN.bits() | MemberFlags::STATIC.bits();
+
 /// One member of a [`CustomObject`].
 #[derive(Clone)]
 struct Member {
@@ -223,10 +227,9 @@ struct Member {
     value: Variant,
     /// The property's calls, when the member is a property.
     property: Option<Property>,
-    /// Whether the member is hidden.
-    hidden: bool,
-    /// Whether the member is static.
-    is_static: bool,
+    /// The flags the member surface reports for the member, in the bits it
+    /// reports them in.
+    flags: u32,
 }
 
 impl Member {
@@ -235,21 +238,8 @@ impl Member {
         Self {
             value,
             property: None,
-            hidden: false,
-            is_static: false,
+            flags: MemberFlags::NONE.bits(),
         }
-    }
-
-    /// The flags an enumeration reports for the member.
-    fn flags(&self) -> u32 {
-        let mut flags = MemberFlags::NONE;
-        if self.hidden {
-            flags = flags | MemberFlags::HIDDEN;
-        }
-        if self.is_static {
-            flags = flags | MemberFlags::STATIC;
-        }
-        flags.bits()
     }
 }
 
@@ -554,8 +544,7 @@ impl CustomObject {
         let member = Member {
             value,
             property: Some(Property::new(getter, setter)),
-            hidden: false,
-            is_static: false,
+            flags: MemberFlags::NONE.bits(),
         };
         self.members.borrow_mut().insert(name, member);
         Ok(())
@@ -577,20 +566,6 @@ impl CustomObject {
             return Err(ObjectError::InvalidObject);
         }
         Ok(())
-    }
-
-    /// The member `name`, read out of the map for a caller that must not hold
-    /// the borrow.
-    ///
-    /// Answers the member's value and property, cloned once so the borrow is
-    /// gone before a property or a callback can run; `None` when the name is
-    /// absent. A member that is here takes one lookup; the caller consults the
-    /// fallback on `None`, then the flags, which create the member.
-    fn reach(&self, name: &TjsString) -> Option<(Variant, Option<Property>)> {
-        self.members
-            .borrow_mut()
-            .get_mut(name)
-            .map(|member| (member.value.clone(), member.property.clone()))
     }
 
     /// Answers whether the flags create a member a call missed, and the
@@ -615,14 +590,25 @@ impl Dispatch for CustomObject {
     ) -> Result<Variant, ObjectError> {
         self.check_valid()?;
         // One lookup: a member that is here answers the read, and only a miss
-        // asks the fallback or the flags. The map borrow is gone before the
-        // getter runs, so the getter may reach this object again.
-        if let Some((value, property)) = self.reach(name) {
+        // asks the fallback or the flags. The value and the property are
+        // cloned out so the borrow is gone before the getter runs, and the
+        // getter may reach this object again.
+        let reached = {
+            let members = self.members.borrow();
+            members.get(name).map(|member| {
+                let property = match &member.property {
+                    Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
+                        Some(property.clone())
+                    }
+                    _ => None,
+                };
+                (member.value.clone(), property)
+            })
+        };
+        if let Some((value, property)) = reached {
             return match property {
-                Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
-                    property.read(value, objthis)
-                }
-                _ => Ok(value),
+                Some(property) => property.read(value, objthis),
+                None => Ok(value),
             };
         }
         let fallback = self.fallback.borrow().clone();
@@ -666,13 +652,11 @@ impl Dispatch for CustomObject {
             }
             Self::may_create(flags)?;
             let mut member = Member::value(value.clone());
-            member.hidden = flags.contains(MemberFlags::HIDDEN);
-            member.is_static = flags.contains(MemberFlags::STATIC);
+            member.flags = flags.bits() & CARRIED_FLAGS;
             self.members.borrow_mut().insert(name.clone(), member);
             return Ok(());
         };
-        member.hidden = flags.contains(MemberFlags::HIDDEN);
-        member.is_static = flags.contains(MemberFlags::STATIC);
+        member.flags = flags.bits() & CARRIED_FLAGS;
         // Only a setter takes the write off this guard; a property with no
         // setter stores the value like a plain member.
         let property = match &member.property {
@@ -726,7 +710,7 @@ impl Dispatch for CustomObject {
         // join or leave this walk.
         let mut members = Vec::new();
         for (name, member) in self.members.borrow().iter() {
-            members.push((name.clone(), member.flags(), member.clone()));
+            members.push((name.clone(), member.flags, member.clone()));
         }
         for (name, member_flags, member) in members {
             let value = if flags.contains(MemberFlags::ENUM_NO_VALUE) {
@@ -797,14 +781,18 @@ impl Dispatch for CustomObject {
         if let Err(error) = self.check_valid() {
             return Some(Err(error));
         }
-        match self.reach(name) {
-            Some((_, Some(_))) => Some(Err(ObjectError::NotImplemented)),
-            Some((value, None)) => Some(Ok(value)),
-            None => {
-                let fallback = self.fallback.borrow().clone()?;
-                Some(fallback.prop_get(name, MemberFlags::MUST_EXIST, objthis))
-            }
+        let reached = {
+            let members = self.members.borrow();
+            members.get(name).map(|member| match &member.property {
+                Some(_) => Err(ObjectError::NotImplemented),
+                None => Ok(member.value.clone()),
+            })
+        };
+        if let Some(answer) = reached {
+            return Some(answer);
         }
+        let fallback = self.fallback.borrow().clone()?;
+        Some(fallback.prop_get(name, MemberFlags::MUST_EXIST, objthis))
     }
 
     /// A named call looks the name up and calls the value it reached with no
