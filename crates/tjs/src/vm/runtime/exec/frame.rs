@@ -756,6 +756,7 @@ impl Registers {
     #[inline(always)]
     pub(super) fn store(self, slot: Slot, value: Variant) {
         if slot == Slot::DISCARD {
+            value.clear();
             return;
         }
         // the slot writes the new value and then releases the value it held

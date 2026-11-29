@@ -220,40 +220,43 @@ impl Variant {
     /// Releases what the value holds.
     ///
     /// The empty variant, an integer and a real hold nothing, so releasing one
-    /// is the tag it reads, and the value is forgotten rather than dropped:
-    /// nothing of one of those kinds is released, and no release is scheduled
-    /// for it. A text, an octet and an object release the handle they carry,
-    /// which is the one part that is not the value's own words and stays out of
-    /// line.
+    /// is the tag it reads and nothing is released. A text, an octet and an
+    /// object release the handle they carry, which is the one part that is not
+    /// the value's own words and stays out of line.
     #[inline(always)]
-    pub fn clear(self) {
-        match self {
-            Self::Void | Self::Integer(_) | Self::Real(_) => std::mem::forget(self),
-            Self::String(_) | Self::Octet(_) | Self::Object(_) => self.release_handle(),
-        }
+    pub fn clear(mut self) {
+        self.replace(Self::Void);
+        std::mem::forget(self);
     }
 
     /// Writes the new value into this one, releasing the value it held.
     ///
     /// The value it held is released exactly once, and the value it takes is
-    /// never released here: this is what a register write is.
+    /// never released here: this is what a register write is. The tag is read
+    /// where the value lies, so only a value that holds a handle is moved out;
+    /// a place that holds none is overwritten and the value it held is
+    /// forgotten. The new value is in place before the value it displaced is
+    /// released.
     #[inline(always)]
     pub fn replace(&mut self, value: Self) {
-        std::mem::replace(self, value).clear();
+        match self {
+            Self::Void | Self::Integer(_) | Self::Real(_) => {
+                std::mem::forget(std::mem::replace(self, value));
+            }
+            Self::String(_) | Self::Octet(_) | Self::Object(_) => {
+                let old = std::mem::replace(self, value);
+                Self::release_held(old);
+            }
+        }
     }
 
-    /// Releases the handle a text, an octet and an object carry.
+    /// Releases the value a place held when it was overwritten.
     ///
-    /// The other kinds hold no handle, and [`Variant::clear`] answers them
-    /// without this call.
+    /// Called only for a value whose kind holds a handle.
+    #[cold]
     #[inline(never)]
-    fn release_handle(self) {
-        match self {
-            Self::String(text) => drop(text),
-            Self::Octet(octet) => drop(octet),
-            Self::Object(closure) => drop(closure),
-            Self::Void | Self::Integer(_) | Self::Real(_) => std::mem::forget(self),
-        }
+    fn release_held(old: Self) {
+        drop(old);
     }
 
     /// The clone of a value that holds a shared handle: a text, an octet or an
