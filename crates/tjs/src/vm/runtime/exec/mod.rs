@@ -77,6 +77,8 @@ pub use frame::{Argv, BlockStack, Code, Frame, ObjThisContext};
 pub use instruction::{Form, Name, Protected, Slot, Stream, tag};
 pub use super_class::{MemberFault, SuperClass};
 
+use self::frame::Registers;
+
 /// The reason a raise names.
 ///
 /// A reason is static: the text it reads is an entry of the message table, and
@@ -362,6 +364,20 @@ fn landed(end: usize, distance: isize) -> usize {
 #[inline]
 fn operator_of(code: u8) -> Result<Operator, throw::Unwind> {
     Operator::from_code(code).ok_or_else(|| Fault::Broken("an operator is not one").into())
+}
+
+/// The value one operand of a fused compare reads.
+///
+/// The fused compare writes a constant into a register and compares that
+/// register, so the operand that names it is the constant itself: the compare
+/// does not read back out of the window the constant was just written to.
+#[inline(always)]
+fn compared(registers: Registers, operand: Slot, dst: Slot, constant: &Variant) -> &Variant {
+    if operand == dst {
+        constant
+    } else {
+        registers.slot(operand)
+    }
 }
 
 /// The member's name, in the four bytes every member instruction spends on it.
@@ -1099,9 +1115,23 @@ impl Machine {
                             attempt!('instruction, operator_of(operand_byte(bytes, base + 4)));
                         let operand = slot(bytes, base + 5);
                         pc = at + tag::SIZE_COPY_OPERATEREG;
+                        // the operator reads the value the copy holds, so the
+                        // copy is not put in the register for the operator to
+                        // read back out of it
                         let value = registers.slot(source).clone();
-                        registers.store(dst, value);
-                        let answer = attempt!('instruction, op::apply(operator, registers.slot(dst), registers.slot(operand)));
+                        let right = if dst == operand {
+                            &value
+                        } else {
+                            registers.slot(operand)
+                        };
+                        let answer = match op::apply(operator, &value, right) {
+                            Ok(answer) => answer,
+                            // the register keeps the value the copy made
+                            Err(unwind) => {
+                                registers.store(dst, value);
+                                break 'instruction Err(unwind);
+                            }
+                        };
                         registers.store(dst, answer);
                     }
                     tag::LESS_JNF | tag::LESS_JNF_WIDE => {
@@ -1130,8 +1160,14 @@ impl Machine {
                         let left = slot(bytes, base + 6);
                         let right = slot(bytes, base + 8);
                         pc = at + tag::SIZE_CONST_LESS;
-                        registers.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
+                        let constant = code.value(value).clone();
+                        let left = compared(registers, left, dst, &constant);
+                        let right = compared(registers, right, dst, &constant);
+                        let answer = op::less(left, right);
+                        // the register keeps the constant whether the
+                        // comparison answered or raised
+                        registers.store(dst, constant);
+                        flag = attempt!('instruction, answer);
                     }
                     tag::CONST_LESS_JNF | tag::CONST_LESS_JNF_WIDE => {
                         let dst = slot(bytes, base);
@@ -1150,8 +1186,14 @@ impl Machine {
                             } else {
                                 tag::SIZE_CONST_LESS_JNF
                             };
-                        registers.store(dst, code.value(value).clone());
-                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
+                        let constant = code.value(value).clone();
+                        let left = compared(registers, left, dst, &constant);
+                        let right = compared(registers, right, dst, &constant);
+                        let answer = op::less(left, right);
+                        // the register keeps the constant whether the
+                        // comparison answered or raised
+                        registers.store(dst, constant);
+                        flag = attempt!('instruction, answer);
                         if !flag {
                             pc = landed(pc, distance);
                         }
