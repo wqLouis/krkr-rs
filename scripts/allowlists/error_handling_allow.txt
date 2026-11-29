@@ -176,4 +176,4 @@ crates/tjs/src/vm/runtime/engine.rs:213:error-swallow — a thrown value may car
 crates/tjs/src/vm/runtime/engine.rs:215:error-swallow — the same rule on the second shape; failing to read a message is what makes the value carry none
 
 # --- the interpreter's operand-read proof (exec/mod.rs) --------------------
-crates/tjs/src/vm/runtime/exec/mod.rs:306:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/mod.rs:308:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only

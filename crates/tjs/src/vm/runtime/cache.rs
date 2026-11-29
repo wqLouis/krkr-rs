@@ -65,7 +65,7 @@ use super::member::Location;
 #[derive(Clone, Debug, Default)]
 pub struct MemberSite {
     /// The entry, a cell because a read records what it found through the
-    /// shared reference the member surface takes.
+    /// shared borrow the member surface takes.
     entry: Cell<SiteEntry>,
 }
 
@@ -161,6 +161,7 @@ mod tests {
     use crate::vm::runtime::engine_core::EngineCore;
     use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
     use crate::vm::runtime::string::TjsString;
+    use crate::vm::runtime::test_support::vm_lock;
     use crate::vm::runtime::variant::Variant;
 
     /// A name.
@@ -393,6 +394,7 @@ mod tests {
     /// answers from the entry the first read recorded.
     #[test]
     fn a_script_read_records_and_reuses_its_site() {
+        let _lock = vm_lock();
         tally::reset();
         let core = EngineCore::new();
         core.run(
@@ -421,6 +423,7 @@ function scan() {
     /// one instruction, both answer what the probe answers.
     #[test]
     fn a_script_change_answers_what_the_probe_answers() {
+        let _lock = vm_lock();
         tally::reset();
         let core = EngineCore::new();
         core.run(

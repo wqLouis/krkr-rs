@@ -458,7 +458,7 @@ fn classify(text: &str) -> Outcome {
     }
 }
 
-/// `text` with every process address replaced by `<address>`.
+/// `text` with every process address turned into `<address>`.
 ///
 /// An object's text carries the two addresses it holds, and where an object was
 /// allocated is not an answer. An address is at least ten hexadecimal digits; a
