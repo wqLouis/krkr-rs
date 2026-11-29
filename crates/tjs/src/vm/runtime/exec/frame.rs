@@ -248,7 +248,9 @@ impl BlockStack {
         // its last value until an instruction writes it again. Only the length
         // has to be the one this call declares, so a page of another size grows
         // or is cut back, and a page of the same size costs nothing.
-        block.resize(len, Variant::Void);
+        if block.len() != len {
+            block.resize(len, Variant::Void);
+        }
         block
     }
 
@@ -848,14 +850,23 @@ impl Frame {
         // wrapper exists to continue a lookup into another object, and there is
         // no other object when the two are one. The register is what a bare name
         // is read through, so its value is one object and not a pair.
-        let context = match (&receiver, &fallback) {
-            (Some(receiver), Some(fallback)) if !Rc::ptr_eq(receiver, fallback) => Some(Rc::new(
-                ObjThisContext::new(receiver.clone(), Some(fallback.clone())),
+        //
+        // The receiver and the fallback are moved in, not cloned: the frame is
+        // the last owner the caller hands them to. The context shares ra[-1]'s
+        // value when the two registers name one object, so the pair costs one
+        // handle, not two.
+        let context = match (&receiver, fallback) {
+            (Some(receiver), Some(fallback)) if !Rc::ptr_eq(receiver, &fallback) => Some(Rc::new(
+                ObjThisContext::new(receiver.clone(), Some(fallback)),
             )
                 as Rc<dyn Dispatch>),
-            (Some(receiver), _) => Some(receiver.clone()),
-            (None, Some(fallback)) => Some(fallback.clone()),
-            (None, None) => None,
+            (None, Some(fallback)) => Some(fallback),
+            _ => None,
+        };
+        let this = object_or_null(receiver);
+        let context = match context {
+            Some(context) => object_or_null(Some(context)),
+            None => this.clone(),
         };
         let mut frame = Self {
             block,
@@ -867,12 +878,9 @@ impl Frame {
         // fall below the block write nothing.
         let base = i64::try_from(base)
             .map_err(|_| Fault::Broken("a frame base does not fit an address"))?;
-        frame.put(base + REGISTER_OFFSET_CONTEXT, object_or_null(context));
+        frame.put(base + REGISTER_OFFSET_CONTEXT, context);
         // ra[-1]: the receiver itself, with itself as its own receiver
-        frame.put(
-            base + REGISTER_OFFSET_THIS,
-            object_or_null(receiver.clone()),
-        );
+        frame.put(base + REGISTER_OFFSET_THIS, this);
         // ra[0]: the discard register, cleared
         frame.put(base, Variant::Void);
         // the declared arguments, into ra[-3] downwards, the missing ones empty
