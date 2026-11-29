@@ -80,3 +80,5 @@ pub mod variant;
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+pub(crate) mod test_support;
