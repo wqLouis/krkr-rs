@@ -739,15 +739,16 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
 
 ## 6. Core natives
 
-* **The two recorded gaps that gate `cargo test -p tjs`.** Both fixtures are
-  in the tree with the engine's answers recorded, and both tests are
+* **The remaining recorded gap that gates `cargo test -p tjs`.** The fixture
+  is in the tree with the engine's answers recorded, and the test is
   `#[ignore]`d with the reason, so the suite stays green while the evidence
   stays visible:
-  * `crates/tjs/tests/split_regexp.rs` — `Array.split` with a `RegExp`
-    pattern. The model stringifies the pattern, so 26 of the 33 recorded rows
-    differ (`"a|b|c"` against `"a,|,|"`). The regexp column owns this: the
-    engine's split reads `tTJSNI_RegExp` directly, and the Rust side has no
-    exchange yet.
+  * a divergence the recorded rows cannot see: `Array.split` answers a **fresh**
+    array where the engine answers the receiver itself, so a script's
+    `var r = a.split(...); r === a` is 0 here and 1 there (`array.rs`). The
+    recorded `ret` rows observe only the class question and the count, so they
+    pass. Making it exact needs a receiver handle on the dispatch surface, which
+    the split path does not carry.
   * `crates/tjs/tests/trace_live.rs` — `Scripts.getTraceString` while a
     call is running. A frame reads `"inner at code position 3"` where the
     engine names its block, line, context kind and member. The trace column

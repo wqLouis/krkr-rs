@@ -25,6 +25,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use super::dictionary::{
     ClassNames, Container, StructError, container_kind, copy_value, member_error,
@@ -40,6 +41,12 @@ use super::variant::{Closure, Variant, VariantError};
 
 /// The class name an array answers to.
 pub const CLASS_NAME: &str = "Array";
+
+/// The private member an array asks a pattern object for its split entry.
+///
+/// A regular-expression pattern holds the compiled expression, so the split
+/// asks the object rather than turning it into a text.
+pub(crate) const SPLIT_INTERFACE: &str = "\u{1}split";
 
 /// The line break a text save writes after every element.
 const LINE_BREAK: &str = "\r\n";
@@ -308,10 +315,13 @@ impl ArrayMember {
                 array
                     .split(&arguments[0], &arguments[1], &purge)
                     .map_err(object_error)?;
-                // The member answers the array itself. The surface cannot hand
-                // its receiver back, and the callers that use the member ignore
-                // the answer.
-                Ok(Variant::Void)
+                // The member answers the array it split. A call made on a
+                // borrowed array has no handle to answer, so the answer is a
+                // fresh array holding the same values.
+                let answer = ArrayObject::new();
+                answer.push(&array.snapshot()).map_err(object_error)?;
+                let object: Rc<dyn Dispatch> = Rc::new(answer);
+                Ok(Variant::Object(Closure::bound(object)))
             }
             Self::Join => {
                 let delimiter = arguments[0]
@@ -473,6 +483,10 @@ pub enum ArrayError {
     /// The pack format refused the call.
     #[error("the pack format refused the call")]
     Pack(#[from] PackError),
+
+    /// The split pattern's own surface refused the call.
+    #[error("the split pattern refused the call: {0}")]
+    Dispatch(#[from] ObjectError),
 }
 
 /// An array object: a dense sequence of values and the class's member surface.
@@ -663,13 +677,16 @@ impl ArrayObject {
         Ok(())
     }
 
-    /// Splits `text` around the characters of `pattern` and replaces the
+    /// Splits `text` around the matches of `pattern` and replaces the
     /// elements.
     ///
-    /// Every character the pattern holds is a boundary, and the boundary
-    /// characters are not kept. A boundary that leaves an empty field is
-    /// skipped when `purge` reads as true. The elements are cleared before the
-    /// values are converted, so a conversion failure leaves the array empty.
+    /// A text pattern is a set of boundary characters: every character it
+    /// holds is a boundary, and the boundary characters are not kept. A
+    /// regular-expression pattern splits at the matches the expression found,
+    /// and a group the match captured does not become a field. A boundary
+    /// that leaves an empty field is skipped when `purge` reads as true. The
+    /// elements are cleared before the values are converted, so a conversion
+    /// failure leaves the array empty.
     pub fn split(
         &self,
         pattern: &Variant,
@@ -680,6 +697,23 @@ impl ArrayObject {
         self.elements.borrow_mut().clear();
         let text = text.to_string()?;
         let purge = truthy(purge)?;
+        if let Variant::Object(closure) = pattern
+            && let Some(object) = closure.object()
+            && let Some(Variant::Object(entry)) =
+                object.rust_member(&TjsString::from(SPLIT_INTERFACE))
+            && let Some(entry) = entry.object()
+        {
+            let arguments = [
+                Variant::String(text),
+                Variant::Integer(if purge { 1 } else { 0 }),
+            ];
+            entry.func_call(
+                &TjsString::from(SPLIT_INTERFACE),
+                Some(&arguments),
+                Some(self),
+            )?;
+            return Ok(());
+        }
         let pattern = pattern.to_string()?;
         let fields = split_fields(&text, &pattern, purge);
         *self.elements.borrow_mut() = fields;
@@ -1308,6 +1342,7 @@ fn object_error(error: ArrayError) -> ObjectError {
         | ArrayError::LengthOutOfRange
         | ArrayError::Convert(_)
         | ArrayError::Pack(_) => ObjectError::CallNotServed,
+        ArrayError::Dispatch(error) => error,
     }
 }
 

@@ -50,7 +50,6 @@ struct Row {
 }
 
 #[test]
-#[ignore = "Array.split with a RegExp pattern belongs to the regexp column: the model             stringifies the pattern, so 26 of the 33 recorded rows differ. TODO.md §6"]
 fn the_array_model_reproduces_the_recorded_split() {
     let rows = record();
     let mut problems = Vec::new();

@@ -35,7 +35,7 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use crate::vm::regexp_engine;
-use crate::vm::runtime::array::{ArrayError, ArrayObject};
+use crate::vm::runtime::array::{ArrayError, ArrayObject, SPLIT_INTERFACE};
 use crate::vm::runtime::natives::string::Arity;
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
@@ -685,16 +685,38 @@ impl RegExp {
             Some(value) => truth(value)?,
             None => false,
         };
+        let fields = self.split_values(&target, purge)?;
+        let array = Rc::new(ArrayObject::new());
+        array.push(&fields)?;
+        Ok(object_value(array))
+    }
+
+    /// The fields a text splits into around the matches.
+    ///
+    /// The search walks the text from the end of one match to the start of the
+    /// next, so a field is the text between two matches and the last field is
+    /// the text after the final match. A text the pattern does not match is
+    /// one field, whatever the purge flag says.
+    ///
+    /// # Errors
+    ///
+    /// [`RegExpError::NotCompiled`] when the instance holds no expression, and
+    /// [`RegExpError::Range`] for a position this target cannot hold.
+    pub(crate) fn split_values(
+        &self,
+        target: &TjsString,
+        purge: bool,
+    ) -> Result<Vec<Variant>, RegExpError> {
         let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
         let units = target.as_utf16();
         let end = units.len();
-        let array = Rc::new(ArrayObject::new());
+        let mut fields = Vec::new();
         let Some(mut region) = expression
             .search(units, 0, end)
             .map_err(|_| RegExpError::Range)?
         else {
-            array.push(&[Variant::String(target)])?;
-            return Ok(object_value(array));
+            fields.push(Variant::String(target.clone()));
+            return Ok(fields);
         };
         let mut cursor = 0usize;
         loop {
@@ -702,7 +724,7 @@ impl RegExp {
             if !purge || length > 0 {
                 let to = cursor.checked_add(length).ok_or(RegExpError::Range)?;
                 let field = units.get(cursor..to).ok_or(RegExpError::Range)?;
-                array.push(&[Variant::String(TjsString::from(field))])?;
+                fields.push(Variant::String(TjsString::from(field)));
             }
             let advance = unit_offset(region.end(0))?;
             cursor = cursor.checked_add(advance).ok_or(RegExpError::Range)?;
@@ -716,9 +738,9 @@ impl RegExp {
         }
         if !purge || cursor < end {
             let rest = units.get(cursor..).ok_or(RegExpError::Range)?;
-            array.push(&[Variant::String(TjsString::from(rest))])?;
+            fields.push(Variant::String(TjsString::from(rest)));
         }
-        Ok(object_value(array))
+        Ok(fields)
     }
 
     /// Replaces the expression, leaving the old one freed first.
@@ -922,6 +944,25 @@ impl Dispatch for RegExpObject {
         argv: Option<&[Variant]>,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
+        if name.eq_str(SPLIT_INTERFACE) {
+            let arguments = argv.unwrap_or(&[]);
+            let Some(value) = arguments.first() else {
+                return Err(ObjectError::ParameterCount);
+            };
+            let target = text_of(value, 0).map_err(|_| ObjectError::CallNotServed)?;
+            let purge = match arguments.get(1) {
+                Some(value) => truth(value).map_err(|_| ObjectError::CallNotServed)?,
+                None => false,
+            };
+            let fields = self
+                .state
+                .borrow()
+                .split_values(&target, purge)
+                .map_err(|_| ObjectError::CallNotServed)?;
+            let array = objthis.ok_or(ObjectError::CallNotServed)?;
+            array.func_call(&TjsString::from("push"), Some(&fields), None)?;
+            return Ok(Variant::Void);
+        }
         let Some(member) = RegExpMember::lookup(name) else {
             return Err(ObjectError::CallNotServed);
         };
@@ -938,6 +979,15 @@ impl Dispatch for RegExpObject {
         member
             .call_with_receiver(&mut state, arguments, receiver)
             .map_err(|_| ObjectError::CallNotServed)
+    }
+
+    fn rust_member(&self, name: &TjsString) -> Option<Variant> {
+        if !name.eq_str(SPLIT_INTERFACE) {
+            return None;
+        }
+        let object = self.this.upgrade()?;
+        let object: Rc<dyn Dispatch> = object;
+        Some(Variant::Object(Closure::bound(object)))
     }
 }
 
