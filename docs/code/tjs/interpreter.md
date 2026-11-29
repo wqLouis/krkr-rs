@@ -138,7 +138,10 @@ is what its arm needs, already resolved:
 | `Call` | 3 | tag, `u16` index into the stream's call table |
 | `CopyOperateReg` | 8 | the copy and the operator it feeds, one instruction |
 | `LessJumpIfNotFlag` | 7 | the comparison and the flag jump it feeds |
-| `ConstLess` | 9 | the constant load and the comparison it feeds |
+| `ConstLess` | 11 | the constant load and the comparison it feeds, either side |
+| `ConstLessJumpIfNotFlag` | 13 | a loop-head test: the constant, the comparison and the jump |
+| `StepRegUpJump` / `StepRegDownJump` | 5 | the step and the back edge it always takes |
+| `TruthJumpIfNotFlag` / `FalsityJumpIfNotFlag` | 5 | the truth test and the jump it feeds |
 
 A call's operands (its name, its callee, its argument range and its code
 position) are the one thing wider than the stream should carry, so they live in
@@ -148,14 +151,25 @@ stream. A jump whose distance does not fit the narrow operand is written wide
 (`JMP_WIDE`, ...): the decoder lays the stream out, widens the jumps that do not
 reach, and repeats until the widths stop changing.
 
-Three pairs a compiled loop head runs on every iteration are written as one
-instruction each, because the second half only reads what the first wrote and
+Six runs that a compiled loop head executes on every iteration are written as
+one instruction each, because the second half only reads what the first wrote and
 nothing can run between them: a copy into the register a compound assignment
-reads, a comparison the jump after it reads the flag of, and a constant load the
-comparison after it reads. A pair is fused only when its second half is not the
-target of a jump or of a `Enter` — that position has to stay one the stream can
-start at — and each fused arm runs the first half before it reads what the first
-half wrote, so operands that alias behave as they did apart.
+reads, a comparison the jump after it reads the flag of, a constant load the
+comparison after it reads, a loop-head test (constant, comparison, flag jump), a
+step and the back edge it always takes, and a truth test and its jump. A pair is
+fused only when its second half is not the target of a jump or of an `Enter` —
+that position has to stay one the stream can start at — and each fused arm runs
+the first half before it reads what the first half wrote, so operands that alias
+behave as they did apart.
+
+The constant pair carries **both** registers of the comparison and fuses when
+the constant's destination is either of them: a compiled loop puts its bound in
+the comparison's right operand (`CONST r2 #10000; CLT i r2; JNF`), so a pair
+planned only on the left operand never fires on the loop the interpreter spends
+its time in. The `locals` loop therefore runs four dispatches an iteration
+rather than six, and the two that the back-edge pair removes were the cheapest
+of the six — which is why the count falls by a third and the time by a
+twentieth.
 
 A frame is at most 65 535 values, because a slot is a `u16` and the largest one
 names the discard register; a stream whose window is larger is refused. A
