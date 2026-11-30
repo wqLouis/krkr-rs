@@ -1194,6 +1194,14 @@ fn anchor_for_receiver(
 ) -> Result<Tjs2ValueId, ObjectError> {
     let root = root_of(globals);
     let key = dispatch_key(receiver)?;
+    eprintln!(
+        "TRACE AR key={key} class_names={:?}",
+        receiver
+            .class_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+    );
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
         let key_id = canonical_id(engine, id)?;
@@ -1219,6 +1227,7 @@ fn anchor_for_receiver(
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
     write_anchor_token(engine, id, NO_HOST)?;
+    eprintln!("TRACE AR created anchor={:?}", id);
     Ok(id)
 }
 
@@ -1271,6 +1280,15 @@ fn anchor_object(
         return function_object(engine, object, receiver, globals);
     }
     let key = object_key(object)?;
+    eprintln!(
+        "TRACE AO key={key} class_names={:?} cached={}",
+        object
+            .class_names()
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>(),
+        root.cached_anchor(key).is_some()
+    );
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
         child_of(globals, id).set_host(Rc::clone(object));
@@ -1589,6 +1607,11 @@ fn mirror_class_names(
     object: &dyn Dispatch,
 ) -> Result<(), ObjectError> {
     let names = object.class_names();
+    eprintln!(
+        "TRACE MC mirroring {:?} onto {:?}",
+        names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+        anchor
+    );
     if names.is_empty() {
         return Ok(());
     }
@@ -1596,6 +1619,10 @@ fn mirror_class_names(
         .class_names(anchor)
         .map_err(|_| ObjectError::CallNotServed)?;
     let mut present = names_of(engine, present)?;
+    eprintln!(
+        "TRACE MC present before {:?}",
+        present.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+    );
     for name in names {
         if present.contains(&name) {
             continue;
@@ -2062,10 +2089,22 @@ impl Dispatch for CHandle {
     }
 
     fn class_names(&self) -> Vec<TjsString> {
-        match &self.host {
+        let names = match &self.host {
             Some(host) => host.class_names(),
             None => self.class_names.borrow().clone(),
-        }
+        };
+        eprintln!(
+            "TRACE CN id={:?} host={} cached={:?} answers={:?}",
+            self.id(),
+            self.host.is_some(),
+            self.class_names
+                .borrow()
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>(),
+            names.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+        );
+        names
     }
 
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {

@@ -1359,7 +1359,7 @@ impl DictionaryMember {
                     Some(value) => value
                         .to_integer()
                         .map(|number| number != 0)
-                        .map_err(|error| conversion_error(error))?,
+                        .map_err(conversion_error)?,
                 };
                 source_object(&arguments[0])?;
                 assign_into(receiver.object, &arguments[0], clear)
@@ -1410,14 +1410,14 @@ fn source_object(value: &Variant) -> Result<(), ObjectError> {
 /// The text a required argument names.
 fn argument_text(arguments: &[Variant], index: usize) -> Result<TjsString, ObjectError> {
     let value = arguments.get(index).ok_or(ObjectError::ParameterCount)?;
-    value.to_string().map_err(|error| conversion_error(error))
+    value.to_string().map_err(conversion_error)
 }
 
 /// The text an optional argument names; an absent or empty argument is empty.
 fn optional_text(value: Option<&Variant>) -> Result<TjsString, ObjectError> {
     match value {
         None | Some(Variant::Void) => Ok(TjsString::new()),
-        Some(value) => value.to_string().map_err(|error| conversion_error(error)),
+        Some(value) => value.to_string().map_err(conversion_error),
     }
 }
 

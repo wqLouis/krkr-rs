@@ -873,7 +873,7 @@ impl Dispatch for RegExpObject {
             return Ok(Variant::Object(Closure::with(Some(method), objthis)));
         }
         let state = self.state.borrow();
-        member.get(&state).map_err(|error| object_error(error))
+        member.get(&state).map_err(object_error)
     }
 
     fn prop_set(
@@ -889,9 +889,7 @@ impl Dispatch for RegExpObject {
             }
             if member.is_writable() {
                 let mut state = self.state.borrow_mut();
-                return member
-                    .set(&mut state, value)
-                    .map_err(|error| object_error(error));
+                return member.set(&mut state, value).map_err(object_error);
             }
             if member.arity().is_none() {
                 return Err(ObjectError::CallNotServed);
@@ -923,7 +921,7 @@ impl Dispatch for RegExpObject {
             let value = if without_value || member.arity().is_some() {
                 Variant::Void
             } else {
-                member.get(&state).map_err(|error| object_error(error))?
+                member.get(&state).map_err(object_error)?
             };
             if !callback(&TjsString::from(member.name()), 0, &value) {
                 break;
@@ -978,16 +976,16 @@ impl Dispatch for RegExpObject {
             let Some(value) = arguments.first() else {
                 return Err(ObjectError::ParameterCount);
             };
-            let target = text_of(value).map_err(|error| object_error(error))?;
+            let target = text_of(value).map_err(object_error)?;
             let purge = match arguments.get(1) {
-                Some(value) => truth(value).map_err(|error| object_error(error))?,
+                Some(value) => truth(value).map_err(object_error)?,
                 None => false,
             };
             let fields = self
                 .state
                 .borrow()
                 .split_values(&target, purge)
-                .map_err(|error| object_error(error))?;
+                .map_err(object_error)?;
             let array = objthis.ok_or(ObjectError::CallNotServed)?;
             array.func_call(&TjsString::from("push"), Some(&fields), None)?;
             return Ok(Variant::Void);
@@ -1007,7 +1005,7 @@ impl Dispatch for RegExpObject {
         let mut state = self.state.borrow_mut();
         member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(|error| object_error(error))
+            .map_err(object_error)
     }
 
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
@@ -1115,7 +1113,7 @@ impl Dispatch for RegExpMethod {
         let mut state = self.state.borrow_mut();
         self.member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(|error| object_error(error))
+            .map_err(object_error)
     }
 }
 

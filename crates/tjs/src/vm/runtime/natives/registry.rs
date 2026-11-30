@@ -562,7 +562,7 @@ impl Class for MathClass {
                     return Some(value);
                 }
                 Some(method(move |arguments, _objthis| {
-                    member.call(arguments).map_err(|error| math_error(error))
+                    member.call(arguments).map_err(math_error)
                 }))
             }
             MathRule::Random => {
@@ -587,7 +587,7 @@ impl Class for MathClass {
                 if member.constant().is_some() {
                     return Err(ObjectError::CallNotServed);
                 }
-                member.call(arguments).map_err(|error| math_error(error))
+                member.call(arguments).map_err(math_error)
             }
             MathRule::Random => Ok(Variant::Real(self.random.borrow_mut().next_real())),
             MathRule::RandomGenerator => Err(ObjectError::CallNotServed),
@@ -772,7 +772,7 @@ impl Class for DateClass {
             let mut date = Date { seconds: 0, offset };
             DateMember::GetTimezoneOffset
                 .call(&mut date, arguments)
-                .map_err(|error| date_error(error))
+                .map_err(date_error)
         }))
     }
 
@@ -789,16 +789,14 @@ impl Class for DateClass {
                     seconds: 0,
                     offset: self.offset()?,
                 };
-                member
-                    .call(&mut date, arguments)
-                    .map_err(|error| date_error(error))
+                member.call(&mut date, arguments).map_err(date_error)
             }
             _ => Err(invalid_object_context()),
         }
     }
 
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
-        let date = Date::new(arguments, self.offset()?).map_err(|error| date_error(error))?;
+        let date = Date::new(arguments, self.offset()?).map_err(date_error)?;
         Ok(date_value(date))
     }
 }
@@ -1002,7 +1000,7 @@ struct TrackedRegExp {
 impl TrackedRegExp {
     /// The instance a construction makes.
     fn new(arguments: &[Variant], last: Weak<LastRegExp>) -> Result<Rc<Self>, ObjectError> {
-        let inner = RegExpObject::new(arguments).map_err(|error| regexp_error(error))?;
+        let inner = RegExpObject::new(arguments).map_err(regexp_error)?;
         Ok(Rc::new_cyclic(|this| Self {
             inner,
             last,
@@ -1353,9 +1351,7 @@ impl Dispatch for DateObject {
         let state = Rc::clone(&self.state);
         Ok(method(move |arguments, _objthis| {
             let mut date = state.borrow_mut();
-            member
-                .call(&mut date, arguments)
-                .map_err(|error| date_error(error))
+            member.call(&mut date, arguments).map_err(date_error)
         }))
     }
 
@@ -1406,9 +1402,7 @@ impl Dispatch for DateObject {
                 let state = Rc::clone(&self.state);
                 method(move |arguments, _objthis| {
                     let mut date = state.borrow_mut();
-                    member
-                        .call(&mut date, arguments)
-                        .map_err(|error| date_error(error))
+                    member.call(&mut date, arguments).map_err(date_error)
                 })
             };
             if !callback(&name, 0, &value) {
@@ -1464,9 +1458,7 @@ impl Dispatch for DateObject {
         };
         let arguments = argv.unwrap_or(&[]);
         let mut date = self.state.borrow_mut();
-        member
-            .call(&mut date, arguments)
-            .map_err(|error| date_error(error))
+        member.call(&mut date, arguments).map_err(date_error)
     }
 }
 
