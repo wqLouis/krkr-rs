@@ -59,7 +59,7 @@ use super::frame::{Code, Frame};
 use super::instruction::{Form, Name, Slot};
 use super::op;
 use super::super_class::MemberFault;
-use super::throw::Unwind;
+use super::throw::{self, Unwind};
 use super::{Fault, Raise};
 
 /// The text a value with no text answers when a member instruction names it
@@ -118,8 +118,8 @@ pub fn read(
         _ => match object_get(machine, value, form, name, flags, frame, site) {
             Ok(read) => read,
             // only a raise builds a failure: it keeps the name the surface
-            // answered with and the class of the value it was reached on
-            Err(fault) => return Err(read_fault(fault, name, value)),
+            // answered with
+            Err(fault) => return Err(read_fault(fault, name)),
         },
     };
     frame.store(destination, answer);
@@ -129,9 +129,9 @@ pub fn read(
 /// The failure a member read becomes for the instruction.
 #[cold]
 #[inline(never)]
-fn read_fault(fault: MemberFault, name: MemberName<'_>, value: &Variant) -> Unwind {
+fn read_fault(fault: MemberFault, name: MemberName<'_>) -> Unwind {
     match name.text() {
-        Ok(text) => surface_fault(fault, text.as_ref(), value),
+        Ok(text) => surface_fault(fault, text.as_ref()),
         Err(unwind) => unwind,
     }
 }
@@ -161,7 +161,7 @@ pub fn write(
         Variant::String(_) | Variant::Octet(_) => Err(write_refused(name)),
         _ => {
             let (object, receiver) =
-                write_target(target, frame).map_err(|fault| write_fault(fault, name, target))?;
+                write_target(target, frame).map_err(|fault| write_fault(fault, name))?;
             match object_set(
                 machine,
                 object,
@@ -175,7 +175,7 @@ pub fn write(
                 },
             ) {
                 Ok(()) => Ok(()),
-                Err(fault) => Err(write_fault(fault, name, target)),
+                Err(fault) => Err(write_fault(fault, name)),
             }
         }
     }
@@ -184,9 +184,9 @@ pub fn write(
 /// The failure a member write becomes for the instruction.
 #[cold]
 #[inline(never)]
-fn write_fault(fault: MemberFault, name: MemberName<'_>, target: &Variant) -> Unwind {
+fn write_fault(fault: MemberFault, name: MemberName<'_>) -> Unwind {
     match name.text() {
-        Ok(text) => surface_fault(fault, text.as_ref(), target),
+        Ok(text) => surface_fault(fault, text.as_ref()),
         Err(unwind) => unwind,
     }
 }
@@ -216,7 +216,7 @@ pub fn read_property(
         None,
     ) {
         Ok(read) => read,
-        Err(fault) => return Err(surface_fault(fault, name, target)),
+        Err(fault) => return Err(surface_fault(fault, name)),
     };
     frame.store(destination, answer);
     Ok(())
@@ -236,7 +236,7 @@ pub fn write_property(
     let value = frame.slot(written);
     let name = machine.empty_name();
     let (object, receiver) =
-        write_target(target, frame).map_err(|fault| surface_fault(fault, name, target))?;
+        write_target(target, frame).map_err(|fault| surface_fault(fault, name))?;
     object_set(
         machine,
         object,
@@ -249,7 +249,7 @@ pub fn write_property(
             site: None,
         },
     )
-    .map_err(|fault| surface_fault(fault, name, target))
+    .map_err(|fault| surface_fault(fault, name))
 }
 
 /// A compound operation on a member: a read, the operation, and the write back.
@@ -317,13 +317,13 @@ pub(super) fn operate(
         if !served {
             let current = machine
                 .default_member_get(holder.as_ref(), receiver)
-                .map_err(|fault| surface_fault(fault, machine.empty_name(), reached))?
+                .map_err(|fault| surface_fault(fault, machine.empty_name()))?
                 .value;
             let mut answer = Variant::Void;
             apply_operation(what, &current, parameter, &mut answer)?;
             machine
                 .default_member_set(holder.as_ref(), receiver, &answer)
-                .map_err(|fault| surface_fault(fault, machine.empty_name(), reached))?;
+                .map_err(|fault| surface_fault(fault, machine.empty_name()))?;
             frame.store(target, answer);
             return Ok(());
         }
@@ -331,16 +331,16 @@ pub(super) fn operate(
         // member is what the instruction answers with
         let answer = machine
             .default_member_get(holder.as_ref(), receiver)
-            .map_err(|fault| surface_fault(fault, machine.empty_name(), reached))?;
+            .map_err(|fault| surface_fault(fault, machine.empty_name()))?;
         frame.store(target, answer.value);
         return Ok(());
     }
-    let current = operation_operand(machine, holder.as_ref(), &text, receiver, reached)?;
+    let current = operation_operand(machine, holder.as_ref(), &text, receiver)?;
     let mut answer = Variant::Void;
     apply_operation(what, &current, parameter, &mut answer)?;
     machine
         .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
-        .map_err(|fault| surface_fault(fault, &text, reached))?;
+        .map_err(|fault| surface_fault(fault, &text))?;
     frame.store(target, answer);
     Ok(())
 }
@@ -355,11 +355,10 @@ fn operation_operand(
     holder: &dyn Dispatch,
     name: &TjsString,
     receiver: Option<&Rc<dyn Dispatch>>,
-    reached: &Variant,
 ) -> Result<Variant, Unwind> {
     let current = machine
         .member_get(holder, name, MemberFlags::NONE, receiver, None)
-        .map_err(|fault| surface_fault(fault, name, reached))?;
+        .map_err(|fault| surface_fault(fault, name))?;
     if !name.is_empty() && matches!(&current.value, Variant::Void) {
         machine
             .member_get(
@@ -369,7 +368,7 @@ fn operation_operand(
                 receiver,
                 None,
             )
-            .map_err(|fault| surface_fault(fault, name, reached))?;
+            .map_err(|fault| surface_fault(fault, name))?;
     }
     Ok(current.value)
 }
@@ -507,7 +506,7 @@ pub fn type_of(
                 if absent || (indirect_text && is_refusal(&fault)) {
                     Variant::String(TjsString::from("undefined"))
                 } else {
-                    return Err(surface_fault(fault, name.text()?.as_ref(), value));
+                    return Err(surface_fault(fault, name.text()?.as_ref()));
                 }
             }
         },
@@ -915,7 +914,7 @@ fn converted(value: &Variant) -> Result<Cow<'_, TjsString>, Unwind> {
     value
         .to_string()
         .map(Cow::Owned)
-        .map_err(|error| op::refused_conversion(error, value))
+        .map_err(op::refused_conversion)
 }
 
 /// Whether the name begins with a decimal digit, which is the test for a
@@ -972,10 +971,7 @@ fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
 #[cold]
 #[inline(never)]
 fn not_an_object(value: &Variant) -> Unwind {
-    Unwind::raised(Raise::Convert {
-        to: Target::Object.name(),
-    })
-    .with_value(value)
+    throw::conversion_refused(Target::Object.name(), value)
 }
 
 /// The failure that says the value names no object to reach into.
@@ -997,52 +993,32 @@ fn null_object() -> Unwind {
 /// thereby absent.
 #[cold]
 #[inline(never)]
-pub(super) fn surface_fault(fault: MemberFault, name: &TjsString, receiver: &Variant) -> Unwind {
+pub(super) fn surface_fault(fault: MemberFault, name: &TjsString) -> Unwind {
     match fault {
         MemberFault::Raised(unwind) => unwind,
-        MemberFault::Surface(error) => member_fault(error, name, receiver),
+        MemberFault::Surface(error) => member_fault(error, name),
     }
 }
 
-/// The raise a failed member call becomes, keeping the name the engine's own
-/// message carries and the class of the object the member was reached on.
+/// The raise a failed member read or write becomes.
+///
+/// A name the surface could not find is the language's own failure, and its
+/// message names the name. The null member name is not a name a value could
+/// hold: a value that declares no default member is not a function, which the
+/// language reports as its own type failure rather than as a name it could not
+/// find. Every other refusal is the surface's own, and a surface that reports
+/// the engine's message travels with that message, which is the text a script
+/// reads.
 #[cold]
 #[inline(never)]
-fn member_fault(error: ObjectError, name: &TjsString, receiver: &Variant) -> Unwind {
+fn member_fault(error: ObjectError, name: &TjsString) -> Unwind {
     match error {
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => {
             Unwind::raised(Raise::MemberNotFound).with_text(name.clone())
         }
-        // the null member name: the value is not a function and declares no
-        // default method or property, which the language reports as its own type
-        // failure rather than as a name it could not find
         ObjectError::InvalidType => Unwind::raised(Raise::NotCallable),
-        other => {
-            let text = match receiver_class(receiver) {
-                Some(class) if name.is_empty() => {
-                    TjsString::from(format!("a member (receiver class {class})"))
-                }
-                Some(class) => TjsString::from(format!("{name} (receiver class {class})")),
-                None => name.clone(),
-            };
-            Unwind::from(other).with_text(text)
-        }
+        other => Unwind::from(other),
     }
-}
-
-/// The most-derived class name the object a member was reached on carries.
-#[cold]
-#[inline(never)]
-fn receiver_class(receiver: &Variant) -> Option<TjsString> {
-    let closure = match receiver {
-        Variant::Object(closure) => closure,
-        _ => return None,
-    };
-    let object = closure.object()?;
-    object
-        .class_names()
-        .into_iter()
-        .find(|name| !name.is_empty())
 }
 
 /// The raise for a name that is not there.

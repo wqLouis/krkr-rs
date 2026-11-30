@@ -344,7 +344,7 @@ impl ArrayMember {
             Self::Join => {
                 let delimiter = arguments[0]
                     .to_string()
-                    .map_err(|error| object_error(conversion(&arguments[0], error)))?;
+                    .map_err(|error| object_error(conversion(error)))?;
                 let purge = match arguments.get(2) {
                     Some(value) => truthy(value).map_err(object_error)?,
                     None => false,
@@ -363,7 +363,7 @@ impl ArrayMember {
                     Some(value) => {
                         let text = value
                             .to_string()
-                            .map_err(|error| object_error(conversion(value, error)))?;
+                            .map_err(|error| object_error(conversion(error)))?;
                         let letter = text
                             .as_utf16()
                             .first()
@@ -439,7 +439,7 @@ impl ArrayMember {
             Self::Pack => {
                 let format = arguments[0]
                     .to_string()
-                    .map_err(|error| object_error(conversion(&arguments[0], error)))?;
+                    .map_err(|error| object_error(conversion(error)))?;
                 array.pack(&format).map_err(object_error)
             }
             Self::Count | Self::Length => Err(ObjectError::NotImplemented),
@@ -544,9 +544,11 @@ impl ComparatorSort {
             truthy(&answer).map_err(refused)
         };
         if stable {
-            values = merge_sort(values, &mut before)?;
+            stable_sort_values(&mut values, &mut before, &|| {
+                refused(ArrayError::LengthOutOfRange)
+            })?;
         } else {
-            heap_sort(&mut values, &mut before)?;
+            sort_values(&mut values, &mut before)?;
         }
         store_elements(receiver, &values)?;
         Ok(Variant::Void)
@@ -820,7 +822,7 @@ impl ArrayObject {
     ) -> Result<(), ArrayError> {
         self.check()?;
         self.elements.borrow_mut().clear();
-        let text = text.to_string().map_err(|error| conversion(text, error))?;
+        let text = text.to_string().map_err(conversion)?;
         let purge = truthy(purge)?;
         if let Variant::Object(closure) = pattern
             && let Some(object) = closure.object()
@@ -839,9 +841,7 @@ impl ArrayObject {
             )?;
             return Ok(());
         }
-        let pattern = pattern
-            .to_string()
-            .map_err(|error| conversion(pattern, error))?;
+        let pattern = pattern.to_string().map_err(conversion)?;
         let fields = split_fields(&text, &pattern, purge);
         *self.elements.borrow_mut() = fields;
         Ok(())
@@ -864,9 +864,7 @@ impl ArrayObject {
                 out = out.concat(delimiter);
             }
             first = false;
-            let text = value
-                .to_string()
-                .map_err(|error| conversion(value, error))?;
+            let text = value.to_string().map_err(conversion)?;
             out = out.concat(&text);
         }
         Ok(out)
@@ -875,17 +873,17 @@ impl ArrayObject {
     /// Sorts the elements in `order`.
     ///
     /// With `stable` the elements that compare equal keep their order; without
-    /// it their order is the sort's own and is not part of the contract. An
-    /// element that has no order (an octet or an object) is
-    /// [`ArrayError::Convert`], and the elements are left as they were.
+    /// it their order is the sort's own. An element that has no order (an octet
+    /// or an object) is [`ArrayError::Convert`], and the elements are left as
+    /// they were.
     pub fn sort(&self, order: SortOrder, stable: bool) -> Result<(), ArrayError> {
         self.check()?;
         let mut values = self.snapshot();
         let mut before = |left: &Variant, right: &Variant| less(left, right, order);
         if stable {
-            values = merge_sort(values, &mut before)?;
+            stable_sort_values(&mut values, &mut before, &|| ArrayError::LengthOutOfRange)?;
         } else {
-            heap_sort(&mut values, &mut before)?;
+            sort_values(&mut values, &mut before)?;
         }
         *self.elements.borrow_mut() = values;
         Ok(())
@@ -1229,9 +1227,7 @@ impl ArrayObject {
     /// Sets the count from the value a write to `count` or `length` holds.
     fn set_length(&self, length: &Variant) -> Result<(), ArrayError> {
         self.check()?;
-        let length = length
-            .to_integer()
-            .map_err(|error| conversion(length, error))?;
+        let length = length.to_integer().map_err(conversion)?;
         if length < 0 {
             return Err(ArrayError::LengthOutOfRange);
         }
@@ -1515,11 +1511,14 @@ fn pack_error(error: PackError) -> ObjectError {
     }
 }
 
-/// An array conversion with the value and target its message names.
-fn conversion(value: &Variant, error: VariantError) -> ArrayError {
+/// The array failure a refused conversion is.
+///
+/// The message quotes the operand the conversion refused, which the error
+/// carries, and the kind it was refused for.
+fn conversion(error: VariantError) -> ArrayError {
     let message = match &error {
-        VariantError::Convert { to } => {
-            TjsString::from(conversion_message(&value.readable().to_string(), to))
+        VariantError::Convert { to, value } => {
+            TjsString::from(conversion_message(&value.to_string(), to))
         }
         VariantError::IntegerOutOfRange => TjsString::from("The integer result is out of range"),
         VariantError::DivideByZero => TjsString::from("Division by zero"),
@@ -1531,7 +1530,7 @@ fn conversion(value: &Variant, error: VariantError) -> ArrayError {
 fn integer_argument(value: &Variant) -> Result<i64, ObjectError> {
     value
         .to_integer()
-        .map_err(|error| object_error(conversion(value, error)))
+        .map_err(|error| object_error(conversion(error)))
 }
 
 /// The text a call's name or mode argument is read as.
@@ -1545,7 +1544,7 @@ fn text_argument(value: Option<&Variant>) -> Result<TjsString, ObjectError> {
         None | Some(Variant::Void) => Ok(TjsString::new()),
         Some(value) => value
             .to_string()
-            .map_err(|error| object_error(conversion(value, error))),
+            .map_err(|error| object_error(conversion(error))),
     }
 }
 
@@ -1603,7 +1602,7 @@ fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError>
         let count = object.prop_get(&TjsString::from("count"), MemberFlags::NONE, receiver)?;
         let count = count
             .to_integer()
-            .map_err(|error| object_error(conversion(&count, error)))?;
+            .map_err(|error| object_error(conversion(error)))?;
         if count < 0 {
             return Err(ObjectError::CallNotServed);
         }
@@ -1647,10 +1646,7 @@ fn truthy(value: &Variant) -> Result<bool, ArrayError> {
         Variant::Void => Ok(false),
         Variant::Integer(value) => Ok(*value != 0),
         Variant::Real(value) => Ok(*value != 0.0),
-        Variant::String(_) => Ok(value
-            .to_integer()
-            .map_err(|error| conversion(value, error))?
-            != 0),
+        Variant::String(_) => Ok(value.to_integer().map_err(conversion)? != 0),
         Variant::Octet(value) => Ok(!value.is_empty()),
         Variant::Object(value) => Ok(!value.is_null()),
     }
@@ -1805,10 +1801,8 @@ fn less(left: &Variant, right: &Variant, order: SortOrder) -> Result<bool, Array
         SortOrder::NumericAscending => {
             if both_text(left, right) {
                 Ok(number_less(
-                    left.to_number().map_err(|error| conversion(left, error))?,
-                    right
-                        .to_number()
-                        .map_err(|error| conversion(right, error))?,
+                    left.to_number().map_err(conversion)?,
+                    right.to_number().map_err(conversion)?,
                 ))
             } else {
                 Ok(compare_values(left, right)? == Some(Ordering::Less))
@@ -1817,38 +1811,29 @@ fn less(left: &Variant, right: &Variant, order: SortOrder) -> Result<bool, Array
         SortOrder::NumericDescending => {
             if both_text(left, right) {
                 Ok(number_less(
-                    right
-                        .to_number()
-                        .map_err(|error| conversion(right, error))?,
-                    left.to_number().map_err(|error| conversion(left, error))?,
+                    right.to_number().map_err(conversion)?,
+                    left.to_number().map_err(conversion)?,
                 ))
             } else {
                 Ok(compare_values(left, right)? == Some(Ordering::Greater))
             }
         }
         SortOrder::TextAscending => {
-            let left = left.to_string().map_err(|error| conversion(left, error))?;
-            let right = right
-                .to_string()
-                .map_err(|error| conversion(right, error))?;
+            let left = left.to_string().map_err(conversion)?;
+            let right = right.to_string().map_err(conversion)?;
             Ok(left.cmp(&right) == Ordering::Less)
         }
         SortOrder::TextDescending => {
-            let left = left.to_string().map_err(|error| conversion(left, error))?;
-            let right = right
-                .to_string()
-                .map_err(|error| conversion(right, error))?;
+            let left = left.to_string().map_err(conversion)?;
+            let right = right.to_string().map_err(conversion)?;
             Ok(left.cmp(&right) == Ordering::Greater)
         }
     }
 }
 
-/// The order of two values, with a failed conversion naming its operand.
+/// The order of two values.
 fn compare_values(left: &Variant, right: &Variant) -> Result<Option<Ordering>, ArrayError> {
-    left.compare(right).map_err(|error| {
-        let value = if left.to_real().is_err() { left } else { right };
-        conversion(value, error)
-    })
+    left.compare(right).map_err(conversion)
 }
 
 /// Whether both values are texts.
@@ -1865,99 +1850,909 @@ fn number_less(left: Number, right: Number) -> bool {
     }
 }
 
-/// A stable merge sort over `values`.
-///
-/// `before` answers whether its first element goes before its second, and may
-/// fail: the order a sort compares by is the array's own for the class's
-/// orders and code for a comparator.
-fn merge_sort<E>(
-    mut values: Vec<Variant>,
-    before: &mut dyn FnMut(&Variant, &Variant) -> Result<bool, E>,
-) -> Result<Vec<Variant>, E> {
-    let len = values.len();
-    if len < 2 {
-        return Ok(values);
-    }
-    let mut buffer = values.clone();
-    let mut width = 1;
-    while width < len {
-        let doubled = width.saturating_mul(2);
-        let mut start = 0;
-        while start < len {
-            let middle = usize::min(start.saturating_add(width), len);
-            let end = usize::min(start.saturating_add(doubled), len);
-            let mut left = start;
-            let mut right = middle;
-            let mut out = start;
-            while left < middle && right < end {
-                if before(&values[right], &values[left])? {
-                    buffer[out] = values[right].clone();
-                    right += 1;
-                } else {
-                    buffer[out] = values[left].clone();
-                    left += 1;
-                }
-                out += 1;
-            }
-            while left < middle {
-                buffer[out] = values[left].clone();
-                left += 1;
-                out += 1;
-            }
-            while right < end {
-                buffer[out] = values[right].clone();
-                right += 1;
-                out += 1;
-            }
-            start = end;
-        }
-        std::mem::swap(&mut values, &mut buffer);
-        width = doubled;
-    }
-    Ok(values)
+// ---------------------------------------------------------------------------
+// the sorts an array runs
+// ---------------------------------------------------------------------------
+//
+// A comparator is code, and its answers may contradict each other: the same
+// pair may be reported both ways, or a chain of pairs may form a cycle. Which
+// element then lands in which position is the permutation the algorithm leaves,
+// and a script reads that permutation back, so the algorithms are fixed here:
+//
+// * the unstable call runs an introsort: a quicksort around a median-of-three
+//   pivot, insertion sort for a short range, and a heap sort once the recursion
+//   depth runs out;
+// * the stable call sorts into a scratch buffer: each half is ordered, then the
+//   two halves are merged, taking the first half's element when neither goes
+//   before the other.
+
+/// A comparison a sort orders two elements by: it answers whether its first
+/// element goes before its second, and the failure the comparison may leave.
+type Before<'a, E> = dyn FnMut(&Variant, &Variant) -> Result<bool, E> + 'a;
+
+/// A range of positions in the elements a sort orders.
+#[derive(Clone, Copy)]
+struct Span {
+    /// The first position.
+    start: usize,
+    /// The position after the last.
+    end: usize,
 }
 
-/// An in-place heap sort over `values`.
-fn heap_sort<E>(
-    values: &mut [Variant],
-    before: &mut dyn FnMut(&Variant, &Variant) -> Result<bool, E>,
-) -> Result<(), E> {
+impl Span {
+    /// The range that starts at `start` and ends at `end`.
+    fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+}
+
+/// The element at `position`.
+///
+/// Every scan that walks down stops at the first element, so a position is
+/// never below it.
+#[inline(always)]
+fn element(values: &[Variant], position: usize) -> &Variant {
+    &values[position]
+}
+
+/// The depth an introsort may recurse to before it sorts the range as a heap:
+/// twice the width of the range in bits.
+fn depth_limit(len: usize) -> usize {
+    // floor(log2(len)) is the index of the widest set bit, and the sort may
+    // recurse twice as deep as that
+    let bits = usize::BITS - 1 - len.leading_zeros();
+    2 * (bits as usize)
+}
+
+/// Sorts `values` the way an unstable sort does.
+fn sort_values<E>(values: &mut [Variant], before: &mut Before<'_, E>) -> Result<(), E> {
     let len = values.len();
-    if len < 2 {
+    if len == 0 {
         return Ok(());
     }
-    for start in (0..len / 2).rev() {
-        sift_down(values, start, len, before)?;
+    introsort(values, 0, len, before, depth_limit(len), true)
+}
+
+/// Sorts the range `first..last` as an introsort.
+///
+/// `depth` is how many more partitions may be taken before the range is sorted
+/// as a heap, and `leftmost` says whether the range starts the whole array: a
+/// range that does not may be scanned one element below its first, because the
+/// element there is the one the range was partitioned around.
+fn introsort<E>(
+    values: &mut [Variant],
+    mut first: usize,
+    mut last: usize,
+    before: &mut Before<'_, E>,
+    mut depth: usize,
+    mut leftmost: bool,
+) -> Result<(), E> {
+    loop {
+        let len = last - first;
+        match len {
+            0 | 1 => return Ok(()),
+            2 => {
+                last -= 1;
+                if before(element(values, last), element(values, first))? {
+                    values.swap(first, last);
+                }
+                return Ok(());
+            }
+            3 => {
+                last -= 1;
+                sort_three(values, first, first + 1, last, before)?;
+                return Ok(());
+            }
+            4 => {
+                last -= 1;
+                sort_four(values, first, first + 1, first + 2, last, before)?;
+                return Ok(());
+            }
+            5 => {
+                last -= 1;
+                sort_five(values, first, first + 1, first + 2, first + 3, last, before)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        // a range shorter than this is ordered by insertion
+        if len < 24 {
+            if leftmost {
+                insertion_sort(values, first, last, before)?;
+            } else {
+                insertion_sort_unguarded(values, first, last, before)?;
+            }
+            return Ok(());
+        }
+        if depth == 0 {
+            heap_sort(values, first, last, before)?;
+            return Ok(());
+        }
+        depth -= 1;
+        // the middle element becomes the pivot; a long range takes the median
+        // of nine of its elements instead of three
+        let half = len / 2;
+        if len > 128 {
+            sort_three(values, first, first + half, last - 1, before)?;
+            sort_three(values, first + 1, first + (half - 1), last - 2, before)?;
+            sort_three(values, first + 2, first + (half + 1), last - 3, before)?;
+            sort_three(
+                values,
+                first + (half - 1),
+                first + half,
+                first + (half + 1),
+                before,
+            )?;
+            values.swap(first, first + half);
+        } else {
+            sort_three(values, first + half, first, last - 1, before)?;
+        }
+        // a range that does not start the array, whose pivot is not below the
+        // element before it, puts the elements equal to the pivot on its left
+        // and leaves that side already sorted
+        if !leftmost && first > 0 && !before(element(values, first - 1), element(values, first))? {
+            first = partition_with_equals_on_left(values, first, last, before)?;
+            continue;
+        }
+        let (pivot, partitioned) = partition_with_equals_on_right(values, first, last, before)?;
+        // a range that was already partitioned is often only a few steps from
+        // sorted, and then two insertions finish the whole range
+        if partitioned {
+            let left_done = insertion_sort_incomplete(values, first, pivot, before)?;
+            if insertion_sort_incomplete(values, pivot + 1, last, before)? {
+                if left_done {
+                    return Ok(());
+                }
+                last = pivot;
+                continue;
+            }
+            if left_done {
+                first = pivot + 1;
+                continue;
+            }
+        }
+        introsort(values, first, pivot, before, depth, leftmost)?;
+        leftmost = false;
+        first = pivot + 1;
     }
-    for end in (1..len).rev() {
-        values.swap(0, end);
-        sift_down(values, 0, end, before)?;
+}
+
+/// Orders three elements: `x` before `y` before `z` when the comparison allows.
+fn sort_three<E>(
+    values: &mut [Variant],
+    x: usize,
+    y: usize,
+    z: usize,
+    before: &mut Before<'_, E>,
+) -> Result<bool, E> {
+    if !before(element(values, y), element(values, x))? {
+        if !before(element(values, z), element(values, y))? {
+            return Ok(false);
+        }
+        values.swap(y, z);
+        if before(element(values, y), element(values, x))? {
+            values.swap(x, y);
+        }
+        return Ok(true);
+    }
+    if before(element(values, z), element(values, y))? {
+        values.swap(x, z);
+        return Ok(true);
+    }
+    values.swap(x, y);
+    if before(element(values, z), element(values, y))? {
+        values.swap(y, z);
+    }
+    Ok(true)
+}
+
+/// Orders four elements, given that the first three are ordered.
+fn sort_four<E>(
+    values: &mut [Variant],
+    x1: usize,
+    x2: usize,
+    x3: usize,
+    x4: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    sort_three(values, x1, x2, x3, before)?;
+    if before(element(values, x4), element(values, x3))? {
+        values.swap(x3, x4);
+        if before(element(values, x3), element(values, x2))? {
+            values.swap(x2, x3);
+            if before(element(values, x2), element(values, x1))? {
+                values.swap(x1, x2);
+            }
+        }
     }
     Ok(())
 }
 
-/// Restores the heap below `root`, within `end`.
+/// Orders five elements, given that the first four are ordered.
+fn sort_five<E>(
+    values: &mut [Variant],
+    x1: usize,
+    x2: usize,
+    x3: usize,
+    x4: usize,
+    x5: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    sort_four(values, x1, x2, x3, x4, before)?;
+    if before(element(values, x5), element(values, x4))? {
+        values.swap(x4, x5);
+        if before(element(values, x4), element(values, x3))? {
+            values.swap(x3, x4);
+            if before(element(values, x3), element(values, x2))? {
+                values.swap(x2, x3);
+                if before(element(values, x2), element(values, x1))? {
+                    values.swap(x1, x2);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Orders `first..last` by insertion, scanning down from each element.
+///
+/// The scan stops at the first element of the range.
+fn insertion_sort<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let mut current = first + 1;
+    while current != last {
+        let previous = current - 1;
+        if before(element(values, current), element(values, previous))? {
+            let value = values[current].clone();
+            let mut hole = current;
+            let mut scan = previous;
+            loop {
+                values[hole] = values[scan].clone();
+                hole = scan;
+                if hole == first {
+                    break;
+                }
+                scan -= 1;
+                if !before(&value, element(values, scan))? {
+                    break;
+                }
+            }
+            values[hole] = value;
+        }
+        current += 1;
+    }
+    Ok(())
+}
+
+/// Orders `first..last` by insertion, given that the element before `first` is
+/// no greater than any of them.
+fn insertion_sort_unguarded<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let mut current = first + 1;
+    while current != last {
+        let previous = current - 1;
+        if before(element(values, current), element(values, previous))? {
+            let value = values[current].clone();
+            let mut hole = current;
+            let mut scan = previous;
+            loop {
+                values[hole] = values[scan].clone();
+                hole = scan;
+                // the element before the range is the guard; a scan that walks
+                // past it stops at the first element of the array
+                if hole == 0 {
+                    break;
+                }
+                scan -= 1;
+                if !before(&value, element(values, scan))? {
+                    break;
+                }
+            }
+            values[hole] = value;
+        }
+        current += 1;
+    }
+    Ok(())
+}
+
+/// Orders a short range by insertion, and answers whether it was ordered
+/// outright: a range that needed many insertions is not almost sorted.
+fn insertion_sort_incomplete<E>(
+    values: &mut [Variant],
+    first: usize,
+    mut last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<bool, E> {
+    match last - first {
+        0 | 1 => return Ok(true),
+        2 => {
+            last -= 1;
+            if before(element(values, last), element(values, first))? {
+                values.swap(first, last);
+            }
+            return Ok(true);
+        }
+        3 => {
+            last -= 1;
+            sort_three(values, first, first + 1, last, before)?;
+            return Ok(true);
+        }
+        4 => {
+            last -= 1;
+            sort_four(values, first, first + 1, first + 2, last, before)?;
+            return Ok(true);
+        }
+        5 => {
+            last -= 1;
+            sort_five(values, first, first + 1, first + 2, first + 3, last, before)?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    // a range that needs more insertions than this is not almost sorted
+    const LIMIT: u32 = 8;
+    let mut previous = first + 2;
+    sort_three(values, first, first + 1, previous, before)?;
+    let mut insertions = 0;
+    let mut current = previous + 1;
+    while current != last {
+        if before(element(values, current), element(values, previous))? {
+            let value = values[current].clone();
+            let mut hole = current;
+            let mut scan = previous;
+            loop {
+                values[hole] = values[scan].clone();
+                hole = scan;
+                if hole == first {
+                    break;
+                }
+                scan -= 1;
+                if !before(&value, element(values, scan))? {
+                    break;
+                }
+            }
+            values[hole] = value;
+            insertions += 1;
+            if insertions == LIMIT {
+                return Ok(current + 1 == last);
+            }
+        }
+        previous = current;
+        current += 1;
+    }
+    Ok(true)
+}
+
+/// Partitions `first..last` around its first element, keeping the elements
+/// equal to it on the pivot's right, and answers the pivot's position with
+/// whether the range was already partitioned.
+fn partition_with_equals_on_right<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(usize, bool), E> {
+    let begin = first;
+    let end = last;
+    let pivot = values[first].clone();
+    // the first element that is not below the pivot
+    let mut left = first;
+    loop {
+        left += 1;
+        if left == end || !before(element(values, left), &pivot)? {
+            break;
+        }
+    }
+    // the last element below the pivot
+    let mut right = last;
+    if left == begin + 1 {
+        while right > left && !before(element(values, right - 1), &pivot)? {
+            right -= 1;
+        }
+        if right > left {
+            right -= 1;
+        }
+    } else {
+        loop {
+            if right == begin {
+                break;
+            }
+            right -= 1;
+            if before(element(values, right), &pivot)? {
+                break;
+            }
+        }
+    }
+    let already_partitioned = left >= right;
+    while left < right {
+        values.swap(left, right);
+        loop {
+            left += 1;
+            if left == end || !before(element(values, left), &pivot)? {
+                break;
+            }
+        }
+        loop {
+            if right == begin {
+                break;
+            }
+            right -= 1;
+            if before(element(values, right), &pivot)? {
+                break;
+            }
+        }
+    }
+    let pivot_position = left - 1;
+    if begin != pivot_position {
+        values[begin] = values[pivot_position].clone();
+    }
+    values[pivot_position] = pivot;
+    Ok((pivot_position, already_partitioned))
+}
+
+/// Partitions `first..last` around its first element, keeping the elements
+/// equal to it on the pivot's left, and answers the pivot's position.
+fn partition_with_equals_on_left<E>(
+    values: &mut [Variant],
+    mut first: usize,
+    mut last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<usize, E> {
+    let begin = first;
+    let end = last;
+    let pivot = values[first].clone();
+    if before(&pivot, element(values, last - 1))? {
+        loop {
+            first += 1;
+            if first == end || before(&pivot, element(values, first))? {
+                break;
+            }
+        }
+    } else {
+        first += 1;
+        while first < last && !before(&pivot, element(values, first))? {
+            first += 1;
+        }
+    }
+    if first < last {
+        loop {
+            if last == begin {
+                break;
+            }
+            last -= 1;
+            if !before(&pivot, element(values, last))? {
+                break;
+            }
+        }
+    }
+    while first < last {
+        values.swap(first, last);
+        loop {
+            first += 1;
+            if first == end || before(&pivot, element(values, first))? {
+                break;
+            }
+        }
+        loop {
+            if last == begin {
+                break;
+            }
+            last -= 1;
+            if !before(&pivot, element(values, last))? {
+                break;
+            }
+        }
+    }
+    let pivot_position = first - 1;
+    if begin != pivot_position {
+        values[begin] = values[pivot_position].clone();
+    }
+    values[pivot_position] = pivot;
+    Ok(first)
+}
+
+/// Orders `first..last` as a heap, which is how an introsort finishes a range
+/// it has partitioned too often.
+fn heap_sort<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    make_heap(values, first, last, before)?;
+    let mut end = last;
+    while end - first > 1 {
+        pop_heap(values, first, end, before)?;
+        end -= 1;
+    }
+    Ok(())
+}
+
+/// Arranges `first..last` into a heap whose root is the greatest element.
+fn make_heap<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let len = last - first;
+    if len < 2 {
+        return Ok(());
+    }
+    let mut start = (len - 2) / 2;
+    loop {
+        sift_down(values, first, len, start, before)?;
+        if start == 0 {
+            return Ok(());
+        }
+        start -= 1;
+    }
+}
+
+/// Moves the last element of the heap `first..last` to its position and
+/// restores the heap over what is left.
+fn pop_heap<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let len = last - first;
+    if len < 2 {
+        return Ok(());
+    }
+    let top = values[first].clone();
+    let hole = sift_down_unchecked(values, first, len, before)?;
+    let bottom = last - 1;
+    if hole == bottom {
+        values[hole] = top;
+        return Ok(());
+    }
+    values[hole] = values[bottom].clone();
+    let hole = hole + 1;
+    values[bottom] = top;
+    sift_up(values, first, hole, before)?;
+    Ok(())
+}
+
+/// Restores the heap below `start`, within `len` elements from `first`.
 fn sift_down<E>(
     values: &mut [Variant],
-    mut root: usize,
-    end: usize,
-    before: &mut dyn FnMut(&Variant, &Variant) -> Result<bool, E>,
+    first: usize,
+    len: usize,
+    start: usize,
+    before: &mut Before<'_, E>,
 ) -> Result<(), E> {
+    if len < 2 || (len - 2) / 2 < start {
+        return Ok(());
+    }
+    let mut child = 2 * start + 1;
+    if child + 1 < len
+        && before(
+            element(values, first + child),
+            element(values, first + child + 1),
+        )?
+    {
+        child += 1;
+    }
+    if before(
+        element(values, first + child),
+        element(values, first + start),
+    )? {
+        return Ok(());
+    }
+    let top = values[first + start].clone();
+    let mut hole = start;
     loop {
-        let left = root.saturating_mul(2).saturating_add(1);
-        if left >= end {
+        values[first + hole] = values[first + child].clone();
+        hole = child;
+        if (len - 2) / 2 < child {
+            break;
+        }
+        child = 2 * child + 1;
+        if child + 1 < len
+            && before(
+                element(values, first + child),
+                element(values, first + child + 1),
+            )?
+        {
+            child += 1;
+        }
+        if !before(element(values, first + child), &top)? {
+            break;
+        }
+    }
+    values[first + hole] = top;
+    Ok(())
+}
+
+/// Walks the greatest child down from the root of the heap `first..first+len`,
+/// leaving the hole it ends at, without placing a value in it.
+fn sift_down_unchecked<E>(
+    values: &mut [Variant],
+    first: usize,
+    len: usize,
+    before: &mut Before<'_, E>,
+) -> Result<usize, E> {
+    let mut hole = first;
+    let mut child = 0;
+    loop {
+        child = 2 * child + 1;
+        let position = first + child;
+        if child + 1 < len && before(element(values, position), element(values, position + 1))? {
+            child += 1;
+        }
+        let position = first + child;
+        values[hole] = values[position].clone();
+        hole = position;
+        if child > (len - 2) / 2 {
+            return Ok(hole);
+        }
+    }
+}
+
+/// Moves the element at `position` up the heap from `first` until its parent is
+/// no greater than it.
+fn sift_up<E>(
+    values: &mut [Variant],
+    first: usize,
+    position: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let mut len = position - first;
+    if len < 2 {
+        return Ok(());
+    }
+    len = (len - 2) / 2;
+    let mut parent = first + len;
+    let mut child = position - 1;
+    if !before(element(values, parent), element(values, child))? {
+        return Ok(());
+    }
+    let value = values[child].clone();
+    loop {
+        values[child] = values[parent].clone();
+        child = parent;
+        if len == 0 {
+            break;
+        }
+        len = (len - 1) / 2;
+        parent = first + len;
+        if !before(element(values, parent), &value)? {
+            break;
+        }
+    }
+    values[child] = value;
+    Ok(())
+}
+
+/// Sorts `values` the way a stable sort does: the elements that compare equal
+/// keep the order they were read in.
+///
+/// The scratch buffer holds one element per element of `values`, so every merge
+/// writes into it and reads it back. `no_space` answers the failure of a buffer
+/// that cannot be held.
+fn stable_sort_values<E>(
+    values: &mut [Variant],
+    before: &mut Before<'_, E>,
+    no_space: &dyn Fn() -> E,
+) -> Result<(), E> {
+    let len = values.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut scratch = Vec::new();
+    scratch.try_reserve(len).map_err(|_| no_space())?;
+    scratch.resize(len, Variant::Void);
+    stable_sort_range(values, 0, len, &mut scratch, 0, before)
+}
+
+/// Sorts `first..last` into `values`, ordering halves in `scratch` from
+/// `scratch_at`.
+fn stable_sort_range<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    scratch: &mut [Variant],
+    scratch_at: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let len = last - first;
+    match len {
+        0 | 1 => return Ok(()),
+        2 => {
+            if before(element(values, last - 1), element(values, first))? {
+                values.swap(first, last - 1);
+            }
             return Ok(());
         }
-        let mut child = left;
-        let right = left.saturating_add(1);
-        if right < end && before(&values[child], &values[right])? {
-            child = right;
-        }
-        if !before(&values[root], &values[child])? {
+        _ => {}
+    }
+    let half = len / 2;
+    let middle = first + half;
+    stable_sort_move(values, first, middle, scratch, scratch_at, before)?;
+    stable_sort_move(values, middle, last, scratch, scratch_at + half, before)?;
+    merge_move_assign(
+        scratch,
+        Span::new(scratch_at, scratch_at + half),
+        Span::new(scratch_at + half, scratch_at + len),
+        values,
+        first,
+        before,
+    )
+}
+
+/// Orders `first..last` into `scratch` from `scratch_at`, reading `values`.
+fn stable_sort_move<E>(
+    values: &mut [Variant],
+    first: usize,
+    last: usize,
+    scratch: &mut [Variant],
+    scratch_at: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let len = last - first;
+    match len {
+        0 => return Ok(()),
+        1 => {
+            scratch[scratch_at] = values[first].clone();
             return Ok(());
         }
-        values.swap(root, child);
-        root = child;
+        2 => {
+            if before(element(values, last - 1), element(values, first))? {
+                scratch[scratch_at] = values[last - 1].clone();
+                scratch[scratch_at + 1] = values[first].clone();
+            } else {
+                scratch[scratch_at] = values[first].clone();
+                scratch[scratch_at + 1] = values[last - 1].clone();
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    if len <= 8 {
+        return insertion_sort_move(values, first, last, scratch, scratch_at, before);
+    }
+    let half = len / 2;
+    let middle = first + half;
+    stable_sort_range(values, first, middle, scratch, scratch_at, before)?;
+    stable_sort_range(values, middle, last, scratch, scratch_at + half, before)?;
+    merge_move_construct(
+        values,
+        Span::new(first, middle),
+        Span::new(middle, last),
+        scratch,
+        scratch_at,
+        before,
+    )
+}
+
+/// Orders `first..last` by insertion, writing the sorted elements into
+/// `scratch` from `scratch_at`.
+fn insertion_sort_move<E>(
+    values: &[Variant],
+    first: usize,
+    last: usize,
+    scratch: &mut [Variant],
+    scratch_at: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    if first == last {
+        return Ok(());
+    }
+    scratch[scratch_at] = values[first].clone();
+    let mut written = scratch_at + 1;
+    let mut read = first + 1;
+    while read != last {
+        let mut hole = written;
+        let mut scan = hole - 1;
+        if before(element(values, read), element(scratch, scan))? {
+            scratch[written] = scratch[scan].clone();
+            hole -= 1;
+            loop {
+                if scan == scratch_at {
+                    break;
+                }
+                scan -= 1;
+                if !before(element(values, read), element(scratch, scan))? {
+                    break;
+                }
+                scratch[hole] = scratch[scan].clone();
+                hole -= 1;
+            }
+        }
+        scratch[hole] = values[read].clone();
+        written += 1;
+        read += 1;
+    }
+    Ok(())
+}
+
+/// Merges the two ordered ranges of `source` into `into` from `result`.
+///
+/// An element of the second range is taken only when it goes before the first
+/// range's element, so equal elements keep the first range's order.
+fn merge_move_assign<E>(
+    source: &[Variant],
+    left: Span,
+    right: Span,
+    into: &mut [Variant],
+    mut result: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let mut first = left.start;
+    let mut second = right.start;
+    while first != left.end {
+        if second == right.end {
+            while first != left.end {
+                into[result] = source[first].clone();
+                first += 1;
+                result += 1;
+            }
+            return Ok(());
+        }
+        if before(element(source, second), element(source, first))? {
+            into[result] = source[second].clone();
+            second += 1;
+        } else {
+            into[result] = source[first].clone();
+            first += 1;
+        }
+        result += 1;
+    }
+    while second != right.end {
+        into[result] = source[second].clone();
+        second += 1;
+        result += 1;
+    }
+    Ok(())
+}
+
+/// Merges the two ordered ranges of `source` into `into` from `result`, taking
+/// the elements out of the ranges as it goes.
+fn merge_move_construct<E>(
+    source: &[Variant],
+    left: Span,
+    right: Span,
+    into: &mut [Variant],
+    mut result: usize,
+    before: &mut Before<'_, E>,
+) -> Result<(), E> {
+    let mut first = left.start;
+    let mut second = right.start;
+    loop {
+        if first == left.end {
+            while second != right.end {
+                into[result] = source[second].clone();
+                second += 1;
+                result += 1;
+            }
+            return Ok(());
+        }
+        if second == right.end {
+            while first != left.end {
+                into[result] = source[first].clone();
+                first += 1;
+                result += 1;
+            }
+            return Ok(());
+        }
+        if before(element(source, second), element(source, first))? {
+            into[result] = source[second].clone();
+            second += 1;
+        } else {
+            into[result] = source[first].clone();
+            first += 1;
+        }
+        result += 1;
     }
 }
 
@@ -1972,7 +2767,7 @@ fn elements_of(receiver: &dyn Dispatch) -> Result<Vec<Variant>, SortFailure> {
         .map_err(SortFailure::Refused)?;
     let count = count
         .to_integer()
-        .map_err(|error| refused(conversion(&count, error)))?;
+        .map_err(|error| refused(conversion(error)))?;
     let count = usize::try_from(count).map_err(|_| refused(ArrayError::LengthOutOfRange))?;
     let mut values = Vec::new();
     values
@@ -2264,7 +3059,10 @@ mod tests {
                 "Cannot open storage absent.bin",
             ),
             (
-                StructError::Text(VariantError::Convert { to: "string" }),
+                StructError::Text(VariantError::Convert {
+                    to: "string",
+                    value: text("(string)\"a\""),
+                }),
                 "the value cannot be converted to string",
             ),
             (StructError::Read, "Read error"),

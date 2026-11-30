@@ -2277,3 +2277,37 @@ impl<'a, C: Commands> Parser<'a, C> {
             .make_np2(token::T_DICELM, position, Some(name), Some(value)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The statements the grammar does not have are syntax errors, not a
+    //! tolerated extension: a script that writes one must be refused the way
+    //! the parser refuses any token that does not fit.
+
+    use crate::vm::compile;
+
+    /// The message a refused script reports.
+    fn refusal(script: &str) -> String {
+        match compile(script, "reserved_word") {
+            Ok(_) => String::from("compiled"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_finally_clause_is_a_syntax_error() {
+        // `finally` is a reserved word with no production, so the clause cannot
+        // be parsed.
+        // reference/krkr2/cpp/core/tjs2/bison/tjs.y:116
+        let message = refusal("try { var x = 1; } catch (e) { var y = 2; } finally { var z = 3; }");
+        assert!(message.contains("Syntax error"), "{message}");
+    }
+
+    #[test]
+    fn a_for_in_statement_is_a_syntax_error() {
+        // `in` is the membership operator; there is no for-in statement.
+        // reference/krkr2/cpp/core/tjs2/bison/tjs.y:661
+        let message = refusal("var d = %[1, 2]; for (var k in d) { var v = d[k]; }");
+        assert!(message.contains("Syntax error"), "{message}");
+    }
+}

@@ -22,13 +22,16 @@ pub mod string;
 
 use crate::vm::runtime::object::ObjectError;
 use crate::vm::runtime::string::TjsString;
-use crate::vm::runtime::variant::{Variant, VariantError, conversion_message};
+use crate::vm::runtime::variant::{VariantError, conversion_message};
 
 /// The surface error a refused native conversion raises.
-pub(crate) fn conversion_error(value: &Variant, error: VariantError) -> ObjectError {
+///
+/// The message quotes the operand the conversion was asked of, which the failure
+/// itself names.
+pub(crate) fn conversion_error(error: VariantError) -> ObjectError {
     let message = match error {
-        VariantError::Convert { to } => {
-            TjsString::from(conversion_message(&value.readable().to_string(), to))
+        VariantError::Convert { to, value } => {
+            TjsString::from(conversion_message(&value.to_string(), to))
         }
         VariantError::IntegerOutOfRange => TjsString::from("The integer result is out of range"),
         VariantError::DivideByZero => TjsString::from("Division by zero"),

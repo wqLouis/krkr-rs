@@ -98,7 +98,7 @@ fn message(probe: &str) -> String {
 
 /// A refused conversion's raise.
 fn conversion(value: Variant, target: Target) -> Unwind {
-    Unwind::raised(Raise::Convert { to: target.name() }).with_value(&value)
+    Unwind::raised(Raise::Convert { to: target.name() }).with_text(value.readable())
 }
 
 /// One recorded message.

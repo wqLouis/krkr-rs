@@ -811,6 +811,10 @@ impl Dispatch for GlobalObject {
         self.members.class_names()
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        Some(TjsString::from("the global object"))
+    }
+
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.members.add_class_name(name)
     }

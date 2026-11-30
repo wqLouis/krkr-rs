@@ -747,7 +747,7 @@ impl Machine {
                         let value = registers.slot(target);
                         let integer = attempt!('instruction, value
                             .to_integer()
-                            .map_err(|error| op::refused_conversion(error, value)));
+                            .map_err(op::refused_conversion));
                         registers.store(target, Variant::Integer(integer));
                     }
                     tag::TO_REAL => {
@@ -756,7 +756,7 @@ impl Machine {
                         let value = registers.slot(target);
                         let real = attempt!('instruction, value
                             .to_real()
-                            .map_err(|error| op::refused_conversion(error, value)));
+                            .map_err(op::refused_conversion));
                         registers.store(target, Variant::Real(real));
                     }
                     tag::TO_STRING => {
@@ -765,7 +765,7 @@ impl Machine {
                         let value = registers.slot(target);
                         let text = attempt!('instruction, value
                             .to_string()
-                            .map_err(|error| op::refused_conversion(error, value)));
+                            .map_err(op::refused_conversion));
                         registers.store(target, Variant::String(text));
                     }
                     tag::TO_OCTET => {
@@ -774,7 +774,7 @@ impl Machine {
                         let value = registers.slot(target);
                         let octet = attempt!('instruction, value
                             .to_octet()
-                            .map_err(|error| op::refused_conversion(error, value)));
+                            .map_err(op::refused_conversion));
                         registers.store(target, Variant::Octet(octet));
                     }
                     tag::TYPE_OF => {
@@ -1371,9 +1371,7 @@ impl Machine {
         value: &Variant,
         result_needed: bool,
     ) -> Result<Option<Variant>, throw::Unwind> {
-        let text = value
-            .to_string()
-            .map_err(|error| op::refused_conversion(error, value))?;
+        let text = value.to_string().map_err(op::refused_conversion)?;
         // a text with nothing in it is nothing to run, and the register a result
         // would be kept in is left empty
         if text.is_empty() {

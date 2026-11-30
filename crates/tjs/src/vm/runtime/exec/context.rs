@@ -115,7 +115,7 @@ pub fn change_this(frame: &mut Frame, target: Slot, receiver: Slot) -> Result<()
             frame.store(target, rebound);
             Ok(())
         }
-        _ => Err(Unwind::raised(super::Raise::Convert { to: "Object" }).with_value(&value)),
+        _ => Err(super::throw::conversion_refused("Object", &value)),
     }
 }
 
@@ -131,7 +131,7 @@ pub fn add_class_name(frame: &mut Frame, target: Slot, name: Slot) -> Result<(),
     let object = match object {
         Some(object) => object,
         None => {
-            return Err(Unwind::raised(super::Raise::Convert { to: "Object" }).with_value(&named));
+            return Err(super::throw::conversion_refused("Object", &named));
         }
     };
     // a void names the empty class, which is what the engine's null string
@@ -141,10 +141,10 @@ pub fn add_class_name(frame: &mut Frame, target: Slot, name: Slot) -> Result<(),
         Variant::Void => TjsString::new(),
         Variant::String(text) => text.clone(),
         Variant::Integer(_) | Variant::Real(_) | Variant::Octet(_) | Variant::Object(_) => {
-            return Err(Unwind::raised(super::Raise::Convert {
-                to: Target::Text.name(),
-            })
-            .with_value(&value));
+            return Err(super::throw::conversion_refused(
+                Target::Text.name(),
+                &value,
+            ));
         }
     };
     object.add_class_name(&name).map_err(Unwind::from)
@@ -1040,12 +1040,11 @@ mod tests {
                 to: Target::Text.name()
             })
         );
-        assert!(same(
-            unwind
-                .value()
-                .expect("the raise carries the value it was asked of"),
-            &octet
-        ));
+        assert_eq!(
+            unwind.text().map(ToString::to_string).as_deref(),
+            Some("(octet)<% 01 %>"),
+            "the raise names the operand it was asked of"
+        );
         assert!(instance.class_names().is_empty());
     }
 

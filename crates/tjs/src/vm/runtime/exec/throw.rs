@@ -61,6 +61,7 @@ use super::frame::Frame;
 use super::instruction::Slot;
 use super::source::{FrameSource, PlacedFrame};
 use super::{ContextObject, Fault, Raise};
+use crate::vm::codegen::context::ContextType;
 
 /// One line of a trace: the frame a failure passed and the place in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,15 +75,37 @@ pub struct FrameTrace {
     /// The source travels with the frame, so a frame of a function another
     /// script declared is placed in that script instead of the caller's.
     source: Option<FrameSource>,
+    /// The context kind, when the frame came from a context.
+    kind: Option<ContextType>,
 }
 
 impl FrameTrace {
     /// The line as a message carries it.
-    fn line(&self) -> String {
-        if self.name.is_empty() {
-            format!("at code position {}", self.position)
-        } else {
-            format!("{} at code position {}", self.name, self.position)
+    pub fn line(&self) -> String {
+        let (block, line) = match self.placement() {
+            Some(placed) => (placed.name().to_string(), Some(placed.line)),
+            None => (String::new(), None),
+        };
+        let kind = self.kind.map(trace_kind_name);
+        match (line, kind) {
+            (Some(line), Some(kind)) => {
+                let member = match self.kind {
+                    Some(ContextType::TopLevel) => "global",
+                    _ => self.name.as_str(),
+                };
+                if member.is_empty() {
+                    format!("{block}({line})[({kind})]")
+                } else {
+                    format!("{block}({line})[({kind}) {member}]")
+                }
+            }
+            _ => {
+                if self.name.is_empty() {
+                    format!("at code position {}", self.position)
+                } else {
+                    format!("{} at code position {}", self.name, self.position)
+                }
+            }
         }
     }
 
@@ -103,9 +126,8 @@ enum Detail {
     /// Nothing: the reason's text names no argument.
     #[default]
     None,
-    /// The value the operation was asked of.
-    Value(Box<Variant>),
-    /// The name an instruction named, or the front end's own text.
+    /// The name an instruction named, the readable form of the operand a
+    /// conversion was asked of, or the front end's own text.
     Text(TjsString),
     /// The value a script threw.
     Thrown(Box<Variant>),
@@ -180,15 +202,9 @@ impl Unwind {
         unwind
     }
 
-    /// The failure with the value its raise names.
-    #[must_use]
-    pub fn with_value(mut self, value: &Variant) -> Self {
-        *self.detail_mut() = Detail::Value(Box::new(value.clone()));
-        self
-    }
-
-    /// The failure with the text its raise names: a member's name, or the front
-    /// end's own message.
+    /// The failure with the text its raise names: a member's name, the readable
+    /// form of the operand a conversion was asked of, or the front end's own
+    /// message.
     #[must_use]
     pub fn with_text(mut self, text: TjsString) -> Self {
         *self.detail_mut() = Detail::Text(text);
@@ -216,17 +232,9 @@ impl Unwind {
         self.carried.as_deref().map(|carried| &carried.detail)
     }
 
-    /// The value the failure names, when it names one: the operand a conversion
-    /// was asked of.
-    pub fn value(&self) -> Option<&Variant> {
-        match self.detail() {
-            Some(Detail::Value(value)) => Some(value),
-            _ => None,
-        }
-    }
-
     /// The text the failure names, when it names one: the member an instruction
-    /// named, or the front end's own message.
+    /// named, the readable form of the operand a conversion was asked of, or the
+    /// front end's own message.
     pub fn text(&self) -> Option<&TjsString> {
         match self.detail() {
             Some(Detail::Text(text)) => Some(text),
@@ -324,6 +332,15 @@ impl From<ObjectError> for Unwind {
     }
 }
 
+/// The raise of a conversion the value refuses, naming the kind it was asked
+/// for.
+///
+/// The message quotes the value in its readable form, so the operand that could
+/// not convert is the one the script reads.
+pub fn conversion_refused(to: &'static str, value: &Variant) -> Unwind {
+    Unwind::raised(Raise::Convert { to }).with_text(value.readable())
+}
+
 /// The failure a throw instruction raises.
 pub fn raise(frame: &Frame, context: Option<&ContextObject>, value: Slot, at: usize) -> Unwind {
     let mut unwind = Unwind::thrown(frame.slot(value).clone());
@@ -357,7 +374,7 @@ fn exception_object(message: &str, trace: &[FrameTrace]) -> Result<Variant, Faul
     let lines: Vec<String> = trace.iter().map(FrameTrace::line).collect();
     let exception = Exception::raised(
         Variant::String(TjsString::from(message)),
-        Variant::String(TjsString::from(lines.join("\n"))),
+        Variant::String(TjsString::from(lines.join(" <-- "))),
     );
     exception.object().map_err(Fault::from)
 }
@@ -374,13 +391,13 @@ pub fn message_of(unwind: &Unwind) -> String {
     };
     match raise {
         Raise::Convert { to } => {
-            // a conversion raise is built with the value it was asked of, so the
-            // pairing is the raising code's and no condition a script can reach
-            let value = match unwind.value() {
-                Some(value) => value,
-                None => panic!("a conversion raise carries the value it was asked of"),
+            // a conversion raise is built with the operand it was asked of, in
+            // the readable form its message quotes, so no condition a script can
+            // reach decides which operand is named
+            let readable = match unwind.text() {
+                Some(value) => value.to_string(),
+                None => panic!("a conversion raise carries the operand it was asked of"),
             };
-            let readable = value.readable().to_string();
             if to == "Object" {
                 required(TJS_VARIANT_CONVERT_ERROR_TO_OBJECT, &[readable.as_str()])
             } else {
@@ -436,6 +453,20 @@ fn required(id: &str, arguments: &[&str]) -> String {
     }
 }
 
+/// The context kind name the engine's trace uses.
+fn trace_kind_name(kind: ContextType) -> &'static str {
+    match kind {
+        ContextType::TopLevel => "top level script",
+        ContextType::Function => "function",
+        ContextType::ExprFunction => "function expression",
+        ContextType::Property => "property",
+        ContextType::PropertySetter => "property setter",
+        ContextType::PropertyGetter => "property getter",
+        ContextType::Class => "class",
+        ContextType::SuperClassGetter => "super class getter proxy",
+    }
+}
+
 /// The trace line for the frame at `ip`.
 fn line_of(context: Option<&ContextObject>, ip: usize) -> FrameTrace {
     let name = match context {
@@ -446,6 +477,7 @@ fn line_of(context: Option<&ContextObject>, ip: usize) -> FrameTrace {
         name,
         position: ip,
         source: context.and_then(ContextObject::frame_source),
+        kind: context.map(ContextObject::kind),
     }
 }
 
@@ -466,7 +498,7 @@ mod tests {
 
     /// The raise a refused conversion of `value` makes.
     fn conversion(value: Variant, target: Target) -> Unwind {
-        Unwind::raised(Raise::Convert { to: target.name() }).with_value(&value)
+        Unwind::raised(Raise::Convert { to: target.name() }).with_text(value.readable())
     }
 
     fn same(left: &Variant, right: &Variant) -> bool {
@@ -645,11 +677,13 @@ mod tests {
             name: String::from("inner"),
             position: 3,
             source: None,
+            kind: None,
         });
         unwind.push(FrameTrace {
             name: String::from("outer"),
             position: 9,
             source: None,
+            kind: None,
         });
         let names: Vec<&str> = unwind
             .trace()
@@ -691,11 +725,13 @@ mod tests {
                 name: String::from("inner"),
                 position: 1,
                 source: None,
+                kind: None,
             },
             FrameTrace {
                 name: String::from("outer"),
                 position: 2,
                 source: None,
+                kind: None,
             },
         ];
         let value = exception_object("boom", &trace).expect("the object builds");
@@ -717,7 +753,8 @@ mod tests {
         let Variant::String(trace) = trace else {
             panic!("the trace is not a text");
         };
-        assert_eq!(trace.to_string().lines().count(), 2);
+        let trace = trace.to_string();
+        assert_eq!(trace.split(" <-- ").count(), 2, "trace: {trace}");
         let finalize = object
             .prop_get(&text("finalize"), MemberFlags::NONE, None)
             .expect("the finalizer");

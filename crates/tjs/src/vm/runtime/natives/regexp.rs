@@ -412,10 +412,9 @@ impl RegExp {
     ///
     /// [`RegExpError::Convert`] when the value has no integer.
     pub fn set_start(&mut self, value: &Variant) -> Result<(), RegExpError> {
-        let integer = value.to_integer().map_err(|error| RegExpError::Convert {
-            parameter: 0,
-            error,
-        })?;
+        let integer = value
+            .to_integer()
+            .map_err(|error| RegExpError::Convert { error })?;
         self.start = integer as u32;
         Ok(())
     }
@@ -436,9 +435,9 @@ impl RegExp {
                 arity: Arity::AtLeast(1),
             });
         };
-        let pattern = text_of(pattern, 0)?;
+        let pattern = text_of(pattern)?;
         let flags = match parameters.get(1) {
-            Some(flags) => parse_flags(&text_of(flags, 1)?),
+            Some(flags) => parse_flags(&text_of(flags)?),
             None => DEFAULT_FLAGS,
         };
         let pattern = if pattern.is_empty() {
@@ -462,7 +461,7 @@ impl RegExp {
                 arity: Arity::Exactly(1),
             });
         }
-        let expression = text_of(&parameters[0], 0)?;
+        let expression = text_of(&parameters[0])?;
         let units = expression.as_utf16();
         if units.len() < 2 || units[0] != u16::from(b'/') || units[1] != u16::from(b'/') {
             return Err(RegExpError::InvalidFormat);
@@ -501,7 +500,7 @@ impl RegExp {
                 arity: Arity::AtLeast(1),
             });
         };
-        let target = text_of(target, 0)?;
+        let target = text_of(target)?;
         let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
         let region = self.search(expression, &target, self.start)?;
         result_array(&target, self.start, region.as_ref())
@@ -526,7 +525,7 @@ impl RegExp {
                 arity: Arity::AtLeast(1),
             });
         };
-        let target = text_of(target, 0)?;
+        let target = text_of(target)?;
         let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
         let region = self.search(expression, &target, self.start)?;
         let array = result_array(&target, self.start, region.as_ref())?;
@@ -591,7 +590,7 @@ impl RegExp {
                 arity: Arity::AtLeast(2),
             });
         }
-        let target = text_of(&parameters[0], 0)?;
+        let target = text_of(&parameters[0])?;
         let replacement = &parameters[1];
         let closure = match replacement {
             Variant::Object(closure) => Some(closure.clone()),
@@ -599,7 +598,7 @@ impl RegExp {
         };
         let literal = match &closure {
             Some(_) => None,
-            None => Some(text_of(replacement, 1)?),
+            None => Some(text_of(replacement)?),
         };
         let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
         let units = target.as_utf16();
@@ -644,10 +643,9 @@ impl RegExp {
                             return Ok(Variant::String(TjsString::from(output)));
                         }
                     };
-                    let text = answer.to_string().map_err(|error| RegExpError::Convert {
-                        parameter: 1,
-                        error,
-                    })?;
+                    let text = answer
+                        .to_string()
+                        .map_err(|error| RegExpError::Convert { error })?;
                     output.extend_from_slice(text.as_utf16());
                 }
             }
@@ -684,7 +682,7 @@ impl RegExp {
                 arity: Arity::AtLeast(1),
             });
         };
-        let target = text_of(target, 0)?;
+        let target = text_of(target)?;
         let purge = match parameters.get(2) {
             Some(value) => truth(value)?,
             None => false,
@@ -875,7 +873,7 @@ impl Dispatch for RegExpObject {
             return Ok(Variant::Object(Closure::with(Some(method), objthis)));
         }
         let state = self.state.borrow();
-        member.get(&state).map_err(|error| object_error(error, &[]))
+        member.get(&state).map_err(|error| object_error(error))
     }
 
     fn prop_set(
@@ -893,7 +891,7 @@ impl Dispatch for RegExpObject {
                 let mut state = self.state.borrow_mut();
                 return member
                     .set(&mut state, value)
-                    .map_err(|error| object_error(error, std::slice::from_ref(value)));
+                    .map_err(|error| object_error(error));
             }
             if member.arity().is_none() {
                 return Err(ObjectError::CallNotServed);
@@ -925,9 +923,7 @@ impl Dispatch for RegExpObject {
             let value = if without_value || member.arity().is_some() {
                 Variant::Void
             } else {
-                member
-                    .get(&state)
-                    .map_err(|error| object_error(error, &[]))?
+                member.get(&state).map_err(|error| object_error(error))?
             };
             if !callback(&TjsString::from(member.name()), 0, &value) {
                 break;
@@ -982,16 +978,16 @@ impl Dispatch for RegExpObject {
             let Some(value) = arguments.first() else {
                 return Err(ObjectError::ParameterCount);
             };
-            let target = text_of(value, 0).map_err(|error| object_error(error, arguments))?;
+            let target = text_of(value).map_err(|error| object_error(error))?;
             let purge = match arguments.get(1) {
-                Some(value) => truth(value).map_err(|error| object_error(error, arguments))?,
+                Some(value) => truth(value).map_err(|error| object_error(error))?,
                 None => false,
             };
             let fields = self
                 .state
                 .borrow()
                 .split_values(&target, purge)
-                .map_err(|error| object_error(error, arguments))?;
+                .map_err(|error| object_error(error))?;
             let array = objthis.ok_or(ObjectError::CallNotServed)?;
             array.func_call(&TjsString::from("push"), Some(&fields), None)?;
             return Ok(Variant::Void);
@@ -1011,7 +1007,7 @@ impl Dispatch for RegExpObject {
         let mut state = self.state.borrow_mut();
         member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(|error| object_error(error, arguments))
+            .map_err(|error| object_error(error))
     }
 
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
@@ -1119,7 +1115,7 @@ impl Dispatch for RegExpMethod {
         let mut state = self.state.borrow_mut();
         self.member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(|error| object_error(error, arguments))
+            .map_err(|error| object_error(error))
     }
 }
 
@@ -1134,10 +1130,10 @@ pub enum RegExpError {
         arity: Arity,
     },
     /// A parameter has no conversion the rule needs.
+    ///
+    /// The failure names the operand the conversion was asked of.
     #[error("the parameter cannot be converted")]
     Convert {
-        /// The position of the parameter the rule read.
-        parameter: usize,
         /// The conversion that failed.
         #[source]
         error: VariantError,
@@ -1187,12 +1183,10 @@ pub enum RegExpError {
 }
 
 /// Maps a regular-expression failure onto the dispatch surface.
-pub(crate) fn object_error(error: RegExpError, parameters: &[Variant]) -> ObjectError {
+pub(crate) fn object_error(error: RegExpError) -> ObjectError {
     match error {
         RegExpError::ParameterCount { .. } => ObjectError::ParameterCount,
-        RegExpError::Convert { parameter, error } => {
-            super::conversion_error(&parameters[parameter], error)
-        }
+        RegExpError::Convert { error } => super::conversion_error(error),
         RegExpError::Compile { message } => ObjectError::Engine(message),
         RegExpError::Array(error) => array_error(error),
         RegExpError::InvalidFormat
@@ -1206,10 +1200,10 @@ pub(crate) fn object_error(error: RegExpError, parameters: &[Variant]) -> Object
 }
 
 /// The text the parameter at `index` is read as.
-fn text_of(value: &Variant, parameter: usize) -> Result<TjsString, RegExpError> {
+fn text_of(value: &Variant) -> Result<TjsString, RegExpError> {
     value
         .to_string()
-        .map_err(|error| RegExpError::Convert { parameter, error })
+        .map_err(|error| RegExpError::Convert { error })
 }
 
 /// The flags a flags text names.
@@ -1314,10 +1308,10 @@ fn truth(value: &Variant) -> Result<bool, RegExpError> {
         Variant::Void => Ok(false),
         Variant::Integer(value) => Ok(*value != 0),
         Variant::Real(value) => Ok(*value != 0.0),
-        Variant::String(_) => Ok(value.to_integer().map_err(|error| RegExpError::Convert {
-            parameter: 1,
-            error,
-        })? != 0),
+        Variant::String(_) => Ok(value
+            .to_integer()
+            .map_err(|error| RegExpError::Convert { error })?
+            != 0),
         Variant::Octet(value) => Ok(!value.is_empty()),
         Variant::Object(value) => Ok(!value.is_null()),
     }

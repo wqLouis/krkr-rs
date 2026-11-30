@@ -151,7 +151,7 @@ fn answer(probe: &str, saved: &mut Option<String>) -> String {
 
 /// A refused conversion's raise.
 fn conversion(value: Variant, target: Target) -> Unwind {
-    Unwind::raised(Raise::Convert { to: target.name() }).with_value(&value)
+    Unwind::raised(Raise::Convert { to: target.name() }).with_text(value.readable())
 }
 
 /// The declaration failure as the call path makes it, before the message table

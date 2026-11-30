@@ -344,10 +344,10 @@ pub enum StringError {
     },
 
     /// A parameter has no conversion the rule needs.
+    ///
+    /// The failure names the operand the conversion was asked of.
     #[error("the parameter cannot be converted")]
     Convert {
-        /// The position of the parameter the rule read.
-        parameter: usize,
         /// The conversion that failed.
         error: VariantError,
     },
@@ -361,10 +361,9 @@ pub enum StringError {
     LengthOutOfRange,
 }
 
-impl StringError {
-    /// The failure a parameter's conversion answers.
-    fn convert(error: VariantError, parameter: usize) -> Self {
-        Self::Convert { parameter, error }
+impl From<VariantError> for StringError {
+    fn from(error: VariantError) -> Self {
+        Self::Convert { error }
     }
 }
 
@@ -402,23 +401,19 @@ fn parameter(parameters: &[Variant], index: usize, arity: Arity) -> Result<&Vari
         .ok_or(StringError::ParameterCount { arity })
 }
 
-/// The integer the parameter at `parameter` is read as.
-fn integer_of(value: &Variant, parameter: usize) -> Result<i64, StringError> {
-    value
-        .to_integer()
-        .map_err(|error| StringError::convert(error, parameter))
+/// The integer the value is read as.
+fn integer_of(value: &Variant) -> Result<i64, StringError> {
+    value.to_integer().map_err(StringError::from)
 }
 
-/// The text the parameter at `parameter` is read as.
-fn text_of(value: &Variant, parameter: usize) -> Result<TjsString, StringError> {
-    value
-        .to_string()
-        .map_err(|error| StringError::convert(error, parameter))
+/// The text the value is read as.
+fn text_of(value: &Variant) -> Result<TjsString, StringError> {
+    value.to_string().map_err(StringError::from)
 }
 
 /// `charAt`: the one unit at the position, or the empty text.
 fn char_at(target: &TjsString, index: &Variant) -> Result<Variant, StringError> {
-    let index = integer_of(index, 0)?;
+    let index = integer_of(index)?;
     let units = target.as_utf16();
     let length = i64::try_from(units.len()).map_err(|_| StringError::LengthOutOfRange)?;
     if index < 0 || index >= length {
@@ -439,14 +434,14 @@ fn index_of(
     parameters: &[Variant],
     arity: Arity,
 ) -> Result<Variant, StringError> {
-    let needle = text_of(parameter(parameters, 0, arity)?, 0)?;
+    let needle = text_of(parameter(parameters, 0, arity)?)?;
     // an empty text has no haystack and an empty needle has no length to find;
     // both answer the missing position
     if target.is_empty() || needle.is_empty() {
         return Ok(Variant::Integer(-1));
     }
     let start = match parameters.get(1) {
-        Some(value) => integer_of(value, 1)?,
+        Some(value) => integer_of(value)?,
         None => 0,
     };
     let length = i64::try_from(target.len()).map_err(|_| StringError::LengthOutOfRange)?;
@@ -489,7 +484,7 @@ fn substring(
     parameters: &[Variant],
     arity: Arity,
 ) -> Result<Variant, StringError> {
-    let start = integer_of(parameter(parameters, 0, arity)?, 0)?;
+    let start = integer_of(parameter(parameters, 0, arity)?)?;
     let units = target.as_utf16();
     let length = i64::try_from(units.len()).map_err(|_| StringError::LengthOutOfRange)?;
     if start < 0 || start >= length {
@@ -500,7 +495,7 @@ fn substring(
     let count = match parameters.get(1) {
         None => remaining,
         Some(value) => {
-            let count = integer_of(value, 1)?;
+            let count = integer_of(value)?;
             if count < 0 {
                 return Ok(Variant::String(TjsString::new()));
             }
@@ -562,7 +557,7 @@ fn reverse(target: &TjsString) -> TjsString {
 
 /// `repeat`: the text the given number of times.
 fn repeat(target: &TjsString, count: &Variant) -> Result<Variant, StringError> {
-    let count = integer_of(count, 0)?;
+    let count = integer_of(count)?;
     if count <= 0 || target.is_empty() {
         return Ok(Variant::String(TjsString::new()));
     }
@@ -587,10 +582,10 @@ fn repeat(target: &TjsString, count: &Variant) -> Result<Variant, StringError> {
 fn replace(target: &TjsString, parameters: &[Variant]) -> Result<Variant, StringError> {
     let pattern = &parameters[0];
     let Variant::Object(closure) = pattern else {
-        return Err(StringError::convert(
-            VariantError::Convert { to: "Object" },
-            0,
-        ));
+        return Err(StringError::from(VariantError::Convert {
+            to: "Object",
+            value: pattern.readable(),
+        }));
     };
     let Some(object) = closure.object() else {
         return Ok(Variant::Void);
@@ -688,7 +683,7 @@ fn format_string(format: &TjsString, parameters: &[Variant]) -> Result<TjsString
             None => return Err(StringError::FormatString),
             Some(&unit) if unit == STAR => {
                 at += 1;
-                let width = integer_of(parameter(parameters, next, Arity::AtLeast(0))?, next)?;
+                let width = integer_of(parameter(parameters, next, Arity::AtLeast(0))?)?;
                 next += 1;
                 if width < 0 {
                     return Err(StringError::FormatString);
@@ -708,7 +703,7 @@ fn format_string(format: &TjsString, parameters: &[Variant]) -> Result<TjsString
                     Some(&unit) if unit == STAR => {
                         at += 1;
                         let precision =
-                            integer_of(parameter(parameters, next, Arity::AtLeast(0))?, next)?;
+                            integer_of(parameter(parameters, next, Arity::AtLeast(0))?)?;
                         next += 1;
                         if precision < 0 { None } else { Some(precision) }
                     }
@@ -731,14 +726,14 @@ fn format_string(format: &TjsString, parameters: &[Variant]) -> Result<TjsString
             continue;
         }
         if kind == u16::from(b'c') || kind == u16::from(b's') {
-            let text = text_of(parameter(parameters, next, Arity::AtLeast(0))?, next)?;
+            let text = text_of(parameter(parameters, next, Arity::AtLeast(0))?)?;
             next += 1;
             let field = text_field(&text, kind == u16::from(b'c'), flag, width, precision)?;
             out.extend(field);
             continue;
         }
         if is_integer_kind(kind) {
-            let value = integer_of(parameter(parameters, next, Arity::AtLeast(0))?, next)?;
+            let value = integer_of(parameter(parameters, next, Arity::AtLeast(0))?)?;
             next += 1;
             let field = integer_field(kind, value, flag, zero, width, precision)?;
             out.extend(field.encode_utf16());
@@ -746,9 +741,7 @@ fn format_string(format: &TjsString, parameters: &[Variant]) -> Result<TjsString
         }
         if is_real_kind(kind) {
             let argument = parameter(parameters, next, Arity::AtLeast(0))?;
-            let value = argument
-                .to_real()
-                .map_err(|error| StringError::convert(error, next))?;
+            let value = argument.to_real().map_err(StringError::from)?;
             next += 1;
             let field = real_field(kind, value, flag, zero, width, precision)?;
             out.extend(field.encode_utf16());
@@ -1396,10 +1389,13 @@ mod tests {
         );
     }
 
-    /// A pattern that is not an object has no object form, and a pattern that is
-    /// the null object cannot serve the call, which leaves the answer empty.
+    /// A pattern that is not an object has no object form, and the refusal
+    /// quotes the pattern rather than the text it was searched in; a pattern
+    /// that is the null object cannot serve the call, which leaves the answer
+    /// empty.
     ///
     /// reference/cpp/core/tjs2/tjsInterCodeExec.cpp:2459-2474
+    /// reference/cpp/core/tjs2/tjsUtils.cpp:145-150
     #[test]
     fn replace_asks_the_pattern() {
         assert_eq!(
@@ -1407,8 +1403,10 @@ mod tests {
                 .call(&text("abc"), &[Variant::from("b"), Variant::from("x")])
                 .unwrap_err(),
             StringError::Convert {
-                parameter: 0,
-                error: VariantError::Convert { to: "Object" },
+                error: VariantError::Convert {
+                    to: "Object",
+                    value: text("(string)\"b\""),
+                },
             }
         );
         let null = Variant::Object(Closure::null());

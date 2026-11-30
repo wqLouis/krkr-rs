@@ -22,9 +22,11 @@
 //! exception, not here, because that is where the trace and the exception
 //! object are made.
 //!
-//! Which operand a conversion failure names follows the engine's own order:
-//! every operator converts its left operand first, except the remainder and the
-//! integer division, which read the divisor first.
+//! The order the operands are converted is the engine's: every operator converts
+//! its left operand first, except the remainder and the integer division, which
+//! read the divisor first. The order decides which refusal surfaces when both
+//! operands refuse, and a refusal names the operand it was asked of, so the
+//! message always quotes the value that could not convert.
 
 use std::cmp::Ordering;
 
@@ -79,7 +81,7 @@ fn apply_rule(
     out: &mut Variant,
 ) -> Result<(), Unwind> {
     let compound = |result: Result<Variant, VariantError>| -> Result<Variant, Unwind> {
-        result.map_err(|error| raised(error, left, right, operator))
+        result.map_err(refused_conversion)
     };
     match operator {
         Operator::LOr => {
@@ -114,7 +116,7 @@ fn apply_rule(
 pub fn step_up(value: &Variant) -> Result<Variant, Unwind> {
     match value.increment() {
         Ok(answer) => Ok(answer),
-        Err(error) => Err(step_failed(error, value)),
+        Err(error) => Err(step_failed(error)),
     }
 }
 
@@ -123,29 +125,25 @@ pub fn step_up(value: &Variant) -> Result<Variant, Unwind> {
 pub fn step_down(value: &Variant) -> Result<Variant, Unwind> {
     match value.decrement() {
         Ok(answer) => Ok(answer),
-        Err(error) => Err(step_failed(error, value)),
+        Err(error) => Err(step_failed(error)),
     }
 }
 
 /// The failure of a step: the conversion the operand refuses.
 #[cold]
 #[inline(never)]
-fn step_failed(error: VariantError, value: &Variant) -> Unwind {
-    refused_conversion(error, value)
+fn step_failed(error: VariantError) -> Unwind {
+    refused_conversion(error)
 }
 
 /// The value of `~self`.
 pub fn complement(value: &Variant) -> Result<Variant, Unwind> {
-    value
-        .complement()
-        .map_err(|error| refused_conversion(error, value))
+    value.complement().map_err(refused_conversion)
 }
 
 /// The value of `-self`.
 pub fn negate(value: &Variant) -> Result<Variant, Unwind> {
-    value
-        .negate()
-        .map_err(|error| refused_conversion(error, value))
+    value.negate().map_err(refused_conversion)
 }
 
 /// The value of `+self`: the number the value reads as, or the value itself when
@@ -159,7 +157,7 @@ pub fn to_number(value: &Variant) -> Result<Variant, Unwind> {
         _ => match value.to_number() {
             Ok(Number::Integer(number)) => Ok(Variant::Integer(number)),
             Ok(Number::Real(number)) => Ok(Variant::Real(number)),
-            Err(error) => Err(refused_conversion(error, value)),
+            Err(error) => Err(refused_conversion(error)),
         },
     }
 }
@@ -186,7 +184,7 @@ pub fn truth(value: &Variant) -> Result<bool, Unwind> {
 fn truth_text(value: &Variant) -> Result<bool, Unwind> {
     match value.to_integer() {
         Ok(number) => Ok(number != 0),
-        Err(error) => Err(refused_conversion(error, value)),
+        Err(error) => Err(refused_conversion(error)),
     }
 }
 
@@ -226,12 +224,8 @@ pub fn discern_equals(left: &Variant, right: &Variant) -> bool {
 /// count is the low six bits, which is what the hardware does with a shift count
 /// and what the variant's own shifts do.
 pub fn logical_shift_right(left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
-    let value = left
-        .to_integer()
-        .map_err(|error| refused_conversion(error, left))?;
-    let count = right
-        .to_integer()
-        .map_err(|error| refused_conversion(error, right))?;
+    let value = left.to_integer().map_err(refused_conversion)?;
+    let count = right.to_integer().map_err(refused_conversion)?;
     // the mask bounds the count to 0..=63, so the conversion cannot fail
     let count = (count & 63) as u32;
     // the value shifts as an unsigned integer and the bits are stored back into
@@ -263,7 +257,7 @@ fn ordering(left: &Variant, right: &Variant, wanted: Ordering) -> Result<bool, U
     match left.compare(right) {
         Ok(Some(order)) => Ok(order == wanted),
         Ok(None) => Ok(false),
-        Err(error) => Err(refused_conversion(error, left)),
+        Err(error) => Err(refused_conversion(error)),
     }
 }
 
@@ -272,9 +266,7 @@ fn ordering(left: &Variant, right: &Variant, wanted: Ordering) -> Result<bool, U
 /// A value that has no text is refused; an empty text answers zero, which is the
 /// terminator an empty text holds.
 pub fn character_code(value: &Variant) -> Result<Variant, Unwind> {
-    let text = value
-        .to_string()
-        .map_err(|error| refused_conversion(error, value))?;
+    let text = value.to_string().map_err(refused_conversion)?;
     let code = text.as_utf16().first().copied().unwrap_or(0);
     Ok(Variant::Integer(i64::from(code)))
 }
@@ -284,9 +276,7 @@ pub fn character_code(value: &Variant) -> Result<Variant, Unwind> {
 /// The code is truncated to a unit, and a code of zero is the empty text because
 /// a text ends at its first zero unit.
 pub fn character_from(value: &Variant) -> Result<Variant, Unwind> {
-    let code = value
-        .to_integer()
-        .map_err(|error| refused_conversion(error, value))?;
+    let code = value.to_integer().map_err(refused_conversion)?;
     // the code is stored into a unit, which keeps the low sixteen bits
     let units = [code as u16];
     Ok(Variant::String(TjsString::from(&units[..])))
@@ -294,64 +284,37 @@ pub fn character_from(value: &Variant) -> Result<Variant, Unwind> {
 
 /// The class name a value names, for `instanceof`.
 pub fn class_name(value: &Variant) -> Result<TjsString, Unwind> {
-    value
-        .to_string()
-        .map_err(|error| refused_conversion(error, value))
+    value.to_string().map_err(refused_conversion)
 }
 
-/// Integer division converts the divisor before the dividend and names the
-/// operand whose conversion failed.
+/// Integer division converts the divisor before the dividend.
 fn idivide(left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
-    let divisor = right
-        .to_integer()
-        .map_err(|error| refused_conversion(error, right))?;
-    let dividend = left
-        .to_integer()
-        .map_err(|error| refused_conversion(error, left))?;
-    Variant::idivide_integers(dividend, divisor).map_err(|error| {
-        raised(
-            error,
-            &Variant::Integer(dividend),
-            &Variant::Integer(divisor),
-            Operator::IDiv,
-        )
-    })
+    let divisor = right.to_integer().map_err(refused_conversion)?;
+    let dividend = left.to_integer().map_err(refused_conversion)?;
+    Variant::idivide_integers(dividend, divisor).map_err(refused_conversion)
 }
 
-/// Remainder converts the divisor before the dividend, rejects a zero divisor
-/// before converting the dividend, and names the operand whose conversion
-/// failed.
+/// Remainder converts the divisor before the dividend, and rejects a zero
+/// divisor before converting the dividend.
 fn remainder(left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
-    let divisor = right
-        .to_integer()
-        .map_err(|error| refused_conversion(error, right))?;
+    let divisor = right.to_integer().map_err(refused_conversion)?;
     if divisor == 0 {
         return Err(Unwind::raised(Raise::DivideByZero));
     }
-    let dividend = left
-        .to_integer()
-        .map_err(|error| refused_conversion(error, left))?;
-    Variant::remainder_integers(dividend, divisor).map_err(|error| {
-        raised(
-            error,
-            &Variant::Integer(dividend),
-            &Variant::Integer(divisor),
-            Operator::Mod,
-        )
-    })
+    let dividend = left.to_integer().map_err(refused_conversion)?;
+    Variant::remainder_integers(dividend, divisor).map_err(refused_conversion)
 }
 
-/// A variant failure as a raise, naming the operand the operator converts
-/// first.
-fn raised(error: VariantError, left: &Variant, right: &Variant, operator: Operator) -> Unwind {
-    let operand = if operator.right_first() { right } else { left };
-    refused_conversion(error, operand)
-}
-
-/// A variant failure as a raise, naming the value it was asked of.
-pub fn refused_conversion(error: VariantError, value: &Variant) -> Unwind {
+/// A variant failure as the raise an instruction answers with.
+///
+/// A refused conversion carries the operand it was asked of, so the raise quotes
+/// the value that could not convert and the instruction names no operand of its
+/// own.
+pub fn refused_conversion(error: VariantError) -> Unwind {
     match error {
-        VariantError::Convert { to } => Unwind::raised(Raise::Convert { to }).with_value(value),
+        VariantError::Convert { to, value } => {
+            Unwind::raised(Raise::Convert { to }).with_text(value)
+        }
         VariantError::DivideByZero => Unwind::raised(Raise::DivideByZero),
         VariantError::IntegerOutOfRange => Unwind::raised(Raise::IntegerOutOfRange),
     }
@@ -365,10 +328,11 @@ mod tests {
     use crate::Tjs2Engine;
     use crate::TjsValue;
     use crate::vm::runtime::exec::Fault;
+    use crate::vm::runtime::exec::throw::message_of;
     use crate::vm::runtime::object::{CustomObject, Dispatch};
     use crate::vm::runtime::octet::Octet;
     use crate::vm::runtime::test_support::vm_lock;
-    use crate::vm::runtime::variant::{Closure, conversion_message};
+    use crate::vm::runtime::variant::Closure;
 
     fn text(value: &str) -> Variant {
         Variant::String(TjsString::from(value))
@@ -734,23 +698,21 @@ mod tests {
         is(apply(Operator::LAnd, &integer(3), &text("b")), integer(0));
     }
 
-    /// A conversion the language refuses is a raise carrying the value it was
+    /// A conversion the language refuses is a raise quoting the operand it was
     /// asked of (`reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:146-163`).
+    ///
+    /// The operand is the null object: its form is the deterministic one, so the
+    /// text is the language's and not an address the test happened to run at.
     #[test]
-    fn a_refused_conversion_carries_the_value() {
-        match apply(Operator::BAnd, &object_value(), &integer(1)) {
-            Err(unwind) => {
-                assert!(
-                    matches!(unwind.fault(), Fault::Raised(Raise::Convert { .. })),
-                    "the failure is a conversion raise"
-                );
-                assert!(
-                    matches!(unwind.value(), Some(Variant::Object(_))),
-                    "the value travels"
-                );
-            }
-            Ok(value) => panic!("expected a conversion raise, got the value {value:?}"),
-        }
+    fn a_refused_conversion_names_the_operand_it_was_asked_of() {
+        let null = Variant::Object(Closure::null());
+        let unwind =
+            apply(Operator::BAnd, &null, &integer(1)).expect_err("the object cannot convert");
+        assert_eq!(unwind.fault(), Fault::Raised(Raise::Convert { to: "int" }));
+        assert_eq!(
+            unwind.text().map(ToString::to_string).as_deref(),
+            Some("(object)(object 0x0:0x0)")
+        );
     }
 
     /// The remainder and integer division name the operand whose conversion
@@ -762,20 +724,20 @@ mod tests {
         for operator in [Operator::Mod, Operator::IDiv] {
             let unwind =
                 apply(operator, &octet, &integer(3)).expect_err("the octet cannot convert");
-            let value = unwind.value().expect("the conversion names its operand");
             assert_eq!(unwind.fault(), Fault::Raised(Raise::Convert { to: "int" }));
-            assert!(discern_equals(value, &octet));
             assert_eq!(
-                conversion_message(&value.readable().to_string(), "int"),
+                quoted(&unwind),
                 "Cannot convert the variable type ((octet)<% 07 %> to int)"
             );
         }
 
-        let object = object_value();
+        let object = Variant::Object(Closure::null());
         for operator in [Operator::Mod, Operator::IDiv] {
             let unwind = apply(operator, &octet, &object).expect_err("the divisor cannot convert");
-            let value = unwind.value().expect("the conversion names its operand");
-            assert!(discern_equals(value, &object));
+            assert_eq!(
+                quoted(&unwind),
+                "Cannot convert the variable type ((object)(object 0x0:0x0) to int)"
+            );
         }
         raises(
             apply(Operator::Mod, &octet, &integer(0)),
@@ -783,8 +745,15 @@ mod tests {
         );
         let unwind = apply(Operator::IDiv, &octet, &integer(0))
             .expect_err("integer division converts the dividend before checking zero");
-        let value = unwind.value().expect("the conversion names its operand");
-        assert!(discern_equals(value, &octet));
+        assert_eq!(
+            quoted(&unwind),
+            "Cannot convert the variable type ((octet)<% 07 %> to int)"
+        );
+    }
+
+    /// The message the raise reads as.
+    fn quoted(unwind: &Unwind) -> String {
+        message_of(unwind)
     }
 
     /// `#` answers the first unit's code, and a value with no text is refused

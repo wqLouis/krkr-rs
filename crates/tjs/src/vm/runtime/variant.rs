@@ -144,9 +144,9 @@ fn handle_form(handle: Option<&Rc<dyn Dispatch>>) -> String {
     // the data address, not the fat pointer: its metadata half is Rust's, and
     // the object's form is one address per handle
     let mut form = format!("{:p}", Rc::as_ptr(handle) as *const ());
-    if let Some(class) = handle.class_names().first() {
-        form.push_str("[instance of class ");
-        form.push_str(&class.to_string());
+    if let Some(kind) = handle.text_type() {
+        form.push('[');
+        form.push_str(&kind.to_string());
         form.push(']');
     }
     form
@@ -382,6 +382,19 @@ impl Variant {
         trim_readable(form)
     }
 
+    /// The failure of a conversion this value refuses: the kind it was asked
+    /// for, and this value in the readable form a message quotes.
+    ///
+    /// The value the conversion was asked of is the one a message names, so
+    /// the failure carries it and no caller has to work out which operand it
+    /// was.
+    fn refused(&self, target: Target) -> VariantError {
+        VariantError::Convert {
+            to: target.name(),
+            value: self.readable(),
+        }
+    }
+
     /// The value as a text.
     ///
     /// The empty variant is the empty text, a number is its text, a text is
@@ -393,9 +406,7 @@ impl Variant {
             Self::Integer(value) => Ok(TjsString::from(&Number::Integer(*value))),
             Self::Real(value) => Ok(TjsString::from(&Number::Real(*value))),
             Self::String(text) => Ok(text.clone()),
-            Self::Octet(_) => Err(VariantError::Convert {
-                to: Target::Text.name(),
-            }),
+            Self::Octet(_) => Err(self.refused(Target::Text)),
             Self::Object(closure) => Ok(closure.form()),
         }
     }
@@ -414,16 +425,9 @@ impl Variant {
             Self::String(text) => match text.to_number() {
                 Ok(number) => Ok(number),
                 Err(NumberError::NotANumber) => Ok(Number::Integer(0)),
-                Err(NumberError::RealOutOfRange) => Err(VariantError::Convert {
-                    to: Target::Number.name(),
-                }),
+                Err(NumberError::RealOutOfRange) => Err(self.refused(Target::Number)),
             },
-            Self::Octet(_) => Err(VariantError::Convert {
-                to: Target::Number.name(),
-            }),
-            Self::Object(_) => Err(VariantError::Convert {
-                to: Target::Number.name(),
-            }),
+            Self::Octet(_) | Self::Object(_) => Err(self.refused(Target::Number)),
         }
     }
 
@@ -435,9 +439,7 @@ impl Variant {
     /// `2^63` when represented as a real.
     pub fn to_integer(&self) -> Result<i64, VariantError> {
         if matches!(self, Self::Object(_) | Self::Octet(_)) {
-            return Err(VariantError::Convert {
-                to: Target::Integer.name(),
-            });
+            return Err(self.refused(Target::Integer));
         }
         Ok(integer_of(self.to_number()?))
     }
@@ -445,9 +447,7 @@ impl Variant {
     /// The value as a real.
     pub fn to_real(&self) -> Result<f64, VariantError> {
         if matches!(self, Self::Object(_) | Self::Octet(_)) {
-            return Err(VariantError::Convert {
-                to: Target::Real.name(),
-            });
+            return Err(self.refused(Target::Real));
         }
         Ok(self.to_number()?.to_real())
     }
@@ -461,9 +461,7 @@ impl Variant {
             Self::Void => Ok(Octet::new()),
             Self::Octet(octet) => Ok(octet.clone()),
             Self::Integer(_) | Self::Real(_) | Self::String(_) | Self::Object(_) => {
-                Err(VariantError::Convert {
-                    to: Target::Octet.name(),
-                })
+                Err(self.refused(Target::Octet))
             }
         }
     }
@@ -656,9 +654,7 @@ impl Variant {
             Self::Integer(value) => Ok(Self::Integer(value.wrapping_add(1))),
             Self::Real(value) => Ok(Self::Real(value + 1.0)),
             Self::String(_) => self.incremented_text(),
-            Self::Octet(_) | Self::Object(_) => Err(VariantError::Convert {
-                to: Target::Number.name(),
-            }),
+            Self::Octet(_) | Self::Object(_) => Err(self.refused(Target::Number)),
         }
     }
 
@@ -681,9 +677,7 @@ impl Variant {
             Self::Integer(value) => Ok(Self::Integer(value.wrapping_sub(1))),
             Self::Real(value) => Ok(Self::Real(value - 1.0)),
             Self::String(_) => self.decremented_text(),
-            Self::Octet(_) | Self::Object(_) => Err(VariantError::Convert {
-                to: Target::Number.name(),
-            }),
+            Self::Octet(_) | Self::Object(_) => Err(self.refused(Target::Number)),
         }
     }
 
@@ -886,10 +880,16 @@ fn shift_count(count: i64) -> u32 {
 #[non_exhaustive]
 pub enum VariantError {
     /// The value has no representation of the kind a conversion asked for.
+    ///
+    /// The value is the operand whose conversion was refused, in the readable
+    /// form its message quotes: the operand that could not convert is the one a
+    /// message names, never the one beside it.
     #[error("the value cannot be converted to {to}")]
     Convert {
         /// The kind the conversion asked for, in the target word.
         to: &'static str,
+        /// The operand that has no such representation, in readable form.
+        value: TjsString,
     },
     /// A division or a remainder has a divisor of zero.
     #[error("division by zero")]
@@ -909,7 +909,8 @@ mod tests {
     use crate::Tjs2Engine;
     use crate::TjsValue;
     use crate::vm::runtime::exec::Fault;
-    use crate::vm::runtime::exec::throw::Unwind;
+    use crate::vm::runtime::exec::op::refused_conversion;
+    use crate::vm::runtime::exec::throw::{Unwind, message_of};
     use crate::vm::runtime::number::Number;
     use crate::vm::runtime::object::{CustomObject, MemberFlags, ObjectError};
     use crate::vm::runtime::octet::Octet;
@@ -984,6 +985,15 @@ mod tests {
     /// The object value over a dispatch.
     fn object_of(dispatch: &Rc<dyn Dispatch>) -> Variant {
         Variant::Object(Closure::new(Rc::clone(dispatch)))
+    }
+
+    /// The failure a conversion of `value` to `target` raises: the kind it
+    /// asked for and the operand that could not be read as it.
+    fn refused(value: &Variant, target: Target) -> VariantError {
+        VariantError::Convert {
+            to: target.name(),
+            value: value.readable(),
+        }
     }
 
     /// The answer of an operator as `kind: text`, so one comparison checks
@@ -1107,25 +1117,10 @@ mod tests {
         assert_eq!(Variant::Void.to_octet(), Ok(Octet::new()));
         assert!(Variant::Integer(1).to_octet().is_err());
         assert!(Variant::from("a").to_octet().is_err());
-        assert_eq!(
-            value.to_string(),
-            Err(VariantError::Convert {
-                to: Target::Text.name()
-            })
-        );
-        assert!(value.to_number().is_err());
-        assert_eq!(
-            value.to_integer(),
-            Err(VariantError::Convert {
-                to: Target::Integer.name()
-            })
-        );
-        assert_eq!(
-            value.to_real(),
-            Err(VariantError::Convert {
-                to: Target::Real.name()
-            })
-        );
+        assert_eq!(value.to_string(), Err(refused(&value, Target::Text)));
+        assert_eq!(value.to_number(), Err(refused(&value, Target::Number)));
+        assert_eq!(value.to_integer(), Err(refused(&value, Target::Integer)));
+        assert_eq!(value.to_real(), Err(refused(&value, Target::Real)));
     }
 
     /// The readable form is the engine's: the kind in parentheses and the
@@ -1219,24 +1214,9 @@ mod tests {
     fn an_object_has_no_number() {
         let dispatch: Rc<dyn Dispatch> = Rc::new(TestObject);
         let value = object_of(&dispatch);
-        assert_eq!(
-            value.to_number(),
-            Err(VariantError::Convert {
-                to: Target::Number.name()
-            })
-        );
-        assert_eq!(
-            value.to_integer(),
-            Err(VariantError::Convert {
-                to: Target::Integer.name()
-            })
-        );
-        assert_eq!(
-            value.to_real(),
-            Err(VariantError::Convert {
-                to: Target::Real.name()
-            })
-        );
+        assert_eq!(value.to_number(), Err(refused(&value, Target::Number)));
+        assert_eq!(value.to_integer(), Err(refused(&value, Target::Integer)));
+        assert_eq!(value.to_real(), Err(refused(&value, Target::Real)));
         let null = Variant::Object(Closure::null());
         assert!(null.to_number().is_err());
         assert!(null.to_integer().is_err());
@@ -1278,6 +1258,29 @@ mod tests {
                 .add(&Variant::from(Octet::new()))
                 .is_err()
         );
+    }
+
+    /// An octet has no text form, so adding one to a text is refused, and the
+    /// message quotes the octet rather than the text beside it — whichever side
+    /// the octet is on.
+    ///
+    /// reference/cpp/core/tjs2/tjsVariant.h:777-789
+    /// reference/cpp/core/tjs2/tjsVariant.h:1208-1222
+    /// The compiled engine aborts on this pair: its own text conversion
+    /// dereferences a null string for an octet, which is a defect in the
+    /// vendored tree that its owner leaves alone. The pair is therefore no
+    /// corpus case and is pinned here.
+    #[test]
+    fn a_text_and_an_octet_name_the_octet() {
+        let text = Variant::from("3.5");
+        let octet = Variant::from(Octet::from_slice(&[1, 2]));
+        for pair in [(&text, &octet), (&octet, &text)] {
+            let unwind = refused_conversion(pair.0.add(pair.1).expect_err("the octet has no text"));
+            assert_eq!(
+                message_of(&unwind),
+                "Cannot convert the variable type ((octet)<% 01 02 %> to string)"
+            );
+        }
     }
 
     // reference/cpp/core/tjs2/tjsVariant.cpp:1123-1202
@@ -1449,7 +1452,7 @@ mod tests {
         ] {
             assert!(matches!(
                 answer,
-                Err(VariantError::Convert { to }) if to == Target::Number.name()
+                Err(VariantError::Convert { to, .. }) if to == Target::Number.name()
             ));
         }
     }

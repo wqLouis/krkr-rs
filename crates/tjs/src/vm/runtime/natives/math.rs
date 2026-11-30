@@ -287,10 +287,10 @@ pub enum MathError {
     NotCallable,
 
     /// A parameter has no real.
+    ///
+    /// The failure names the operand the conversion was asked of.
     #[error("the value cannot be converted")]
     Convert {
-        /// The position of the parameter the rule read.
-        parameter: usize,
         /// The conversion that failed.
         #[source]
         error: VariantError,
@@ -298,13 +298,11 @@ pub enum MathError {
 }
 
 /// Maps a math failure onto the dispatch surface.
-pub(crate) fn object_error(error: MathError, arguments: &[Variant]) -> ObjectError {
+pub(crate) fn object_error(error: MathError) -> ObjectError {
     match error {
         MathError::ParameterCount { .. } => ObjectError::ParameterCount,
         MathError::NotCallable => ObjectError::CallNotServed,
-        MathError::Convert { parameter, error } => {
-            super::conversion_error(&arguments[parameter], error)
-        }
+        MathError::Convert { error } => super::conversion_error(error),
     }
 }
 
@@ -340,19 +338,18 @@ fn argument(arguments: &[Variant], index: usize, required: usize) -> Result<&Var
 /// The real value of the argument at `index`.
 fn real_argument(arguments: &[Variant], index: usize, required: usize) -> Result<f64, MathError> {
     let value = argument(arguments, index, required)?;
-    value.to_real().map_err(|error| MathError::Convert {
-        parameter: index,
-        error,
-    })
+    value
+        .to_real()
+        .map_err(|error| MathError::Convert { error })
 }
 
 /// The greatest parameter, or the negative infinity for none.
 fn maximum(arguments: &[Variant]) -> Result<Variant, MathError> {
     let mut greatest = f64::NEG_INFINITY;
-    for (parameter, argument) in arguments.iter().enumerate() {
+    for argument in arguments {
         let value = argument
             .to_real()
-            .map_err(|error| MathError::Convert { parameter, error })?;
+            .map_err(|error| MathError::Convert { error })?;
         if value.is_nan() {
             return Ok(Variant::Real(f64::NAN));
         }
@@ -368,10 +365,10 @@ fn maximum(arguments: &[Variant]) -> Result<Variant, MathError> {
 /// The smallest parameter, or the positive infinity for none.
 fn minimum(arguments: &[Variant]) -> Result<Variant, MathError> {
     let mut smallest = f64::INFINITY;
-    for (parameter, argument) in arguments.iter().enumerate() {
+    for argument in arguments {
         let value = argument
             .to_real()
-            .map_err(|error| MathError::Convert { parameter, error })?;
+            .map_err(|error| MathError::Convert { error })?;
         if value.is_nan() {
             return Ok(Variant::Real(f64::NAN));
         }

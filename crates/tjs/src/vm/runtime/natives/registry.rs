@@ -169,7 +169,7 @@ impl NativeRegistry {
     pub fn get(&self, name: &TjsString) -> Option<Variant> {
         self.classes
             .get(name)
-            .map(|class| object_value(Rc::clone(&class.object)))
+            .map(|class| class_value(Rc::clone(&class.object)))
     }
 
     /// Whether the global name denotes a class this registry publishes.
@@ -447,6 +447,10 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
         self.members.class_names()
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        Some(TjsString::from(format!("(native class) {}", self.name)))
+    }
+
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.members.add_class_name(name)
     }
@@ -558,9 +562,7 @@ impl Class for MathClass {
                     return Some(value);
                 }
                 Some(method(move |arguments, _objthis| {
-                    member
-                        .call(arguments)
-                        .map_err(|error| math_error(error, arguments))
+                    member.call(arguments).map_err(|error| math_error(error))
                 }))
             }
             MathRule::Random => {
@@ -569,7 +571,7 @@ impl Class for MathClass {
                     Ok(Variant::Real(random.borrow_mut().next_real()))
                 }))
             }
-            MathRule::RandomGenerator => Some(object_value(Rc::clone(&self.random_generator))),
+            MathRule::RandomGenerator => Some(class_value(Rc::clone(&self.random_generator))),
             MathRule::Finalize => Some(empty_method()),
         }
     }
@@ -585,9 +587,7 @@ impl Class for MathClass {
                 if member.constant().is_some() {
                     return Err(ObjectError::CallNotServed);
                 }
-                member
-                    .call(arguments)
-                    .map_err(|error| math_error(error, arguments))
+                member.call(arguments).map_err(|error| math_error(error))
             }
             MathRule::Random => Ok(Variant::Real(self.random.borrow_mut().next_real())),
             MathRule::RandomGenerator => Err(ObjectError::CallNotServed),
@@ -772,7 +772,7 @@ impl Class for DateClass {
             let mut date = Date { seconds: 0, offset };
             DateMember::GetTimezoneOffset
                 .call(&mut date, arguments)
-                .map_err(|error| date_error(error, arguments))
+                .map_err(|error| date_error(error))
         }))
     }
 
@@ -791,15 +791,14 @@ impl Class for DateClass {
                 };
                 member
                     .call(&mut date, arguments)
-                    .map_err(|error| date_error(error, arguments))
+                    .map_err(|error| date_error(error))
             }
             _ => Err(invalid_object_context()),
         }
     }
 
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
-        let date =
-            Date::new(arguments, self.offset()?).map_err(|error| date_error(error, arguments))?;
+        let date = Date::new(arguments, self.offset()?).map_err(|error| date_error(error))?;
         Ok(date_value(date))
     }
 }
@@ -1003,7 +1002,7 @@ struct TrackedRegExp {
 impl TrackedRegExp {
     /// The instance a construction makes.
     fn new(arguments: &[Variant], last: Weak<LastRegExp>) -> Result<Rc<Self>, ObjectError> {
-        let inner = RegExpObject::new(arguments).map_err(|error| regexp_error(error, arguments))?;
+        let inner = RegExpObject::new(arguments).map_err(|error| regexp_error(error))?;
         Ok(Rc::new_cyclic(|this| Self {
             inner,
             last,
@@ -1356,7 +1355,7 @@ impl Dispatch for DateObject {
             let mut date = state.borrow_mut();
             member
                 .call(&mut date, arguments)
-                .map_err(|error| date_error(error, arguments))
+                .map_err(|error| date_error(error))
         }))
     }
 
@@ -1409,7 +1408,7 @@ impl Dispatch for DateObject {
                     let mut date = state.borrow_mut();
                     member
                         .call(&mut date, arguments)
-                        .map_err(|error| date_error(error, arguments))
+                        .map_err(|error| date_error(error))
                 })
             };
             if !callback(&name, 0, &value) {
@@ -1467,7 +1466,7 @@ impl Dispatch for DateObject {
         let mut date = self.state.borrow_mut();
         member
             .call(&mut date, arguments)
-            .map_err(|error| date_error(error, arguments))
+            .map_err(|error| date_error(error))
     }
 }
 
@@ -1586,6 +1585,11 @@ fn invalid_context_method() -> Variant {
 /// The object value a dispatch object becomes.
 fn object_value(object: Rc<dyn Dispatch>) -> Variant {
     Variant::Object(Closure::bound(object))
+}
+
+/// The value a class object becomes: the class itself, with no receiver.
+fn class_value(object: Rc<dyn Dispatch>) -> Variant {
+    Variant::Object(Closure::new(object))
 }
 
 /// The instance value a construction makes.
@@ -1867,6 +1871,7 @@ mod tests {
     use crate::Tjs2Engine;
     use crate::vm::runtime::string::TjsString;
     use crate::vm::runtime::test_support::vm_lock;
+    use crate::vm::runtime::variant::Variant;
 
     /// Compares the Rust executor with the compiled engine's live answer.
     fn compare_script_answer(name: &str, script: &str) {
@@ -1881,6 +1886,31 @@ mod tests {
             .exec_script_rust(script, name)
             .map_err(|error| error.to_string());
         assert_eq!(rust, compiled, "{name}: the Rust executor's live answer");
+    }
+
+    /// A native class object's text names it as a native class, not as an
+    /// instance of its own class.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:236-242
+    /// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-210
+    #[test]
+    fn a_native_class_objects_text_names_the_class() {
+        let registry = NativeRegistry::new();
+        let class = registry
+            .get(&TjsString::from("Dictionary"))
+            .expect("the dictionary class is published");
+        let Variant::Object(closure) = class else {
+            panic!("a class object is an object value");
+        };
+        let object = closure.object().expect("the class object is present");
+        assert!(
+            closure.objthis().is_none(),
+            "a class object carries no receiver"
+        );
+        assert_eq!(
+            object.text_type(),
+            Some(TjsString::from("(native class) Dictionary"))
+        );
     }
 
     /// Every name the registry lists resolves through the same table, so a

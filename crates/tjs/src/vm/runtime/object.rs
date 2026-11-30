@@ -479,6 +479,20 @@ pub trait Dispatch {
     /// The class names the object carries.
     fn class_names(&self) -> Vec<TjsString>;
 
+    /// The type text the object's text form carries after its handle.
+    ///
+    /// A script object's text form names its class or says that it is code
+    /// with no class name of its own. An object whose text form names no type
+    /// answers `None`.
+    fn text_type(&self) -> Option<TjsString> {
+        if self.context().is_some() {
+            return Some(TjsString::from("unknown type"));
+        }
+        self.class_names()
+            .first()
+            .map(|class| TjsString::from(format!("instance of class {class}")))
+    }
+
     /// Adds a class name to the object.
     ///
     /// The names an object carries are how a class question is answered, so an
@@ -1646,6 +1660,14 @@ impl Dispatch for CustomObject {
         self.class_names.borrow().clone()
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        let names = self.class_names.borrow();
+        Some(match names.first() {
+            Some(class) => TjsString::from(format!("instance of class {class}")),
+            None => TjsString::from("unknown type"),
+        })
+    }
+
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.check_valid()?;
         self.class_names.borrow_mut().push(name.clone());
@@ -1725,6 +1747,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::{CustomObject, Dispatch, MemberFlags, ObjectError, PropertyCall};
+    use crate::vm::codegen::context::ContextType;
+    use crate::vm::runtime::exec::{Code, ContextObject};
     use crate::vm::runtime::string::TjsString;
     use crate::vm::runtime::variant::Variant;
 
@@ -2324,6 +2348,33 @@ mod tests {
         assert_eq!(object.is_instance_of(&name("Thing"), None), Ok(true));
         assert_eq!(object.is_instance_of(&name("Other"), None), Ok(false));
         assert_eq!(object.class_names(), vec![name("Widget"), name("Thing")]);
+    }
+
+    /// An object's type text is its first class name, and a plain object that
+    /// carries none is the engine's `unknown type`.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-210
+    /// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1977-1983
+    /// reference/krkr2/cpp/core/tjs2/tjsDebug.cpp:397-417
+    #[test]
+    fn an_objects_type_text_names_its_first_class_or_unknown() {
+        let named = CustomObject::new([name("Widget"), name("Thing")]);
+        assert_eq!(named.text_type(), Some(name("instance of class Widget")));
+        let unnamed = CustomObject::new(Vec::new());
+        assert_eq!(unnamed.text_type(), Some(name("unknown type")));
+    }
+
+    /// A context is code, so its text form says it has no class name of its
+    /// own even when it is a class.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-210
+    /// reference/krkr2/cpp/core/tjs2/tjsDebug.cpp:397-417
+    #[test]
+    fn a_code_contexts_type_text_is_unknown() {
+        let class = ContextObject::new(Code::default(), ContextType::Class, "Widget");
+        assert_eq!(class.text_type(), Some(name("unknown type")));
+        let function = ContextObject::new(Code::default(), ContextType::Function, "run");
+        assert_eq!(function.text_type(), Some(name("unknown type")));
     }
 
     // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1572-1585

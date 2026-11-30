@@ -479,16 +479,6 @@ impl Operator {
         }
     }
 
-    /// Whether the operator converts its right operand before its left one.
-    ///
-    /// Two operators do, and the order decides which operand a conversion
-    /// failure names: the remainder reads the divisor first and the integer
-    /// division does the same. Every other operator converts the left operand
-    /// first.
-    pub fn right_first(self) -> bool {
-        matches!(self, Self::Mod | Self::IDiv)
-    }
-
     /// The operand byte a decoded operator instruction carries this operator in.
     ///
     /// The byte is the operator's position in the language's operator table, so

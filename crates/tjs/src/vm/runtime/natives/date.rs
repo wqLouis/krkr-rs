@@ -430,13 +430,11 @@ impl DateMember {
             Self::SetMinutes => set_field(date, parameters, |fields| &mut fields.minute),
             Self::SetSeconds => set_field(date, parameters, |fields| &mut fields.second),
             Self::SetTime => {
-                date.seconds =
-                    seconds_from_milliseconds(parameters[0].to_integer().map_err(|error| {
-                        DateMemberError::Convert {
-                            parameter: 0,
-                            error,
-                        }
-                    })?);
+                date.seconds = seconds_from_milliseconds(
+                    parameters[0]
+                        .to_integer()
+                        .map_err(|error| DateMemberError::Convert { error })?,
+                );
                 Ok(Variant::Void)
             }
             Self::GetDate => get_field(date, |fields| fields.day),
@@ -451,9 +449,9 @@ impl DateMember {
             Self::Parse => {
                 let Variant::String(text) = &parameters[0] else {
                     return Err(DateMemberError::Convert {
-                        parameter: 0,
                         error: VariantError::Convert {
                             to: Target::Text.name(),
+                            value: parameters[0].readable(),
                         },
                     });
                 };
@@ -495,10 +493,7 @@ impl Date {
                 let mut fields = Fields {
                     year: year
                         .to_integer()
-                        .map_err(|error| DateMemberError::Convert {
-                            parameter: 0,
-                            error,
-                        })?,
+                        .map_err(|error| DateMemberError::Convert { error })?,
                     month: 0,
                     day: 1,
                     hour: 0,
@@ -520,10 +515,7 @@ impl Date {
                     if !matches!(value, Variant::Void) {
                         *slot = value
                             .to_integer()
-                            .map_err(|error| DateMemberError::Convert {
-                                parameter: position + 1,
-                                error,
-                            })?;
+                            .map_err(|error| DateMemberError::Convert { error })?;
                     }
                 }
                 local_seconds(&fields, offset)?
@@ -553,10 +545,7 @@ fn set_field(
 ) -> Result<Variant, DateMemberError> {
     let value = parameters[0]
         .to_integer()
-        .map_err(|error| DateMemberError::Convert {
-            parameter: 0,
-            error,
-        })?;
+        .map_err(|error| DateMemberError::Convert { error })?;
     let mut fields = local_fields(date.seconds, date.offset)?;
     *select(&mut fields) = value;
     date.seconds = local_seconds(&fields, date.offset)?;
@@ -583,10 +572,10 @@ pub enum DateMemberError {
     #[error(transparent)]
     Date(#[from] DateError),
     /// A parameter has no conversion the rule needs.
+    ///
+    /// The failure names the operand the conversion was asked of.
     #[error("the value cannot be converted")]
     Convert {
-        /// The position of the parameter the rule read.
-        parameter: usize,
         /// The conversion that failed.
         #[source]
         error: VariantError,
@@ -594,7 +583,7 @@ pub enum DateMemberError {
 }
 
 /// Maps a date member failure onto the dispatch surface.
-pub(crate) fn object_error(error: DateMemberError, arguments: &[Variant]) -> ObjectError {
+pub(crate) fn object_error(error: DateMemberError) -> ObjectError {
     match error {
         DateMemberError::ParameterCount { .. } => ObjectError::ParameterCount,
         DateMemberError::Date(DateError::CannotParse) => {
@@ -603,9 +592,7 @@ pub(crate) fn object_error(error: DateMemberError, arguments: &[Variant]) -> Obj
         DateMemberError::Date(DateError::InvalidTimestamp) => {
             ObjectError::Engine(TjsString::from("Invalid value for date/time"))
         }
-        DateMemberError::Convert { parameter, error } => {
-            super::conversion_error(&arguments[parameter], error)
-        }
+        DateMemberError::Convert { error } => super::conversion_error(error),
     }
 }
 

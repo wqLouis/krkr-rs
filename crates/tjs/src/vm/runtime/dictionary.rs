@@ -491,7 +491,7 @@ fn array_count(object: &dyn Dispatch) -> Result<usize, StructError> {
     let count = object.prop_get(&TjsString::from("count"), MemberFlags::NONE, None)?;
     let count = count
         .to_integer()
-        .map_err(|error| StructError::Members(conversion_error(&count, error)))?;
+        .map_err(|error| StructError::Members(conversion_error(error)))?;
     if count < 0 {
         return Err(StructError::Members(ObjectError::CallNotServed));
     }
@@ -1359,7 +1359,7 @@ impl DictionaryMember {
                     Some(value) => value
                         .to_integer()
                         .map(|number| number != 0)
-                        .map_err(|error| conversion_error(value, error))?,
+                        .map_err(|error| conversion_error(error))?,
                 };
                 source_object(&arguments[0])?;
                 assign_into(receiver.object, &arguments[0], clear)
@@ -1400,30 +1400,24 @@ impl DictionaryMember {
 fn source_object(value: &Variant) -> Result<(), ObjectError> {
     match value {
         Variant::Object(_) => Ok(()),
-        _ => Err(conversion_error(
-            value,
-            VariantError::Convert {
-                to: Target::Object.name(),
-            },
-        )),
+        _ => Err(conversion_error(VariantError::Convert {
+            to: Target::Object.name(),
+            value: value.readable(),
+        })),
     }
 }
 
 /// The text a required argument names.
 fn argument_text(arguments: &[Variant], index: usize) -> Result<TjsString, ObjectError> {
     let value = arguments.get(index).ok_or(ObjectError::ParameterCount)?;
-    value
-        .to_string()
-        .map_err(|error| conversion_error(value, error))
+    value.to_string().map_err(|error| conversion_error(error))
 }
 
 /// The text an optional argument names; an absent or empty argument is empty.
 fn optional_text(value: Option<&Variant>) -> Result<TjsString, ObjectError> {
     match value {
         None | Some(Variant::Void) => Ok(TjsString::new()),
-        Some(value) => value
-            .to_string()
-            .map_err(|error| conversion_error(value, error)),
+        Some(value) => value.to_string().map_err(|error| conversion_error(error)),
     }
 }
 
@@ -1686,7 +1680,7 @@ pub fn assign_into(
             let name = array_element(&**object, index)?;
             let name = name
                 .to_string()
-                .map_err(|error| StructError::Members(conversion_error(&name, error)))?;
+                .map_err(|error| StructError::Members(conversion_error(error)))?;
             index += 1;
             if index >= count {
                 break;

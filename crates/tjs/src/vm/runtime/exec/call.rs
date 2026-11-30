@@ -78,7 +78,7 @@ use super::instruction::{Argument, Arguments, Call, Name, Slot};
 use super::member::{member_not_found, text_of};
 use super::super_class::MemberFault;
 use super::throw::Unwind;
-use super::{ContextObject, Fault, Machine, Raise};
+use super::{ContextObject, Fault, Machine, Raise, op, throw};
 
 /// The member an array answers its length with.
 const ARRAY_COUNT: &str = "count";
@@ -500,9 +500,7 @@ fn string_call(
 ) -> Result<Variant, Unwind> {
     let member = StringMember::lookup(name).ok_or_else(|| member_not_found(name))?;
     gather_with(machine, argv, |arguments| {
-        member
-            .call(text, arguments)
-            .map_err(|error| string_fault(error, arguments))
+        member.call(text, arguments).map_err(string_fault)
     })
 }
 
@@ -511,14 +509,11 @@ fn string_call(
 /// The failures of a member's own rule are the engine's own messages: a count it
 /// does not accept, a format string it cannot read, and a value it cannot
 /// convert.
-fn string_fault(error: StringError, arguments: &[Variant]) -> Unwind {
+fn string_fault(error: StringError) -> Unwind {
     match error {
         StringError::ParameterCount { .. } => Raise::ParameterCount.into(),
         StringError::FormatString => Raise::FormatString.into(),
-        StringError::Convert { parameter, error } => {
-            let value = arguments.get(parameter).cloned().unwrap_or(Variant::Void);
-            super::op::refused_conversion(error, &value)
-        }
+        StringError::Convert { error } => super::op::refused_conversion(error),
         StringError::LengthOutOfRange => Raise::RangeError.into(),
     }
 }
@@ -548,7 +543,7 @@ fn octet_fault(error: OctetError, arguments: &[Variant]) -> Unwind {
     match error {
         OctetError::InvalidParameter { parameter } => {
             let value = arguments.get(parameter).cloned().unwrap_or(Variant::Void);
-            Unwind::raised(Raise::Convert { to: "String" }).with_value(&value)
+            throw::conversion_refused("String", &value)
         }
         OctetError::ParameterCount { .. } => Raise::ParameterCount.into(),
         OctetError::Pack(PackError::UnknownTemplate) => Raise::UnknownPackTemplate.into(),
@@ -630,9 +625,7 @@ fn splice_array(arguments: &mut Vec<Variant>, frame: &Frame, slot: Slot) -> Resu
     }
     let objthis = closure.objthis().map(|handle| &**handle);
     let count = object.prop_get(&TjsString::from(ARRAY_COUNT), MemberFlags::NONE, objthis)?;
-    let count = count
-        .to_integer()
-        .map_err(|error| super::op::refused_conversion(error, &count))?;
+    let count = count.to_integer().map_err(op::refused_conversion)?;
     let count =
         usize::try_from(count).map_err(|_| Fault::Broken("an array's count is out of range"))?;
     for index in 0..count {
@@ -665,7 +658,7 @@ fn splice_caller(arguments: &mut Vec<Variant>, argv: Argv<'_>, code: &Code) -> R
 fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
     match value {
         Variant::Object(closure) => Ok(closure),
-        _ => Err(Unwind::raised(Raise::Convert { to: "Object" }).with_value(value)),
+        _ => Err(throw::conversion_refused("Object", value)),
     }
 }
 
@@ -775,7 +768,7 @@ fn lookup_fault(error: ObjectError, name: &TjsString) -> Unwind {
 
 /// The raise for an expansion whose value is not an array.
 fn not_an_array(value: &Variant) -> Unwind {
-    Unwind::raised(Raise::Convert { to: "Array" }).with_value(value)
+    throw::conversion_refused("Array", value)
 }
 
 #[cfg(test)]
