@@ -428,13 +428,18 @@ impl Variant {
     }
 
     /// The value as an integer, with a real truncated toward zero.
+    ///
+    /// A real outside the inclusive lower and exclusive upper integer bounds,
+    /// including an infinity or not-a-number, converts to [`i64::MIN`]. The
+    /// upper bound is exclusive because the greatest integer rounds up to
+    /// `2^63` when represented as a real.
     pub fn to_integer(&self) -> Result<i64, VariantError> {
         if matches!(self, Self::Object(_) | Self::Octet(_)) {
             return Err(VariantError::Convert {
                 to: Target::Integer.name(),
             });
         }
-        integer_of(self.to_number()?)
+        Ok(integer_of(self.to_number()?))
     }
 
     /// The value as a real.
@@ -788,13 +793,22 @@ impl Variant {
 }
 
 /// The integer a number converts to, with the language's truncation.
-fn integer_of(number: Number) -> Result<i64, VariantError> {
-    match number.to_integer() {
-        Ok(integer) => Ok(integer),
-        Err(NumberError::RealOutOfRange) => Err(VariantError::IntegerOutOfRange),
-        Err(NumberError::NotANumber) => Err(VariantError::Convert {
-            to: Target::Integer.name(),
-        }),
+fn integer_of(number: Number) -> i64 {
+    match number {
+        Number::Integer(value) => value,
+        Number::Real(value) => integer_of_real(value),
+    }
+}
+
+/// The integer a real converts to, truncating toward zero.
+///
+/// Values outside the integer bounds and not-a-number both answer the lowest
+/// integer.
+fn integer_of_real(value: f64) -> i64 {
+    if (i64::MIN as f64..i64::MAX as f64).contains(&value) {
+        value as i64
+    } else {
+        i64::MIN
     }
 }
 
@@ -892,12 +906,15 @@ mod tests {
     use std::rc::Rc;
 
     use super::{Closure, Dispatch, Target, Variant, VariantError, conversion_message};
+    use crate::Tjs2Engine;
+    use crate::TjsValue;
     use crate::vm::runtime::exec::Fault;
     use crate::vm::runtime::exec::throw::Unwind;
     use crate::vm::runtime::number::Number;
     use crate::vm::runtime::object::{CustomObject, MemberFlags, ObjectError};
     use crate::vm::runtime::octet::Octet;
     use crate::vm::runtime::string::TjsString;
+    use crate::vm::runtime::test_support::vm_lock;
 
     /// A stand-in for an object of the object model.
     struct TestObject;
@@ -1030,6 +1047,54 @@ mod tests {
         assert_eq!(word.to_integer(), Ok(0));
         assert_eq!(word.to_real(), Ok(0.0));
         assert!(matches!(word.to_number(), Ok(Number::Integer(0))));
+    }
+
+    // reference/cpp/core/tjs2/tjsVariant.h:862-879
+    // reference/cpp/core/tjs2/tjsVariant.cpp:460-465
+    #[test]
+    fn a_real_conversion_has_the_machine_boundaries() {
+        let _lock = vm_lock();
+        let upper = i64::MAX as f64;
+        let lower = i64::MIN as f64;
+        for (expression, value) in [
+            ("(real)9223372036854775807", upper),
+            ("0x1.0000000000001p63", f64::from_bits(upper.to_bits() + 1)),
+            ("0x1.fffffffffffffp62", f64::from_bits(upper.to_bits() - 1)),
+            ("-0x1p63", lower),
+            ("-0x1.0000000000001p63", f64::from_bits(lower.to_bits() + 1)),
+            ("-0x1.fffffffffffffp62", f64::from_bits(lower.to_bits() - 1)),
+            ("-0.0", -0.0),
+            ("0.0 / 0.0", f64::NAN),
+            ("1.0 / 0.0", f64::INFINITY),
+            ("-1.0 / 0.0", f64::NEG_INFINITY),
+            (
+                "0x1.bc16d674ec800p+59",
+                1_000_000_000_000_000_000_i64 as f64,
+            ),
+            (
+                "0x1.c6bf526340007p+49",
+                f64::from_bits(0x430c_6bf5_2634_0007),
+            ),
+            (
+                "0x1.5af1d78b58c40p+66",
+                f64::from_bits(0x4415_af1d_78b5_8c40),
+            ),
+        ] {
+            let script = format!("function w(x) {{ return x; }}\nreturn (int)w({expression});");
+            let engine = Tjs2Engine::new().expect("the compiled engine starts");
+            let answer = engine
+                .exec_script_cpp(&script, "real_integer_boundary")
+                .expect("the compiled engine answers the conversion");
+            drop(engine);
+            let TjsValue::Integer(expected) = answer else {
+                panic!("the compiled engine answered {answer:?} for {expression}");
+            };
+            assert_eq!(
+                Variant::Real(value).to_integer(),
+                Ok(expected),
+                "the real {value:?} converts like {expression}"
+            );
+        }
     }
 
     // reference/cpp/core/tjs2/tjsVariant.h:810-841

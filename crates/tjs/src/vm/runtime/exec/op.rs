@@ -15,7 +15,7 @@
 //!
 //! # The failures
 //!
-//! A conversion the language refuses, a divisor of zero and an integer result
+//! A conversion the language refuses, a divisor of zero and an integer quotient
 //! that does not fit are the three ways an instruction fails. Each becomes a
 //! [`Raise`] carrying the value that failed and, for a conversion, the kind it
 //! asked for. The text a script reads is built where the raise becomes a script
@@ -362,9 +362,12 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::Tjs2Engine;
+    use crate::TjsValue;
     use crate::vm::runtime::exec::Fault;
     use crate::vm::runtime::object::{CustomObject, Dispatch};
     use crate::vm::runtime::octet::Octet;
+    use crate::vm::runtime::test_support::vm_lock;
     use crate::vm::runtime::variant::{Closure, conversion_message};
 
     fn text(value: &str) -> Variant {
@@ -419,6 +422,35 @@ mod tests {
             Ok(value) => panic!("expected {expected:?}, got the value {value:?}"),
             Err(unwind) => assert_eq!(unwind.fault(), Fault::Raised(expected)),
         }
+    }
+
+    /// Runs one script through both executors and compares the Rust answer with
+    /// the compiled engine's live answer.
+    fn compare_script_answer(script: &str) -> Result<TjsValue, String> {
+        let engine = Tjs2Engine::new().expect("the compiled engine starts");
+        let compiled = engine
+            .exec_script_cpp(script, "real_integer_conversion")
+            .map_err(|error| error.to_string());
+        drop(engine);
+
+        let engine = Tjs2Engine::new().expect("the Rust engine starts");
+        let rust = engine
+            .exec_script_rust(script, "real_integer_conversion")
+            .map_err(|error| error.to_string());
+        assert_eq!(rust, compiled, "the Rust executor's live answer");
+        compiled
+    }
+
+    /// The cast, bitwise and compound-assignment forms of one conversion.
+    fn conversion_forms(expression: &str) -> [(&'static str, String); 3] {
+        [
+            ("cast", format!("return (int)w({expression});")),
+            ("bitwise", format!("return w({expression}) & w(1);")),
+            (
+                "compound",
+                format!("var value = w({expression}); value &= w(1); return value;"),
+            ),
+        ]
     }
 
     /// A value is true when it is not zero, and the empty variant is never true
@@ -566,6 +598,121 @@ mod tests {
         is(apply(Operator::BOr, &integer(4), &integer(3)), integer(7));
         is(apply(Operator::BXor, &integer(4), &integer(3)), integer(7));
         is(apply(Operator::Sal, &integer(1), &integer(2)), integer(4));
+    }
+
+    /// Real-to-integer conversion uses the machine's truncation and out-of-range
+    /// answer in a cast, a bitwise operator and a compound assignment.
+    ///
+    /// reference/cpp/core/tjs2/tjsVariant.h:862-879 — `AsInteger` converts a real
+    /// with the machine cast; reference/cpp/core/tjs2/tjsVariant.cpp:460-465 —
+    /// `ToInteger` stores that answer; reference/cpp/core/tjs2/tjsVariant.cpp:976-981
+    /// — `&=` converts both operands through `AsInteger`.
+    #[test]
+    fn real_integer_boundaries_match_the_engine() {
+        let _lock = vm_lock();
+        for (name, expression, expected) in [
+            (
+                "greatest integer widened to a real",
+                "(real)9223372036854775807",
+                i64::MIN,
+            ),
+            (
+                "next real above the greatest integer",
+                "0x1.0000000000001p63",
+                i64::MIN,
+            ),
+            (
+                "greatest real below the upper bound",
+                "0x1.fffffffffffffp62",
+                9_223_372_036_854_774_784,
+            ),
+            ("lowest integer as a real", "-0x1p63", i64::MIN),
+            (
+                "next real below the lowest integer",
+                "-0x1.0000000000001p63",
+                i64::MIN,
+            ),
+            (
+                "next real above the lowest integer",
+                "-0x1.fffffffffffffp62",
+                -9_223_372_036_854_774_784,
+            ),
+            ("negative zero", "-0.0", 0),
+            ("not-a-number", "0.0 / 0.0", i64::MIN),
+            ("positive infinity", "1.0 / 0.0", i64::MIN),
+            ("negative infinity", "-1.0 / 0.0", i64::MIN),
+            (
+                "a real that truncates to 1e18",
+                "0x1.bc16d674ec800p+59",
+                1_000_000_000_000_000_000,
+            ),
+            (
+                "a real with a fractional part",
+                "0x1.c6bf526340007p+49",
+                1_000_000_000_000_000,
+            ),
+            ("a huge real", "0x1.5af1d78b58c40p+66", i64::MIN),
+        ] {
+            for (form, body) in conversion_forms(expression) {
+                let script = format!("function w(x) {{ return x; }}\n{body}");
+                let answer = compare_script_answer(&script);
+                let expected = if form == "cast" {
+                    expected
+                } else {
+                    expected & 1
+                };
+                assert_eq!(
+                    answer,
+                    Ok(TjsValue::Integer(expected)),
+                    "{name} through {form}"
+                );
+            }
+        }
+    }
+
+    /// Genuine conversion refusals keep their typed path, while a text that is
+    /// not a number still reads as zero.
+    ///
+    /// reference/cpp/core/tjs2/tjsVariant.h:862-879 — objects and octets raise a
+    /// conversion error; reference/cpp/core/tjs2/tjsVariantString.cpp:457-466 —
+    /// text parses as a number and a non-number reads as zero.
+    #[test]
+    fn integer_conversion_controls_match_the_engine() {
+        let _lock = vm_lock();
+        for (name, expression, expected) in [
+            (
+                "octet",
+                "<%01%>",
+                TjsValue::String(String::from(
+                    "Cannot convert the variable type ((octet)<% 01 %> to int)",
+                )),
+            ),
+            (
+                "object",
+                "null",
+                TjsValue::String(String::from(
+                    "Cannot convert the variable type ((object)(object 0x0:0x0) to int)",
+                )),
+            ),
+            ("non-number text", "\"abc\"", TjsValue::Integer(0)),
+            ("malformed numeric text", "\"0x\"", TjsValue::Integer(0)),
+            (
+                "overflowing integer text",
+                "\"9223372036854775808\"",
+                TjsValue::Integer(i64::MIN),
+            ),
+            (
+                "huge real text",
+                "\"0x1.5af1d78b58c40p+66\"",
+                TjsValue::Integer(i64::MIN),
+            ),
+        ] {
+            let script = format!(
+                "function w(x) {{ return x; }}\ntry {{ return (int)w({expression}); }} \
+                 catch (raised) {{ return raised.message; }}"
+            );
+            assert_eq!(compare_script_answer(&script), Ok(expected), "{name}");
+        }
     }
 
     /// `||=` and `&&=` answer an integer, not the operand that decided the
