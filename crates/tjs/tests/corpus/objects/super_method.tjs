@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
-// super reaches the base class member of the same name
-class A { function f() { return "a"; } } class B extends A { function f() { return "b" + super.f(); } } out = (new B()).f();

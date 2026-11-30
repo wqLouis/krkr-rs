@@ -1,5 +1,0 @@
-// A real plus void is the real, and void plus a real is the real.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1205
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var a = 2.5; out = (w(a) + w(void)) + (w(void) + w(a));

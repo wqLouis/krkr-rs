@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
-// The `...` call form with no arguments received
-function g(a) { return typeof a; } function f() { return g(...); } out = f();

@@ -62,7 +62,6 @@ use super::input::{MB_LEFT, MOUSE_BUTTONS, mouse_button, shift_flags, vk_from_in
 use crate::native_util::{args, report_error, set_bool, set_int, set_null, set_void};
 use crate::natives::system::{resolve, value_as_i64};
 use crate::natives::visual::{clear_layer_focus, focus_layer};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// The `on*` owner hooks, in reference order (test/documentation copy of the
@@ -185,7 +184,6 @@ fn is_truthy(value: &TjsValue) -> bool {
         TjsValue::Integer(v) => *v != 0,
         TjsValue::Real(v) => *v != 0.0,
         TjsValue::String(v) => !v.is_empty(),
-        TjsValue::Octet(bytes) => !bytes.is_empty(),
         TjsValue::Object | TjsValue::Retained(_) => true,
     }
 }
@@ -227,10 +225,8 @@ fn emit_retained(host: &Tjs2Engine, out: *mut Value, id: Tjs2ValueId) {
 }
 
 /// Evaluate an expression and retain an object result.
-fn eval_object(ctx: &CompatCtx, expression: &str, what: &str) -> Option<DetachedValue> {
-    // SAFETY: `ctx` is only created for a bound, live engine.
-    let host = unsafe { ctx.engine() };
-    match ScriptScope::new(host, ctx).evaluate(expression, what, ScriptOptions::default()) {
+fn eval_object(host: &Tjs2Engine, expression: &str, what: &str) -> Option<DetachedValue> {
+    match host.eval_retained(expression, what) {
         Ok(RetainedValue::Object(object)) => Some(object),
         Ok(_) => None,
         Err(error) => {
@@ -549,8 +545,11 @@ extern "C" fn bitmap_get(
         emit_retained(resolved.engine(), out, id);
         return 0;
     }
-    let ctx = resolved.ctx();
-    let Some(created) = eval_object(&ctx, "new Bitmap(0, 0)", "BitmapLayerTreeOwner.bitmap") else {
+    let Some(created) = eval_object(
+        resolved.engine(),
+        "new Bitmap(0, 0)",
+        "BitmapLayerTreeOwner.bitmap",
+    ) else {
         set_void(out);
         return 0;
     };

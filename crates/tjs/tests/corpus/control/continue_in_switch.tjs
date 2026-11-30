@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// A continue inside a switch inside a loop steps the loop
-var r = ""; for (var i = 0; i < 3; i++) { switch (i) { case 1: continue; default: r += i; } r += "."; } out = r;

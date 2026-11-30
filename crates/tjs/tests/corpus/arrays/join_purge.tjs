@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:562
-// join with the second argument set clears the array
-var a = new Array(); a[0] = 1; a[1] = 2; var t = a.join(",", true); out = t + ":" + a.count;

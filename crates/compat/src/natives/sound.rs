@@ -149,13 +149,12 @@ use tjs::{
 
 use crate::collections::Map;
 use crate::native_util::{
-    callback_args, host_ref, inst_mut, inst_ref, object_is_valid, report_error, set_int, set_void,
-    value_as_string, value_ref,
+    callback_args, host_ref, inst_mut, inst_ref, report_error, set_int, set_void, value_as_string,
+    value_ref,
 };
 use crate::natives::construct;
 use crate::natives::event::event_object;
 use crate::natives::system::{resolve, set_string_out, value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -716,8 +715,8 @@ fn set_retained_out(out: *mut Value, id: Tjs2ValueId) {
 
 /// Evaluate `expr` and return the resulting object, retained; `None` when the
 /// expression did not yield an object.
-fn eval_object(scripts: &ScriptScope<'_>, expr: &str, what: &str) -> Option<DetachedValue> {
-    match scripts.evaluate(expr, what, ScriptOptions::default()) {
+fn eval_object(host: &Tjs2Engine, expr: &str, what: &str) -> Option<DetachedValue> {
+    match host.eval_retained(expr, what) {
         Ok(RetainedValue::Object(object)) => Some(object),
         Ok(_) => None,
         Err(error) => {
@@ -2155,12 +2154,6 @@ fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
             object.action_owner = Some(action);
         });
     };
-    // A buffer whose action was released runs nothing and answers void.
-    if !object_is_valid(host, &action) {
-        restore(action);
-        set_void(out);
-        return 0;
-    }
     let raw_args = callback_args(argv, argc);
     if raw_args.len() < required_args {
         restore(action);
@@ -2188,12 +2181,16 @@ fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
     // consumes that retention while copying the argument, so dropping `event`
     // afterwards is an idempotent no-op.
     let event_id = event.raw_id().as_ptr() as u64;
-    // The reference never inspects this `FuncCall` result
-    // (`EventIntf.h:227-234`): a plain object without an `action` member, a
-    // throwing callback, and an already-invalidated action owner are all
-    // swallowed by the delivery seam. The call must still happen; only its
-    // failure is ignored.
-    drop(host.call_member(action.raw_id(), "action", &[TjsValue::Retained(event_id)]));
+    if let Err(error) = host.call_member(action.raw_id(), "action", &[TjsValue::Retained(event_id)])
+    {
+        // The reference never inspects this `FuncCall` result
+        // (`EventIntf.h:227-234`): a plain object without an `action` member,
+        // a throwing callback, and an already-invalidated action owner are
+        // all swallowed by the delivery seam — nothing is logged. Keep it at
+        // `debug` so a per-tick invalidation cannot spam the warning log
+        // while the failure is still visible under `RUST_LOG=debug`.
+        log::debug!("WaveSoundBuffer.{what}: action dispatch failed: {error}");
+    }
     drop(event);
     drop(member_retained);
     restore(action);
@@ -2514,7 +2511,6 @@ extern "C" fn sound_flags_get(
     with_sound!(engine, instance, "flags", out_error, |ctx, services, id| {
         // SAFETY: the caller resolved `ctx` from the installed binding.
         let host = unsafe { ctx.engine() };
-        let scripts = ScriptScope::new(host, &ctx);
         // Reference `GetWaveFlagsObjectNoAddRef`: one proxy per buffer,
         // built from the owning buffer and cached.
         let cached = with_object(services, id, |object, _mixer| {
@@ -2525,7 +2521,7 @@ extern "C" fn sound_flags_get(
             Some(raw) => raw,
             None => {
                 let object = match eval_object(
-                    &scripts,
+                    host,
                     &format!("new WaveFlags({id})"),
                     "WaveSoundBuffer.flags",
                 ) {
@@ -3411,13 +3407,12 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // name and alias it onto the class, keeping the global namespace clean.
     phase_vocoder::register(ctx)?;
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    ScriptScope::new(unsafe { ctx.engine() }, ctx)
-        .run(
+    unsafe { ctx.engine() }
+        .exec_script(
             "if(typeof WaveSoundBuffer.PhaseVocoder == \"undefined\"){\
                  WaveSoundBuffer.PhaseVocoder = __TvpPhaseVocoder;\
              }",
             "WaveSoundBuffer_PhaseVocoder",
-            ScriptOptions::default(),
         )
         .map_err(|error| {
             CompatError::Register(format!("register WaveSoundBuffer.PhaseVocoder: {error}"))

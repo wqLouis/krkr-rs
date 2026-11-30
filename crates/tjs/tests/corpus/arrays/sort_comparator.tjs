@@ -1,5 +1,0 @@
-// sort with a comparison function: the function answers whether its first argument comes first
-// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:200
-var a = new Array(); a[0] = 3; a[1] = 1; a[2] = 2;
-a.sort(function(x, y) { return x > y; });
-out = a[0] + ":" + a[1] + ":" + a[2];

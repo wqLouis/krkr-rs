@@ -38,7 +38,6 @@ pub mod codegen;
 pub mod commands;
 pub mod lexer;
 pub mod parser;
-mod regexp_engine;
 pub mod runtime;
 mod stats;
 
@@ -51,37 +50,13 @@ pub use stats::{CompileStats, compile_stats, compile_stats_enabled, set_compile_
 // The compile entry: the script text in, the image of the script block out
 // ---------------------------------------------------------------------------
 
-use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::vm::codegen::ffi::{
     Image, c_string, panic_message, tjs2_codegen_block, tjs2_pp_value, tjs2_pp_values,
 };
-use crate::vm::runtime::natives::date::DateError;
-use crate::vm::runtime::natives::date_parse;
 use crate::vm::runtime::number;
-
-thread_local! {
-    /// The conditional-compilation values one VM carries from script to
-    /// script.
-    ///
-    /// The analyser takes them when a compile starts and returns them when it
-    /// ends, so there is one set at a time and a compile never resets it. The
-    /// C entry keeps its own explicit set, which the caller owns across its
-    /// compiles.
-    static PP_VALUES: RefCell<PpValues> = RefCell::new(PpValues::new());
-}
-
-/// Takes the current VM's conditional-compilation values for one compile.
-pub(crate) fn take_pp_values() -> PpValues {
-    PP_VALUES.with(|values| std::mem::take(&mut *values.borrow_mut()))
-}
-
-/// Returns one compile's conditional-compilation values to the current VM.
-pub(crate) fn store_pp_values(values: PpValues) {
-    PP_VALUES.with(|slot| *slot.borrow_mut() = values);
-}
 
 /// The compile succeeded.
 pub const TJS2_SCRIPT_OK: c_int = 0;
@@ -158,234 +133,6 @@ fn failed(message: &str) -> *mut tjs2_script {
     }))
 }
 
-/// Compiles a script into the image of its block.
-///
-/// The text is the script's own, and every source position and every string
-/// constant in the image is counted in UTF-16 code units. `name` labels the
-/// block: it becomes the top-level context's name, which is the label a raised
-/// value's trace carries.
-///
-/// # Errors
-///
-/// The first failure the front end reported, with its position. A panic in the
-/// image builder is reported as [`ParseError::Generator`] with the panic's
-/// text.
-pub fn compile(script: &str, name: &str) -> Result<Image, ParseError> {
-    let units: Vec<u16> = script.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, false, false, None, Some(name)))
-        .map_err(|message| ParseError::Generator { message })?;
-    compiled.into_image()
-}
-
-/// Compiles an expression, saying whether the caller needs its value.
-///
-/// The text is one expression. `name` labels the block as [`compile`] does.
-/// The `result_needed` flag is the caller's: a statement context compiles the
-/// same text without requiring a value, so an expression that produces none is
-/// not an error there.
-///
-/// # Errors
-///
-/// The first failure the front end reported, with its position. A panic in the
-/// image builder is reported as [`ParseError::Generator`] with the panic's
-/// text.
-pub(crate) fn compile_expression_result(
-    expression: &str,
-    name: &str,
-    result_needed: bool,
-) -> Result<Image, ParseError> {
-    let units: Vec<u16> = expression.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, true, result_needed, None, Some(name)))
-        .map_err(|message| ParseError::Generator { message })?;
-    compiled.into_image()
-}
-
-/// The outcome of one compile of the front end.
-struct Compiled {
-    /// The image of the script block.
-    image: Box<Image>,
-    /// The first failure the parser reported.
-    failure: Option<ParseError>,
-    /// The panic the image builder reported, when no parse failure came first.
-    builder: Option<String>,
-    /// The number of failures the parser recovered from.
-    count: usize,
-    /// Whether the script used a conditional-compilation statement.
-    using_preprocessor: bool,
-    /// The conditional-compilation values the compile left behind.
-    values: Vec<tjs2_pp_value>,
-    /// The names the values point at.
-    names: Vec<Vec<u16>>,
-}
-
-impl Compiled {
-    /// The image, or the typed failure that kept it from being built.
-    fn into_image(self) -> Result<Image, ParseError> {
-        let Self {
-            image,
-            failure,
-            builder,
-            ..
-        } = self;
-        match (failure, builder) {
-            (Some(error), _) => Err(error),
-            (None, Some(message)) => Err(ParseError::Generator { message }),
-            (None, None) => Ok(*image),
-        }
-    }
-
-    /// The C handle of this compile.
-    fn into_handle(self) -> *mut tjs2_script {
-        let Self {
-            image,
-            failure,
-            builder,
-            count,
-            using_preprocessor,
-            values,
-            names,
-        } = self;
-        let (status, message, position) = match (&failure, &builder) {
-            (Some(error), _) => (
-                TJS2_SCRIPT_ERROR_SYNTAX,
-                Some(c_string(error.message())),
-                error.position(),
-            ),
-            (None, Some(panic)) => (TJS2_SCRIPT_ERROR_PANIC, Some(c_string(panic)), -1),
-            (None, None) => (TJS2_SCRIPT_OK, None, -1),
-        };
-        let handle = Box::new(tjs2_script {
-            image,
-            status,
-            message,
-            position,
-            count: count as c_int,
-            using_preprocessor: c_int::from(using_preprocessor),
-            values,
-            names,
-            pp_values: tjs2_pp_values {
-                values: std::ptr::null(),
-                count: 0,
-            },
-        });
-        let handle = Box::into_raw(handle);
-        // SAFETY: the handle is live, and the values' buffer does not move.
-        let handle = unsafe { &mut *handle };
-        let base = handle.names.len() - handle.values.len();
-        for (index, value) in handle.values.iter_mut().enumerate() {
-            value.name = handle.names[base + index].as_ptr();
-        }
-        handle.pp_values = tjs2_pp_values {
-            values: handle.values.as_ptr(),
-            count: handle.values.len() as c_int,
-        };
-        handle as *mut tjs2_script
-    }
-}
-
-/// Compiles one script's code units, for the C entry and for [`compile`].
-///
-/// The C entry and the Rust entry share this one compile path: the flags, the
-/// conditional-compilation values and the name are the only inputs that
-/// differ.
-fn compile_units(
-    units: &[u16],
-    expression: bool,
-    result_needed: bool,
-    initial: Option<PpValues>,
-    name: Option<&str>,
-) -> Compiled {
-    // The front end's own measurement: it is off by default, and a compile
-    // that is not measured keeps no clock.
-    let measurement = stats::Measurement::start();
-
-    let mut lexer = match (expression, initial) {
-        (false, Some(values)) => Lexer::with_values(units, values),
-        (true, Some(values)) => Lexer::expression_with_values(units, result_needed, values),
-        (false, None) => Lexer::new(units),
-        (true, None) => Lexer::expression(units, result_needed),
-    };
-
-    let mut generator = Generator::new();
-    // The parse window holds the lexer, the parser and the generator: the two
-    // timed columns write their own times into the totals, and what is left of
-    // the window is the parser's own time. The generator's work is measured at
-    // the seam the parser drives it through.
-    let (parsed, parse_ns) =
-        measurement.timed(|| Parser::new(&mut lexer, stats::Timed::new(&mut generator)).parse());
-
-    // The block's name is the top-level context's name, which is the label a
-    // trace and a diagnostic carry. The C entry supplies none, so its
-    // top-level context keeps the grammar's name.
-    if let Some(name) = name
-        && !name.is_empty()
-    {
-        generator.current_mut().name = Some(name.to_string());
-    }
-
-    // The image of the script block, and the block's line table.
-    let mut image = Box::new(Image::default());
-    image.generator = generator;
-    let (built, image_ns) = measurement.timed(|| {
-        image.lines = crate::vm::codegen::ffi::line_table(units);
-        crate::vm::codegen::ffi::build_image(&mut image)
-    });
-
-    // The conditional-compilation values the script left behind.
-    let mut names: Vec<Vec<u16>> = Vec::new();
-    let mut values: Vec<tjs2_pp_value> = Vec::new();
-    for (name, value) in lexer.conditional_values().iter() {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let length = units.len() as c_int;
-        names.push(units);
-        values.push(tjs2_pp_value {
-            name: std::ptr::null(),
-            name_length: length,
-            integer: value as i64,
-        });
-    }
-
-    // The whole compile's time, and the phases it holds.
-    let total_ns = measurement.elapsed_ns();
-    measurement.finish(total_ns, parse_ns, image_ns, units.len() as u64);
-
-    Compiled {
-        image,
-        failure: parsed.first_error,
-        builder: built.err(),
-        count: parsed.error_count,
-        using_preprocessor: lexer.using_preprocessor(),
-        values,
-        names,
-    }
-}
-
-/// The conditional-compilation values one C compile is given, read from the C
-/// record.
-///
-/// # Safety
-///
-/// `values.values` must be readable for `values.count` records when it is not
-/// null, and every record's `name` must be readable for its `name_length` code
-/// units when it is not null.
-unsafe fn given_values(values: &tjs2_pp_values) -> Vec<(String, i32)> {
-    if values.values.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the caller promises the values are readable.
-    let records = unsafe { std::slice::from_raw_parts(values.values, values.count as usize) };
-    let mut given = Vec::with_capacity(records.len());
-    for record in records {
-        if record.name.is_null() {
-            continue;
-        }
-        // SAFETY: the caller promises the name is readable.
-        let units = unsafe { std::slice::from_raw_parts(record.name, record.name_length as usize) };
-        given.push((String::from_utf16_lossy(units), record.integer as i32));
-    }
-    given
-}
-
 /// Compiles script text into the image of a script block.
 ///
 /// The text is UTF-16 code units, and every source
@@ -413,25 +160,119 @@ pub unsafe extern "C" fn tjs2_script_compile(
         }
         // SAFETY: the caller promises the text is readable.
         let units = unsafe { std::slice::from_raw_parts(script, length as usize) };
-        let given = if values.is_null() {
-            Vec::new()
+
+        // The front end's own measurement: it is off by default, and a
+        // compile that is not measured keeps no clock.
+        let measurement = stats::Measurement::start();
+
+        let mut lexer = if expression != 0 {
+            Lexer::expression(units, result_needed != 0)
         } else {
-            // SAFETY: the caller promises the record and every name it points
-            // at are readable.
-            unsafe { given_values(&*values) }
+            Lexer::new(units)
         };
-        let mut initial = PpValues::new();
-        for (name, value) in given {
-            initial.set(&name, value);
+
+        // the conditional-compilation values the script reads
+        if !values.is_null() {
+            // SAFETY: the caller promises the values are readable.
+            let values = unsafe { &*values };
+            if !values.values.is_null() {
+                let given = unsafe {
+                    // SAFETY: the caller promises the values are readable.
+                    std::slice::from_raw_parts(values.values, values.count as usize)
+                };
+                for value in given {
+                    if value.name.is_null() {
+                        continue;
+                    }
+                    // SAFETY: the caller promises the name is readable.
+                    let units = unsafe {
+                        std::slice::from_raw_parts(value.name, value.name_length as usize)
+                    };
+                    let name = String::from_utf16_lossy(units);
+                    lexer
+                        .conditional_values_mut()
+                        .set(&name, value.integer as i32);
+                }
+            }
         }
-        compile_units(
-            units,
-            expression != 0,
-            result_needed != 0,
-            Some(initial),
-            None,
-        )
-        .into_handle()
+
+        let mut generator = Generator::new();
+        // The parse window holds the lexer, the parser and the generator: the
+        // two timed columns write their own times into the totals, and what
+        // is left of the window is the parser's own time. The generator's
+        // work is measured at the seam the parser drives it through.
+        let (parsed, parse_ns) = measurement
+            .timed(|| Parser::new(&mut lexer, stats::Timed::new(&mut generator)).parse());
+
+        // the image of the script block
+        let mut image = Box::new(Image::default());
+        image.generator = generator;
+        // the block's line table
+        let (built, image_ns) = measurement.timed(|| {
+            image.lines = crate::vm::codegen::ffi::line_table(units);
+            crate::vm::codegen::ffi::build_image(&mut image)
+        });
+
+        // the first failure and the count of the failures
+        let (status, message, position, count) = match (parsed.first_error, built) {
+            (Some(error), _) => (
+                TJS2_SCRIPT_ERROR_SYNTAX,
+                Some(c_string(error.message())),
+                error.position(),
+                parsed.error_count as c_int,
+            ),
+            (None, Err(panic)) => (
+                TJS2_SCRIPT_ERROR_PANIC,
+                Some(c_string(&panic)),
+                -1,
+                parsed.error_count as c_int,
+            ),
+            (None, Ok(())) => (TJS2_SCRIPT_OK, None, -1, parsed.error_count as c_int),
+        };
+
+        // the conditional-compilation values the script left behind
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut out: Vec<tjs2_pp_value> = Vec::new();
+        for (name, value) in lexer.conditional_values().iter() {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let length = units.len() as c_int;
+            names.push(units);
+            out.push(tjs2_pp_value {
+                name: std::ptr::null(),
+                name_length: length,
+                integer: value as i64,
+            });
+        }
+        let name_base = names.len() - out.len();
+        for (index, value) in out.iter_mut().enumerate() {
+            value.name = names[name_base + index].as_ptr();
+        }
+
+        let handle = Box::new(tjs2_script {
+            image,
+            status,
+            message,
+            position,
+            count,
+            using_preprocessor: c_int::from(lexer.using_preprocessor()),
+            values: out,
+            names,
+            pp_values: tjs2_pp_values {
+                values: std::ptr::null(),
+                count: 0,
+            },
+        });
+        let handle = Box::into_raw(handle);
+        // SAFETY: the handle is live, and the values' buffer does not move.
+        let handle = unsafe { &mut *handle };
+        handle.pp_values = tjs2_pp_values {
+            values: handle.values.as_ptr(),
+            count: handle.values.len() as c_int,
+        };
+        // The whole compile's time, and the phases it holds.
+        let total_ns = measurement.elapsed_ns();
+        measurement.finish(total_ns, parse_ns, image_ns, length as u64);
+        handle
     }) {
         Ok(handle) => handle,
         // the front end panicked: the handle carries the failure, so the
@@ -499,57 +340,6 @@ pub unsafe extern "C" fn tjs2_number_parse(
         *consumed = parsed.consumed;
     }
     1
-}
-
-// ---------------------------------------------------------------------------
-// The text-to-date entry: the one date rule, in the C shape
-// ---------------------------------------------------------------------------
-
-/// The date the entry read: the text names an instant.
-const DATE_OK: c_int = 0;
-/// The date the entry read: the text is not a date the grammar reads.
-const DATE_FORMAT: c_int = 1;
-/// The date the entry read: the fields name no instant.
-const DATE_TIMESTAMP: c_int = 2;
-
-/// Reads a date from a NUL-terminated UTF-16 text.
-///
-/// `system_offset` is the system zone's standard offset in seconds east of
-/// UTC. Answers [`DATE_OK`] with the epoch seconds written to `seconds`,
-/// [`DATE_FORMAT`] when the text is not a date the grammar reads, and
-/// [`DATE_TIMESTAMP`] when the fields name no instant. The outputs are written
-/// only on [`DATE_OK`].
-///
-/// # Safety
-///
-/// `text` must be NUL-terminated and readable up to the terminator, and
-/// `seconds` must be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tjs2_date_parse(
-    text: *const u16,
-    system_offset: i64,
-    seconds: *mut i64,
-) -> c_int {
-    if text.is_null() {
-        return DATE_FORMAT;
-    }
-    // the text ends at its terminator, which is never part of a date
-    let mut length = 0usize;
-    // SAFETY: the caller promises the text is readable up to its terminator.
-    while unsafe { *text.add(length) } != 0 {
-        length += 1;
-    }
-    // SAFETY: the caller promises the text is readable up to its terminator.
-    let units = unsafe { std::slice::from_raw_parts(text, length) };
-    match date_parse::parse(units, system_offset) {
-        Ok(value) => {
-            // SAFETY: the caller promises the seconds pointer is writable.
-            unsafe { *seconds = value };
-            DATE_OK
-        }
-        Err(DateError::CannotParse) => DATE_FORMAT,
-        Err(DateError::InvalidTimestamp) => DATE_TIMESTAMP,
-    }
 }
 
 /// Frees the handle and every buffer of the image it owns.

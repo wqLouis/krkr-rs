@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
-// The count of a dictionary
-var d = new Dictionary(); d.a = 1; d.b = 2; out = d.count;

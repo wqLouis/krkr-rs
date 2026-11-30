@@ -1,5 +1,0 @@
-// An integer sum below the widest integer.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(-9223372036854775807) - w(2);

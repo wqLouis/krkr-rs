@@ -1,4 +1,0 @@
-// An instance is not an instance of an unrelated class.
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2691
-function w(x) { return x; }
-class A { } class B { } var b = new B(); out = b instanceof A;

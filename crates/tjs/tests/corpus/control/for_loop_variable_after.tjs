@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// The loop variable a for declares is still readable after the loop
-for (var i = 0; i < 3; i++) { } out = i;

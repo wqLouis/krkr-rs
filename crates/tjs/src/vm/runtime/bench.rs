@@ -49,15 +49,15 @@
 //! side's corpus is cached between passes. The storage differs by design: the
 //! vendored text is a cell of a pool with its own count of holders, and this
 //! side's is one shared allocation, so part of what the string rows measure is
-//! exactly that difference. The table rows measure two tables that file a key
-//! under the same hash, but they do not do equal work past a few hundred keys:
-//! the vendored one keeps 64 buckets for every size, and this one doubles its
-//! array at a load of one half, so at 16384 keys the vendored side walks chains
-//! of about 256 while this side walks chains of about 5. The row therefore
-//! measures what each table costs at that size, not a like-for-like algorithm.
+//! exactly that difference. The table rows measure the two tables the same
+//! way: the vendored one allocates an element per insertion and this one
+//! appends to an arena, and both file a key under the same hash into the same
+//! number of buckets.
 //!
-//! The three table rows are printed at two corpus sizes anyway: 512 keys is the
-//! size a big class's member map has, and 16384 is what a dictionary reaches.
+//! The three table rows are printed at two corpus sizes, because the fixed
+//! bucket count makes the chain length the whole cost of a row: at 512 keys a
+//! chain holds about eight entries, the size a big class's member map has, and
+//! at 16384 it holds about 256, the size a dictionary reaches.
 
 use std::cmp::Ordering;
 use std::hint::black_box;
@@ -439,8 +439,8 @@ fn print_value_layer_table() {
 
 /// Prints the three table rows for `keys`: insertion, lookup and removal.
 ///
-/// Both sides build the same keys for the size and file the same hash, so a
-/// difference is the table's own; the bucket counts above are not equal.
+/// Both sides build the same keys for the size, so the two columns file the
+/// same hash into the same buckets; the rows are printed once per size.
 fn print_table_rows(names: [&str; 3], keys: &[TjsString]) {
     let operations = keys.len() as i64;
     print_row(

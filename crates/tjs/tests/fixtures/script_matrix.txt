@@ -1,1 +1,0 @@
-# every case whose two executors disagree, recorded by `crates/tjs/examples/script_matrix`; the corpus test in `crates/tjs/tests/script_matrix.rs` compares this record with the live run

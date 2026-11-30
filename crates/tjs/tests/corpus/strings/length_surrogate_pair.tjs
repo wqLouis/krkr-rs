@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
-// A code point outside the basic plane is two code units long
-out = "😀".length;

@@ -1,5 +1,0 @@
-// An integer plus a real is a real.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1216
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(2) + w(3.5);

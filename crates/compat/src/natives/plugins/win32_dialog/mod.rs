@@ -51,7 +51,6 @@ use tjs::{
 
 use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
 use crate::natives::system::{resolve, value_as_bool};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// Empty per-object payload: `WIN32Dialog` carries no state beyond the
@@ -186,14 +185,9 @@ extern "C" fn message_box(
         );
     };
     let host = resolved.engine();
-    let ctx = resolved.ctx();
     // Resolve the `System` class object and call its `inform` member, so the
     // Win32 dialog and `System.inform` cannot diverge.
-    let system = match ScriptScope::new(host, &ctx).evaluate(
-        "System",
-        "WIN32Dialog.messageBox",
-        ScriptOptions::default(),
-    ) {
+    let system = match host.eval_retained("System", "WIN32Dialog.messageBox") {
         Ok(RetainedValue::Object(object)) => object,
         Ok(_) => {
             return report_error(out_error, "WIN32Dialog.messageBox: System is not an object");

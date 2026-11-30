@@ -1,5 +1,0 @@
-// An integer and a real of the same value compare equal, because the comparison falls through to numbers.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:665
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(1) == w(1.0);

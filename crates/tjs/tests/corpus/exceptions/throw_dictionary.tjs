@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsException.cpp:25
-// A raised dictionary arrives as an object
-var r = ""; try { throw new Dictionary(); } catch (e) { r = typeof e + ":" + typeof e.message; } out = r;

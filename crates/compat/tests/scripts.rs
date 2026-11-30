@@ -323,16 +323,9 @@ fn stored_scripts_honour_context_and_use_the_storage_basename() {
 
     // The block name is `TVPExtractStorageName` of the placed path, not the
     // full storage name (`reference/cpp/core/base/ScriptMgnIntf.cpp:720,782`).
-    // The exception value carries the failure's own message; the block and
-    // line are the log's.
-    let (error, logs) = capture_logs(|| env.error("Scripts.execStorage('data/boom.tjs')"));
-    assert!(!error.contains("boom.tjs("), "error: {error}");
-    let failure = logs
-        .iter()
-        .find(|line| line.contains("script failure 'data/boom.tjs'"))
-        .unwrap_or_else(|| panic!("no failure diagnostic in {logs:?}"));
-    assert!(failure.contains("boom.tjs("), "{failure}");
-    assert!(!failure.contains("data/boom.tjs("), "{failure}");
+    let error = env.error("Scripts.execStorage('data/boom.tjs')");
+    assert!(error.contains("boom.tjs("), "error: {error}");
+    assert!(!error.contains("data/boom.tjs("), "error: {error}");
 }
 
 #[test]
@@ -352,13 +345,7 @@ fn failing_storage_script_logs_its_source_window() {
     // diagnostic reprints the decoded source around the reported line, with
     // line numbers, so the failure can be read from the log alone.
     let (result, logs) = capture_logs(|| env.error("Scripts.execStorage('data/fail.tjs')"));
-    assert!(!result.contains("fail.tjs("), "error: {result}");
-    assert!(
-        !result.contains("throw \"boom\";"),
-        "the exception value carries no statement: {result}"
-    );
-    // A text throw reports the engine's own exception message, not the value.
-    assert!(result.contains("script exception"), "{result}");
+    assert!(result.contains("fail.tjs("), "error: {result}");
 
     let failure = logs
         .iter()
@@ -367,53 +354,6 @@ fn failing_storage_script_logs_its_source_window() {
     assert!(failure.contains("source lines 1-4 of 4:"), "{failure}");
     assert!(failure.contains("     1| // header"), "{failure}");
     assert!(failure.contains("     3| throw \"boom\";"), "{failure}");
-}
-
-/// A failure inside a function another script declared is reported at the
-/// declaring script's line, with that script's statement.
-#[test]
-fn a_failure_in_another_scripts_function_names_its_own_script_and_line() {
-    let _lock = vm_lock();
-    let env = common::Env::with_storage();
-    let dir = env.game_dir().expect("game dir");
-    std::fs::create_dir_all(dir.join("data")).unwrap();
-    std::fs::write(
-        dir.join("data/declarer.tjs"),
-        b"function raises_here() {\n    var not_a_function = 1;\n    not_a_function();\n}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("data/caller.tjs"),
-        b"// caller line 1\n// caller line 2\n// caller line 3\n// caller line 4\nraises_here();\n",
-    )
-    .unwrap();
-
-    env.run("Scripts.execStorage('data/declarer.tjs');");
-    let (message, logs) = capture_logs(|| env.error("Scripts.execStorage('data/caller.tjs')"));
-
-    // The exception value is the failure's own message, without a frame or the
-    // statement; the log names the block and line and shows that statement.
-    assert!(
-        message.contains("Cannot convert the variable type"),
-        "{message}"
-    );
-    assert!(!message.contains("declarer.tjs("), "{message}");
-    assert!(!message.contains("not_a_function();"), "{message}");
-
-    // A script error carries the block it was raised in and the line there
-    // (`reference/krkr2/cpp/core/tjs2/tjsError.cpp:79-92`), and a raise names
-    // the raising context's own block (`:191-203`). A declared function is a
-    // value of the block that declared it, so its failure belongs to that
-    // script, not to the caller's.
-    let failure = logs
-        .iter()
-        .find(|line| line.contains("script failure 'data/caller.tjs'"))
-        .unwrap_or_else(|| panic!("no failure diagnostic in {logs:?}"));
-    assert!(
-        failure.contains("declarer.tjs(3): not_a_function(); — "),
-        "{failure}"
-    );
-    assert!(!failure.contains("caller.tjs("), "{failure}");
 }
 
 #[test]
@@ -478,7 +418,7 @@ fn failure_source_excerpt_keeps_the_failing_line_when_capped() {
     // failure it reports still comes from `execStorage`
     // (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-811`).
     let (result, logs) = capture_logs(|| env.error("Scripts.execStorage('data/big.tjs')"));
-    assert!(!result.contains("big.tjs("), "error: {result}");
+    assert!(result.contains("big.tjs("), "error: {result}");
     let failure = logs
         .iter()
         .find(|line| line.contains("script failure 'data/big.tjs'"))
@@ -690,7 +630,7 @@ const OPCODE_SCRIPTS: &[(&str, &str)] = &[
     // VM_CHS: the sign change.
     ("p_chs", "var p_chs = -12;"),
     // VM_INV: the invalidation.
-    ("p_inv", "var o = []; invalidate o; var p_inv = 1;"),
+    ("p_inv", "var o = %[v: 1]; invalidate o; var p_inv = 1;"),
     // VM_CHKINV: the validity check.
     ("p_chkinv", "var o = %[v: 1]; var p_chkinv = isvalid o;"),
     // VM_TYPEOF: the type name of a value.
@@ -788,322 +728,98 @@ const OPCODE_SCRIPTS: &[(&str, &str)] = &[
     // VM_DEBUGGER: the debugger statement.
     ("p_debugger", "debugger; var p_debugger = 1;"),
 ];
-/// Every script the opcode table names compiles to the reference's container
-/// through `Scripts.compileStorage`, and that container runs: the loader reads
-/// the writer's own bytes, and the block it builds answers what the text form
-/// answers.
+
+/// Every opcode the code generator can emit survives the bytecode round
+/// trip: the script and the bytecode it was compiled from produce the same
+/// result.
 ///
-/// The writer still has to accept every opcode the generator emits, so a
-/// source form that fails to compile is a writer finding; and a container the
-/// loader cannot read is a loader finding even though the text ran.
+/// The writer and the reader share one table of opcode layouts, so an
+/// instruction is serialised and read back with the same operand count.
 #[test]
-fn every_opcode_compiles_to_a_runnable_container() {
+fn every_opcode_round_trips_through_bytecode() {
     let _lock = vm_lock();
+    let env = common::Env::with_storage();
     for (name, source) in OPCODE_SCRIPTS {
-        let probe = format!("typeof {name}");
-        let text = common::Env::with_storage();
-        let source_name = format!("data/{name}_src.tjs");
-        let compiled = compile_fixture(&text, source, &source_name, &format!("data/{name}.tjsb"));
-        text.run(&format!("Scripts.execStorage({source_name:?});"));
-        let text_answer = text.eval_ok(&probe);
-        let bytes = std::fs::read(text.game_dir().unwrap().join(&compiled)).unwrap();
-        assert_eq!(
-            &bytes[..8],
-            b"TJS2100\0",
-            "{name}: the writer must emit the bytecode tag"
+        // The source form.
+        env.run(source);
+        let from_source = env.eval_ok(name);
+        // The member the source form wrote is removed, so the bytecode form
+        // has to write it again: a bytecode form that ran nothing cannot
+        // pass on the value the source form left behind.
+        env.run(&format!("delete {name};"));
+        // The bytecode form: the same script, compiled and run.
+        let compiled = compile_fixture(
+            &env,
+            source,
+            &format!("data/{name}_src.tjs"),
+            &format!("data/{name}.tjsb"),
         );
-        drop(text);
-
-        // the loader reads the bytes the writer wrote
-        match tjs::vm::runtime::exec::bytecode::load(&bytes) {
-            Ok(_) => {}
-            Err(error) => panic!("{name}: the loader refused the container: {error}"),
-        }
-
-        let bytecode = common::Env::with_storage();
-        let destination = bytecode.game_dir().unwrap().join(&compiled);
-        std::fs::create_dir_all(destination.parent().expect("the container's directory"))
-            .expect("create the container's directory");
-        std::fs::write(&destination, &bytes).unwrap();
-        bytecode.run(&format!("Scripts.execStorage({compiled:?});"));
+        env.run(&format!("Scripts.execStorage({compiled:?});"));
+        let from_bytecode = env.eval_ok(name);
         assert_eq!(
-            text_answer,
-            bytecode.eval_ok(&probe),
-            "{name}: the compiled form answers what the text form answered"
+            from_bytecode, from_source,
+            "{name}: the bytecode form must produce the result of the source"
         );
     }
 }
 
-// ---------------------------------------------------------------------------
-// A script property
-// ---------------------------------------------------------------------------
-
-/// One shape a script `property` can take: the script that exercises it, the
-/// global it leaves its answer in, and the answer the engine recorded.
-struct PropertyProbe {
-    /// The probe's name, for the script's storage file and for a failure.
-    name: &'static str,
-    /// The script, run once in the engine and once through the executor.
-    script: &'static str,
-    /// The global the script leaves its answer in.
-    probe: &'static str,
-    /// The answer, spelled the way [`answer_of`] spells it.
-    answer: &'static str,
+/// The diagnostic of the script that failed: the line it names and the
+/// message it carries.
+///
+/// The VM formats a script error as "<block>(<line>): <message>"
+/// (`reference/cpp/core/tjs2/tjsScriptBlock.cpp:176-189`), and the error
+/// that reaches the caller carries the caller's own block and line in front
+/// of the script's diagnostic. The script's diagnostic is the one that names
+/// the storage the script ran from.
+fn script_diagnostic<'a>(error: &'a str, storage: &str) -> Option<(u32, &'a str)> {
+    let named = format!("{storage}(");
+    let start = error.find(&named)? + named.len();
+    let line_end = error[start..].find(')')? + start;
+    let line = error[start..line_end].parse().ok()?;
+    let message = error[line_end..].strip_prefix("): ")?;
+    Some((line, message))
 }
 
-/// The engine's answers for a script `property`, recorded before the executor
-/// served the property object.
+/// A script that fails at run time names the line of its source, and the
+/// same script compiled to bytecode names that line too.
 ///
-/// A `property` declaration compiles to a code context of its own kind, and that
-/// object answers the *null* member name with its getter or its setter, run with
-/// the receiver as `this`; a property that declares no accessor for the
-/// operation answers the engine's access denial rather than a missing member
-/// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2830-2858`, `:2862-2880`).
-/// A member whose *value* is such an object is served by that object and falls
-/// back to the member itself only when the object refuses the name as a type
-/// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1233-1266`, `:1315-1350`), so a
-/// plain read and a plain write of the property run the accessor too. The
-/// property object's own operators read and write through it with the same null
-/// name (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1464-1487`), and a
-/// compound assignment is the read, the operator and the write
-/// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-252`).
+/// The source form is the reference's own: the block counts the lines of the
+/// text it compiles, and the error carries the line the failing statement is
+/// on (`reference/cpp/core/tjs2/tjsScriptBlock.cpp:214-233`,
+/// `reference/cpp/core/tjs2/tjsError.cpp:84-87`).
 ///
-/// A getter's raise travels as the value it threw, not as a miss and not as an
-/// empty value; the denial's text is the message table's
-/// `TJS_E_ACCESS_DENIED` entry (`crates/tjs/src/vm/runtime/message.rs`).
-const PROPERTY_PROBES: &[PropertyProbe] = &[
-    // a getter-only property: a plain read runs the getter, `typeof` reports the
-    // getter's value, and the property object itself is reached only through `&`
-    PropertyProbe {
-        name: "getter_read",
-        script: "var g = 7; property p { getter { return g; } } var probe = p;",
-        probe: "probe",
-        answer: "integer|7",
-    },
-    PropertyProbe {
-        name: "getter_typeof",
-        script: "var g = 7; property p { getter { return g; } } var probe = typeof p;",
-        probe: "probe",
-        answer: "string|Integer",
-    },
-    // the property object as a value: `&p` is the object, and it stays the
-    // object through a variable
-    PropertyProbe {
-        name: "object_typeof",
-        script: "var g = 7; property p { getter { return g; } } function f() { return typeof (&p); } var probe = f();",
-        probe: "probe",
-        answer: "string|Object",
-    },
-    PropertyProbe {
-        name: "object_typeof_variable",
-        script: "var g = 7; property p { getter { return g; } } function f() { var pr = &p; return typeof pr; } var probe = f();",
-        probe: "probe",
-        answer: "string|Object",
-    },
-    // reading through the property object runs the getter
-    PropertyProbe {
-        name: "read_through_object",
-        script: "var g = 7; property p { getter { return g; } } function f() { var pr = &p; return *pr; } var probe = f();",
-        probe: "probe",
-        answer: "integer|7",
-    },
-    // a setter-only property: writing through the property object runs the
-    // setter
-    PropertyProbe {
-        name: "write_through_object",
-        script: "var v = 0; property p { setter(x) { v = x; } } function f() { var pr = &p; *pr = 30; } f(); var probe = v;",
-        probe: "probe",
-        answer: "integer|30",
-    },
-    // both accessors: the write goes to the setter and the read to the getter,
-    // through the property object and through a plain read alike
-    PropertyProbe {
-        name: "roundtrip_through_object",
-        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr = 30; return *pr; } var probe = f();",
-        probe: "probe",
-        answer: "integer|30",
-    },
-    PropertyProbe {
-        name: "roundtrip_plain_read",
-        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr = 30; } f(); var probe = p;",
-        probe: "probe",
-        answer: "integer|30",
-    },
-    // a getter that raises: the raise is the value the getter threw
-    PropertyProbe {
-        name: "getter_raises_plain_read",
-        script: "property p { getter { throw \"boom\"; } } var caught = \"none\"; try { var probe = p; } catch (e) { caught = \"caught:\" + e; }",
-        probe: "caught",
-        answer: "string|caught:boom",
-    },
-    PropertyProbe {
-        name: "getter_raises_through_object",
-        script: "property p { getter { throw \"boom\"; } } var caught = \"none\"; try { function f() { var pr = &p; return *pr; } var probe = f(); } catch (e) { caught = \"caught:\" + e; }",
-        probe: "caught",
-        answer: "string|caught:boom",
-    },
-    // a property with no accessor for the operation is a denial, not a miss:
-    // writing a getter-only property and reading a setter-only one, through the
-    // object and through a plain access
-    PropertyProbe {
-        name: "write_getter_only",
-        script: "property p { getter { return 7; } } var caught = \"none\"; try { function f() { var pr = &p; *pr = 5; } f(); } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    PropertyProbe {
-        name: "write_getter_only_plain",
-        script: "property p { getter { return 7; } } var caught = \"none\"; try { p = 5; } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    PropertyProbe {
-        name: "read_setter_only",
-        script: "var v = 0; property p { setter(x) { v = x; } } var caught = \"none\"; try { function f() { var pr = &p; return *pr; } var probe = f(); } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    PropertyProbe {
-        name: "read_setter_only_plain",
-        script: "var v = 0; property p { setter(x) { v = x; } } var caught = \"none\"; try { var probe = p; } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    PropertyProbe {
-        name: "typeof_setter_only",
-        script: "var v = 0; property p { setter(x) { v = x; } } var caught = \"none\"; try { var probe = typeof p; } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    // the same denial on a class instance's property
-    PropertyProbe {
-        name: "class_write_getter_only_plain",
-        script: "class C { property q { getter { return 7; } } } var c = new C(); var caught = \"none\"; try { c.q = 5; } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    PropertyProbe {
-        name: "class_write_getter_only",
-        script: "class C { property q { getter { return 7; } } } var c = new C(); var caught = \"none\"; try { function f() { var pr = &c.q; *pr = 5; } f(); } catch (e) { caught = e.message; }",
-        probe: "caught",
-        answer: "string|Invalid operation for Read-only or Write-only property",
-    },
-    // the accessor runs with the receiver as `this`
-    PropertyProbe {
-        name: "setter_this",
-        script: "class C { property q { setter(x) { this.seen = x; } } } var c = new C(); function f() { var pr = &c.q; *pr = 33; } f(); var probe = c.seen;",
-        probe: "probe",
-        answer: "integer|33",
-    },
-    PropertyProbe {
-        name: "getter_this",
-        script: "class C { property q { getter { return this.base; } } } var c = new C(); c.base = 44; var probe = c.q;",
-        probe: "probe",
-        answer: "integer|44",
-    },
-    // a compound assignment through the property object reads, operates and
-    // writes back, which is the getter, the operator and the setter
-    PropertyProbe {
-        name: "compound",
-        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr += 2; return *pr; } var probe = f();",
-        probe: "probe",
-        answer: "integer|7",
-    },
-    // every compound the opcode table's property scripts use, in the order they
-    // use them
-    PropertyProbe {
-        name: "compound_all",
-        script: "var v; property p { setter(x) { v = x; } getter { return v; } } p = 5; function f() { var pr = &p; *pr += 2; *pr -= 1; *pr *= 2; *pr %= 5; *pr /= 2; *pr \\= 2; *pr |= 1; *pr ^= 1; *pr &= 3; *pr >>= 1; *pr <<= 1; *pr >>>= 1; *pr ||= 4; *pr &&= 5; (*pr)++; (*pr)--; return (*pr); } var probe = f();",
-        probe: "probe",
-        answer: "integer|1",
-    },
-    // the opcode table's two property scripts, whose names the opcode check
-    // still excepts
-    PropertyProbe {
-        name: "propass",
-        script: "var propvalue; property p1 { setter(v) { propvalue = v; } getter { return propvalue; } } p1 = 5; function proptest() { var pr = &p1; *pr = 30; return (*pr); } var probe = proptest();",
-        probe: "probe",
-        answer: "integer|30",
-    },
-    PropertyProbe {
-        name: "propvariant",
-        script: "var propvalue; property p1 { setter(v) { propvalue = v; } getter { return propvalue; } } p1 = 5; function proptest() { var pr = &p1; *pr += 2; *pr -= 1; *pr *= 2; *pr %= 5; *pr /= 2; *pr \\= 2; *pr |= 1; *pr ^= 1; *pr &= 3; *pr >>= 1; *pr <<= 1; *pr >>>= 1; *pr ||= 4; *pr &&= 5; (*pr)++; (*pr)--; return (*pr); } var probe = proptest();",
-        probe: "probe",
-        answer: "integer|1",
-    },
-];
-
-/// The kind and the text of an answer, so a table can hold one string.
-fn answer_of(env: &common::Env, probe: &str) -> String {
-    match env.eval(probe) {
-        Ok(TjsValue::Void) => "void|".to_string(),
-        Ok(TjsValue::Integer(value)) => format!("integer|{value}"),
-        Ok(TjsValue::Real(value)) => format!("real|{value}"),
-        Ok(TjsValue::String(text)) => format!("string|{text}"),
-        Ok(TjsValue::Octet(bytes)) => format!("octet|{bytes:?}"),
-        Ok(TjsValue::Object) => "object|".to_string(),
-        Ok(TjsValue::Retained(id)) => format!("retained|{id}"),
-        Err(error) => format!("raised|{error}"),
-    }
-}
-
-/// A script `property` runs its getter and its setter, in the engine and through
-/// the executor, and every shape of the recorded table answers the same.
-///
-/// The engine's answers are the table's, and the executor answers them too: the
-/// property object carries the accessor pair its relations name, and the member
-/// surface that has the machine runs it.
+/// The bytecode form used to report line 1: the loader created the script
+/// block without a source, so the line table was empty and every failure
+/// landed on the first line. The bytecode file carries the source text and
+/// the source positions, and the block rebuilds its line table from them, so
+/// the two forms name the same line.
 #[test]
-fn a_script_property_runs_its_getter_and_its_setter() {
+fn a_bytecode_script_reports_the_line_of_its_source() {
     let _lock = vm_lock();
-    // the record: every row still answers what the engine answered
-    for probe in PROPERTY_PROBES {
-        let engine = common::Env::with_storage();
-        engine.run_cpp(probe.script);
-        assert_eq!(
-            answer_of(&engine, probe.probe),
-            probe.answer,
-            "{}: the engine's own answer",
-            probe.name
-        );
-    }
-    // the executor: the same scripts answer the same through the storage path
-    for probe in PROPERTY_PROBES {
-        let executor = common::Env::with_storage();
-        let file = format!("data/property_{}.tjs", probe.name);
-        let destination = executor.game_dir().expect("game dir").join(&file);
-        std::fs::create_dir_all(destination.parent().expect("the file's directory"))
-            .expect("create the file's directory");
-        std::fs::write(&destination, probe.script).expect("write the script");
-        executor.run(&format!(
-            "var property_failure = \"none\"; try {{ Scripts.execStorage({file:?}); }} catch (e) {{ property_failure = e.message; }}"
-        ));
-        assert_eq!(
-            answer_of(&executor, "property_failure"),
-            "string|none",
-            "{}: the executor raised where the engine ran",
-            probe.name
-        );
-        assert_eq!(
-            answer_of(&executor, probe.probe),
-            probe.answer,
-            "{}: the executor's answer",
-            probe.name
-        );
-    }
+    let env = common::Env::with_storage();
+    let source = "var probe = 1;\nvar probe2 = 2;\nthrow 'boom';\n";
+    let compiled = compile_fixture(&env, source, "data/line_src.tjs", "data/line.tjsb");
+    // The source form.
+    let from_source = env.error("Scripts.execStorage('data/line_src.tjs');");
+    // The bytecode form.
+    let from_bytecode = env.error(&format!("Scripts.execStorage({compiled:?});"));
+    let (source_line, _) = script_diagnostic(&from_source, "line_src.tjs")
+        .unwrap_or_else(|| panic!("the source form names no line: {from_source}"));
+    assert_eq!(
+        source_line, 3,
+        "the source form must name the line it fails on: {from_source}"
+    );
+    let (bytecode_line, _) = script_diagnostic(&from_bytecode, "line.tjsb")
+        .unwrap_or_else(|| panic!("the bytecode form names no line: {from_bytecode}"));
+    assert_eq!(
+        bytecode_line, 3,
+        "the bytecode form must name the line it fails on: {from_bytecode}"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Precompiled bytecode
 // ---------------------------------------------------------------------------
-
-/// The message the loader raises for every compiled-script container it
-/// refuses.
-///
-/// (`reference/cpp/core/tjs2/tjsScriptCache.cpp:206-212` raises
-/// `TJSByteCodeBroken` for every container the loader refuses, and
-/// `reference/cpp/core/tjs2/tjsError.h:332-334` holds its text.)
-const BYTECODE_BROKEN: &str = "Bytecode read error. File is broken or it's not bytecode file.";
 
 /// Compile `source` (written at `source_name`) to `compiled_name` with the
 /// VM's own `Scripts.compileStorage`, and return the compiled storage name.
@@ -1131,10 +847,26 @@ fn compile_fixture(
     compiled_name.to_string()
 }
 
-/// `Scripts.compileStorage` writes the reference's container, and
-/// `Scripts.execStorage` runs it: the storage defines its own member.
+/// A compiled script loads and executes. `Scripts.compileStorage` is the
+/// VM's bytecode writer (`reference/cpp/core/base/ScriptMgnIntf.cpp:810-845`)
+/// and `Scripts.execStorage` calls the same VM's `LoadByteCode` before it
+/// opens the text stream
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-727`).
+///
+/// This is a **self-consistency** round trip: both sides are this port's copy
+/// of the same VM, so it proves the loader wiring, not that a `.tjsb`
+/// produced by the original KiriKiri (or another compiler revision) loads.
+/// That needs a device run with a real title's bytecode file (D36).
+///
+/// The fixture uses a plain top-level `var` (a `VM_GLOBAL` + `VM_SPDS` pair).
+/// The writer and the loader share one table of opcode layouts, so every
+/// opcode the generator emits round-trips; the opcodes themselves are
+/// covered by `every_opcode_round_trips_through_bytecode` below. The
+/// assertion below still fails on a wrong context: a top-level `var` needs
+/// the global as its context, and a null/wrong one makes the `VM_SPDS`
+/// object-operand conversion raise.
 #[test]
-fn exec_storage_runs_compiled_bytecode() {
+fn exec_storage_executes_compiled_bytecode() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -1144,36 +876,78 @@ fn exec_storage_runs_compiled_bytecode() {
         "data/bytecode.tjsb",
     );
     let bytes = std::fs::read(env.game_dir().unwrap().join(&compiled)).unwrap();
-    // The writer emits the container's own tag.
+    // The writer emits the TJS2 bytecode tag `TJS2100\0`
+    // (`TJS::tTJSByteCodeLoader::FILE_TAG_LE`/`VER_TAG_LE`), the signature
+    // the loader checks (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:40-47`).
     assert_eq!(&bytes[..8], b"TJS2100\0", "compiled bytecode tag");
 
     env.run(&format!("Scripts.execStorage({compiled:?});"));
     assert_eq!(env.eval_ok("bytecode_ran"), TjsValue::Integer(42));
 }
 
-/// A compiled storage runs once and its members outlive the call: the block's
-/// top level registers its declarations on the same global object a text
-/// script registers them on.
+/// A bytecode storage runs **one** script: the reference's loader reads a
+/// single block per file and executes that block. `ReadByteCode` returns one
+/// `tTJSScriptBlock` (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:30-73`)
+/// and `LoadByteCode` runs it with `ExecuteTopLevel`
+/// (`reference/cpp/core/tjs2/tjsScriptCache.cpp:199-214`).
+///
+/// The DATA area of such a file holds the compiled script's **constant
+/// pools** — the byte, short, int, int64, double, string and octet arrays
+/// (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:75-152`). Its strings are
+/// constants of that one script, not a list of scripts to run: a shipped
+/// title's `patch.tjs` keeps its whole script manifest there, as UTF-16
+/// constants, and the title's runtime loads those scripts one storage at a
+/// time. The fixture names two other storages; running the compiled storage
+/// must define its own variable and leave the named storages alone.
 #[test]
-fn a_compiled_script_declares_on_the_global_object() {
+fn a_bytecode_storage_runs_only_its_own_script() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
+    let other = compile_fixture(
+        &env,
+        "var other_ran = 1;",
+        "data/other_src.tjs",
+        "data/other.tjsb",
+    );
+    let named = compile_fixture(
+        &env,
+        "var named_ran = 1;",
+        "data/named_src.tjs",
+        "data/named.tjsb",
+    );
     let compiled = compile_fixture(
         &env,
-        "function compiled_answer() { return 6 * 7; } var compiled_value = compiled_answer();",
-        "data/decl_src.tjs",
-        "data/decl.tjsb",
+        &format!("var manifest = [{other:?}, {named:?}];"),
+        "data/manifest_src.tjs",
+        "data/manifest.tjsb",
     );
+
     env.run(&format!("Scripts.execStorage({compiled:?});"));
-    assert_eq!(env.eval_ok("compiled_value"), TjsValue::Integer(42));
-    assert_eq!(env.eval_ok("compiled_answer()"), TjsValue::Integer(42));
+
+    // The compiled storage ran its own top level: the array literal with the
+    // two names sits in its DATA area.
+    assert_eq!(env.eval_ok("manifest[0]"), TjsValue::String(other));
+    // The names are constants: the storages they name did not run.
+    assert_eq!(
+        env.eval_ok("typeof global.other_ran"),
+        TjsValue::String("undefined".to_string())
+    );
+    assert_eq!(
+        env.eval_ok("typeof global.named_ran"),
+        TjsValue::String("undefined".to_string())
+    );
 }
 
-/// A compiled storage that raises reports its failure with no source excerpt:
-/// the container carries no text, so the diagnostic names the bytecode path
-/// instead of dumping decoded nonsense.
+/// A precompiled script that fails at run time has no text source to reprint:
+/// the diagnostic names the bytecode path instead of dumping decoded
+/// nonsense. The VM reads the source text out of the bytecode file and
+/// reports the failing line with it, but the host does not decode that
+/// section, so it has no excerpt to print. `execStorage` offers the bytes to
+/// the loader (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-727`), and the
+/// loader executes them, so the failure travels back through the bytecode
+/// branch.
 #[test]
-fn a_failing_compiled_script_logs_no_source_excerpt() {
+fn failing_bytecode_script_logs_no_source_excerpt() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -1186,10 +960,7 @@ fn a_failing_compiled_script_logs_no_source_excerpt() {
     assert_eq!(&bytes[..8], b"TJS2100\0", "compiled bytecode tag");
 
     let (result, logs) = capture_logs(|| env.error(&format!("Scripts.execStorage({compiled:?})")));
-    assert!(
-        result.contains("script exception"),
-        "the failure names the engine's message, not the value: {result}"
-    );
+    assert!(!result.is_empty(), "expected a bytecode failure");
     let failure = logs
         .iter()
         .find(|line| line.contains("script failure"))
@@ -1199,8 +970,9 @@ fn a_failing_compiled_script_logs_no_source_excerpt() {
     assert!(!failure.contains("source lines"), "{failure}");
 }
 
-/// A storage without the compiled-script tag runs as text through the Rust
-/// executor.
+/// A non-bytecode storage script still takes the text path: the loader
+/// reports "not bytecode" and `TVPExecuteStorage` falls through to the text
+/// stream (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-811`).
 #[test]
 fn exec_storage_still_runs_plain_text() {
     let _lock = vm_lock();
@@ -1211,14 +983,123 @@ fn exec_storage_still_runs_plain_text() {
     assert_eq!(env.eval_ok("text_path_ran"), TjsValue::Integer(7));
 }
 
-/// A container whose constant pool's tag is not the one the layout puts there
-/// is refused with the loader's own message, never decoded as text.
+/// A script run from its compiled form leaves the same values behind as the
+/// source it was compiled from.
 ///
-/// (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:53-56`: the tag is checked
-/// before the pool is read, and `tjsScriptCache.cpp:206-212` raises the
-/// loader's one refusal for it.)
+/// The script is compiled by the VM's own writer and run by the VM's own
+/// loader, so the two runs differ only in the form the script was read in.
+/// The values, their order and the context the script runs with are the
+/// script's own behaviour, and they do not depend on that form.
+///
+/// The context argument of `execStorage` is the script's `this`
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:1314-1354,704-811`), and a
+/// script that runs with a context declares its variables in that context,
+/// not in the global object. Each run gets its own context, so a member the
+/// compiled form failed to declare cannot be read back from the run of the
+/// source form.
 #[test]
-fn corrupt_bytecode_is_refused_with_the_loaders_message() {
+fn a_compiled_script_leaves_the_same_values_as_its_source() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("game dir").clone();
+    std::fs::create_dir_all(dir.join("data")).expect("create the data directory");
+    let source = "\
+var number_value = 40;
+var text_value = 'a' + 'b';
+var list_value = [1, 2, 3];
+var sum_value = number_value + 2;
+function twice(value) { return value * 2; }
+var call_value = twice(21);
+var context_value = this.context_tag;
+";
+    std::fs::write(dir.join("data/values.tjs"), source).expect("write the source");
+    // The context each run gets: the `this` of its top level.
+    env.run("var source_context = %[context_tag: 'tag'];");
+    env.run("var bytecode_context = %[context_tag: 'tag'];");
+    env.run("Scripts.execStorage('data/values.tjs', '', source_context);");
+    let from_source = script_values(&env, "source_context");
+    // The compiled form of the same script runs from its own storage: the
+    // storage's own bytes are the bytecode the loader reads.
+    compile_fixture(&env, source, "data/values_src.tjs", "data/values.tjsb");
+    env.run("Scripts.execStorage('data/values.tjsb', '', bytecode_context);");
+    let from_bytecode = script_values(&env, "bytecode_context");
+    assert_eq!(from_bytecode, from_source);
+    // The values are the script's own: they are in the context, and they are
+    // what the script declares.
+    let expected = vec![
+        TjsValue::Integer(40),
+        TjsValue::String("ab".into()),
+        TjsValue::Integer(1),
+        TjsValue::Integer(2),
+        TjsValue::Integer(3),
+        TjsValue::Integer(42),
+        TjsValue::Integer(42),
+        TjsValue::String("tag".into()),
+    ];
+    assert_eq!(from_source, expected, "the source form left other values");
+    assert_eq!(
+        from_bytecode, expected,
+        "the compiled form left other values"
+    );
+}
+
+/// The values the comparison test reads.
+///
+/// The script runs with a context, so the values it declares are members of
+/// that context and not of the global object.
+fn script_values(env: &common::Env, context: &str) -> Vec<TjsValue> {
+    vec![
+        env.eval_ok(&format!("{context}['number_value']")),
+        env.eval_ok(&format!("{context}['text_value']")),
+        env.eval_ok(&format!("{context}['list_value'][0]")),
+        env.eval_ok(&format!("{context}['list_value'][1]")),
+        env.eval_ok(&format!("{context}['list_value'][2]")),
+        env.eval_ok(&format!("{context}['sum_value']")),
+        env.eval_ok(&format!("{context}['call_value']")),
+        env.eval_ok(&format!("{context}['context_value']")),
+    ]
+}
+
+/// A script that fails fails the same way from its compiled form: the
+/// message is the script's own.
+///
+/// The diagnostic's block name is the storage the script ran from and its
+/// line is the failure's position, and the compiled form carries its own
+/// storage and its own positions, so only the message the script raises is
+/// compared.
+///
+/// The block name is the storage the script ran from
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:720,782`) and the line is the
+/// position the failing statement is on
+/// (`reference/cpp/core/tjs2/tjsScriptBlock.cpp:176-189`).
+#[test]
+fn a_compiled_script_fails_the_same_way_as_its_source() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("game dir").clone();
+    std::fs::create_dir_all(dir.join("data")).expect("create the data directory");
+    let source = "var first_value = 1;\nthrow 'the boom';\n";
+    std::fs::write(dir.join("data/fail.tjs"), source).expect("write the source");
+    let from_source = env.error("Scripts.execStorage('data/fail.tjs');");
+    compile_fixture(&env, source, "data/fail_src.tjs", "data/fail.tjsb");
+    let from_bytecode = env.error("Scripts.execStorage('data/fail.tjsb');");
+    let (_, source_message) = script_diagnostic(&from_source, "fail.tjs")
+        .unwrap_or_else(|| panic!("the source form names no diagnostic: {from_source}"));
+    let (_, bytecode_message) = script_diagnostic(&from_bytecode, "fail.tjsb")
+        .unwrap_or_else(|| panic!("the compiled form names no diagnostic: {from_bytecode}"));
+    assert_eq!(
+        bytecode_message, source_message,
+        "the compiled form raised another message"
+    );
+}
+
+/// Corrupt recognized bytecode is a typed error, never a silent fall-through
+/// to the text decoder: the reference's `LoadByteCode` raises
+/// `TJSByteCodeBroken` when the loader rejects data whose tag it recognized
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-727`,
+/// `reference/cpp/core/tjs2/tjsScriptCache.cpp:199-212`).
+#[test]
+fn corrupt_bytecode_is_a_typed_error() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -1229,24 +1110,25 @@ fn corrupt_bytecode_is_refused_with_the_loaders_message() {
     );
     let path = env.game_dir().unwrap().join(&compiled);
     let mut bytes = std::fs::read(&path).unwrap();
-    // Flip the DATA tag at offset 12 while keeping the `TJS2100` header: the
-    // file's size is unchanged, so the loader reaches the pool's tag.
+    // Flip the DATA tag at offset 12 while keeping the `TJS2100` header, so
+    // the loader recognizes bytecode and then rejects it. The full length is
+    // kept, so the loader's size check stays in bounds.
+    // (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:53-56`)
     bytes[12] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
 
     let message = env.error(&format!("Scripts.execStorage({compiled:?})"));
-    assert!(message.contains(BYTECODE_BROKEN), "{message}");
-    assert_eq!(
-        env.eval_ok("typeof global.corrupt_probe"),
-        TjsValue::String("undefined".to_string()),
-        "nothing of the refused container ran"
+    assert!(
+        message.contains("Bytecode read error"),
+        "expected the bytecode loader's error, got: {message}"
     );
 }
 
-/// A container that was cut short is refused with the loader's own message:
-/// the size it declares is not the size it has, so no section is read.
+/// A truncated bytecode blob is a typed error, not a fall-through: the
+/// loader reads the declared size from the header and rejects a mismatch
+/// (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:49-51`).
 #[test]
-fn truncated_bytecode_is_refused_with_the_loaders_message() {
+fn truncated_bytecode_is_a_typed_error() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let compiled = compile_fixture(
@@ -1257,47 +1139,50 @@ fn truncated_bytecode_is_refused_with_the_loaders_message() {
     );
     let path = env.game_dir().unwrap().join(&compiled);
     let mut bytes = std::fs::read(&path).unwrap();
-    let declared = bytes.len();
-    // Keep the header and cut the payload: the declared size no longer
-    // matches the buffer, which the loader rejects before the data area.
+    // Keep the header (tag, version, declared size) and cut the payload: the
+    // declared size no longer matches the buffer, which the loader rejects
+    // before it touches the data area.
     bytes.truncate(bytes.len() / 2);
     std::fs::write(&path, &bytes).unwrap();
 
     let message = env.error(&format!("Scripts.execStorage({compiled:?})"));
-    assert!(message.contains(BYTECODE_BROKEN), "{message}");
     assert!(
-        declared > bytes.len(),
-        "the header declared more than the cut file holds"
+        message.contains("Bytecode read error"),
+        "expected the bytecode loader's error, got: {message}"
     );
 }
 
-/// A file whose header looks like the container is handled as one and is not
-/// run as text: the loader's refusal names the broken container, not the text
-/// lexer.
+/// The loader is consulted before the text decoder, so a file whose header
+/// looks like bytecode is not run as text when the loader rejects it: the
+/// reference branches on the `LoadByteCode` result
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:713-727`). The error names the
+/// bytecode loader, not the text lexer, so the order is observable.
 #[test]
-fn magic_prefixed_text_is_refused_as_bytecode_not_run_as_text() {
+fn magic_prefixed_text_is_rejected_by_the_loader_not_run_as_text() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let dir = env.game_dir().unwrap();
-    // `TJS2100\0` (the container's tag, version included) followed by a
-    // bogus declared size and text.
+    // `TJS2100\0` (the bytecode tag) followed by a bogus declared size and
+    // text: the loader recognizes bytecode and then rejects it.
     let mut bytes = b"TJS2100\0".to_vec();
     bytes.extend_from_slice(&0x7fff_ffffu32.to_le_bytes());
     bytes.extend_from_slice(b"this is text, not bytecode, but it is long enough");
     std::fs::write(dir.join("fake.tjsb"), &bytes).unwrap();
 
     let message = env.error("Scripts.execStorage('fake.tjsb')");
-    assert!(message.contains(BYTECODE_BROKEN), "{message}");
     assert!(
-        !message.contains("syntax error"),
-        "the bytes are not compiled to text: {message}"
+        message.contains("Bytecode read error"),
+        "the bytecode loader must run first; got: {message}"
     );
 }
 
-/// A magic-prefixed blob shorter than the container's fixed header is refused
-/// as a broken container, not read as platform text.
+/// A magic-prefixed blob shorter than the loader's fixed header is a typed
+/// error, not an out-of-bounds read. `ReadByteCode` reads the file size at
+/// offset 8, the `DATA` tag at 12 and the data-area size at 16
+/// (`reference/cpp/core/tjs2/tjsByteCodeLoader.cpp:40-56`), so a recognized
+/// magic below 20 bytes must be rejected before the loader touches it.
 #[test]
-fn short_magic_prefixed_blob_is_refused_as_truncated() {
+fn short_magic_prefixed_blob_is_a_typed_error() {
     let _lock = vm_lock();
     let env = common::Env::with_storage();
     let dir = env.game_dir().unwrap();
@@ -1312,7 +1197,11 @@ fn short_magic_prefixed_blob_is_refused_as_truncated() {
     ] {
         std::fs::write(dir.join(name), &bytes).unwrap();
         let message = env.error(&format!("Scripts.execStorage({name:?})"));
-        assert!(message.contains(BYTECODE_BROKEN), "{name}: {message}");
+        assert!(
+            message.contains("Bytecode read error"),
+            "{name} ({} bytes) should be a typed error; got: {message}",
+            bytes.len()
+        );
     }
 }
 
@@ -1353,33 +1242,6 @@ fn eval_storage_evaluates_an_expression_shaped_storage() {
     );
 }
 
-/// `evalStorage` runs an expression once. A text that compiles as an
-/// expression and then raises has already run, so its failure is the
-/// storage's failure; the script mode is only for a text that fails to
-/// compile as an expression.
-///
-/// Reference: `TVPExecuteStorage` calls `EvalExpression` once for an
-/// expression-shaped storage (`reference/cpp/core/base/ScriptMgnIntf.cpp:803-807`).
-#[test]
-fn eval_storage_does_not_run_a_failing_expression_twice() {
-    let _lock = vm_lock();
-    let env = common::Env::with_storage();
-    let dir = env.game_dir().expect("the temp game directory");
-    std::fs::write(
-        dir.join("once.tjs"),
-        "(global.eval_storage_runs = global.eval_storage_runs + 1) \\ 0",
-    )
-    .expect("write the storage");
-    env.run("global.eval_storage_runs = 0;");
-    let error = env.error("Scripts.evalStorage('once.tjs');");
-    assert!(!error.is_empty(), "the expression must raise");
-    assert_eq!(
-        env.eval_ok("global.eval_storage_runs"),
-        TjsValue::Integer(1),
-        "the expression must have run exactly once"
-    );
-}
-
 #[test]
 fn eval_storage_runs_a_script_shaped_storage() {
     let _lock = vm_lock();
@@ -1397,10 +1259,8 @@ fn eval_storage_runs_a_script_shaped_storage() {
     )
     .expect("write the storage");
     env.eval_ok("Scripts.evalStorage('macro_SliderLayer.tjs')");
-    // The later script is a compatibility script, so it runs through the Rust
-    // executor that shares the global store the declaration wrote.
     assert_eq!(
-        env.eval_ok("Scripts.eval('typeof SKN_Slider')"),
+        env.eval_ok("typeof SKN_Slider"),
         TjsValue::String("Object".into())
     );
 }

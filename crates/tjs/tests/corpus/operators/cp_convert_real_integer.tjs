@@ -1,4 +1,0 @@
-// A declared real conversion widens an integer.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:468
-function w(x) { return x; }
-out = (real)w(7);

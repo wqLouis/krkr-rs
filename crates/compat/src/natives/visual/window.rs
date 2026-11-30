@@ -16,11 +16,10 @@ use super::common::{
 use super::{clear_layer_focus, focus_layer_in_input_domain};
 use crate::collections::Map;
 use crate::native_util::{
-    args, object_is_valid, report_error, set_bool, set_int, set_null, set_void, value_as_string,
+    args, report_error, set_bool, set_int, set_null, set_void, value_as_string,
 };
 use crate::natives::event::{event_dictionary, event_object};
 use crate::natives::system::{set_string_out, value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 use tjs::{VAL_OBJECT, VAL_VOID};
 
@@ -336,7 +335,7 @@ extern "C" fn window_ctor(
             id
         }
     };
-    // The scene borrow ends here, before the script below: that call runs
+    // The scene borrow ends here, before `eval_retained` below: that call runs
     // script, which could otherwise re-enter a `Window` member and mint a
     // second `&mut` to the same payload.
     register_window(&ctx, id, objthis);
@@ -347,15 +346,14 @@ extern "C" fn window_ctor(
     // reached when that member's `new` raises (e.g. a host removed the
     // member). A failed constructor destroys the half-built instance, so
     // `window_destroy` still removes the scene window and its registry entry.
-    match ScriptScope::new(resolved.engine(), &ctx).evaluate(
-        "new Window.BasicDrawDevice()",
-        "Window",
-        ScriptOptions::default(),
-    ) {
+    match resolved
+        .engine()
+        .eval_retained("new Window.BasicDrawDevice()", "Window")
+    {
         Ok(RetainedValue::Object(object)) => {
             // SAFETY: `instance` is the `WindowInst` boxed by `window_create`;
-            // this write runs after the script returned, so the borrow never
-            // spans a call that could re-enter the VM.
+            // this write runs after `eval_retained` returned, so the borrow
+            // never spans a call that could re-enter the VM.
             unsafe { &mut *(instance as *mut WindowInst) }.draw_device = Some(object);
         }
         Ok(RetainedValue::Value(_)) | Err(_) => {
@@ -363,7 +361,7 @@ extern "C" fn window_ctor(
         }
     }
     // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; this
-    // write runs after the script returned, so no borrow spans the call.
+    // write runs after `eval_retained` returned, so no borrow spans the call.
     unsafe { &mut *(instance as *mut WindowInst) }.attached = true;
     set_int(out, i64::from(id));
     0
@@ -914,7 +912,6 @@ fn read_param_int(
         TjsValue::Real(value) => Ok(value as i64),
         TjsValue::String(text) => Ok(crate::natives::system::tjs_string_to_integer(&text)),
         TjsValue::Void => Ok(0),
-        TjsValue::Octet(_) => Err("value is an octet, not an integer".to_string()),
         TjsValue::Object | TjsValue::Retained(_) => {
             Err("value is an object, not an integer".to_string())
         }
@@ -1890,9 +1887,6 @@ fn dispatch_action_event(
     argv: *const Value,
     members: &[EventMember],
 ) -> Result<(), String> {
-    if !object_is_valid(host, owner) {
-        return Ok(());
-    }
     let event = event_object(host, event_type, objthis)?;
     // SAFETY: `argv` carries `argc` live entries for this callback.
     let raw = unsafe { args(argv, argc) };
@@ -1905,10 +1899,10 @@ fn dispatch_action_event(
         }
     }
     let event_id = event.raw_id().as_ptr() as u64;
-    // The result of the action call is discarded: a plain value without
-    // `action`, a throwing callback, and a listener invalidated while it
-    // stayed in the script's input-notify list all end here without a report.
-    drop(host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)]));
+    if let Err(error) = host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)])
+    {
+        log::warn!("{event_type}: action dispatch failed: {error}");
+    }
     drop(event);
     Ok(())
 }
@@ -2222,7 +2216,7 @@ extern "C" fn window_menu_get(
     out_error: *mut *mut c_char,
     objthis: *mut c_void,
 ) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
+    let Ok((resolved, _ctx)) = bound(engine) else {
         return report_error(out_error, "Window.menu: compat context is not bound");
     };
     // The reference reads `objthis->HWND` and reports `TJS_E_INVALIDOBJECT`
@@ -2238,13 +2232,11 @@ extern "C" fn window_menu_get(
         // `TVPCreateMenuItemObject(objthis)`: the first argument is the action
         // owner and the second is the window (reference
         // `reference/cpp/core/visual/MenuItemIntf.cpp:559-573`).
-        let object = match ScriptScope::new(host, &ctx).evaluate(
+        let object = match host.eval_retained_with_context(
             "new MenuItem(this, this)",
             "Window.menu",
-            ScriptOptions {
-                context: objthis,
-                lineofs: 0,
-            },
+            objthis,
+            0,
         ) {
             Ok(RetainedValue::Object(object)) => object,
             Ok(_) => {
@@ -2252,7 +2244,7 @@ extern "C" fn window_menu_get(
             }
             Err(error) => return report_error(out_error, &format!("Window.menu: {error}")),
         };
-        // SAFETY: as above; the script above runs no code that reads or writes
+        // SAFETY: as above; the eval above runs no code that reads or writes
         // this `WindowInst`, and no borrow is held across it.
         let inst = unsafe { &mut *(instance as *mut WindowInst) };
         if inst.menu_root.is_none() {

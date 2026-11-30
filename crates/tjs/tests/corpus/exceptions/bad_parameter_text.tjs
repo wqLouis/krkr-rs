@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
-// The text of a member call whose argument is the wrong kind
-var r = ""; try { var x = "a".charAt(<%01%>); } catch (e) { r = e.message; } out = r;

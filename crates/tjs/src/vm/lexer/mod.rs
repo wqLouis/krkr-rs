@@ -351,12 +351,6 @@ pub struct Lexer {
     conditional_level: i32,
     /// The values the conditional-compilation statements read and write.
     conditional_values: PpValues,
-    /// Whether the values go back to the VM that owns them when the analyser
-    /// is dropped.
-    ///
-    /// The C entry hands its own values in and reads them out of the handle,
-    /// so its analyser keeps them to itself.
-    persist_pp: bool,
     /// Whether the script used a conditional-compilation statement.
     ///
     /// The flag makes the script block non-reusable, because the values
@@ -384,21 +378,7 @@ impl Lexer {
     /// The script is a sequence of code units; a code unit that is not a
     /// character of the text ends the script.
     pub fn new(script: &[u16]) -> Self {
-        Self::with_text(
-            script.to_vec(),
-            false,
-            false,
-            crate::vm::take_pp_values(),
-            true,
-        )
-    }
-
-    /// An analyser for a script with an explicit set of values.
-    ///
-    /// The values are the caller's: they are read back from the analyser and
-    /// never reach the VM's own set.
-    pub(crate) fn with_values(script: &[u16], values: PpValues) -> Self {
-        Self::with_text(script.to_vec(), false, false, values, false)
+        Self::with_text(script.to_vec(), false, false)
     }
 
     /// An analyser for an expression.
@@ -407,31 +387,10 @@ impl Lexer {
     /// terminated, and the analyser produces the token that returns the
     /// expression's value when `result_needed` is set.
     pub fn expression(script: &[u16], result_needed: bool) -> Self {
-        Self::with_text(
-            script.to_vec(),
-            true,
-            result_needed,
-            crate::vm::take_pp_values(),
-            true,
-        )
+        Self::with_text(script.to_vec(), true, result_needed)
     }
 
-    /// An analyser for an expression with an explicit set of values.
-    pub(crate) fn expression_with_values(
-        script: &[u16],
-        result_needed: bool,
-        values: PpValues,
-    ) -> Self {
-        Self::with_text(script.to_vec(), true, result_needed, values, false)
-    }
-
-    fn with_text(
-        mut text: Vec<u16>,
-        expression: bool,
-        result_needed: bool,
-        conditional_values: PpValues,
-        persist_pp: bool,
-    ) -> Self {
+    fn with_text(mut text: Vec<u16>, expression: bool, result_needed: bool) -> Self {
         if let Some(end) = text.iter().position(|&unit| unit == 0) {
             text.truncate(end);
         }
@@ -459,8 +418,7 @@ impl Lexer {
             pending: VecDeque::new(),
             embeddable: Vec::new(),
             conditional_level: 0,
-            conditional_values,
-            persist_pp,
+            conditional_values: PpValues::new(),
             using_preprocessor: false,
             values: Vec::new(),
             strings: Vec::new(),
@@ -1060,14 +1018,6 @@ impl Lexer {
     fn number_error(&self) -> LexError {
         LexError::Number {
             position: self.cursor.position(),
-        }
-    }
-}
-
-impl Drop for Lexer {
-    fn drop(&mut self) {
-        if self.persist_pp {
-            crate::vm::store_pp_values(std::mem::take(&mut self.conditional_values));
         }
     }
 }

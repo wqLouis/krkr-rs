@@ -6,30 +6,17 @@
 //! end that produces the intermediate code is `super::codegen`.
 //!
 //! The runtime is built one part at a time, bottom up, and the module grows
-//! with it. What it holds today is the value layer, the object model and the
-//! interpreter that runs a compiled block:
+//! with it. What it holds today is the **value layer**:
 //!
 //! | part | module | what it is |
 //! |---|---|---|
 //! | the string | [`string`] | the heap string a script's text values are |
 //! | the number conversion | [`number`] | the text-to-number rules a string's arithmetic uses |
 //! | the member table | [`hash`] | the table an object's members are stored in |
-//! | the member site | [`cache`] | what a member instruction remembers about its last read |
-//! | the message table | [`message`] | the registered messages and the text a raise reads |
-//! | the object model | [`object`] | the member surface and the objects that hold members |
-//! | the variant | [`variant`] | the value a script holds, and its operators |
-//! | the interpreter | [`exec`] | the frame and the instructions a compiled block runs |
-//! | the engine adapter | [`bridge`] | an object the engine owns, seen as a dispatch object |
-//! | the script entry | [`engine`] | script text in, the top-level call out |
-//! | the global scope | [`global`] | the members, the class objects and the engine behind them |
-//! | the stream seam | [`stream`] | the host's streams a save and a load read and write |
-//! | the held values | [`retained`] | the ids that name the values an engine keeps |
-//! | the engine object | [`engine_core`] | the held values, the compiled scripts and the scope they run in |
 //!
-//! Every part of the runtime is safe Rust: a value owns its storage and is
-//! borrowed or cloned, never passed as a handle a caller must free. The two
-//! modules that reach the engine — [`bridge`] and [`engine`] — do so through
-//! the crate's safe wrapper, so no raw pointer is named here.
+//! Every part is safe Rust with no global state and no raw pointers: a
+//! value owns its storage and is borrowed or cloned, never passed as a
+//! handle a caller must free.
 //!
 //! # The order the runtime is built in
 //!
@@ -57,28 +44,9 @@
 //! under it stay free of `unsafe`.
 #![deny(unsafe_code)]
 
-pub mod array;
-pub mod bridge;
-pub mod cache;
-pub mod dictionary;
-pub mod engine;
-pub mod engine_core;
-pub mod exec;
-pub mod global;
 pub mod hash;
-pub mod member;
-pub mod message;
-pub mod natives;
 pub mod number;
-pub mod object;
-pub mod octet;
-pub mod octet_pack;
-pub mod retained;
-pub mod stream;
 pub mod string;
-pub mod variant;
 
 #[cfg(test)]
 mod bench;
-#[cfg(test)]
-pub(crate) mod test_support;

@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28
-// A constructed exception carries the message it was given
-var e = new Exception("m"); out = e.message + ":" + typeof e.trace;

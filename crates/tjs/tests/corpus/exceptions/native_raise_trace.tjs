@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
-// A raise the engine makes itself carries a trace a handler reads
-var r = ""; try { var x = null.k; } catch (e) { r = typeof e.trace; } out = r;

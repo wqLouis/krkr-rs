@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
-// A text refuses a write to its length
-var s = "abc"; s.length = 1; out = s;

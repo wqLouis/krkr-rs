@@ -14,7 +14,6 @@ use tjs::{RetainedValue, Tjs2Engine, TjsValue, VAL_OBJECT, VAL_REAL, VAL_STRING,
 use super::super::common::{VisualState, resolve_object_id, scene_ref};
 use crate::CompatCtx;
 use crate::natives::system::{value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
 
 /// The subtree's content: the device composite when the device can draw it.
 ///
@@ -430,7 +429,7 @@ fn set_retained_out(out: *mut Value, id: tjs::Tjs2ValueId) {
 /// Marshal a rectangle with explicit `left`/`top`/`right`/`bottom` edges into
 /// a fresh `Rect` object (or TJS `void` when absent).
 pub(super) fn set_rect_ltrb_out(
-    ctx: &CompatCtx,
+    host: &Tjs2Engine,
     out: *mut Value,
     rect: Option<(i32, i32, i32, i32)>,
 ) {
@@ -438,20 +437,21 @@ pub(super) fn set_rect_ltrb_out(
         crate::native_util::set_void(out);
         return;
     };
-    set_rect_fields(ctx, out, left, top, right, bottom);
+    set_rect_fields(host, out, left, top, right, bottom);
 }
 
-fn set_rect_fields(ctx: &CompatCtx, out: *mut Value, left: i32, top: i32, right: i32, bottom: i32) {
+fn set_rect_fields(
+    host: &Tjs2Engine,
+    out: *mut Value,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
     if out.is_null() {
         return;
     }
-    // SAFETY: `ctx` is only created for a bound, live engine.
-    let host = unsafe { ctx.engine() };
-    let object = match ScriptScope::new(host, ctx).evaluate(
-        "new Rect()",
-        "Layer.rect",
-        ScriptOptions::default(),
-    ) {
+    let object = match host.eval_retained("new Rect()", "Layer.rect") {
         Ok(RetainedValue::Object(object)) => object,
         Ok(RetainedValue::Value(_)) => {
             log::warn!("Layer: `new Rect()` did not return an object");

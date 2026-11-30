@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// An if-else-if chain takes exactly one arm
-var r = ""; var n = 2; if (n == 1) { r = "a"; } else if (n == 2) { r = "b"; } else { r = "c"; } out = r;

@@ -1,5 +1,0 @@
-// The swap operator exchanges two locals
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var a = 1; var b = 2; a <-> b; out = a + ":" + b;

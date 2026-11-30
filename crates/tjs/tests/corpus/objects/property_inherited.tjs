@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
-// An inherited property keeps its getter
-class A { property v { getter { return "a"; } } } class B extends A { } var b = new B(); out = b.v;

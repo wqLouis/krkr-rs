@@ -1,5 +1,0 @@
-// The logical not of an integer zero is an integer one.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1069
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = !w(0);

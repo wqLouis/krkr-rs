@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
-// The format of an integer, a real and a text in one call
-out = "%d|%f|%s".sprintf(3, 1.5, "x");

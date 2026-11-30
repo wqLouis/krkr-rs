@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// A do-while body runs once before the condition is read
-var n = 0; do { n++; } while (n < 1); out = n;

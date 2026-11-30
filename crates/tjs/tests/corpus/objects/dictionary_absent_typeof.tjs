@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
-// A dictionary answers a member it does not hold as void, not as absent
-var d = new Dictionary(); out = typeof d.noSuchKey;

@@ -14,7 +14,6 @@
 
 use tjs::{DetachedValue, NativeClassBuilder, NativeStaticMembers, RetainedValue, TjsValue};
 
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// Generate one read-only static property per GDI+ constant.
@@ -241,9 +240,7 @@ fn attach_named(
 ) -> Result<bool, String> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    let Ok(RetainedValue::Object(class)) =
-        ScriptScope::new(engine, ctx).evaluate(internal, "layer_ex", ScriptOptions::default())
-    else {
+    let Ok(RetainedValue::Object(class)) = engine.eval_retained(internal, "layer_ex") else {
         return Ok(false);
     };
     let id = class.raw_id().as_ptr() as usize as u64;
@@ -283,11 +280,7 @@ pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     let (gdiplus_handle, global_handle) = {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
         let engine = unsafe { ctx.engine() };
-        let gdiplus = match ScriptScope::new(engine, ctx).evaluate(
-            "GdiPlus",
-            "layer_ex",
-            ScriptOptions::default(),
-        ) {
+        let gdiplus = match engine.eval_retained("GdiPlus", "layer_ex") {
             Ok(RetainedValue::Object(object)) => Some(object),
             _ => None,
         };

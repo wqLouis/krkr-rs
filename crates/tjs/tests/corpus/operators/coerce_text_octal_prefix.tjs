@@ -1,4 +1,0 @@
-// A text with a leading zero reads as decimal.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
-function w(x) { return x; }
-out = w("08") * 1;

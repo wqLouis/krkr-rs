@@ -98,16 +98,16 @@ defers the rest to the next frame:
 
 | Rule | Value |
 |---|---|
-| the budget | the wall-clock time one frame may spend dispatching events — 4 ms by default (`EventAdapter::DEFAULT_DISPATCH_BUDGET`); `with_dispatch_budget(Duration::MAX)` drains the whole batch |
+| the budget | the wall-clock time one frame may spend dispatching events — 4 ms by default (`EventAdapter::DEFAULT_DISPATCH_BUDGET`) |
 | the check | after an event was dispatched, so **every frame delivers at least one event** |
 | the deferred events | stay queued in the adapter, in arrival order, and the next `dispatch_frame` delivers them **first** |
 | the order | the delivery order is the arrival order; no event is reordered, and only the window's superseded move is dropped (the discardable rule above) |
 
-The budget is a **presentation policy** and a knowing approximation: the reference drains its
-queue in arrival order before the frame's own events (`reference/krkr2/cpp/core/base/EventIntf.cpp:436-460`),
-so a deferred release can arrive outside the window a script counts a click in. 4 ms is a quarter of a
-60 fps frame and is far above the cost of ordinary input, so a frame with a handful of events never
-defers anything.
+The budget is a **presentation policy**, not a compatibility rule: it bounds
+how long one frame may spend in the event loop, so a flood cannot spend
+seconds in a single frame. 4 ms is a quarter of a 60 fps frame, which leaves
+the rest of the frame for the presentation, and it is far above the cost of
+ordinary input — a frame with a handful of events never defers anything.
 
 `EventAdapter::with_dispatch_budget(budget)` builds an adapter with another
 budget; a budget of zero dispatches exactly one event per frame, which is

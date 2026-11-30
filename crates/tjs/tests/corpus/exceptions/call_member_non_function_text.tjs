@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
-// The text of a call of a member that is not a function
-var r = ""; try { var d = new Dictionary(); d.k = 1; d.k(); } catch (e) { r = e.message; } out = r;

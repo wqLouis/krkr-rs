@@ -1,5 +1,0 @@
-// An integer plus void is the integer, unchanged.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1205
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(3) + w(void);

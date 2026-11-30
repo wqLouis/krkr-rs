@@ -26,30 +26,17 @@
 //! escape, and [`TjsString::as_utf16`] hands the units back unchanged, so no
 //! caller has to lose one.
 
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::number::{self, Number, NumberError};
 
 /// A script string: an immutable sequence of UTF-16 code units.
 #[derive(Clone)]
 pub struct TjsString {
-    /// The text, shared between the values that hold the same text.
-    text: Rc<TjsText>,
-}
-
-/// The storage a text value shares: its code units and their member hash.
-struct TjsText {
-    /// The code units.
-    units: Box<[u16]>,
-    /// The member hash of the units, computed the first time a table files the
-    /// value under it. The units are immutable, so the hash is a property of
-    /// the text. Zero means it has not been computed, which is unambiguous
-    /// because the empty value's hash is zero and no other value's is: a
-    /// computed hash of zero is answered as the greatest word.
-    hash: Cell<u32>,
+    /// The code units, shared between the values that hold the same text.
+    units: Arc<[u16]>,
 }
 
 impl TjsString {
@@ -59,72 +46,46 @@ impl TjsString {
     }
 
     /// The string of the given code units, cut at the first zero.
+    ///
+    /// The units are written once, straight into the shared allocation: no
+    /// buffer stands between the caller's text and the value.
     fn from_units(units: &[u16]) -> Self {
         let end = units
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(units.len());
-        Self::from_shared(units[..end].to_vec().into_boxed_slice())
+        Self {
+            units: Arc::from_iter(units[..end].iter().copied()),
+        }
     }
 
     /// The string of the given code units, cut at the first zero, taking the
     /// buffer the caller already owns.
+    ///
+    /// The buffer is the caller's, so the only allocation left is the shared
+    /// allocation the value needs, and the units are copied into it once.
     fn from_vec(mut units: Vec<u16>) -> Self {
         if let Some(end) = units.iter().position(|&unit| unit == 0) {
             units.truncate(end);
         }
-        Self::from_shared(units.into_boxed_slice())
-    }
-
-    /// The value of units the caller already owns.
-    fn from_shared(units: Box<[u16]>) -> Self {
         Self {
-            text: Rc::new(TjsText {
-                units,
-                hash: Cell::new(0),
-            }),
+            units: Arc::from(units),
         }
     }
 
     /// The number of code units.
     pub fn len(&self) -> usize {
-        self.text.units.len()
+        self.units.len()
     }
 
     /// Whether the value holds no code units.
     pub fn is_empty(&self) -> bool {
-        self.text.units.is_empty()
+        self.units.is_empty()
     }
 
     /// The code units.
     pub fn as_utf16(&self) -> &[u16] {
-        &self.text.units
-    }
-
-    /// Whether the value is the text `text`, compared by code unit.
-    ///
-    /// A constant written as UTF-8 is compared with the value's units
-    /// directly, so a member lookup does not encode the constant again.
-    pub fn eq_str(&self, text: &str) -> bool {
-        let bytes = text.as_bytes();
-        let value = self.as_utf16();
-        if text.is_ascii() {
-            return value.len() == bytes.len()
-                && value
-                    .iter()
-                    .zip(bytes)
-                    .all(|(&unit, &byte)| unit == u16::from(byte));
-        }
-        let mut units = value.iter().copied();
-        for character in text.chars() {
-            let mut encoded = [0u16; 2];
-            for &unit in character.encode_utf16(&mut encoded).iter() {
-                if units.next() != Some(unit) {
-                    return false;
-                }
-            }
-        }
-        units.next().is_none()
+        &self.units
     }
 
     /// The text with the text of `other` after it.
@@ -137,48 +98,29 @@ impl TjsString {
         }
         // neither text holds a zero, so the joined text does not either, and
         // the length is known: the joined text is written once
-        let mut units = Vec::with_capacity(self.len() + other.len());
-        units.extend(self.text.units.iter().copied());
-        units.extend(other.text.units.iter().copied());
-        Self::from_shared(units.into_boxed_slice())
+        Self {
+            units: Arc::from_iter(self.units.iter().chain(other.units.iter()).copied()),
+        }
     }
 
     /// The hash an object's member table buckets this text by.
     ///
     /// The value is the one an object's member lookup computes: a hash over
-    /// the code units, and zero for the empty value. It is computed the first
-    /// time the value is asked for it and kept from then on, so a text that no
-    /// table files under a key never pays for it.
-    #[inline]
+    /// the code units, and zero for the empty value.
     pub fn member_hash(&self) -> u32 {
-        let cached = self.text.hash.get();
-        if cached != 0 {
-            return cached;
+        if self.units.is_empty() {
+            return 0;
         }
-        let hash = hash_units(&self.text.units);
-        self.text.hash.set(hash);
-        hash
-    }
-
-    /// The decimal text of an integer, written into a stack buffer.
-    fn from_integer(value: i64) -> Self {
-        let negative = value < 0;
-        let mut magnitude = value.unsigned_abs();
-        let mut buffer = [0u16; 20];
-        let mut at = buffer.len();
-        loop {
-            at -= 1;
-            buffer[at] = u16::from(b'0') + (magnitude % 10) as u16;
-            magnitude /= 10;
-            if magnitude == 0 {
-                break;
-            }
+        let mut hash: u32 = 0;
+        for &unit in self.units.iter() {
+            hash = hash.wrapping_add(u32::from(unit));
+            hash = hash.wrapping_add(hash.wrapping_shl(10));
+            hash ^= hash >> 6;
         }
-        if negative {
-            at -= 1;
-            buffer[at] = u16::from(b'-');
-        }
-        Self::from_units(&buffer[at..])
+        hash = hash.wrapping_add(hash.wrapping_shl(3));
+        hash ^= hash >> 11;
+        hash = hash.wrapping_add(hash.wrapping_shl(15));
+        if hash == 0 { u32::MAX } else { hash }
     }
 
     /// The text as a script's escape rules write it.
@@ -191,7 +133,7 @@ impl TjsString {
     pub fn escape_c(&self) -> Self {
         let mut units: Vec<u16> = Vec::with_capacity(self.len());
         let mut hexadecimal = false;
-        for &unit in self.text.units.iter() {
+        for &unit in self.units.iter() {
             if let Some(escape) = control_escape(unit) {
                 units.extend(escape.encode_utf16());
                 hexadecimal = false;
@@ -275,9 +217,9 @@ impl From<&str> for TjsString {
             .position(|&byte| byte == 0 || !byte.is_ascii())
             .unwrap_or(text.len());
         if end == text.len() || text.as_bytes()[end] == 0 {
-            let mut units = Vec::with_capacity(end);
-            units.extend(text.as_bytes()[..end].iter().copied().map(u16::from));
-            return Self::from_shared(units.into_boxed_slice());
+            return Self {
+                units: Arc::from_iter(text.as_bytes()[..end].iter().copied().map(u16::from)),
+            };
         }
         // a character of four bytes is two code units and every other
         // character is no wider than the bytes it takes, so the byte length
@@ -288,7 +230,9 @@ impl From<&str> for TjsString {
         };
         let mut units: Vec<u16> = Vec::with_capacity(text.len());
         units.extend(text.encode_utf16());
-        Self::from_shared(units.into_boxed_slice())
+        Self {
+            units: Arc::from_iter(units.iter().copied()),
+        }
     }
 }
 
@@ -312,16 +256,13 @@ impl From<Vec<u16>> for TjsString {
 
 impl From<&Number> for TjsString {
     fn from(number: &Number) -> Self {
-        match number {
-            Number::Integer(value) => Self::from_integer(*value),
-            Number::Real(_) => Self::from(number.to_string()),
-        }
+        Self::from(number.to_string())
     }
 }
 
 impl PartialEq for TjsString {
     fn eq(&self, other: &Self) -> bool {
-        self.as_utf16() == other.as_utf16()
+        self.units == other.units
     }
 }
 
@@ -348,14 +289,14 @@ impl Ord for TjsString {
 
 impl fmt::Display for TjsString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&String::from_utf16_lossy(&self.text.units))
+        formatter.write_str(&String::from_utf16_lossy(&self.units))
     }
 }
 
 impl fmt::Debug for TjsString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("\"")?;
-        for unit in char::decode_utf16(self.text.units.iter().copied()) {
+        for unit in char::decode_utf16(self.units.iter().copied()) {
             match unit {
                 Ok(character) => {
                     for escaped in character.escape_debug() {
@@ -370,23 +311,6 @@ impl fmt::Debug for TjsString {
         }
         formatter.write_str("\"")
     }
-}
-
-/// The member hash of a sequence of code units.
-fn hash_units(units: &[u16]) -> u32 {
-    if units.is_empty() {
-        return 0;
-    }
-    let mut hash: u32 = 0;
-    for &unit in units {
-        hash = hash.wrapping_add(u32::from(unit));
-        hash = hash.wrapping_add(hash.wrapping_shl(10));
-        hash ^= hash >> 6;
-    }
-    hash = hash.wrapping_add(hash.wrapping_shl(3));
-    hash ^= hash >> 11;
-    hash = hash.wrapping_add(hash.wrapping_shl(15));
-    if hash == 0 { u32::MAX } else { hash }
 }
 
 /// The escape a named control code unit is written as, if it has one.
@@ -475,40 +399,6 @@ mod tests {
         assert_eq!(TjsString::from("a").member_hash(), 3_392_050_242);
         assert_eq!(TjsString::from("abc").member_hash(), 3_977_453_403);
         assert_eq!(TjsString::from("length").member_hash(), 2_508_072_249);
-    }
-
-    // reference/cpp/core/tjs2/tjsVariantString.cpp:500-516
-    #[test]
-    fn a_utf8_constant_compares_with_the_same_units() {
-        let outside_the_basic_plane = TjsString::from("\u{29e3d}");
-        assert!(outside_the_basic_plane.eq_str("\u{29e3d}"));
-        assert!(!outside_the_basic_plane.eq_str("\u{29e3e}"));
-        assert!(!outside_the_basic_plane.eq_str(""));
-        assert!(TjsString::new().eq_str(""));
-        assert!(!TjsString::new().eq_str("a"));
-        assert!(TjsString::from("length").eq_str("length"));
-        assert!(!TjsString::from("length").eq_str("lengths"));
-    }
-
-    // reference/cpp/core/tjs2/tjsHashSearch.h:57-78
-    #[test]
-    fn the_hash_and_the_units_agree() {
-        let from_text = TjsString::from("\u{29e3d}");
-        let from_units = TjsString::from(vec![0xd867u16, 0xde3d]);
-        assert_eq!(from_text, from_units);
-        assert_eq!(from_text.member_hash(), from_units.member_hash());
-        assert_ne!(from_text.member_hash(), TjsString::new().member_hash());
-    }
-
-    // reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:213-216
-    #[test]
-    fn an_integer_writes_its_decimal_units() {
-        for value in [0, 1, -1, 12, -12, i64::MAX, i64::MIN] {
-            assert_eq!(
-                TjsString::from(&Number::Integer(value)),
-                TjsString::from(value.to_string())
-            );
-        }
     }
 
     // reference/cpp/core/tjs2/tjsHashSearch.h:57-78

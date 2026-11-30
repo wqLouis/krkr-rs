@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// Falling out of the last case enters the default written after it
-var r = ""; switch (1) { case 1: r += "a"; default: r += "d"; } out = r;

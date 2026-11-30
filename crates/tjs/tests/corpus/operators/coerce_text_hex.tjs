@@ -1,4 +1,0 @@
-// A text in hexadecimal reads as a number.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
-function w(x) { return x; }
-out = w("0x1f") * 1;

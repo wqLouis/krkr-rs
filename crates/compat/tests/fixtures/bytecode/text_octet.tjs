@@ -1,3 +1,0 @@
-var text = "krkr-rs: " + "日本語" + "\t" + "\\" + "\"";
-var bytes = <% 00 01 FE FF %>;
-var result = text.length + bytes.length;

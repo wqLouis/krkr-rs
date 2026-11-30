@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsLex.cpp:123
-// An octal escape of one code unit
-out = "\101";

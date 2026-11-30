@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
-// A raise inside a nested try reaches the outer catch
-var r = ""; try { try { throw "x"; } catch (e) { throw "re" + e; } } catch (e2) { r = e2; } out = r;

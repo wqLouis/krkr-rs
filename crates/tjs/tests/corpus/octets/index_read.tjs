@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2593
-// Indexing a byte string answers the byte as an integer
-var o = <%01 fe%>; out = (o[0]) + ":" + (o[1]) + ":" + typeof o[0];

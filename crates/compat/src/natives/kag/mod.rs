@@ -55,7 +55,6 @@ use crate::binding;
 use crate::native_util::{args, report_error, set_int, set_null, set_void};
 use crate::natives::event::event_dictionary;
 use crate::natives::system::{tjs_string_to_integer, try_value_as_i64, value_as_bool};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 use state::{
@@ -185,13 +184,8 @@ const PARAM_MACRO_ELEMENT_SRC: &str = "(function(d,k,i){ var a=d[k]; return a[i]
 /// The string form of an already-evaluated TJS object. The object is passed
 /// to a helper closure as a retained argument, so the expression that produced
 /// it is never evaluated a second time.
-fn object_to_string(scripts: &ScriptScope<'_>, object: &DetachedValue) -> Result<String, String> {
-    let engine = scripts.engine();
-    let helper = match scripts.evaluate(
-        OBJECT_TO_STRING_SRC,
-        "KAGParser.to_string",
-        ScriptOptions::default(),
-    ) {
+fn object_to_string(engine: &Tjs2Engine, object: &DetachedValue) -> Result<String, String> {
+    let helper = match engine.eval_retained(OBJECT_TO_STRING_SRC, "KAGParser.to_string") {
         Ok(RetainedValue::Object(helper)) => helper,
         Ok(RetainedValue::Value(value)) => {
             return Err(format!("KAGParser: object-to-string helper is {value:?}"));
@@ -212,7 +206,6 @@ fn object_to_string(scripts: &ScriptScope<'_>, object: &DetachedValue) -> Result
 impl KagEnv {
     fn new(
         engine: &'static Tjs2Engine,
-        ctx: &CompatCtx,
         storage: Option<*mut Storage>,
         owner: *mut c_void,
         instance: *mut KagParserInstance,
@@ -220,29 +213,19 @@ impl KagEnv {
         // The expression is evaluated with the parser as its context: a free
         // name resolves on the parser first (`mp` is the macro parameters)
         // and on the global after it.
-        let scripts = ScriptScope::new(engine, ctx);
+        let context = Tjs2ValueId::from_raw(owner);
         let eval: EvalFn = Box::new(move |exp: &str| -> Result<EvalResult, String> {
             // Evaluate the expression exactly once; the object arm carries
             // everything later consumers need, so a side effect cannot run
             // twice.
-            let value = scripts
-                .evaluate(
-                    exp,
-                    "KAGParser",
-                    ScriptOptions {
-                        context: owner,
-                        lineofs: 0,
-                    },
-                )
+            let value = engine
+                .eval_retained_with_context(exp, "KAGParser", context, 0)
                 .map_err(|error| error.to_string())?;
             match value {
                 RetainedValue::Value(TjsValue::Void) => Ok(EvalResult::Void),
                 RetainedValue::Value(TjsValue::Integer(i)) => Ok(EvalResult::Integer(i)),
                 RetainedValue::Value(TjsValue::Real(r)) => Ok(EvalResult::Real(r)),
                 RetainedValue::Value(TjsValue::String(s)) => Ok(EvalResult::Str(s)),
-                RetainedValue::Value(TjsValue::Octet(_)) => {
-                    Err("KAGParser: eval produced an octet".to_string())
-                }
                 RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => {
                     Err("KAGParser: eval produced an unretained object".to_string())
                 }
@@ -253,7 +236,7 @@ impl KagEnv {
                     // object with no dispatch target), so it tells null apart
                     // from a real object.
                     let truthy = engine.class_names(object.raw_id()).is_ok();
-                    let text = object_to_string(&scripts, &object)?;
+                    let text = object_to_string(engine, &object)?;
                     Ok(EvalResult::Object { text, truthy })
                 }
             }
@@ -431,7 +414,6 @@ fn tjs_value_truthy(value: &TjsValue) -> bool {
         TjsValue::Integer(i) => *i != 0,
         TjsValue::Real(r) => *r != 0.0,
         TjsValue::String(s) => tjs_string_to_integer(s) != 0,
-        TjsValue::Octet(bytes) => !bytes.is_empty(),
         TjsValue::Object | TjsValue::Retained(_) => true,
     }
 }
@@ -442,11 +424,9 @@ fn make_env(
     instance: *mut KagParserInstance,
     owner: *mut c_void,
 ) -> Result<KagEnv, String> {
-    let resolved = binding::resolve(engine as *mut Engine)
-        .ok_or_else(|| "KAGParser: compat context is not bound".to_string())?;
-    let host = resolved.engine();
+    let host = resolve_host(engine)?;
     let storage = resolve_storage(engine)?;
-    Ok(KagEnv::new(host, &resolved.ctx(), storage, owner, instance))
+    Ok(KagEnv::new(host, storage, owner, instance))
 }
 
 /// Synchronize the live `macros` dictionary with the parser's macro table.
@@ -535,9 +515,9 @@ fn set_retained_object(out: *mut Value, object: DetachedValue) {
 
 /// Evaluate a small object expression (a TJS helper) and retain the
 /// resulting object.
-fn retained_object(scripts: &ScriptScope<'_>, expression: &str) -> Result<DetachedValue, String> {
-    match scripts
-        .evaluate(expression, "KAGParser", ScriptOptions::default())
+fn retained_object(engine: &Tjs2Engine, expression: &str) -> Result<DetachedValue, String> {
+    match engine
+        .eval_retained(expression, "KAGParser")
         .map_err(|e| e.to_string())?
     {
         RetainedValue::Object(object) => Ok(object),
@@ -1715,13 +1695,12 @@ type ParamMacroEntry = (String, Vec<(String, String)>);
 
 fn read_param_macros_dict(
     host: &Tjs2Engine,
-    scripts: &ScriptScope<'_>,
     dict: Tjs2ValueId,
 ) -> Result<Vec<ParamMacroEntry>, String> {
     let view = host.duplicate_retained(dict)?;
     let names = crate::natives::plugins::scripts_ex::data_member_names(host, &view)?;
-    let count_helper = retained_object(scripts, PARAM_MACRO_COUNT_SRC)?;
-    let element_helper = retained_object(scripts, PARAM_MACRO_ELEMENT_SRC)?;
+    let count_helper = retained_object(host, PARAM_MACRO_COUNT_SRC)?;
+    let element_helper = retained_object(host, PARAM_MACRO_ELEMENT_SRC)?;
     let mut entries = Vec::with_capacity(names.len());
     for name in names {
         let count = match call_param_macro_helper(host, &count_helper, dict, &name, None)? {
@@ -1848,13 +1827,7 @@ extern "C" fn prop_param_macros_set(
         Ok(object) => object,
         Err(e) => return report_error(out_error, &e),
     };
-    let resolved = match binding::resolve(engine as *mut Engine) {
-        Some(resolved) => resolved,
-        None => return report_error(out_error, "KAGParser: compat context is not bound"),
-    };
-    let ctx = resolved.ctx();
-    let scripts = ScriptScope::new(resolved.engine(), &ctx);
-    match read_param_macros_dict(host, &scripts, object.raw_id()) {
+    match read_param_macros_dict(host, object.raw_id()) {
         Ok(entries) => {
             state_of(instance).set_param_macros(entries);
             0

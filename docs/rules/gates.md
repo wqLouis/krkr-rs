@@ -43,21 +43,20 @@ It runs the steps below in this order and stops at the first failure:
 | 17 | `android-target` | check | no desktop-only backend leaks into the Android graph, or vice versa |
 | 18 | `apk-surface` | check | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script it cannot run resolves |
 | 19 | `surface-lock` | check | the live VM dispatch dump matches the committed baseline (D29) |
-| 20 | `l4-parity --no-doc` | check | the TJS2 class surface, the message table and the VM capabilities vs the reference |
-| 21 | `native-parity --no-doc` | check | the native class surface vs the reference |
-| 22 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
-| 23 | `host-facts` | check | every host seam has a production installer |
-| 24 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
-| 25 | `doc-lists` | check | the pages that list the gate's steps match the gate |
+| 20 | `native-parity --no-doc` | check | the native class surface vs the reference |
+| 21 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
+| 22 | `host-facts` | check | every host seam has a production installer |
+| 23 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
+| 24 | `doc-lists` | check | the pages that list the gate's steps match the gate |
 
 The `cargo` steps are the integrator's, and a worker may not run cargo at all,
 so a worker may run a compiler-free check but never the build gate.
 `gate --no-cargo` runs the checks only, and `gate --keep-going` reports every
 failure instead of stopping at the first one.
 
-Steps 10, 12, 20, 21 and 22 — `storage-media`, `native-arity`, `l4-parity`,
-`native-parity` and `plugin-parity` — read the reference checkout, which is not
-part of this repository. It is `<repo>/reference` unless the run names another one:
+Steps 10, 12, 19 and 20 — `storage-media`, `native-arity`, `native-parity` and
+`plugin-parity` — read the reference checkout, which is not part of this
+repository. It is `<repo>/reference` unless the run names another one:
 `krkr-gate --reference PATH <check>` sets `KRKR_REFERENCE` for the run, and
 `krkr-gate --reference PATH gate` hands it to every step. Those four checks
 fail with the paths they tried rather than scanning nothing, so a clone kept
@@ -70,11 +69,6 @@ action (`krkr-gate surface-lock --update`), reviewed as a diff in
 `docs/surface/`. Both parity checks run with `--no-doc`, so a gate run does
 not rewrite `docs/native_parity.md` or `docs/plugin_parity.md`; a report is
 regenerated deliberately, when the reference or the surface has moved.
-
-The benchmark (`bench`) is a check that is deliberately **not** a step of this
-table: it builds the harness and measures the machine, and a gate run must not
-depend on what else the host was doing. It runs on its own; §7 is its
-contract.
 
 The gate does **not** run the test suites. A change is done only when both the
 static gate and the tests are green.
@@ -121,7 +115,6 @@ uv run --project scripts krkr-gate host-facts
 uv run --project scripts krkr-gate android-target
 uv run --project scripts krkr-gate ci
 uv run --project scripts krkr-gate surface-lock --no-regen
-uv run --project scripts krkr-gate l4-parity
 uv run --project scripts krkr-gate native-parity
 uv run --project scripts krkr-gate plugin-parity --no-doc
 ```
@@ -131,22 +124,8 @@ and exits. A check that cannot fail is not a check: the self-test is what keeps
 a regex from silently matching nothing.
 
 `surface-lock --update` is **main-agent only** and is only for a reviewed
-surface change; `l4-parity --update` and `l4-parity --update-allow` are the same
-kind of action (`docs/vm/reference_surface.json`, the member allowlist). The
-`ci` check is described in §4 and validates the workflow without running it.
-
-`l4-parity` is the VM's own denominator. `surface-lock` locks what we
-registered; `l4-parity` derives from the reference what the TJS2 VM must offer
-— the `TJS_BEGIN_NATIVE_MEMBERS` class blocks with their members' kind, arity
-and static flag, the `TJS_MSG_DECL` message table, and the capabilities the
-reference's modules provide — and fails when a class, a member, a message or a
-capability is absent here. Its capability manifest
-`docs/vm/capabilities.toml` is hand-written: every row names the entry this tree
-serves the capability through and the `#[test] fn capability_<id>` that drives
-it, and a row recorded `supported = false` is the gap the check counts, citing
-the entry that blocks it. A row whose test is missing or `#[ignore]`d fails. The
-report is `docs/vm/l4_parity.md`; the extracted reference surface is committed
-as `docs/vm/reference_surface.json` and moves only with `--update`.
+surface change. The `ci` check is described in §4 and validates the workflow
+without running it.
 
 `native-instance-lookup` guards the native-instance ABI seam in
 `crates/tjs/cpp/tjs2_abi.cpp`: `tjs2_get_native_instance` must resolve a
@@ -251,69 +230,18 @@ tag, not a file: there is no separate version bump step.
 
 ---
 
-## 7. The benchmark check
-
-`krkr-gate bench` is the timing counterpart of `surface-lock`, and like it a
-check the gate never runs. It builds the script benchmark harness
-(`cargo run --release -p tjs --example bench`), runs it pinned to one core,
-and compares the numbers with the committed baseline
-`scripts/fixtures/bench/baseline.json`. A row that got slower, and a row that
-is no longer measured, are both findings.
-
-```bash
-uv run --project scripts krkr-gate bench                # measure and compare
-uv run --project scripts krkr-gate bench --self-test    # the comparison logic, no cargo
-uv run --project scripts krkr-gate bench --update       # accept this run (integrator)
-uv run --project scripts krkr-gate bench --report PATH  # write the markdown report
-```
-
-* It reads `/proc/loadavg` before anything runs and refuses a 1-minute figure
-  above `--load-max` (default 2.0); `--force` measures anyway and says so, and
-  `--load-max 0` refuses every run, because no average can prove a machine
-  quiet enough for a measurement the caller declared intolerant.
-* It pins every repetition with `taskset -c <core>` (`--core`, default 6) and
-  takes the shared cargo lock (`flock /tmp/cargo.lock`).
-* It runs `--runs` harness processes (default 5), one repetition each — the
-  protocol the perf page records — merges the samples and applies the
-  harness's own aggregate rule (`min`). The harness's reported `rust_ns` must
-  agree with the aggregate recomputed from its `runs`, or the document is a
-  harness fault and is not compared.
-* The protocol (repetitions, warmup, aggregate, pin) travels in the baseline.
-  A baseline taken under another repetition count or aggregate rule is a
-  finding, not a comparison.
-* A row fails only when **both** `rust_ns` and `ratio` are worse than the
-  baseline by more than `--tolerance` (default 0.15): either alone moves on
-  this host. A row present on one side only is reported and fails, so a row
-  cannot be dropped silently. A row whose kind or iteration count changed is
-  not comparable and is reported too.
-* `--update` rewrites `scripts/fixtures/bench/baseline.json` and prints what
-  changed against the previous baseline. Like `surface-lock --update` it is
-  the integrator's separate, reviewed action, and the file is committed with
-  the change that moved the numbers.
-* `--report PATH` writes the run's markdown report — the protocol, the
-  environment block, the table and the deltas — so the perf report is
-  generated and never hand-edited.
-
-`--self-test` compares committed fixture documents — one that must compare
-clean (including a row that is worse on `rust_ns` alone, which is noise) and
-one that differs in a single regressed row — so the verdicts are testable with
-no compiler and no cargo.
-
----
-
-## 8. The TJS2 tree
+## 7. The TJS2 tree
 
 `crates/tjs/cpp/tjs2/` is the C++ TJS2 VM, maintained in this repository and
 edited in place — including the undefined-behaviour fixes the compiler would
 otherwise exploit at `-O1` and above. The tree is never regenerated from the
 reference checkout, so a change to it is an ordinary change here and needs
 no separate record. The reference checkout (§1.3 of `AGENTS.md`) is read-only
-material — the behaviour oracle. What still enters the tree, and the order that
-deletes it, is [`../code/tjs/engine.md`](../code/tjs/engine.md) §4.
+material — the behaviour oracle.
 
 ---
 
-## 9. Related documents
+## 8. Related documents
 
 | Topic | Document |
 |---|---|

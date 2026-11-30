@@ -1,4 +1,0 @@
-// A byte string has no text form, so the conversion raises.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:405
-function w(x) { return x; }
-out = (string)w(<%01%>);

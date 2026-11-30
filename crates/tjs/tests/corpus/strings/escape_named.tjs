@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsLex.cpp:333
-// The named escapes
-out = "\t\n\\\\\"".length;

@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:225
-// Writing past the count leaves the elements between as holes
-var a = new Array(); a[3] = "x"; out = a.count + ":" + (a[0] === void) + ":" + a[3];

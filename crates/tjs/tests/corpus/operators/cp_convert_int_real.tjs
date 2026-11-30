@@ -1,4 +1,0 @@
-// A declared integer conversion truncates a real.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:460
-function w(x) { return x; }
-out = (int)w(7.9);

@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1
-// A byte-string literal holds the bytes it wrote
-out = <%01 02 03%>.length;

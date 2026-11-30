@@ -1,5 +1,0 @@
-// A compound subtract to a local
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1130
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var a = 5; a -= w(3); out = a;

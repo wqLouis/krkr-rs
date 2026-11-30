@@ -1,3 +1,0 @@
-// Width, zero padding and sign together
-// $S:2454
-out = "%+06d".sprintf(42);

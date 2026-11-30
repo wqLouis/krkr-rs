@@ -1,4 +1,0 @@
-// An absent member is not void: reading its kind raises.
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1152
-function w(x) { return x; }
-out = typeof noSuchMemberAnywhere;

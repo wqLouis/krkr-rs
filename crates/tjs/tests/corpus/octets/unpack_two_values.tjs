@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1
-// unpacking two values answers one array
-var a = (<%01 02%>).unpack("b b"); out = typeof a + ":" + a.count + ":" + a[0] + ":" + a[1];

@@ -1,5 +1,0 @@
-// A real division by zero answers an infinity instead of raising.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1036
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(7) / w(0);

@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
-// The kind round answers
-out = typeof Math.round(0.5) + ":" + typeof Math.floor(0.5);

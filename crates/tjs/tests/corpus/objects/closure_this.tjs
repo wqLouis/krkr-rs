@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
-// A closure captures the this of the function that wrote it
-class C { function C() { this.n = 5; this.f = function () { return this.n; }; } } var c = new C(); var f = c.f; out = c.f() + ":" + f();

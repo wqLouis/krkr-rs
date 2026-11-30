@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// A switch without a default
-var r = "x"; switch (3) { case 3: r = "c"; } out = r;

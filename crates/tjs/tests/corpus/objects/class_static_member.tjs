@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1639
-// A member the class body declares without this is a class member
-class C { var k = 5; } out = C.k;

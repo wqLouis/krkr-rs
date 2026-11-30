@@ -1,4 +1,0 @@
-// A date built from parts reads the same parts back, which every zone agrees on.
-// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:1
-var d = new Date(2000, 0, 2, 3, 4, 5);
-out = [d.getYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()].join(":");

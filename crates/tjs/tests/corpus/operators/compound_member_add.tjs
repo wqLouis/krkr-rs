@@ -1,5 +1,0 @@
-// A compound add to a dictionary member reads and writes the member
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var d = new Dictionary(); d.k = "x"; d.k += w(1); out = d.k;

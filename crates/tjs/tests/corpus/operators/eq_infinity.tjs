@@ -1,5 +1,0 @@
-// Two infinities of the same sign compare equal.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:785
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(1 / 0.0) == w(1 / 0.0);

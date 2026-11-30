@@ -39,7 +39,6 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         self.context_mut()
             .put_code(opcode::vm_reg_addr(resaddr), node_pos);
         self.context_mut().put_code(0, node_pos);
-        self.clear_frame(&mut frame, -1);
 
         if hold {
             let node = node.cloned();

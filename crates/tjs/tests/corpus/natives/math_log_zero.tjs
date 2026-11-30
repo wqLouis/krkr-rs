@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
-// The logarithm of zero
-out = Math.log(0);

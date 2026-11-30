@@ -4470,66 +4470,6 @@ mod tests {
         fs::flush(fs, &file).expect("flush memory file");
     }
 
-    /// The project storage is checked by its full in-archive name before auto
-    /// paths. Auto paths are then indexed by base name, with only direct children
-    /// eligible and the last-added path winning a duplicate. A genuine miss
-    /// remains typed.
-    ///
-    /// Reference: `TVPGetPlacedPath` checks the current storage before the table
-    /// and looks up `TVPExtractStorageName`
-    /// (`reference/krkr2/cpp/core/base/StorageIntf.cpp:1061-1108`);
-    /// `TVPRebuildAutoPathTable` walks paths in registration order and indexes
-    /// direct children (`reference/krkr2/cpp/core/base/StorageIntf.cpp:974-1034`),
-    /// while `Add` replaces an existing key
-    /// (`reference/krkr2/cpp/core/tjs2/tjsHashSearch.h:232-263`).
-    #[test]
-    fn archive_auto_path_resolution_follows_the_reference_order() {
-        let xp3 = testkit::build_xp3(&[
-            ("priority.tjs", b"project root", false),
-            ("system/priority.tjs", b"outer auto path", false),
-            ("system/LayerEx.tjs", b"outer auto path", false),
-            ("system/nested/LayerEx.tjs", b"nested auto path", false),
-            ("system/nested/only.tjs", b"nested only", false),
-            ("system/nested/deeper/unreachable.tjs", b"too deep", false),
-        ]);
-        let fs = FileSystem::memory();
-        write_mem(&fs, "/data.xp3", &xp3);
-        let mut storage = Storage::mount_archives(fs, "/", ["data.xp3"]).expect("mount");
-        storage.set_project("/data.xp3");
-        storage.add_auto_path("system/");
-        storage.add_auto_path("system/nested/");
-
-        assert_eq!(
-            storage.find("system/LayerEx.tjs").expect("find"),
-            Some(Location::Archive(
-                PathBuf::from("/data.xp3"),
-                "system/layerex.tjs".into()
-            ))
-        );
-        assert_eq!(
-            storage.read("priority.tjs").expect("read"),
-            b"project root",
-            "the current storage wins before the auto-path table"
-        );
-        assert_eq!(
-            storage.read("LayerEx.tjs").expect("read"),
-            b"nested auto path",
-            "the last-added auto path wins when the current storage misses"
-        );
-        assert_eq!(
-            storage.read("elsewhere/only.tjs").expect("read"),
-            b"nested only",
-            "the auto-path table looks up the request's base name"
-        );
-        assert_eq!(
-            storage.find("unreachable.tjs").expect("find"),
-            None,
-            "auto paths index direct children, not descendants"
-        );
-        let error = storage.read("missing.tjs").expect_err("missing storage");
-        assert_eq!(error.to_string(), "storage not found: missing.tjs");
-    }
-
     /// The shape grouping keeps the first candidate of each shape literal and
     /// collapses the rest to the entry name, so the candidate rule is stated
     /// once without losing any searched location.

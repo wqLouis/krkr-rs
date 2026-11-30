@@ -21,7 +21,6 @@ use crate::collections::Map;
 use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::construct;
 use crate::natives::system::{value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 mod blend;
@@ -3763,11 +3762,7 @@ fn boxed_font_object(
             }
         }
     };
-    let wrapper = match ScriptScope::new(host, ctx).evaluate(
-        "new Font()",
-        "layer.font",
-        ScriptOptions::default(),
-    ) {
+    let wrapper = match host.eval_retained("new Font()", "layer.font") {
         Ok(RetainedValue::Object(object)) => object,
         Ok(RetainedValue::Value(_)) => {
             set_void(out);

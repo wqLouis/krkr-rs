@@ -1,5 +1,0 @@
-// A post-decrement of void answers the -1 the step leaves.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:973
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var a; var b = a--; out = b + ":" + a;

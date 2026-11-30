@@ -64,10 +64,6 @@ FFI_UNSAFE_LOCATIONS = (
     ("crates/tjs/src/vm/codegen/ffi.rs", "the code generator's C ABI: the C++ compile entry consumes the script block"),
     ("crates/tjs/src/vm/mod.rs", "the compile entry's C ABI: the C++ VM calls it to compile a script"),
     ("crates/app/src/video.rs", "the video-decoder seam holds a storage pointer"),
-    (
-        "crates/tjs/src/vm/runtime/exec/frame.rs",
-        "the interpreter's register access: the decoder proved every slot against the frame window, so the per-access bounds check only repeats that proof",
-    ),
 )
 
 # Code vocabulary.  Each entry is a stable label (the allowlist anchor reads

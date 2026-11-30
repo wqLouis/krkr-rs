@@ -33,7 +33,6 @@ use crate::CompatCtx;
 use crate::collections::Map;
 use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
 use crate::natives::system::{value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 
 use super::record::{RecordOp, decode_record, encode_record, replay_record};
@@ -2219,11 +2218,7 @@ extern "C" fn get_record_image(
             .unwrap_or(size)
     };
     let expression = format!("new Bitmap({width}, {height})");
-    let object = match ScriptScope::new(host, &ctx).evaluate(
-        &expression,
-        "Layer.getRecordImage",
-        ScriptOptions::default(),
-    ) {
+    let object = match host.eval_retained(&expression, "Layer.getRecordImage") {
         Ok(tjs::RetainedValue::Object(object)) => object,
         Ok(tjs::RetainedValue::Value(_)) => {
             return report_error(

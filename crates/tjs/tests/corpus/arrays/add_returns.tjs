@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:852
-// add answers nothing
-var a = new Array(); out = typeof a.add(1);

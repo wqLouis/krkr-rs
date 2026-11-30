@@ -1,5 +1,0 @@
-// Void does not equal a nonzero integer.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:744
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(void) == w(1);

@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
-// A NUL inside a text is one code unit and does not end the text
-var s = "a\x00b"; out = s.length + ":" + (s[1] == "\x00");

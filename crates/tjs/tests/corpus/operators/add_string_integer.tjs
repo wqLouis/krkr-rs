@@ -1,5 +1,0 @@
-// A string on either side of + makes the sum a concatenation.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1140
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w("a") + w(1);

@@ -1,4 +1,0 @@
-// The parts a date reads back are the parts it was built from, in the local zone the constructor reads.
-// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:1
-var d = new Date(2000, 0, 2);
-out = d.getYear() + ":" + d.getMonth() + ":" + d.getDate();

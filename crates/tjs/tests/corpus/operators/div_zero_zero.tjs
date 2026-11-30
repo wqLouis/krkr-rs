@@ -1,5 +1,0 @@
-// Zero over zero is not a number, and comparing it with itself is false.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1036
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = (w(0.0) / w(0.0)) == (w(0.0) / w(0.0));

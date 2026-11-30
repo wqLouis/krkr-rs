@@ -1,5 +1,0 @@
-// The less-or-equal of two integers is the less-than of the reverse comparison.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:856
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(2) <= w(2);

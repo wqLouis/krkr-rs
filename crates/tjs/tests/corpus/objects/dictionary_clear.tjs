@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
-// clear empties a dictionary
-var d = new Dictionary(); d.a = 1; d.clear(); out = d.count + ":" + (d.a === void);

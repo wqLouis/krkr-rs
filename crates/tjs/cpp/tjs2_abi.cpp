@@ -26,6 +26,7 @@
 #include "tjsInterface.h"
 #include "tjsDebug.h"
 #include "tjsInterCodeExec.h"
+#include "tjsByteCodeLoader.h"
 
 #include "tjs2_abi.h"
 
@@ -758,169 +759,6 @@ tjs_error tjs2_dispatch_native_method(tjs2_native_method_dispatch *self,
         }
 
         if(result) {
-            value_to_variant(e, &out, result);
-        } else {
-            // The VM discarded the result (bare statement): release any
-            // retained value instead of leaking the map entry.
-            consume_retained_if_discarded(e, out);
-        }
-        return TJS_S_OK;
-    }
-    TJS_CONVERT_TO_TJS_EXCEPTION
-}
-
-// ---------------------------------------------------------------------------
-// native function dispatch
-// ---------------------------------------------------------------------------
-
-class tjs2_native_function_dispatch;
-
-// Forward declaration: the dispatch class below calls this from its FuncCall
-// and CreateNew bodies (compiled as if right after the class).
-tjs_error tjs2_dispatch_native_function(tjs2_native_function_dispatch *self,
-                                        bool construct,
-                                        TJS::tTJSVariant *result,
-                                        tjs_int numparams,
-                                        TJS::tTJSVariant **param,
-                                        TJS::iTJSDispatch2 *objthis);
-
-// A callable TJS value backed by a Rust callback. It is a native function
-// object, not a class member: the VM calls it with no member name, and `new`
-// reaches CreateNew on the value itself. The owner handle is released exactly
-// once, when the object is destroyed (including an incomplete creation).
-class tjs2_native_function_dispatch : public TJS::tTJSNativeFunction {
-    typedef TJS::tTJSNativeFunction inherited;
-
-public:
-    tjs2_engine *engine;
-    void *host;
-    tjs2_native_function_fn fn;
-    tjs2_native_function_release_fn release;
-
-    tjs2_native_function_dispatch(tjs2_engine *e, void *h,
-                                  tjs2_native_function_fn f,
-                                  tjs2_native_function_release_fn r)
-        : inherited(TJS_W("(native function)")), engine(e), host(h), fn(f),
-          release(r) {}
-
-    ~tjs2_native_function_dispatch() override {
-        if(release && host)
-            release(host);
-        host = nullptr;
-    }
-
-protected:
-    // tTJSNativeFunction calls this for a call with no member name. FuncCall
-    // below is the same path; Process is required because the base declares it
-    // pure and keeps the inherited member-name dispatch.
-    tjs_error Process(tTJSVariant *result, tjs_int numparams,
-                      tTJSVariant **param,
-                      iTJSDispatch2 *objthis) override {
-        return tjs2_dispatch_native_function(this, false, result, numparams,
-                                             param, objthis);
-    }
-
-public:
-    tjs_error FuncCall(tjs_uint32 flag, const tjs_char *membername,
-                       tjs_uint32 *hint, tTJSVariant *result,
-                       tjs_int numparams, tTJSVariant **param,
-                       iTJSDispatch2 *objthis) override {
-        if(membername)
-            return inherited::FuncCall(flag, membername, hint, result,
-                                       numparams, param, objthis);
-        return tjs2_dispatch_native_function(this, false, result, numparams,
-                                             param, objthis);
-    }
-
-    tjs_error CreateNew(tjs_uint32 flag, const tjs_char *membername,
-                        tjs_uint32 *hint, iTJSDispatch2 **result,
-                        tjs_int numparams, tTJSVariant **param,
-                        iTJSDispatch2 *objthis) override {
-        if(membername)
-            return inherited::CreateNew(flag, membername, hint, result,
-                                        numparams, param, objthis);
-        try {
-            if(!result)
-                throw TJS::eTJSError(
-                    ttstr(TJS_W("native function construction has no result")));
-            TJS::tTJSVariant value;
-            tjs_error hr = tjs2_dispatch_native_function(
-                this, true, &value, numparams, param, objthis);
-            if(TJS_FAILED(hr))
-                return hr;
-            TJS::iTJSDispatch2 *object =
-                value.Type() == TJS::tvtObject ? value.AsObjectNoAddRef()
-                                                : nullptr;
-            if(!object)
-                throw TJS::eTJSError(ttstr(TJS_W(
-                    "native function construction did not return an object")));
-            object->AddRef();
-            *result = object;
-            return TJS_S_OK;
-        }
-        TJS_CONVERT_TO_TJS_EXCEPTION
-    }
-};
-
-// Dispatch a call or construction to the Rust callback and convert the result
-// back into a tTJSVariant. Throws a TJS exception (catchable from scripts)
-// when the callback reports an error or the answer cannot be marshaled.
-tjs_error tjs2_dispatch_native_function(tjs2_native_function_dispatch *self,
-                                        bool construct,
-                                        TJS::tTJSVariant *result,
-                                        tjs_int numparams,
-                                        TJS::tTJSVariant **param,
-                                        TJS::iTJSDispatch2 *objthis) {
-    tjs2_engine *e = self->engine;
-    try {
-        if(result)
-            result->Clear();
-
-        std::vector<tjs2_value> argv;
-        std::vector<std::string> arg_storage;
-        args_to_values(e, numparams, param, argv, arg_storage);
-
-        tjs2_value out;
-        out.type = TJS2_VAL_VOID;
-        out.integer = 0;
-        out.real = 0.0;
-        out.string = nullptr;
-        out.array = nullptr;
-        out.array_count = 0;
-        out.retained = nullptr;
-
-        char *out_error = nullptr;
-        // Expose the caller's by-reference argument slots to Rust for the
-        // duration of the callback (tjs2_set_arg).
-        tjs2_param_frame_guard param_guard(e, param, numparams);
-        tjs2_result_needed_guard result_guard(e, result != nullptr);
-        // The closure rule already chose the receiver: a bound ObjThis, the
-        // caller's, or the function object itself when there is no other.
-        void *receiver = objthis;
-        // FFI handoff: `fn` is Rust code that must follow the ABI contract
-        // (argv/out valid only during the call, out_error malloc'd).
-        int rc = self->fn(e, self->host, construct ? 1 : 0, receiver,
-                          (int)numparams,
-                          argv.empty() ? nullptr : argv.data(), &out,
-                          &out_error);
-
-        if(rc != 0) {
-            std::string msg = out_error ? out_error
-                                        : "native function reported an error";
-            if(out_error)
-                tjs2_free_string(out_error);
-            throw TJS::eTJSError(ttstr(utf8_to_u16(msg.c_str()).c_str()));
-        }
-
-        if(construct) {
-            TJS::tTJSVariant value;
-            value_to_variant(e, &out, &value);
-            if(value.Type() != TJS::tvtObject || !value.AsObjectNoAddRef())
-                throw TJS::eTJSError(ttstr(TJS_W(
-                    "native function construction did not return an object")));
-            if(result)
-                *result = value;
-        } else if(result) {
             value_to_variant(e, &out, result);
         } else {
             // The VM discarded the result (bare statement): release any
@@ -1961,41 +1799,6 @@ static TJS::iTJSDispatch2 *resolve_retained_object(tjs2_engine *e,
     return it->second.AsObjectNoAddRef();
 }
 
-// Copy a call result to a tjs2_value, retaining an object as
-// TJS2_VAL_RETAINED. A null result is still TJS2_VAL_NULL, and every other
-// kind follows variant_to_value. The caller owns the retention.
-static void variant_to_retained_value(tjs2_engine *e,
-                                      const TJS::tTJSVariant &v,
-                                      tjs2_value *out) {
-    if(v.Type() == tvtObject && v.AsObjectNoAddRef()) {
-        if(!out)
-            return;
-        out->type = TJS2_VAL_RETAINED;
-        out->integer = 0;
-        out->real = 0.0;
-        out->string = nullptr;
-        out->array = nullptr;
-        out->array_count = 0;
-        out->retained = retain_variant(e, v);
-        return;
-    }
-    variant_to_value(e, v, out);
-}
-
-// Resolve an optional objthis id after the arguments have been converted.
-// The conversion may consume retained ids, so this must not run before it.
-static bool resolve_objthis(tjs2_engine *e, tjs2_value_id id,
-                            TJS::iTJSDispatch2 *&objthis, char **out_error) {
-    if(!id)
-        return true;
-    objthis = resolve_retained_object(e, id);
-    if(objthis)
-        return true;
-    if(out_error)
-        *out_error = make_error_string("invalid objthis retained value");
-    return false;
-}
-
 // ---------------------------------------------------------------------------
 // C ABI
 // ---------------------------------------------------------------------------
@@ -2174,6 +1977,20 @@ int tjs2_exec_script(tjs2_engine *e, const char *script, size_t script_len,
                                context, lineofs, out_result, out_error);
 }
 
+int tjs2_exec_script_wide(tjs2_engine *e, const uint16_t *script,
+                          size_t script_len, const char *name, void *context,
+                          int lineofs, tjs2_value *out_result,
+                          char **out_error) {
+    if(!e || (!script && script_len != 0)) {
+        if(out_error)
+            *out_error = nullptr;
+        return -1;
+    }
+    return exec_script_decoded(e, reinterpret_cast<const tjs_char *>(script),
+                               script_len, name, context, lineofs,
+                               out_result, out_error);
+}
+
 // Run an EvalExpression call with an already-decoded UTF-16 payload. Shared
 // by the UTF-8 entry point and the code-unit entry point.
 static int eval_decoded(tjs2_engine *e, const tjs_char *s, size_t s_len,
@@ -2243,6 +2060,58 @@ int tjs2_eval(tjs2_engine *e, const char *expression, size_t expression_len,
     std::u16string decoded = utf8_to_u16(expression, expression_len);
     return eval_decoded(e, decoded.c_str(), decoded.size(), name, context,
                         lineofs, out_result, out_error);
+}
+
+int tjs2_eval_wide(tjs2_engine *e, const uint16_t *expression,
+                   size_t expression_len, const char *name, void *context,
+                   int lineofs, tjs2_value *out_result, char **out_error) {
+    if(!e || (!expression && expression_len != 0)) {
+        if(out_error)
+            *out_error = nullptr;
+        return -1;
+    }
+    return eval_decoded(e, reinterpret_cast<const tjs_char *>(expression),
+                        expression_len, name, context, lineofs, out_result,
+                        out_error);
+}
+
+extern "C" int tjs2_assign_message_checked(const char *name,
+                                          const char *message,
+                                          char **out_error) {
+    if(out_error)
+        *out_error = nullptr;
+    if(!name || !message)
+        return 0;
+    try {
+        std::u16string n = utf8_to_u16(name);
+        std::u16string m = utf8_to_u16(message);
+        return TJS::TJSAssignMessage(n.c_str(), m.c_str()) ? 1 : 0;
+    } catch(const TJS::eTJS &err) {
+        if(out_error)
+            *out_error = make_error_message(err);
+        return -1;
+    } catch(const std::exception &err) {
+        if(out_error) {
+            std::string m = std::string("C++ exception: ") + err.what();
+            char *buf = (char *)malloc(m.size() + 1);
+            if(buf)
+                std::memcpy(buf, m.c_str(), m.size() + 1);
+            *out_error = buf;
+        }
+        return -1;
+    } catch(...) {
+        if(out_error) {
+            char *buf = (char *)malloc(8);
+            if(buf)
+                std::memcpy(buf, "unknown", 8);
+            *out_error = buf;
+        }
+        return -1;
+    }
+}
+
+int tjs2_assign_message(const char *name, const char *message) {
+    return tjs2_assign_message_checked(name, message, nullptr);
 }
 
 // Guarded wrapper over the streams.cpp data-dir setter. The setter assigns a
@@ -2324,6 +2193,107 @@ int tjs2_compile_script(tjs2_engine *e, const char *script, size_t script_len,
             throw;
         }
         delete output;
+        return 0;
+    } catch(const TJS::eTJS &err) {
+        if(out_error)
+            *out_error = make_error_message(err);
+        return 1;
+    } catch(const std::exception &err) {
+        if(out_error) {
+            std::string m = std::string("C++ exception: ") + err.what();
+            char *buf = (char *)malloc(m.size() + 1);
+            if(buf)
+                std::memcpy(buf, m.c_str(), m.size() + 1);
+            *out_error = buf;
+        }
+        return 1;
+    } catch(...) {
+        if(out_error) {
+            char *buf = (char *)malloc(8);
+            if(buf)
+                std::memcpy(buf, "unknown", 8);
+            *out_error = buf;
+        }
+        return 1;
+    }
+}
+
+int tjs2_load_bytecode(tjs2_engine *e, const char *buff, size_t len,
+                       const char *name, void *context, int *out_is_bytecode,
+                       tjs2_value *out_result, char **out_error) {
+    if(out_error)
+        *out_error = nullptr;
+    if(out_is_bytecode)
+        *out_is_bytecode = 0;
+    if(out_result) {
+        out_result->type = TJS2_VAL_VOID;
+        out_result->integer = 0;
+        out_result->real = 0.0;
+        out_result->string = nullptr;
+        out_result->array = nullptr;
+        out_result->array_count = 0;
+        out_result->retained = nullptr;
+    }
+    if(!e || (!buff && len != 0))
+        return -1;
+    // Same result-slot discipline as tjs2_exec_script: the retention an
+    // object-valued bytecode result needs is resolved against this call only.
+    e->last_object.Clear();
+    try {
+        std::u16string n = name ? utf8_to_u16(name) : std::u16string();
+        TJS::tTJSVariant result;
+        // The stream loader's failure path raises with a null block, and
+        // `eTJSScriptError`'s block holder dereferences that null
+        // (`tjsError.cpp:61-64`). A recognized-but-rejected blob would crash
+        // there. Probe the loader's own tag predicate and parser first so it
+        // becomes a typed error; recognized bytecode still executes through
+        // the VM's stream-based `LoadByteCode` below. This decides only the
+        // malformed-recognized case, never bytecode-vs-text: a non-bytecode
+        // input skips the probe and lets `LoadByteCode` return false.
+        if(len >= (size_t)TJS::tTJSScriptBlock::BYTECODE_FILE_TAG_SIZE &&
+           TJS::tTJSByteCodeLoader::IsTJS2ByteCode(
+               reinterpret_cast<const tjs_uint8 *>(buff))) {
+            // `ReadByteCode` reads its fixed header through offset 19: the
+            // file tag, the 4-byte file size, the 4-byte DATA tag and the
+            // 4-byte data-area size. A recognized magic shorter than that
+            // would read past the buffer (in the probe and again in the
+            // loader), so reject it as broken bytecode up front.
+            const size_t fixed_header =
+                (size_t)TJS::tTJSScriptBlock::BYTECODE_FILE_TAG_SIZE +
+                4 /* file size */ + 4 /* DATA tag */ + 4 /* data-area size */;
+            if(len < fixed_header) {
+                if(out_error)
+                    *out_error = make_error_string(
+                        "Bytecode read error. File is broken or it's not "
+                        "bytecode file.");
+                return 1;
+            }
+            TJS::tTJSByteCodeLoader loader;
+            TJS::tTJSScriptBlock *probe = loader.ReadByteCode(
+                e->inner, name ? n.c_str() : nullptr,
+                reinterpret_cast<const tjs_uint8 *>(buff), len);
+            if(!probe) {
+                if(out_error)
+                    *out_error = make_error_string(
+                        "Bytecode read error. File is broken or it's not "
+                        "bytecode file.");
+                return 1;
+            }
+            probe->Release();
+        }
+        std::unique_ptr<TJS::tTJSBinaryStream> stream{
+            tjs2_create_memory_stream(buff, len)
+        };
+        bool is_bytecode = e->inner->LoadByteCode(
+            stream.get(), &result,
+            static_cast<TJS::iTJSDispatch2 *>(context),
+            name ? n.c_str() : nullptr);
+        if(is_bytecode)
+            variant_to_value(e, result, out_result);
+        if(out_is_bytecode)
+            *out_is_bytecode = is_bytecode ? 1 : 0;
+        if(out_error)
+            *out_error = nullptr;
         return 0;
     } catch(const TJS::eTJS &err) {
         if(out_error)
@@ -2541,52 +2511,6 @@ int tjs2_get_class_names(tjs2_engine *e, tjs2_value_id obj, tjs2_value *out,
     }
 }
 
-int tjs2_add_class_name(tjs2_engine *e, tjs2_value_id obj,
-                        const char *name_utf8, char **out_error) {
-    if(out_error)
-        *out_error = nullptr;
-    if(!e || !obj || !name_utf8) {
-        if(out_error)
-            *out_error = make_error_string("invalid object argument");
-        return -1;
-    }
-    try {
-        TJS::iTJSDispatch2 *dsp = resolve_retained_object(e, obj);
-        if(!dsp) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained object");
-            return 1;
-        }
-        std::u16string name16 = utf8_to_u16(name_utf8);
-        TJS::tTJSVariant name(ttstr(name16.c_str()));
-        tjs_error err = dsp->ClassInstanceInfo(TJS_CII_ADD, 0, &name);
-        if(TJS_FAILED(err))
-            TJSThrowFrom_tjs_error(err, nullptr);
-        return 0;
-    } catch(const TJS::eTJS &err) {
-        if(out_error)
-            *out_error = make_error_message(err);
-        return 1;
-    } catch(const std::exception &err) {
-        if(out_error) {
-            std::string m = std::string("C++ exception: ") + err.what();
-            char *buf = (char *)malloc(m.size() + 1);
-            if(buf)
-                std::memcpy(buf, m.c_str(), m.size() + 1);
-            *out_error = buf;
-        }
-        return 1;
-    } catch(...) {
-        if(out_error) {
-            char *buf = (char *)malloc(8);
-            if(buf)
-                std::memcpy(buf, "unknown", 8);
-            *out_error = buf;
-        }
-        return 1;
-    }
-}
-
 int tjs2_enum_members(tjs2_engine *e, tjs2_value_id obj, tjs2_value *out,
                       char **out_error) {
     if(out_error)
@@ -2709,84 +2633,6 @@ void *tjs2_malloc(size_t size) {
     return malloc(size);
 }
 
-int tjs2_make_native_function(tjs2_engine *e, void *host,
-                              tjs2_native_function_fn fn,
-                              tjs2_native_function_release_fn release,
-                              tjs2_value *out, char **out_error) {
-    if(out) {
-        out->type = TJS2_VAL_VOID;
-        out->integer = 0;
-        out->real = 0.0;
-        out->string = nullptr;
-        out->array = nullptr;
-        out->array_count = 0;
-        out->retained = nullptr;
-    }
-    if(out_error)
-        *out_error = nullptr;
-    if(!e || !fn || !out) {
-        if(release && host)
-            release(host);
-        if(out_error)
-            *out_error = make_error_string("invalid native function arguments");
-        return 1;
-    }
-
-    tjs2_native_function_dispatch *dsp = nullptr;
-    try {
-        dsp = new (std::nothrow)
-            tjs2_native_function_dispatch(e, host, fn, release);
-    } catch(...) {
-        // A throwing constructor never runs the object's destructor, so the
-        // owner handle is still this entry's to release.
-        if(release && host)
-            release(host);
-        if(out_error)
-            *out_error = make_error_string("cannot create a native function");
-        return 1;
-    }
-    if(!dsp) {
-        if(release && host)
-            release(host);
-        if(out_error)
-            *out_error = make_error_string("cannot allocate a native function");
-        return 1;
-    }
-
-    // The dispatch starts with one reference. A variant copy takes its own,
-    // so the creation reference is released either after the copy or by the
-    // catch block when the copy itself failed.
-    bool owned = true;
-    try {
-        TJS::tTJSVariant value(static_cast<TJS::iTJSDispatch2 *>(dsp));
-        dsp->Release();
-        owned = false;
-        out->type = TJS2_VAL_RETAINED;
-        out->retained = retain_variant(e, value);
-        return 0;
-    } catch(const TJS::eTJS &err) {
-        if(owned)
-            dsp->Release();
-        if(out_error)
-            *out_error = make_error_message(err);
-        return 1;
-    } catch(const std::exception &err) {
-        if(owned)
-            dsp->Release();
-        if(out_error) {
-            std::string msg = std::string("C++ exception: ") + err.what();
-            *out_error = make_error_string(msg.c_str());
-        }
-        return 1;
-    } catch(...) {
-        if(owned)
-            dsp->Release();
-        if(out_error)
-            *out_error = make_error_string("cannot create a native function");
-        return 1;
-    }
-}
-
 int tjs2_register_native_class_ex(tjs2_engine *e, const char *class_name_utf8,
                                   const tjs2_native_method *methods, int count,
                                   const tjs2_native_property *properties,
@@ -2862,6 +2708,12 @@ int tjs2_register_native_class_ex(tjs2_engine *e, const char *class_name_utf8,
     } catch(...) {
         return -4;
     }
+}
+
+int tjs2_register_native_class(tjs2_engine *e, const char *class_name_utf8,
+                               const tjs2_native_method *methods, int count) {
+    return tjs2_register_native_class_ex(e, class_name_utf8, methods, count,
+                                         nullptr, 0);
 }
 
 // Empty method body used for the automatically-registered `finalize` member
@@ -3264,28 +3116,24 @@ static bool tjs2_same_value(const TJS::tTJSVariant &a,
     }
 }
 
-// The id the engine's retained map already holds for the same script value as
-// `id`. Reads the entry directly instead of resolving a tjs2_value: the
-// RETAINED case of value_to_variant consumes its entry, which a lookup must
-// not do.
-tjs2_value_id tjs2_canonical_retained_id(void *engine, tjs2_value_id id) {
+// Find the retained id of a value already in the engine's retained map
+// (without retaining anything new). OBJECT-typed inputs resolve exactly like
+// tjs2_retain_value (per-argument handle first, last_object fallback), then
+// the map is scanned for a map entry that is the same script value. Returns
+// NULL (the null id) when not found.
+tjs2_value_id tjs2_find_retained_id(void *engine, const tjs2_value *v) {
     tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !id)
+    if(!e || !v)
         return nullptr;
     try {
-        auto it = e->retained.find((uintptr_t)id);
-        if(it == e->retained.end())
+        TJS::tTJSVariant var;
+        if(!resolve_value_variant(e, v, var))
             return nullptr;
-        const TJS::tTJSVariant &value = it->second;
-        // The lowest id is the one the publishing scope cached first; a later
-        // duplicate of the same value has no store of its own.
-        uintptr_t best = 0;
         for(auto &kv : e->retained) {
-            if(tjs2_same_value(kv.second, value) &&
-               (best == 0 || kv.first < best))
-                best = kv.first;
+            if(tjs2_same_value(kv.second, var))
+                return (tjs2_value_id)kv.first;
         }
-        return best ? (tjs2_value_id)best : nullptr;
+        return nullptr;
     } catch(...) {
         return nullptr;
     }
@@ -3451,7 +3299,6 @@ char *tjs2_invalidate_error_message(void *engine) {
 // fills `out`; non-zero on failure with a malloc'd message in *out_error.
 static int tjs2_call_value_impl(void *engine, tjs2_value_id id, int argc,
                                 const tjs2_value *argv, void *objthis,
-                                tjs2_value_id objthis_id, bool retain_object,
                                 tjs2_value *out, char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
     if(!e || !id || argc < 0 || (argc > 0 && !argv)) {
@@ -3495,23 +3342,16 @@ static int tjs2_call_value_impl(void *engine, tjs2_value_id id, int argc,
             return 1;
         }
 
-        TJS::iTJSDispatch2 *receiver = (TJS::iTJSDispatch2 *)objthis;
-        if(!resolve_objthis(e, objthis_id, receiver, out_error))
-            return 1;
-
         TJS::tTJSVariant result;
         TJS::tTJSVariantClosure clo =
             it->second.AsObjectClosureNoAddRef(); // throws if not an object
         tjs_error hr = clo.FuncCall(0, nullptr, nullptr, &result, argc,
                                     params.empty() ? nullptr : params.data(),
-                                    receiver);
+                                    (TJS::iTJSDispatch2 *)objthis);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(hr, nullptr); // -> catch(eTJS) below
 
-        if(retain_object)
-            variant_to_retained_value(e, result, out);
-        else
-            variant_to_value(e, result, out);
+        variant_to_value(e, result, out);
         if(out_error)
             *out_error = nullptr;
         return 0;
@@ -3542,23 +3382,15 @@ static int tjs2_call_value_impl(void *engine, tjs2_value_id id, int argc,
 int tjs2_call_value(void *engine, tjs2_value_id id, int argc,
                     const tjs2_value *argv, tjs2_value *out,
                     char **out_error) {
-    return tjs2_call_value_impl(engine, id, argc, argv, nullptr, nullptr,
-                                false, out, out_error);
+    return tjs2_call_value_impl(engine, id, argc, argv, nullptr, out,
+                                out_error);
 }
 
 int tjs2_call_value_with_objthis(void *engine, tjs2_value_id id, int argc,
                                  const tjs2_value *argv, void *objthis,
                                  tjs2_value *out, char **out_error) {
-    return tjs2_call_value_impl(engine, id, argc, argv, objthis, nullptr,
-                                false, out, out_error);
-}
-
-int tjs2_call_value_with_objthis_retained(void *engine, tjs2_value_id id,
-                                          int argc, const tjs2_value *argv,
-                                          tjs2_value_id objthis,
-                                          tjs2_value *out, char **out_error) {
-    return tjs2_call_value_impl(engine, id, argc, argv, nullptr, objthis, true,
-                                out, out_error);
+    return tjs2_call_value_impl(engine, id, argc, argv, objthis, out,
+                                out_error);
 }
 
 // Invoke a named member on a retained object value (e.g. the timer
@@ -3567,15 +3399,11 @@ int tjs2_call_value_with_objthis_retained(void *engine, tjs2_value_id id,
 // handler then resolves to the script subclass's override). Member lookup
 // goes through the object's own class chain, so a script subclass that
 // overrides `onTimer` (like the game's OnceTimer) runs its override
-// instead of the native method. `retain_object` selects whether an object
-// answer is retained or kept as the old object-typed value; `objthis_id`
-// supplies a fallback receiver by retained id. Returns 0 on success and
-// fills `out`; non-zero on failure with a malloc'd message in *out_error.
-static int tjs2_call_member_impl(void *engine, tjs2_value_id id,
-                                 const char *membername, int argc,
-                                 const tjs2_value *argv,
-                                 tjs2_value_id objthis_id, bool retain_object,
-                                 tjs2_value *out, char **out_error) {
+// instead of the native method. Returns 0 on success and fills `out`;
+// non-zero on failure with a malloc'd message in *out_error.
+int tjs2_call_member(void *engine, tjs2_value_id id, const char *membername,
+                     int argc, const tjs2_value *argv, tjs2_value *out,
+                     char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
     if(!e || !id || !membername || argc < 0 || (argc > 0 && !argv)) {
         if(out_error)
@@ -3610,10 +3438,6 @@ static int tjs2_call_member_impl(void *engine, tjs2_value_id id,
             return 1;
         }
 
-        TJS::iTJSDispatch2 *objthis = nullptr;
-        if(!resolve_objthis(e, objthis_id, objthis, out_error))
-            return 1;
-
         std::u16string member16 = utf8_to_u16(membername);
         TJS::tTJSVariant result;
         TJS::tTJSVariantClosure clo =
@@ -3621,14 +3445,11 @@ static int tjs2_call_member_impl(void *engine, tjs2_value_id id,
         tjs_error hr = clo.FuncCall(0, member16.c_str(), nullptr, &result,
                                     argc,
                                     params.empty() ? nullptr : params.data(),
-                                    objthis);
+                                    nullptr);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(hr, member16.c_str()); // -> catch(eTJS) below
 
-        if(retain_object)
-            variant_to_retained_value(e, result, out);
-        else
-            variant_to_value(e, result, out);
+        variant_to_value(e, result, out);
         if(out_error)
             *out_error = nullptr;
         return 0;
@@ -3654,125 +3475,6 @@ static int tjs2_call_member_impl(void *engine, tjs2_value_id id,
         }
         return 1;
     }
-}
-
-int tjs2_call_member(void *engine, tjs2_value_id id, const char *membername,
-                     int argc, const tjs2_value *argv, tjs2_value *out,
-                     char **out_error) {
-    return tjs2_call_member_impl(engine, id, membername, argc, argv, nullptr,
-                                 false, out, out_error);
-}
-
-int tjs2_call_member_retained(void *engine, tjs2_value_id id,
-                              const char *membername, int argc,
-                              const tjs2_value *argv, tjs2_value_id objthis,
-                              tjs2_value *out, char **out_error) {
-    return tjs2_call_member_impl(engine, id, membername, argc, argv, objthis,
-                                 true, out, out_error);
-}
-
-// Construct through a retained value, optionally through a named member and
-// with a fallback receiver. `retain_object` selects whether an object answer
-// is retained or kept as the old object-typed value. Same argument and error
-// conventions as tjs2_call_value_impl, whose shape this entry follows.
-static int tjs2_create_new_impl(void *engine, tjs2_value_id id,
-                                const char *membername, int argc,
-                                const tjs2_value *argv,
-                                tjs2_value_id objthis_id, bool retain_object,
-                                tjs2_value *out, char **out_error) {
-    tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !id || argc < 0 || (argc > 0 && !argv)) {
-        if(out_error)
-            *out_error = make_error_string("invalid retained value");
-        return 1;
-    }
-    try {
-        if(out) {
-            out->type = TJS2_VAL_VOID;
-            out->integer = 0;
-            out->real = 0.0;
-            out->string = nullptr;
-            out->array = nullptr;
-            out->array_count = 0;
-            out->retained = nullptr;
-        }
-
-        // The argument conversion can consume a TJS2_VAL_RETAINED entry
-        // (possibly the class object itself), so it runs before the retained
-        // id is looked up and no map iterator is held across it.
-        std::vector<TJS::tTJSVariant> arg_vars;
-        std::vector<TJS::tTJSVariant *> params;
-        arg_vars.reserve((size_t)argc);
-        params.reserve((size_t)argc);
-        for(int i = 0; i < argc; i++) {
-            arg_vars.emplace_back();
-            value_to_variant(e, &argv[i], &arg_vars.back());
-            params.push_back(&arg_vars.back());
-        }
-
-        auto it = e->retained.find((uintptr_t)id);
-        if(it == e->retained.end()) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained value");
-            return 1;
-        }
-
-        TJS::iTJSDispatch2 *objthis = nullptr;
-        if(!resolve_objthis(e, objthis_id, objthis, out_error))
-            return 1;
-
-        std::u16string member16 =
-            membername ? utf8_to_u16(membername) : std::u16string();
-        const tjs_char *member = member16.empty() ? nullptr : member16.c_str();
-        TJS::tTJSVariantClosure clo =
-            it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        TJS::iTJSDispatch2 *created = nullptr;
-        tjs_error hr = clo.CreateNew(
-            0, member, nullptr, &created, argc,
-            params.empty() ? nullptr : params.data(), objthis);
-        if(TJS_FAILED(hr))
-            TJSThrowFrom_tjs_error(hr, member); // -> catch(eTJS) below
-
-        // The created reference is transferred into the result variant, which
-        // AddRefs it, so the local reference is released right away.
-        TJS::tTJSVariant result;
-        if(created) {
-            result = TJS::tTJSVariant(created, created);
-            created->Release();
-        }
-        if(retain_object)
-            variant_to_retained_value(e, result, out);
-        else
-            variant_to_value(e, result, out);
-        if(out_error)
-            *out_error = nullptr;
-        return 0;
-    } catch(const TJS::eTJS &err) {
-        if(out_error)
-            *out_error = make_error_message(err);
-        return 1;
-    } catch(const std::exception &err) {
-        if(out_error) {
-            std::string m = std::string("C++ exception: ") + err.what();
-            char *buf = (char *)malloc(m.size() + 1);
-            if(buf)
-                std::memcpy(buf, m.c_str(), m.size() + 1);
-            *out_error = buf;
-        }
-        return 1;
-    } catch(...) {
-        if(out_error)
-            *out_error = make_error_string("create_new failed");
-        return 1;
-    }
-}
-
-int tjs2_create_new_named(void *engine, tjs2_value_id id,
-                          const char *membername, int argc,
-                          const tjs2_value *argv, tjs2_value_id objthis,
-                          tjs2_value *out, char **out_error) {
-    return tjs2_create_new_impl(engine, id, membername, argc, argv, objthis,
-                                true, out, out_error);
 }
 
 // Read a named property from a retained object value through its class
@@ -3842,17 +3544,13 @@ int tjs2_prop_get(void *engine, tjs2_value_id id, const char *membername,
 }
 
 // Write a named property on a retained object value through its class chain
-// (PropSet). `flags` decides what the write does with the member: the
-// ensure flag creates a missing member and runs an existing native/script
-// property setter (what a plain assignment passes), the must-exist flag
-// refuses an absent member instead, the hidden and static flags mark the
-// member the write creates, and the ignore-property flag writes the property
-// object itself without calling its setter. The closure resolves objthis the
-// same way tjs2_prop_get and tjs2_call_member do. Same error convention as
-// tjs2_prop_get.
+// (PropSet). TJS_MEMBERENSURE matches the VM's plain-assignment flag
+// (tjsInterCodeExec.cpp:1182), so a missing member is created and an existing
+// native/script property setter runs. The closure resolves objthis exactly
+// like tjs2_prop_get/tjs2_call_member (tjsVariant.h:261-269). Same error
+// convention as tjs2_prop_get.
 int tjs2_prop_set(void *engine, tjs2_value_id id, const char *membername,
-                  unsigned int flags, const tjs2_value *value,
-                  char **out_error) {
+                  const tjs2_value *value, char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
     if(!e || !id || !membername || !value) {
         if(out_error)
@@ -3879,8 +3577,8 @@ int tjs2_prop_set(void *engine, tjs2_value_id id, const char *membername,
         std::u16string member16 = utf8_to_u16(membername);
         TJS::tTJSVariantClosure clo =
             it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        tjs_error hr = clo.PropSet(flags, member16.c_str(), nullptr, &var,
-                                   nullptr);
+        tjs_error hr = clo.PropSet(TJS_MEMBERENSURE, member16.c_str(), nullptr,
+                                   &var, nullptr);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(hr, member16.c_str()); // -> catch below
         if(out_error)
@@ -4114,35 +3812,36 @@ int tjs2_prop_delete(tjs2_engine *e, tjs2_value_id obj,
     }
 }
 
-// Whether a retained value belongs to a class (IsInstanceOf with no member
-// name). The answer is one of the VM's two truth codes, so the caller gets 1
-// or 0 and a bridge failure (no such id, a value that is not an object, a null
-// object, a raised error) is reported instead of being folded into either
-// answer.
-int tjs2_is_instance_of(void *engine, tjs2_value_id id,
-                        const char *classname, int *out, char **out_error) {
+int tjs2_prop_set_default(void *engine, tjs2_value_id id,
+                          const tjs2_value *value, char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !id || !classname) {
+    if(!e || !id || !value) {
         if(out_error)
             *out_error = make_error_string("invalid retained value");
         return 1;
     }
     try {
+        // Validate the target before converting the value: conversion can
+        // consume a TJS2_VAL_RETAINED entry, so re-resolve afterwards.
+        if(e->retained.find((uintptr_t)id) == e->retained.end()) {
+            if(out_error)
+                *out_error = make_error_string("invalid retained value");
+            return 1;
+        }
+        TJS::tTJSVariant var;
+        value_to_variant(e, value, &var);
         auto it = e->retained.find((uintptr_t)id);
         if(it == e->retained.end()) {
             if(out_error)
                 *out_error = make_error_string("invalid retained value");
             return 1;
         }
-        std::u16string class16 = utf8_to_u16(classname);
         TJS::tTJSVariantClosure clo =
             it->second.AsObjectClosureNoAddRef(); // throws if not an object
         tjs_error hr =
-            clo.IsInstanceOf(0, nullptr, nullptr, class16.c_str(), nullptr);
+            clo.PropSet(TJS_MEMBERENSURE, nullptr, nullptr, &var, nullptr);
         if(TJS_FAILED(hr))
-            TJSThrowFrom_tjs_error(hr); // -> catch below
-        if(out)
-            *out = hr == TJS_S_TRUE ? 1 : 0;
+            TJSThrowFrom_tjs_error(hr, nullptr); // -> catch below
         if(out_error)
             *out_error = nullptr;
         return 0;
@@ -4161,54 +3860,7 @@ int tjs2_is_instance_of(void *engine, tjs2_value_id id,
         return 1;
     } catch(...) {
         if(out_error)
-            *out_error = make_error_string("is_instance_of failed");
-        return 1;
-    }
-}
-
-// Whether a retained object value is still usable (IsValid with no member
-// name). The object's answer is the VM's own validity rule: the valid code is
-// valid, an object that does not implement the question is valid too, and
-// every other code is invalid.
-int tjs2_is_valid(void *engine, tjs2_value_id id, int *out,
-                  char **out_error) {
-    tjs2_engine *e = (tjs2_engine *)engine;
-    if(!e || !id) {
-        if(out_error)
-            *out_error = make_error_string("invalid retained value");
-        return 1;
-    }
-    try {
-        auto it = e->retained.find((uintptr_t)id);
-        if(it == e->retained.end()) {
-            if(out_error)
-                *out_error = make_error_string("invalid retained value");
-            return 1;
-        }
-        TJS::tTJSVariantClosure clo =
-            it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        tjs_error hr = clo.IsValid(0, nullptr, nullptr, nullptr);
-        if(out)
-            *out = TJSIsObjectValid(hr) ? 1 : 0;
-        if(out_error)
-            *out_error = nullptr;
-        return 0;
-    } catch(const TJS::eTJS &err) {
-        if(out_error)
-            *out_error = make_error_message(err);
-        return 1;
-    } catch(const std::exception &err) {
-        if(out_error) {
-            std::string m = std::string("C++ exception: ") + err.what();
-            char *buf = (char *)malloc(m.size() + 1);
-            if(buf)
-                std::memcpy(buf, m.c_str(), m.size() + 1);
-            *out_error = buf;
-        }
-        return 1;
-    } catch(...) {
-        if(out_error)
-            *out_error = make_error_string("is_valid failed");
+            *out_error = make_error_string("prop_set_default failed");
         return 1;
     }
 }

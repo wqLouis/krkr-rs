@@ -739,22 +739,6 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
 
 ## 6. Core natives
 
-* **The remaining recorded gap that gates `cargo test -p tjs`.** The fixture
-  is in the tree with the engine's answers recorded, and the test is
-  `#[ignore]`d with the reason, so the suite stays green while the evidence
-  stays visible:
-  * a divergence the recorded rows cannot see: `Array.split` answers a **fresh**
-    array where the engine answers the receiver itself, so a script's
-    `var r = a.split(...); r === a` is 0 here and 1 there (`array.rs`). The
-    recorded `ret` rows observe only the class question and the count, so they
-    pass. Making it exact needs a receiver handle on the dispatch surface, which
-    the split path does not carry.
-  * `crates/tjs/tests/trace_live.rs` — `Scripts.getTraceString` while a
-    call is running. A frame reads `"inner at code position 3"` where the
-    engine names its block, line, context kind and member. The trace column
-    owns this; the failed-call trace (`FrameTrace` with a placed frame) now
-    names the script and line, and the live form needs the same data at the
-    moment a native asks.
 * **C6/C11** `Font.rasterizer = n` raises for `n != 0` (`font.rs`
   `font_rasterizer_set`) where the reference ignores an out-of-range value
   (`TVPSetFontRasterizer`, `LayerBitmapImpl.cpp:94-101`), and
@@ -903,12 +887,9 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
   cliff. The fix is a search that keeps the order and advances through it, so
   it changes the engine's hit-test contract and belongs in its own change.
 * **The deferred input queue grows without bound.** The dispatch budget is
-  wall-clock time and the queue replays in arrival order and never drops an
-  event, so with a finite budget arrivals that outpace it accumulate; the
-  queue's own per-frame cost is linear in its length. The reference has no
-  budget at all (it drains the queue in arrival order), so the 4 ms default is
-  a knowing approximation; an adapter built with
-  `with_dispatch_budget(Duration::MAX)` drains the whole batch. A storm of 1000 moves takes 26
+  wall-clock time (4 ms) and the queue replays in arrival order and never
+  drops an event, so arrivals that outpace the budget accumulate; the queue's
+  own per-frame cost is linear in its length. A storm of 1000 moves takes 26
   frames to drain at the default budget.
 * **The move event's discardable mechanics are not readable in the vendored
   tree.** The reference marks the window's move event discardable
@@ -1708,55 +1689,21 @@ page.
 
 The front end is Rust (`crates/tjs/src/vm/{lexer,parser,codegen}`) and the
 vendored analyser, grammar and generator are gone. Everything behind the one
-compile seam is still the vendored tree — 30 979 lines across 66 files, plus
-the C ABI shim (`cpp/tjs2_abi.cpp`, 3 917 lines) and
+compile seam is still the vendored tree — roughly 32 000 lines across 73
+files, plus the C ABI shim (`cpp/tjs2_abi.cpp`, 3 917 lines) and
 `cpp/streams.cpp`. The runtime is built bottom up in
 `crates/tjs/src/vm/runtime/`, one part per change, and the part a change
 replaces is deleted from the vendored tree in that same change:
 
-The columns are the ones `docs/arch/l4.md` §8 defines, and this table says
-where each stands. A column is landed when its Rust side is in the tree and
-proven against the C++ it replaces; it is **retired** when its vendored body is
-deleted, which for the runtime columns happens together, because the C interface
-marshals their types by value and pointer (see the note below).
-
-| column | in Rust now | what the column still owes |
+| part | the Rust module | what it deletes |
 |---|---|---|
-| C1 the lexer — **landed, body deleted** | `vm/lexer/` | — |
-| C2 the parser — **landed, body deleted** | `vm/parser/` | — |
-| C3 the code generator — **landed, body deleted** | `vm/codegen/` | — |
-| C4 the executor — **128 of 128 instructions, and the Rust executor is the one a script reaches** | `runtime/exec/` (7 600): the frame and its window, the layout table, the arithmetic, the member surface with its two diversions, calls, the context objects, the exception machinery, and `build.rs` — a compiled image becomes a `Block` of code records and context objects, with a constant that names a context resolving to that context's object | `EVAL`/`EEXP` (the compile entry, now ~20 lines on top of the seam), the thirteen string methods a call reaches, and a declared function that can be *called* (a context object answers `CallNotServed`, and the parent link is consumed at build time). **The column is not done until the handle's own entries run it**: what a script reaches is already this executor, and what still runs C++ is the handle's execution entries, the class objects and the retained ids — the order that removes them, and the point after which nothing enters the C++ engine, is `docs/code/tjs/engine.md` §4–§5. **Retiring this column retires the inter-code bridge**, which is what deletes `tjs2_abi`, `tjs2_codegen.h`, the bytecode loader and the rest of the bridge's C++ |
-| C5 the object model and the variant system — **landed in Rust** | `runtime/{string,number,hash,member,variant,octet,octet_pack,object,array,dictionary}.rs` (~8 500), with 9 recorded oracles behind them (2 206 answers) | the pack's `unpack` member through the octet diversion (the module is `runtime/octet_pack.rs` and its 294 recorded answers are committed; the replay is ignored until the diversion lands), the `String` class (825), and the class objects a script constructs (`new Array()` is still the engine's class, and the Rust `Array` serves one call of the 24 names it publishes) — `tjsUtils` owes no rule at all (see below); the order that makes these Rust is `docs/code/tjs/engine.md` §4 |
-| C6 the native dispatch — **started** | `runtime/natives/{math,date,date_parse}.rs` (1 683) with 298 recorded answers, `natives/{random,config}.rs` with 91 more (`Math.RandomGenerator` is the class; `Config` is **not** a native class — the engine answers `undefined` for it and the vendored tree has no `TJS_BEGIN_NATIVE_MEMBERS(Config)` at all, so `tjsConfig.cpp`'s 694 lines are helpers whose `TJS_strtod` is already `runtime/number.rs`, and a game's `Config` is a script dictionary), and `natives/regexp.rs` over the linked regular-expression engine | the `RegExp` class object's registration (its members are in Rust; the class object is still the vendored one), and the move of `compat`'s 74 classes and their instance payloads into the Rust registry — `docs/code/tjs/engine.md` §4, Step 4; `Math`, `Date`, `Exception` and `RandomGenerator` landed, and `Date`'s C++ rule is already cut over, which is what let bison and python3 leave the build |
-
-A column lands in **changes**, and the change list for the executor is
-`docs/code/tjs/interpreter.md` §6 (frame, decoder, member surface, calls,
-contexts, exceptions, and the two that remain). Those changes are the unit a
-review sees; the column is the unit the design names.
-
-**The safe value surface has no octet kind, and that is a scheduled change.** `TjsValue` carries `Void`/`Integer`/`Real`/`String`/`Object`/`Retained`; an octet answers the typed error at `lib.rs:1052`/`:1062` instead of crossing. The C surface already carries the bytes (`Value::octet_bytes`, `VAL_OCTET`), so the gap is only in the enum — but the enum is matched exhaustively in `crates/vm/src/host.rs`, `crates/vm/tests/host.rs`, `crates/compat/src/event.rs`, `crates/compat/src/natives/async_trigger.rs` and `crates/compat/examples/psb_corpus.rs`, so the kind lands as one change over the whole workspace, not inside a single-crate packet. Until then a bridge path that meets an octet names it and refuses.
-
-**`Date` is a Rust class now, with two approximations recorded rather than hidden.** Its calendar and grammar were ported long ago; the *member table* that makes a script reach it landed with the native registry, so `new Date(...)`, the 17 getters/setters, `parse` and the class-callable `getTimezoneOffset` are Rust. Two gaps are approximations, not unobservable facts: (1) **zone fields are read and written at the zone's standard offset**, where the reference converts per instant through `localtime`/`mktime`, so a DST zone and a pre-first-transition date (LMT) differ - the fixture is pinned to DST-free `JST-9` and cannot see it, so a DST-zone fixture is owed; (2) the **zone offset is read from the host** (`TZ`, `/usr/share/zoneinfo/<name>`, `/etc/localtime`) inside `registry.rs`, which belongs to a host service: Android may have neither path, and then the constructor raises until the composition root supplies the offset.
-
-**`tjsUtils` owes no rule.** Every helper in it that a script can observe already has a Rust home: text comparison and `escape_c` are `runtime/string.rs`, text-to-number and number-to-text are `runtime/number.rs` (with the 1 047-row fixture behind the parse), the octet list form is `octet.rs`'s `Display`, an object's text form and the coercions are `variant.rs`, the save text is `dictionary.rs`, and `sprintf` is `natives/string.rs`. The rest — two lock types, three holders, a vector list, an aligned allocator, the FP-class bits and a debug trace target — has no script surface at all, and dies with the vendored executor.
-
-**What `tjsUtils` did find is the failure-message table, and that is C4 work.** A refused conversion raises the reference's `Cannot convert the variable type (%1 to %2)` with the value's *readable* form, its type word, and a 512-unit trim; this tree raises a shorter sentence with neither the value nor the parentheses, so `e.message` differs. The same table carries `Access denied` versus the read-only-property sentence, `RangeError` versus `The value is out of the range`, and `Invalid format string` for a bad `sprintf`. One `readable()` rule, one `Target` moved out of the generator into the variant, one message function — and the generator's duplicate of the readable form deleted.
-
-**The extendable objects owe nothing.** `tjsObjectExtendable.{h,cpp}` (285) is the base of a native class *instance* whose class has a superclass, and nothing in the tree assigns one: `SetSuper`'s only callers are `ExtendsClass` (no callers anywhere) and a `TJS_CII_SET_SUPRECLASS` branch guarded by `SuperClass != nullptr`, and `GetSuper` has no issuers at all. So `CreateBaseTJSObject` always builds a `tTJSCustomObject`, every forwarder is `inherited::` plus a dead check, and there is no class, no member, no name — the surface dump (74 classes) mentions nothing like it. Its one script-reachable path, `invalidate` on a native class object, dereferences that null superclass (`tjsObjectExtendable.cpp:143-145`) and is an **approximation, not a rule**: this repository answers through `Dispatch::invalidate` where the reference crashes.
-
-**`RegExp` is a pure-Rust class now, with two approximations recorded rather than hidden.** The 102 recorded answers replay through `fancy-regex`, the capture inside a lookahead (`value_exec_global_group_end`) and the surrogate-pair offsets (`value_exec_emoji`, `value_exec_emoji_global`) included, so the dialect, the encoding and the index mapping are proven by the fixture, not asserted. Two gaps are approximations, not unobservable facts: (1) a search that exhausts the backtracking VM's 1 000 000-step budget raises where the reference searches until the pattern settles — the budget is the Rust engine's, the reference sets none, and no recorded probe reaches it, so a pathological pattern a game ships is the case that would show it; (2) a pattern the engine refuses carries this engine's own message, except the unmatched-parenthesis text the probes pin (`value_literal_bad_pattern`, `value_invalid_pattern_constructor`, `value_invalid_pattern_compile`), so `e.message` differs for a malformed pattern the fixture does not record.
-
-**The binary structure is the reference's byte for byte, with one width the vendored oracle cannot write.** `binary_form.txt` pins 27 rows — the signature, the one-item-array frame and the value, with the bytes written and the value read back — so the fixnum, the width tags, the text and octet forms and the container tags are proven instead of described. The eight-byte negative integer form (`tjsBinarySerializer.h:145-158`) is an approximation with its reference gap (D36): the same header's `:136` compares the value against `LONG_MIN`, which is 64-bit on this host, so the vendored engine truncates anything below −2³¹ into the four-byte form and reads its own file back as `2147483647`, while the shipped engine (`long` being 32 bits there) writes the eight-byte form. The Rust writer keeps the shipped form, because the truncation would corrupt a save; no recorded row covers that width, and the reader still answers a foreign tag by the tag's own bytes, which is a unit test.
-
-**A landed part does not always delete its body in the same change.** R2 and
-R3 are in Rust and proven, but the vendored variant and object are still
-compiled into the binary, because their types cross the C interface by value
-and pointer: the vendored executor reads a variant struct and calls through a
-pointer, so it cannot yet be handed a Rust object. Those bodies are deleted with
-R7, in the change that stops the interface existing. A **rule** is the
-exception: the text-to-number rule is a pure function over a text and a length,
-so the vendored parser calls it across the interface, and its 694 lines went at
-the change that proved it.
+| R1 the value layer — **landed** | `runtime/{string,number,hash}.rs` | `tjsVariantString`, `tjsNumberParse`, the table in `tjsHashSearch.h` |
+| R2 the variant | `runtime/variant.rs`: the tagged value, the closure, the coercions | `tjsVariant.{h,cpp}` |
+| R3 the object model | `runtime/object.rs`: the custom object, its member map, the dispatch | `tjsObject.{h,cpp}`, `tjsNative.{h,cpp}` |
+| R4 the containers | `runtime/{array,dictionary,octet}.rs` | `tjsArray`, `tjsDictionary`, `tjsOctPack` |
+| R5 the interpreter | `runtime/exec.rs`: the contexts, the code stream, the globals | `tjsInterCodeExec.cpp`, `tjsInterCodeContext.*`, `tjs.cpp` |
+| R6 the builtin natives | `runtime/natives/`: `Math`, `Date`, `RandomGenerator`, `RegExp`, `String`, `Exception`, `Config` | `tjsMath`, `tjsDate`, `tjsRandomGenerator`, `tjsRegExp`, `tjsString`, `tjsConfig`, `tjsError` |
+| R7 the seam goes | `crates/vm` drives the Rust engine directly | `cpp/tjs2_abi.{h,cpp}`, the `extern` block in `crates/tjs/src/lib.rs`, `build.rs`'s zig/bison/python/oniguruma chain, `streams.cpp` |
 
 **Every line of C and C++ in the tree, and what deletes it.** The tracked
 native code is `crates/tjs/cpp/` and nothing else: 39 400 lines. The
@@ -1768,57 +1715,48 @@ they are never compiled and they stay.
 | `cpp/tjs2/` — the vendored VM | 32 632 | R2–R6, file by file, each deleted in the change that takes its part |
 | `cpp/tjs2_abi.cpp` + `tjs2_abi.h` | 4 837 | R7: `crates/vm` drives the Rust engine directly and the C surface stops existing |
 | `cpp/tjs2_codegen.h` | 331 | R7: the script block image stops crossing a C ABI |
-| `cpp/streams.cpp` | 1 617 | R7: it carries the stream the host hands to `Array.save`/`load`, so it dies with the interface that creates it - there is no script-visible stream class to port |
-| `cpp/hash_order_test.cpp` | 120 | R7: it diagnoses a defect in the C++ member table, and the table it guards only dies with the seam |
+| `cpp/streams.cpp` | 1 617 | R4: the TJS stream IO (`Array.save`/`load`/`saveStruct`) in Rust, over the fs surface |
+| `cpp/hash_order_test.cpp` | 120 | R3: it diagnoses a defect in the C++ member table, and the table it guards is deleted |
 | `cpp/value_bench.cpp` | 379 | the last primitive it shims: a bench shim whose other side is Rust has nothing left to compare |
 | `cpp/tjs2/tjsNumberParse.cpp` | 511 | **landed** |
 | `cpp/tjs2/tjsConfig.cpp`'s `TJS_strtod` | 183 | **landed** |
 
 and the build chain that exists only to compile them: **zig** (the C++
 compiler, and the package manager that fetches fmt, spdlog, boost and
-oniguruma), **libc++** and **libonig**. **bison** and **python3** are gone:
-their only inputs were the date grammar and its word map, and the date rule is
-this repository's own code now, proved by re-recording the calendar's answers
-through the cut-over engine and getting the committed bytes back. Two of those needs have to be replaced rather than
+oniguruma), **bison** (the date grammar), **python3** (the date word map),
+**libc++** and **libonig**. Two of those needs have to be replaced rather than
 deleted, and each needs its own oracle first:
 
-* **the regular expression engine** (`tjsRegExp.cpp`, 763 lines of C++, over
-  Oniguruma) — **the Rust side is landed on a pure-Rust engine, and proved.**
-  The class runs on `fancy-regex` in its Oniguruma mode
-  (`crates/tjs/src/vm/regexp_engine.rs`): the pattern is compiled in the Perl
-  syntax the reference passes to its engine (`tjsRegExp.cpp:307`, `:650`), the
-  UTF-16 text is transcoded against a code-unit boundary table so a match's
-  offsets come back in code units, and `ONIG_OPTION_FIND_NOT_EMPTY` is
-  reproduced because the class's default flags carry it. The proof is the one
-  this list asked for and it is committed: the 102 answers in
-  `tests/fixtures/regexp_members.txt` replay through the Rust class
-  (`crates/tjs/tests/regexp_members.rs`), the capture inside a lookahead and
-  the surrogate-pair offsets included. `build.rs` still fetches and links
-  `libonig`, because `cpp/tjs2/tjsRegExp.cpp` is still compiled into
-  `libtjs2_core`; the C library and the oniguruma half of `deps/build.zig` go
-  in the change that deletes that file, which keeps zig and the rest of the
-  C++ until then. The two Oniguruma clones stay rejected on the usage bar —
-  `ferroni` 60 000 downloads and `rusty_expressions` 1 300, both first
-  published this year.
+* **the regular expression engine** (`tjsRegExp.cpp` over Oniguruma). The
+  surface is six calls — `onig_new`, `onig_search`, `onig_region_new`/`free`/
+  `clear`, `onig_error_code_to_str`, `onig_free`, `onig_end` — and it is
+  reached from `String.replace`, the `RegExp` object and every pattern a game's
+  scripts carry. The candidates are chosen by **usage and maintenance, not by
+  the claim on the tin**: `regex` (1.45e9 downloads, rust-lang, linear-time
+  matching on every input) for everything it can express, `fancy-regex`
+  (3.25e8 downloads, since 2017, layered on `regex-automata`) for the
+  backreference and lookaround patterns `regex` cannot take. The Oniguruma
+  clones are **rejected on that bar**, however close their stated
+  compatibility: `ferroni` has 60 000 downloads and `rusty_expressions` 1 300,
+  both first published this year, against a game's save path. The binding
+  crates — `onig`, `onig_sys`, `oniguruma` — are not candidates either: they
+  keep the C library. What the two chosen engines do not implement is stated
+  rather than discovered: callouts, the absent operator, subexpression calls
+  and `\G`. The proof is the number rule's: inventory the patterns the games
+  ship (needs the game directory), record the engine's own match results over
+  them, compare, and only then delete `tjsRegExp.cpp` and `libonig`. An adapter
+  seam (`compile`/`search`/`error`) keeps the choice replaceable, and if the
+  inventory turns up a pattern that needs an Oniguruma-only construct, that is
+  a recorded gap with its pattern, not a silent difference.
 * **the date grammar and its word map** (`bison/tjsdate.y` and
   `script/create_world_map.py`). The whole unit is 800 lines plus a 99-line
   generator; a ported parser retires bison, a Rust build step retires python3,
   and calendar arithmetic comes from `jiff` (1.0, pure Rust) or std.
 
-**The scope, decided.** The target is **zero C and C++ sources in this
-repository**: `crates/tjs/cpp/` deleted, `build.rs` and `links = "tjs2"` with
-it, and **zig gone** — the C++ compiler, and the package manager that fetches
-fmt, spdlog, boost and oniguruma, exists only to build those files. Bison and
-python3 go the same way, with the date grammar they serve. **C libraries stay**:
-FFmpeg, libopus and ALSA are dependencies of the binary, accepted as such
-(`docs/arch/l1.md` §4 for the media backend), and the point of the order is
-that the C++ and its zig chain leave the build before anything else does.
-Oniguruma is the one that is already gone from the Rust side and outlives this
-paragraph only as `tjsRegExp.cpp`'s link dependency.
-
-When the last file goes, the toolchain list in `AGENTS.md` §1.2 shrinks to Rust
-plus a C compiler for those libraries — no C++ compiler, no zig, no bison, no
-python3.
+When the last file goes, `crates/tjs/build.rs` and `links = "tjs2"` go with
+it, and the toolchain list in `AGENTS.md` §1.2 shrinks to Rust plus the media
+backends' system libraries — FFmpeg and ALSA are external C libraries the media
+backend links by choice (`docs/arch/l1.md` §4), not code in this tree.
 
 **The member map is not the keyed table.** `tTJSCustomObject` does not store
 its members in `tTJSHashTable`: it keeps a power-of-two symbol array with its
@@ -1840,128 +1778,7 @@ deletion is checked against. Its **speed** is proven by the A/B harness of
 level, the load average reported with the numbers. A part merely as fast as the
 original is not done.
 
-### 12.2 The approximations the Rust executor records
-
-An approximation here is a place where the reference's semantics and this
-tree's differ in a way no script and no native in this tree can observe today,
-recorded with the evidence that makes that true — never because a difference is
-inconvenient.
-
-**An out-parameter write is applied when the native returns.** A native that
-writes its caller's argument *i* and then reads its own argument *i* back in the
-same call reads the reference's written value there and the call-time value
-here: `call::execute` lays the writes a `CallerFrame` made into the caller's
-registers after the call, before the answer is stored, because the instruction
-holds the frame mutably while the callee is handed the arguments
-(`crates/tjs/src/vm/runtime/exec/call.rs`; the reference passes
-`tTJSVariant**` into the caller's own registers,
-`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2076-2078`).
-
-Unreachable in this tree, on three facts that were each checked. (1) The Rust
-runtime's only out-parameter channel is `Dispatch::func_call_with_caller`
-(`object.rs:424`), and the only implementation of it in the tree is a test
-probe (`crates/tjs/tests/frame_bridge.rs:324`) — nothing in `crates/compat`,
-`runtime/natives` or `runtime/bridge` implements it, and a script cannot ask a
-native to write one. (2) The one production out-parameter, `Window.getMouseVelocity`,
-goes through `Tjs2Engine::set_arg` to the vendored engine's own slots
-(`crates/compat/src/natives/visual/window.rs:2145`), where the semantics are the
-reference's, and it never reads its own `argv`. (3) No test probe writes an
-index and then reads that index, so no recorded fixture can distinguish the two
-orderings. Folding this into the entry: the aliasing chain is not modelled —
-each frame lays its arguments down as copies, so a grandcallee does not write a
-grandcaller's cell, only its immediate caller's register when the call returns.
-
-**A published Rust object answers `"Dictionary"` as one of its class names.** An
-object the Rust executor hands to the engine is published behind an engine
-dictionary anchor, so the anchor carries the object's own class names (mirrored
-by `mirror_class_names`) *after* the names the anchor itself has — `Dictionary`
-from the anchor, the native bases from the base calls — and `Scripts.getClassNames`
-lists them in that order rather than the engine's descendant-first one. The
-divergence is name *ordering* and one extra base name; `instanceof` is
-order-insensitive, so every `instanceof` answer is the engine's, which is what
-`crates/compat/tests/oop.rs` pins in both directions. Removing it means either
-the anchor stops being a dictionary — load-bearing: the host-token lookup keys on
-it, and `tests/async_trigger.rs` relies on it — or an ABI entry that replaces the
-anchor's class-name list instead of adding to it.
-
-**Two handles over the same engine object are not `===` in the Rust executor.** A
-member read that crosses the engine answers a retained id, and the bridge builds a
-fresh `CHandle` for it, so `same_handle` compares `Rc::ptr_eq` on two different
-allocations and answers 0 where the engine answers 1. It is observable from a
-script that compares two values it obtained through different reads of one engine
-object (`a === b`), and it is why `crates/compat/tests/absolute_receiver.rs`
-checks `logo.parent === base` through an engine-facing evaluation rather than
-inside the script. The fix is identity on the engine's id rather than on the
-allocation, which means the comparison cannot be `Rc::ptr_eq`; it needs the same
-canonical id the host table already computes (`tjs2_canonical_retained_id`).
-
-**The argument registers are copies, not pointers.** `Frame::new` copies each
-declared argument once into the callee's block (`exec/frame.rs`), and the pool
-the guard-free path gathers into is likewise a copy, where the reference hands
-the callee pointers into the caller's registers. What a script can observe is
-unchanged — the value a callee reads is the call-time value in both, and a
-by-reference write reaches the immediate caller on return — so this is the same
-approximation as the one above, recorded once rather than twice.
-
-### 12.3 Two executor gaps the opcode container test records
-
-`crates/compat/tests/scripts.rs` compiles a script for every opcode the table
-names, loads the container through the Rust loader, and runs both forms to
-compare answers. Two scripts cannot be run yet, and the list
-(`EXECUTOR_UNRUNNABLE`) names them so the suite stays honest:
-
-- **the property object's read and write** (`p_propass`, `p_propvariant`). A
-  script `property` with a getter or a setter builds a property object, and the
-  operator that reads or writes through it does not run in this executor: a read
-  answers the property context object instead of invoking the getter. This is
-  the same gap the script-diff rows reach from the other side.
-- **`invalidate` on a dictionary or class instance under `Scripts.execStorage`**.
-  The array form invalidates; the dictionary and class-instance forms fail, so
-  the opcode's container loads but its body does not run.
-
-Both are executor defects, not loader ones: the container is written and read
-correctly, and every other script in the table runs both forms and answers the
-same. The opcode table is `crates/compat/tests/scripts.rs`
-(`EXECUTOR_UNRUNNABLE`, line 769); the reference behaviour for the property
-object is `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp` and for
-`invalidate` `reference/krkr2/cpp/core/tjs2/tjsObject.cpp`.
-
-### 12.4 The C4 gate's game boot: what is evidence, and what is not
-
-The executor column's gate asked for "the game boots through `startup.tjs`".
-It does, on the game at `/mnt/DATA/Games/Others/test`, and the evidence is
-two measurements rather than a claim:
-
-- **The chain differential**: `crates/compat/examples/boot_diff.rs` runs the
-  boot's script sequence — in `startup.tjs` order, through
-  `Scripts.execStorage` — once per executor on the same mount and the same
-  services, and reports the first script whose outcome differs. Today: 40
-  scripts, both executors `ok` at every index, `startup ok`, no divergence.
-  This is the measurement that has teeth: the per-script audit
-  (`script_diff`) reports 55/55 on the same game and is **blind to the boot**,
-  because a script run in a fresh engine can fail identically on both sides.
-- **The frame run**: `--headless --frames 600` exits 0 with zero script
-  failures, zero timer dispatch failures, zero handler errors and zero action
-  failures, at a 16.7 ms median frame. A 60-frame run before the receiver fix
-  logged 55 of those four, and they are the class of failure that leaves a
-  visual novel looking alive while its transitions and tracking do nothing.
-
-The rules that closed it, each recorded against the engine's own answer before
-it was implemented:
-
-| what failed | the rule |
-|---|---|
-| `Title.tjs(54)` `.setSize(...)` inside `with` | a class body's member is **defined** on the constructed instance; a write that may reach a native fallback installs it on the anchor instead |
-| `k2compat.tjs(82)` `Member "require" does not exist` | a closure is an object **and** a receiver; a projection that names the same object must not drop the receiver |
-| `AffineLayer.tjs(63)` `super.Layer(win,par)` | a property runs no code, so a property context is not callable and must not overwrite a native member |
-| 55 timer/handler/trigger failures | a callable handed to an engine native keeps its receiver across the bridge |
-| `SoundBuffer.volume` through `super` | a native property **write** through `super` reaches the receiver's anchor, as the read already did |
-
-**What this is not.** A headless frame run is not a visual check: nothing here
-says the title screen draws correctly, and no window was opened. A real run on
-a real device with the log captured is still owed before any release claim
-(D36), and the two `script_diff`-only green rows stay green because they
-always were.## 13. GPU memory
+## 13. GPU memory
 
 Open: the config-cycle growth is explained; the fixed descriptor pool is not.
 Symptom (windowed Vulkan, real title, after a while of play): `failed to upload

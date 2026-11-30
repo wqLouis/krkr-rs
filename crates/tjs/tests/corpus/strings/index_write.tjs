@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
-// A text refuses a write through its index
-var s = "abc"; s[0] = "z"; out = s;

@@ -1494,7 +1494,7 @@ extern "C" fn layer_copy_9patch(
     let result = with_two_bitmaps(scene, dst, src_id, layer_ops::copy_9patch);
     match result {
         Ok(margins) => {
-            util::set_rect_ltrb_out(&ctx, out, margins);
+            util::set_rect_ltrb_out(host.engine(), out, margins);
             0
         }
         Err(error) => report_error(out_error, &error),

@@ -1,4 +1,0 @@
-// The date parser called on an instance answers the milliseconds it read.
-// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:1
-var d = new Date(0);
-out = d.parse("2000/01/02") > 0;

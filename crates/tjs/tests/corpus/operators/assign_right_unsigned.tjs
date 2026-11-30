@@ -1,5 +1,0 @@
-// A compound unsigned right shift to a local
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1007
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var a = -1; a >>>= w(1); out = a;

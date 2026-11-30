@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2454
-// Indexing a text answers the code unit at the position
-var s = "abc"; out = (s[0]) + ":" + typeof (s[0]);

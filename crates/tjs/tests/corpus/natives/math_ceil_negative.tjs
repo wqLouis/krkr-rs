@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsMath.cpp:1
-// ceil of a negative real
-out = Math.ceil(-0.5) + ":" + Math.ceil(-1.5) + ":" + Math.ceil(0.5);

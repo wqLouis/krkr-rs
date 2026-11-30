@@ -163,17 +163,3 @@ crates/platform/media/src/image_decode.rs:123:Err(_) => {} — a mislabeled `.tl
 crates/platform/media/src/tlg.rs:78:Err(_) => return false, — `bytes[11..15]` is exactly four bytes, so `try_into` cannot fail
 crates/platform/render/src/vulkan/device.rs:278:Err(_) => false, — a failed extension-property query means the extension is unavailable
 crates/platform/fs/src/xp3.rs:1001:.unwrap_or(char::REPLACEMENT_CHARACTER) — an unpaired surrogate in an entry name decodes to the replacement character: the lossy decode the name normalizer performs
-# --- the interpreter's register-access proof (exec/frame.rs) ----------------
-crates/tjs/src/vm/runtime/exec/frame.rs:732:debug-assert — release correctness is the decoder's typed fault: `Stream::decode` refuses a slot outside its context's window and `Frame::new` refuses a block whose length is not that window's, so the release path never relies on the assertion; it repeats the proof in debug builds only
-crates/tjs/src/vm/runtime/exec/frame.rs:748:debug-assert — the same proof on the mutable access; the release path is the decode-time refusal
-crates/tjs/src/vm/runtime/exec/frame.rs:1030:debug-assert — the same decode-time proof again, at the frame's own register accessor; the refusal is the decoder's typed fault and the assertion only repeats it in debug builds
-# --- engine->Rust callable: null and identity guards the ABI permits --------
-crates/tjs/src/vm/runtime/bridge/host_function.rs:145:pointer-flow — `receiver` is the raw object the native side passes for a plain function call; null and the object itself are both legal there, and the arm builds the call's receiver from it with no sign test and no narrowing
-crates/tjs/src/vm/runtime/bridge/host_function.rs:271:pointer-flow — an identity check that the callback's engine is the one the function was made on; both sides are opaque pointers from the same install
-
-# --- a thrown value that carries no readable message ------------------------
-crates/tjs/src/vm/runtime/engine.rs:213:error-swallow — a thrown value may carry no readable message at all, and the text of such a value is the plain one, so the refusal IS the answer and nothing is dropped
-crates/tjs/src/vm/runtime/engine.rs:215:error-swallow — the same rule on the second shape; failing to read a message is what makes the value carry none
-
-# --- the interpreter's operand-read proof (exec/mod.rs) --------------------
-crates/tjs/src/vm/runtime/exec/mod.rs:308:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only

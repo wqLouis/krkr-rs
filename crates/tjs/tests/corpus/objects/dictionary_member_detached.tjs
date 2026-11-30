@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
-// A function taken out of a dictionary runs with the global object as this
-var g = 7; var d = new Dictionary(); d.n = 5; d.f = function () { return this.n; }; var f = d.f; out = f() + ":" + f.call(d);

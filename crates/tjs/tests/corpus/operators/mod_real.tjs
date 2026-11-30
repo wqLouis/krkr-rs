@@ -1,5 +1,0 @@
-// The remainder reads its operands as integers, so the reals truncate first.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1021
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(7.9) % w(2.1);

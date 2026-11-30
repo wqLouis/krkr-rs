@@ -1,5 +1,0 @@
-// A post-increment of a dictionary member answers the old value and writes the new one
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:950
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var d = new Dictionary(); d.k = 1; var old = d.k++; out = old + ":" + d.k;

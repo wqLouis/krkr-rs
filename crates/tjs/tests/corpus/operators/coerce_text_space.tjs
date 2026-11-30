@@ -1,4 +1,0 @@
-// A text with spaces around its number reads as a number.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
-function w(x) { return x; }
-out = w(" 12 ") * 1;

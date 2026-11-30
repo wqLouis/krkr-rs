@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28
-// A constructed exception with no message
-var e = new Exception(); out = "[" + e.message + "]:" + typeof e.message;

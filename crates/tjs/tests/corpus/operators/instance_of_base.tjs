@@ -1,4 +1,0 @@
-// An instance is an instance of the class it inherits from.
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2691
-function w(x) { return x; }
-class A { } class B extends A { } var b = new B(); out = b instanceof A;

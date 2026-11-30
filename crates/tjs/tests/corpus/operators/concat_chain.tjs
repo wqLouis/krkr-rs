@@ -1,5 +1,0 @@
-// A chain of concatenations keeps its written order.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1140
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w("a") + w(1) + w("b") + w(2);

@@ -53,7 +53,6 @@ use tjs::{
 
 use crate::native_util::value_as_string;
 use crate::natives::construct;
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// Per-engine scratch state shared by the `motion_player` callbacks.
@@ -256,13 +255,8 @@ fn global_exists(ctx: &CompatCtx, name: &str) -> bool {
     // `typeof global.<name>` reports an absent member as `"undefined"`; the
     // bare `typeof <name>` spelling reads the name as an ordinary variable,
     // and an unknown global raises instead of answering.
-    let expression = format!("typeof global.{name}");
-    match ScriptScope::new(engine, ctx).evaluate(
-        &expression,
-        "motion_player",
-        ScriptOptions::default(),
-    ) {
-        Ok(RetainedValue::Value(TjsValue::String(kind))) => kind != "undefined",
+    match engine.eval(&format!("typeof global.{name}"), "motion_player") {
+        Ok(TjsValue::String(kind)) => kind != "undefined",
         Ok(_) => true,
         Err(_) => false,
     }
@@ -275,12 +269,8 @@ fn member_exists(ctx: &CompatCtx, object: &str, member: &str) -> bool {
     // The last member of the chain is read with the must-exist semantics,
     // so an absent member answers `"undefined"` instead of raising.
     let expression = format!("typeof global.{object}.{member}");
-    match ScriptScope::new(engine, ctx).evaluate(
-        &expression,
-        "motion_player",
-        ScriptOptions::default(),
-    ) {
-        Ok(RetainedValue::Value(TjsValue::String(kind))) => kind != "undefined",
+    match engine.eval(&expression, "motion_player") {
+        Ok(TjsValue::String(kind)) => kind != "undefined",
         _ => false,
     }
 }
@@ -298,9 +288,7 @@ fn attach_named(
 ) -> Result<bool, String> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    let Ok(RetainedValue::Object(class)) =
-        ScriptScope::new(engine, ctx).evaluate(internal, "motion_player", ScriptOptions::default())
-    else {
+    let Ok(RetainedValue::Object(class)) = engine.eval_retained(internal, "motion_player") else {
         return Ok(false);
     };
     let id = class.raw_id().as_ptr() as usize as u64;
@@ -372,11 +360,7 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     let (motion_handle, global_handle) = {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
         let engine = unsafe { ctx.engine() };
-        let motion = match ScriptScope::new(engine, ctx).evaluate(
-            "Motion",
-            "motion_player",
-            ScriptOptions::default(),
-        ) {
+        let motion = match engine.eval_retained("Motion", "motion_player") {
             Ok(RetainedValue::Object(object)) => Some(object),
             _ => None,
         };

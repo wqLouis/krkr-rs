@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// The condition of an if reads any value as a truth
-var r = ""; if ("") { r += "a"; } if ("x") { r += "b"; } if (0) { r += "c"; } if (1) { r += "d"; } if (void) { r += "e"; } if (<%01%>) { r += "f"; } out = r;

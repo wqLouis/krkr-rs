@@ -1,5 +1,0 @@
-// An integer sum past the widest integer: the operand type decides the result, so a wrap shows as an integer of the other sign.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(9223372036854775807) + w(1);

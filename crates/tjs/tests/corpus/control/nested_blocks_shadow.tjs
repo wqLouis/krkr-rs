@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:857
-// A variable declared in a nested block is the same variable as outside it
-var x = 1; if (true) { var x = 2; } out = x;

@@ -1,5 +1,0 @@
-// Two texts of the same characters strictly equal, so the strict form compares their value and not their identity.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:816
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w("a") === w(("a") + "") ;

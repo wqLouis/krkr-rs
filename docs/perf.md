@@ -53,38 +53,6 @@ observation of one build on one host; it is not a property of the engine.
   sample (the conversion, §3.5) and where the *inclusive* time is the
   answer.
 
-**Comparing the two executors (`bench`, driven by `krkr-gate bench`).**
-The harness (`crates/tjs/examples/bench.rs`) measures the same script on the
-Rust executor and on the vendored one and records both times with their ratio.
-Everything a single run cannot see is now enforced by the check rather than
-remembered by the person:
-
-* **Pinning.** `--pin` re-executes the harness through `taskset` and then
-  verifies `Cpus_allowed_list`, so a pin that did not take fails instead of
-  being reported as pinned. Unpinned runs of the same binary spread 30% on this
-  host.
-* **Repetition.** `--runs` (five by default) is a separate harness process per
-  repetition, and the reported value is the minimum: with the pin the spread is
-  ±2%, and only the minimum is comparable across commits — a higher run is a
-  busier machine, not a slower executor.
-* **Load.** `krkr-gate bench` refuses to measure when the 1-minute load average
-  is above `--load-max` (2.0 by default). A number taken above it is not a
-  result, and a measurement running beside `cargo` is not one either. The
-  governor is `powersave` on this host and the frequency sits near its maximum,
-  so the load, not the scaling, is what moves.
-* **Sides alternate.** Both executors run alternately in every repetition, so a
-  slow patch of machine time cannot land on one of them.
-* **The baseline is committed.** `scripts/fixtures/bench/baseline.json` holds the
-  last accepted run, and `krkr-gate bench` compares every row with it — a row
-  fails only when `rust_ns` *and* the ratio are both worse past the tolerance,
-  because either alone is noise on this machine. `--update` moves the baseline
-  deliberately; `--report` writes the table as markdown, so the report is
-  generated rather than typed.
-
-Our own scripts can be measured beside the corpora: `--script PATH` takes any
-`.tjs` that declares a global `function vmTarget()` answering a number, runs its
-top level outside the clock on both executors, then times one call.
-
 **What the profiles can and cannot say.** `perf` answers both the self
 time and the call chain; the addresses outside the binary are the C
 library — almost all of them `malloc`/`free` — and are reported as
@@ -1113,22 +1081,7 @@ between 1.33 and 1.39. Two further runs were disturbed by load from another
 build on the host; their ratios (1.3525 and 1.1168) are recorded in the
 report rather than dropped.
 
-**What this comparison can no longer be made against.** The reference's own
-compile path was a C++ lexer, parser and code generator; that code is gone from
-this tree (the C1–C3 columns deleted it), and `tTJSScriptBlock::Parse` now calls
-`BuildFromRustImage` (`crates/tjs/cpp/tjs2/tjsScriptBlock.cpp:560`, `:824`),
-which compiles with the Rust front end (`tjs2_script_compile`) and then adapts
-the image and writes bytecode. So the two numbers above are the record of a state
-this tree no longer has, and the 1.356× cannot be re-measured or refuted here.
-
-What can be measured now is the cost of the adapter: `crates/tjs/examples/front_end.rs`
-compiles the same decoded text with the bare Rust front end (`tjs::vm::compile`)
-and through the compiled VM's entry (`Tjs2Engine::compile_script`, which is Rust
-front end + image adaptation + bytecode export). Over the game's 54 scripts
-(61 789 lines, 1 722 549 bytes of UTF-8): **89.8 ms against 140.2 ms, 1.56×
-(bare : adapted; geometric mean over the 50 rows whose spread admitted a ratio:
-1.615, replicated at 1.534 and 1.562)**. That is the price of the export path, not
-a front-end comparison — there is only one front end left.**Where the time goes on the Rust side.**
+**Where the time goes on the Rust side.**
 
 | | share |
 |---|---|
@@ -1223,13 +1176,9 @@ ratio within a few percent of 1.0 is a wash and not a win.
 | table remove, 512 keys | 44.9 | 25.6 | 0.571 |
 
 **What each row is.** The table's two sizes are the two shapes it is used in: a
-big class's member map (512 keys) and a dictionary (16 384 keys). The two sides
-no longer do equal work at those sizes: the vendored table keeps 64 buckets for
-every size, while this one doubles its array at a load of one half, so past a
-few hundred keys the vendored side walks chains of about 256 and this side walks
-chains of about 5. The row measures the cost each table pays at that size — the
-16 384 rows are therefore not a like-for-like comparison and their numbers below
-predate the growth. Concatenation and construction
+big class's member map (512 keys, chains of about 8) and a dictionary (16 384
+keys, chains of about 256 — the original's fixed 64 buckets, reproduced as they
+are, so the walk dominates both sides equally). Concatenation and construction
 are one allocation each now: the original's short string comes out of a pool
 slot, which is the one place it has a structural advantage and the port still
 wins. Comparison lowers to a vectorised slice compare where the original walks
@@ -1276,161 +1225,7 @@ measurement taken while the vendored rule still existed.
 
 ---
 
-### 6.6 The interpreter (C4) — whole scripts on both executors, the harness in the tree
-
-**Status: landed and measured; the baseline is `scripts/fixtures/bench/`.** The harness is
-`crates/tjs/examples/bench.rs`, driven by `krkr-gate bench`.
-
-**Method.** §6.1–§6.4 measured the front end and §6.5 the value layer, both
-primitive by primitive. This harness measures the interpreter on whole scripts,
-run by both executors: the frame, the instruction decode, the opcodes, the
-calls, the contexts and the exceptions. Nothing outside the interpreter is in
-its numbers — no storage, no image decode, no class registration, no engine
-service and no game's data — and the one native call in the corpus
-(`Math.floor`) sits in the arithmetic row, which is therefore labelled
-`arith+native` and is never read beside the pure-interpreter rows.
-
-The corpus is eight `const` scripts, each a function whose body is a loop of ten
-thousand iterations, so one call runs for milliseconds and the clock, the frame
-the call lays out and the host call around it are not what a row reports:
-
-| script | what it exercises |
-|---|---|
-| `arith+native` | an integer accumulator, a real one, and `Math.floor` |
-| `compare` | the flag rules: `if`, short-circuit `&&` and `\|\|`, `<`, `<=`, `>`, `>=` |
-| `text` | one text built from a number per iteration, and two comparisons |
-| `array` | an index written 10 000 times, then read 10 000 times |
-| `dictionary` | a key written and read per iteration, over 256 keys |
-| `call` | a small function called in the loop |
-| `property` | a class instance's member written and read |
-| `exception` | a `try`/`catch` entered and left by one throw per iteration |
-
-Three rows per script, and both sides are driven identically:
-
-| row | what it times |
-|---|---|
-| `compile` | the front end alone (`tjs::vm::compile`) |
-| `cold` | one call of the script entry on a fresh engine: compile, build, run the script, then call its body once |
-| `hot` | one call of the already-compiled body, on the engine that ran the script |
-
-**The `compile` row is the control, and it is the strongest one here.** Both
-executors compile with the same Rust front end, so that row is the *same call*
-on both sides: it must come out at 1.0. A run whose `compile` rows are not near
-1.0 is a harness fault — the timer, the median, or a host that moved between
-the two sides — and its other rows are not read.
-
-**The hot row calls the compiled body on both sides, and the reason is the
-cache.** `EngineCore::run` keeps the block it compiled, filed under the block's
-name and the text it was compiled from:
-`crates/tjs/src/vm/runtime/engine_core.rs:212-217` builds the answer from the
-stored block and `:219` returns it, before the `compile` at `:222`, so a second
-`run` of the same text compiles nothing. The vendored script entry keeps no
-such block: `crates/tjs/cpp/tjs2/tjsScriptCache.cpp:36-71` binds a
-`new tTJSScriptBlock` on every call (`:41`, `:59`) and compiles through
-`SetText` (`:46`, `:64`), and the comment at `:40` says it — only
-`EvalExpression` consults the block cache, through `Cache.FindAndTouchWithHash`
-(`:103`, `:166`), and only when it is given no name. A repeated `exec_script`
-therefore recompiles the text, so timing it would put a compile in one column
-and not the other. The entry that re-executes a compiled block without
-compiling — the only one either side has — is a call of the compiled value, so
-both sides compile once and the row then calls the retained `vmTarget`: a call
-of `Tjs2Engine::call_detached` and of `EngineCore::call_value`, the function
-read off the global object once on each side. The harness measures the
-difference as well as stating it: a run ends with the compile counts of two runs
-of the same text — one then none on the Rust side, one then one on the vendored
-side.
-
-The two sides are timed in turn inside every repetition, one warm-up pass per
-side is discarded, and a row reports the median of seven repetitions. A hot
-repetition is five calls of the body and the row reports their mean. Each row
-also compares the number the two sides answered: a row whose sides did
-different work is marked `DIFFER`, and its ratio measures two different
-scripts. The harness prints the machine-readable table
-(`name<TAB>cpp_ns<TAB>rust_ns<TAB>ratio`, with `#` comment lines) and a
-formatted summary.
-
-**The command.**
-
-```sh
-uv run --project scripts krkr-gate bench --report docs/perf-bench.md
-```
-
-A release build is part of the measurement: the vendored tree's optimisation
-level follows the profile (`TJS2_OPT` overrides it), and a debug build measures
-two things nobody runs. The harness opens no window and needs no display and no
-GPU. It prints the host's load average beside every table, because a load above
-about four makes a number a report of the machine; a run is kept only from an
-idle host, and the load is reported with the numbers.
-
-**What the rows will not say.** The corpus is synthetic and small, and it is
-strictly the interpreter: a row says what one executor pays to run a script of
-that shape, not what a title's frame costs (§2, §3 and §11 measure that), and
-not what storage, decode or the natives cost apart from the one call in
-`arith+native`. It also does not separate the parts inside a call — the frame
-layout, the instruction decode, the member table — the way §6.5 does for the
-value layer; a row that moves says a script of that shape got faster or slower,
-and the primitive-level harness is where the cause is looked for.
-
----
-
-### 6.7 The dispatch was never the problem: the value layer's calling convention was
-
-**Status: landed and measured.** The rows below are the corpus of §6.6.
-
-A dispatch in this interpreter is ~13 ns against the engine's ~3.6 ns, and the
-obvious reading — too many instructions per dispatch, too many dispatches per
-loop — is wrong, twice measured:
-
-* **The instruction count does not predict the time.** A whole extra dispatch
-  injected into a loop costs 2.7 ns; deleting 18 instructions per iteration
-  costs zero. The loop has slack, and removing work just fills it.
-* **The dispatch mechanism is not the cost.** The tag jump table mispredicts
-  0.028 times per iteration (1 in 36) and the run has 7 633 L1i misses. IPC
-  was 1.81 before the changes below and 2.00 after, with the instruction count
-  flat.
-
-What a dispatch *is* — the static counts of the four instructions a
-ten-thousand-iteration loop runs, read off the real path in a debugger — shows
-where the fat actually is:
-
-| fused instruction | instructions | what it does |
-|---|---:|---|
-| `ConstLessJumpIfNotFlag` | 106 | the loop-head test |
-| `CopyOperateReg` | 145 | a copy and the operator it feeds |
-| `StepRegUpJump` | 87 | the step and the back edge |
-| `Copy` | 46 | one copy |
-
-The cost is one **register update**, about 66 cycles for `i = i + 1`:
-load the slot → compute through a stack temporary → store the tag → reload the
-tag → reload the payload → call the drop glue → store. Three causes, all in
-the value layer rather than in the interpreter:
-
-1. `Result<Variant, Unwind>` is larger than a `Variant`, so every fallible
-   value operation returned through a memory temporary (sret).
-2. Every register write called **out-of-line drop glue**, which first loads
-   the old tag, on the loop-carried chain.
-3. The arithmetic paths rebuilt values byte by byte from stack temps.
-
-The changes, each its own same-window A/B on `rust_ns`:
-
-| change | effect |
-|---|---|
-| register window handed to the loop once; a store writes before it drops | locals −9.3%, dictionary −8.0%, parsenum −8.0%, array −7.8%, property −7.0% |
-| hot value operations inline, `Option<Variant>` fast path, no sret | locals −10.3%, parsenum −6.9%, compare −5.2%, array/call −4.8% |
-| one copy of the comparison rule; compare dispatch calls out to nothing | compare −3.1%, rest inside layout noise |
-| a plain value schedules no drop (`forget` in `clear`/`release_handle`) | 25 drop-glue branches in `execute` → 0; per-write static count 16 → 12 and 29 → 25 |
-
-Across the batch `locals` went 562 → ~420 µs (−25%) and the instruction count
-per dispatch 71 → 56.
-
-**The lesson to keep.** Reducing the dispatch count is not a win by itself:
-fusion of the same loop took it from six dispatches an iteration to four
-(−33% dispatches) and the time fell 5.9%, because the two removed were the
-cheapest. Measure cycles per register update, not instructions per dispatch,
-and check the value layer's calling convention before touching the loop. The
-one shape that would make a dispatch genuinely cheaper — threading the
-dispatches through the stream, or a register window in registers — is the one
-this project's rules exclude (no inline asm, no per-architecture `cfg`).## 7. The render path
+## 7. The render path
 
 ### 7.1 The dirty region: a pixel write must not re-upload the whole image
 

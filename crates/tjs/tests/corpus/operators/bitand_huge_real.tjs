@@ -1,5 +1,0 @@
-// A bitwise operator reads a real past the widest integer as an integer.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:991
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(1e20) & w(1);

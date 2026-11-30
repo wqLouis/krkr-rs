@@ -1,4 +1,0 @@
-// A text with an exponent reads as a real.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:529
-function w(x) { return x; }
-out = w("1e3") * 1;

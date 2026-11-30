@@ -1,4 +1,0 @@
-// A value tested in the context of a class its object carries.
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2700
-function w(x) { return x; }
-class C { } var c = new C(); out = c incontextof C;

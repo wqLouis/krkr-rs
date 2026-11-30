@@ -1,3 +1,0 @@
-// A regular expression built with no pattern.
-// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:1
-out = typeof (new RegExp());

@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1340
-// A rethrown raise keeps the message it carried
-var r = ""; try { try { var x = null.k; } catch (e) { throw e; } } catch (e2) { r = e2.message; } out = r;

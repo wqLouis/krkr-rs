@@ -26,9 +26,7 @@ use tjs::{
 
 use super::common::{DEFAULT_TIMER_CAPACITY, TimerBinding, VisualState, bound, set_real};
 use crate::collections::Map;
-use crate::native_util::{
-    args, object_is_valid, report_error, set_bool, set_int, set_void, value_as_string,
-};
+use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::event::event_object;
 use crate::natives::system::{value_as_bool, value_as_i64};
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -388,13 +386,10 @@ extern "C" fn timer_invalidate(engine: *mut c_void, instance: *mut c_void) {
         return;
     }
     // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_invalidate`.
-    let inst = unsafe { &mut *(instance as *mut TimerInst) };
+    let inst = unsafe { &*(instance as *const TimerInst) };
     let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) else {
         return;
     };
-    // An invalidated timer cannot fire again, even if a stale dispatch still
-    // names it.
-    inst.id = None;
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     // Reference `CancelEvents()` + `Owner`/`ActionOwner` release: the entry's
@@ -534,12 +529,6 @@ fn invoke_action(
             drop(action);
         }
     };
-    // An action invalidated before its timer is an object no longer there;
-    // the dispatch is the same silent no-op as an absent action.
-    if !object_is_valid(host, &action) {
-        restore(action);
-        return Ok(());
-    }
     let event = match action_event(host, objthis) {
         Ok(event) => event,
         Err(error) => {

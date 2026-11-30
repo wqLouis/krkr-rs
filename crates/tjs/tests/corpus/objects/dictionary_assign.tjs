@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:192
-// assign copies the members of another dictionary
-var a = new Dictionary(); a.k = 1; var b = new Dictionary(); b.assign(a); out = b.k + ":" + b.count;

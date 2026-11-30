@@ -1,1 +1,0 @@
-tTJSLexicalAnalyzer::tTJSLexicalAnalyzer(tTJSScriptBlock *block) {}

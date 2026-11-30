@@ -1,4 +1,0 @@
-// The kind of void, which is not the kind of an absent member.
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1152
-function w(x) { return x; }
-out = typeof void;

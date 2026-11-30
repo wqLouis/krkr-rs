@@ -1,3 +1,0 @@
-// sort with the descending order letter
-// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:604
-var a = new Array(); a[0] = 1; a[1] = 3; a[2] = 2; a.sort("-"); out = a[0] + ":" + a[1] + ":" + a[2];

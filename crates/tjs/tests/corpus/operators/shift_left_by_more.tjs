@@ -1,5 +1,0 @@
-// A left shift by more than the width, which the hardware reads as a masked count.
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1015
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-out = w(1) << w(65);

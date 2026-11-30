@@ -1,6 +1,0 @@
-# l4-parity allowlist: reference members this tree does not have, each a
-# reviewed divergence with its reason.  One `Class.member` per line.
-# Messages and capabilities are never allowlisted.
-# Refresh after an intentional change with:
-#   uv run --project scripts krkr-gate l4-parity --update-allow
-# A stale entry fails the check.

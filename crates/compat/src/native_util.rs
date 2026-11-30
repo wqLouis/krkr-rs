@@ -10,9 +10,8 @@ use std::ptr;
 use std::slice;
 
 use tjs::{
-    DetachedValue, NativeObjThisMethod, NativeObjThisMethodDef, NativeObjThisProperty,
-    NativeObjThisPropertyDef, Tjs2Engine, VAL_INTEGER, VAL_NULL, VAL_OCTET, VAL_VOID, Value,
-    tjs2_malloc,
+    NativeObjThisMethod, NativeObjThisMethodDef, NativeObjThisProperty, NativeObjThisPropertyDef,
+    Tjs2Engine, VAL_INTEGER, VAL_NULL, VAL_VOID, Value, tjs2_malloc,
 };
 
 use crate::{CompatCtx, CompatServices};
@@ -44,15 +43,6 @@ pub(crate) fn callback_args(argv: *const Value, argc: c_int) -> &'static [Value]
     // SAFETY: the callback trampoline passes `argc` valid `Value`s in `argv`
     // that stay valid for the callback, and the slice is used only there.
     unsafe { args(argv, argc) }
-}
-
-/// Whether a retained script object is still valid and may be dispatched to.
-///
-/// A callback value whose object was invalidated is never dispatched to: it
-/// is dropped before the call, and a call that reaches an already released
-/// owner is ignored rather than reported.
-pub(crate) fn object_is_valid(host: &Tjs2Engine, value: &DetachedValue) -> bool {
-    matches!(host.is_valid(value.raw_id()), Ok(true))
 }
 
 /// The single `Value` a native property setter received.
@@ -164,41 +154,6 @@ pub(crate) fn set_int(out: *mut Value, value: i64) {
         (*out).array_count = 0;
         (*out).retained = 0;
     }
-}
-
-/// Scratch buffer for an octet result. The trampoline copies the bytes after
-/// the callback returns, so the buffer lives in the per-engine services.
-#[derive(Default)]
-pub(crate) struct OctetScratch(Vec<u8>);
-
-/// Write raw bytes into a native callback's out slot as a TJS octet.
-pub(crate) fn set_octet(
-    out: *mut Value,
-    services: &CompatServices,
-    bytes: &[u8],
-) -> Result<(), String> {
-    let length = c_int::try_from(bytes.len())
-        .map_err(|_| format!("octet result is too long: {} bytes", bytes.len()))?;
-    if out.is_null() {
-        return Ok(());
-    }
-    let mut scratch = services.state::<OctetScratch>();
-    scratch.0.clear();
-    scratch.0.extend_from_slice(bytes);
-    let pointer = scratch.0.as_ptr() as *const c_char;
-    drop(scratch);
-    // SAFETY: `out` is a valid result slot and the scratch buffer outlives
-    // the callback (the trampoline copies the octet before it returns).
-    unsafe {
-        (*out).ty = VAL_OCTET;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = pointer;
-        (*out).array = ptr::null();
-        (*out).array_count = length;
-        (*out).retained = 0;
-    }
-    Ok(())
 }
 
 /// Write a boolean result as a TJS integer (`true` = 1, `false` = 0).

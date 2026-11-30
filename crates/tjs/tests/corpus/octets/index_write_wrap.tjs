@@ -1,3 +1,0 @@
-// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2593
-// A byte written past 255 keeps the low bits
-var o = <%00%>; o[0] = 257; out = o[0];

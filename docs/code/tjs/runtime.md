@@ -9,7 +9,7 @@ script text into intermediate code; this module is the machine that runs it.
 
 The runtime is built **bottom up, one part per change**, and each part is
 deleted from the vendored tree in the change that takes it over. What is here
-today is the **value layer**; the variant, the object model, the interpreter
+today is the **value layer**; the object model, the variant, the interpreter
 and the builtin natives follow, in the order `TODO.md` §12.1 records.
 
 The text-to-number rule has already been taken over: `tjsNumberParse.cpp` and
@@ -27,16 +27,7 @@ code it replaces removed.
 |---|---|---|
 | the string | `runtime/string.rs` | `TjsString`: an immutable sequence of UTF-16 code units, cheap to clone |
 | the number | `runtime/number.rs` | `Number` (an integer or a real), the text-to-number rules, and the number-to-text form |
-| the member table | `runtime/hash.rs` | the keyed table a dictionary, a message map and the script cache are stored in |
-| the member map | `runtime/member.rs` | an object's own symbol table: a power-of-two array whose enumeration order is script-visible |
-| the variant | `runtime/variant.rs` | the tagged value, the closure handle and the coercions |
-| the octet | `runtime/octet.rs` | the byte-sequence value |
-| the object | `runtime/object.rs` | the custom object, its member records and the dispatch a member access goes through |
-| the containers | `runtime/{array,dictionary}.rs` | the array's index space of its own, the dictionary's must-exist policy, and the struct text a dictionary writes |
-| the interpreter | `runtime/exec/` | the frame and its register window, the instruction layout table, the arithmetic and member instructions, and the operators |
-| the engine adapter | `runtime/bridge/` | an object the engine owns, seen as a dispatch object, and the values that cross between the two object models |
-| the script entry | `runtime/engine.rs` | text in, the top-level context out: compile, build, run, and the value an answer crosses as |
-| the built-in classes | `runtime/natives/` | `Math`'s functions and constants, `Date`'s calendar and text grammar, and `RegExp`'s members over the linked regular-expression engine |
+| the member table | `runtime/hash.rs` | the keyed table an object's members, a dictionary and the script cache are stored in |
 | the measurement | `runtime/bench.rs` | the A/B harness against the vendored primitives; `#[cfg(test)]`, `#[ignore]`d |
 
 The module denies `unsafe`: a value owns its storage and is borrowed or
@@ -69,7 +60,7 @@ with `strlen` (`:507-516`).
 | the coercions `to_number`/`to_integer`/`to_real` | `tjsVariantString.cpp:481-493`, `:457-478` |
 
 A text is built in **one allocation**: an ASCII text — every member name the
-engine builds — fills an `Rc<[u16]>` in place, a text that is not stays at
+engine builds — fills an `Arc<[u16]>` in place, a text that is not stays at
 two, and a concatenation is one because the chain of two slice iterators is
 trusted-length. That matters because a member name is built on every lookup
 by the front end and by the compatibility surface.
@@ -99,7 +90,7 @@ zero digits dropped.
 
 ### 2.3 The member table
 
-`HashTable<K, V>` files a key into a bucket by the key's own 32-bit hash,
+`HashTable<K, V>` files a key into 64 buckets by the key's own 32-bit hash,
 chains an overflow entry, and threads an **order list** through the entries so
 enumeration follows the order they were last written in
 (`tjsHashSearch.h:20`, `:243`, `:507-518`, `:542-555`, `:530-539`): a write
@@ -115,12 +106,9 @@ arena dense — which is what makes a chain step one array read and one compare.
 A key supplies its own hash through `TableKey`, so a string is filed under the
 member hash above and nothing in the table needs to know what a string is.
 
-**The bucket array grows.** It starts at 64 and doubles when the entry count
-reaches half the bucket count, so a chain holds about two entries at most; the
-stored hashes never change, and growth rewrites only the chain links, so the
-order list — the one thing enumeration observes — cannot move. The vendored
-table keeps 64 buckets for every size, which is why the primitive rows in
-`bench.rs` compare two tables that do unequal work past a few hundred keys.
+**The fixed bucket count is the original's, not a policy.** The table does not
+grow or rehash, because the original does not, and a structural change nobody
+measured is not part of a port.
 
 ### 2.4 The member map is not this table
 
@@ -137,50 +125,6 @@ Putting members on this table would silently change the order `for (name in
 obj)` walks and the order `Dictionary.saveStruct` writes.
 
 ---
-
-### 2.5 The variant
-
-The tagged value is a string, an integer, a real, a closure handle, an octet,
-void, or a reference to a dispatch object. Its coercions are the engine's own,
-proven against 69 recorded answers: `"a" + 1` is the string `"a1"`; `"abc" * 1`
-is the **integer** zero, not a real, which is the answer a reader is most
-likely to get wrong; `7 / 2` is the real 3.5 while `7 \ 2` is the integer 3;
-`null == void` is false while `void == ""` is true.
-
-Two shapes matter beyond the arithmetic. An object coerced to a string yields
-its pointer form and nothing else, because the engine has no other answer
-without a class's own `toString`. And an object coerced to a number, an
-integer or a real raises rather than guessing: three recorded probes agree, so
-the conversion error is a typed error here too. The same is true of the
-default-value protocol the vendored header declares — nothing in the engine
-calls it, so nothing here implements it.
-
-The octet is the byte-sequence member of the variant. The octet *object* — its
-index space and its streams — belongs to the containers, and is not here yet.
-
-### 2.6 The object
-
-`runtime/object.rs` is the custom object: a member map, a record that is either
-a value or a **property** with a getter and a setter, and the dispatch surface a
-script's member access goes through — read, write, delete, enumerate,
-`is_instance_of`, `class_names`, validity. The surface is `&self` and the map
-sits behind a cell, because a member read may change the table: a chain member
-more than two deep moves to the head of its chain, which is the behaviour the
-member map already reproduces.
-
-The recorded answers pin three member states apart, and it took the engine to
-settle them: a member that is present and void reads `void`, a member that is
-absent reads `undefined`, a member holding a value reports its kind. A write
-creates the member; a delete makes it absent again; reading a missing member
-with the ensure flag creates it as void. The flags carry the rest: must-exist
-answers an error instead of creating, ignore-property skips the getter and the
-setter, hidden and static are reported by the enumeration, and enum-no-value
-retrieves nothing and calls no getter.
-
-What is deliberately absent: the call mechanics. A call is the interpreter's,
-not an object method, and a trait method nothing implements is dead API. A
-property whose call is not served falls back to the member's value, which is
-the engine's rule for a getter that exists but does not answer.
 
 ## 3. The two proofs
 
@@ -236,21 +180,8 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
 
 ## 4. What the layer does not do yet
 
-The interpreter, and the builtin natives. A `Dictionary`'s members are not on
-an instance at all: asked of an instance, `saveStruct`, `clear`, `assign` and the
-rest are `undefined`, and asked of the class they are functions — so those statics
-belong to the packet that gives a native class its static members. The octet object and
-the stream class that a first plan put under the containers do not exist in the
-engine — asked directly, it answers `Member "Octet" does not exist` for both
-`typeof Octet` and `new Octet()`, and the same for `Stream` — so there is no such
-surface to port, and the octet value is all there is. The order, and what each part
-deletes, is `TODO.md` §12.1.
-
-The vendored bodies of the variant and the object **are still in the tree** and
-die with the seam, not with the Rust half: their types cross the C interface by
-value — a variant as a C struct, an object as a pointer — so the vendored side
-cannot call the Rust one until that interface itself is replaced. The one rule
-cut over the other way is the text-to-number rule, because it is a pure
-function; its 694 lines are already gone. The remaining count and the file list
-live in `TODO.md` §12.1 rather than here, so that a deletion has one place to
-be recorded.
+The variant — the tagged value, the closure and the coercions — is the next
+part, and it is where a text that is not a number becomes the integer zero.
+The object model, the containers, the interpreter and the builtin natives
+follow, and the vendored tree is deleted part by part as each lands. The order,
+and what each part deletes, is `TODO.md` §12.1.

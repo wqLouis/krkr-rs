@@ -1,5 +1,0 @@
-// The swap operator exchanges two dictionary members
-// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1186
-// `w` is a call the generator cannot fold, so the operator runs.
-function w(x) { return x; }
-var d = new Dictionary(); d.a = 1; d.b = 2; d.a <-> d.b; out = d.a + ":" + d.b;
