@@ -1,4 +1,4 @@
+// DeleteMemberByNum removes the numeric position and shifts the later items
 // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1665
-// Deleting a numeric array member removes that position and shifts the rest
 var a = new Array(); a[0] = 1; a[1] = 2; var k = 0; delete a[k];
 out = a.count + ":" + a[0] + ":" + a[1];

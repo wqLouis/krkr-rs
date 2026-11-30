@@ -1,0 +1,1 @@
+tjs2_native_method:untested -- fixture native shape has no corpus proof

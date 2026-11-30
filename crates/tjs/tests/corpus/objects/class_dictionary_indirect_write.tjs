@@ -1,0 +1,11 @@
+// A class method writes an indirect key into the dictionary it holds as a member
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1544
+function w(x) { return x; }
+class C {
+    function init() { this.names = new Dictionary(); }
+    function add(key, value) { this.names[key] = value; }
+}
+var c = new C();
+c.init();
+c.add(w("btn"), w(7));
+out = c.names.count + ":" + c.names[w("btn")] + ":" + typeof c.names[w("btn")];

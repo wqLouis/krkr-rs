@@ -175,6 +175,16 @@ pub enum ObjectError {
     Engine(TjsString),
 }
 
+/// The refusal of a native class member reached without an instance of its
+/// class.
+///
+/// A class member looks up its instance on the receiver, before it reads any
+/// argument. A receiver that is not one of the class's instances fails that
+/// lookup and answers with the message text a script can catch.
+pub fn invalid_object_context() -> ObjectError {
+    ObjectError::Engine(TjsString::from("Invalid object context"))
+}
+
 /// The caller's frame, as a native member call sees it.
 ///
 /// The two entries are the ones a native method uses to talk back to its

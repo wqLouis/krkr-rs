@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:186-209
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-310
+// A class static reaches no dictionary instance, so assign is refused with the
+// message the failed instance lookup raises, whatever arguments it was given.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); Dictionary.assign(b, a); out = typeof b.k;

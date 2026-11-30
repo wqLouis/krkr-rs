@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:186-209
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:94-95
+// The argument order does not change the refusal: the class object holds no
+// dictionary instance for the native member to run on.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); Dictionary.assign(a, b); out = typeof a.k;

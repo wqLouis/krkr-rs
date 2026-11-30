@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:195-203
+// A false second argument keeps the receiver's own members while assigning.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); b.keep = 2; var v = (Dictionary.assign incontextof b)(a, false); out = "" + b.keep + "|" + b.k + "|" + typeof v;

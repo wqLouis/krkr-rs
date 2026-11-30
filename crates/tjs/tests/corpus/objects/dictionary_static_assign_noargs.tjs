@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:187-193
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-301
+// The instance lookup precedes the argument count, so a call with no arguments
+// is refused for its receiver rather than for its arity.
+Dictionary.assign(); out = 1;

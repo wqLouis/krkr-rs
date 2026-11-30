@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:41-50
+// load needs a native instance too, so the class object cannot serve it.
+var a = new Dictionary(); Dictionary.load(); out = typeof a.k;

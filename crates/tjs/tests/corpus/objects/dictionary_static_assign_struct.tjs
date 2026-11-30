@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// assignStruct is registered the same way as assign and fails the same lookup.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); Dictionary.assignStruct(b, a); out = typeof b.k;

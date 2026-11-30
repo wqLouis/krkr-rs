@@ -105,7 +105,7 @@ use std::rc::Rc;
 
 use super::array::ArrayObject;
 use super::number::Number;
-use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context};
 use super::octet::Octet;
 use super::stream::{self, StreamError};
 use super::string::TjsString;
@@ -1312,39 +1312,45 @@ impl DictionaryMember {
     /// Calls the member with `arguments`, on `receiver` when one was given.
     ///
     /// `loadStruct` takes no receiver and reads a throw-away dictionary; every
-    /// other member needs one. A member whose failure is the structured form's
-    /// answers the call surface's own refusal, which keeps the failure a raise
-    /// a script can catch.
+    /// other member needs one and refuses a receiver that is not an instance.
+    /// That refusal precedes the argument check, so a call that reaches the
+    /// class object itself is refused whatever it was handed. A member whose
+    /// failure is the structured form's answers the call surface's own refusal,
+    /// which keeps the failure a raise a script can catch.
     ///
     /// # Errors
     ///
-    /// [`ObjectError::ParameterCount`] when the call gives fewer arguments than
-    /// the member needs, [`ObjectError::CallNotServed`] when the receiver is
-    /// missing or the rule refused the call, and the receiver's own failure
-    /// when it has been invalidated.
+    /// [`invalid_object_context`] when a member that needs an instance has no
+    /// receiver, [`ObjectError::ParameterCount`] when the call gives fewer
+    /// arguments than the member needs, [`ObjectError::CallNotServed`] when the
+    /// rule refused the call, and the receiver's own failure when it has been
+    /// invalidated.
     pub fn call(
         self,
         arguments: &[Variant],
         receiver: Option<&DictionaryReceiver<'_>>,
     ) -> Result<Variant, ObjectError> {
+        if self != Self::LoadStruct {
+            receiver.ok_or(invalid_object_context())?;
+        }
         if arguments.len() < self.min_params() {
             return Err(ObjectError::ParameterCount);
         }
         match self {
             Self::Load | Self::Save => {
-                let receiver = receiver.ok_or(ObjectError::CallNotServed)?;
+                let receiver = receiver.ok_or(invalid_object_context())?;
                 if !receiver.object.is_valid() {
                     return Err(ObjectError::InvalidObject);
                 }
                 Ok(Variant::Void)
             }
             Self::Clear => {
-                let receiver = receiver.ok_or(ObjectError::CallNotServed)?;
+                let receiver = receiver.ok_or(invalid_object_context())?;
                 clear_object(receiver.object)?;
                 Ok(Variant::Void)
             }
             Self::Assign => {
-                let receiver = receiver.ok_or(ObjectError::CallNotServed)?;
+                let receiver = receiver.ok_or(invalid_object_context())?;
                 let clear = match arguments.get(1) {
                     None | Some(Variant::Void) => true,
                     Some(value) => value
@@ -1356,12 +1362,12 @@ impl DictionaryMember {
                 Ok(Variant::Void)
             }
             Self::AssignStruct => {
-                let receiver = receiver.ok_or(ObjectError::CallNotServed)?;
+                let receiver = receiver.ok_or(invalid_object_context())?;
                 assign_struct_into(receiver.object, &arguments[0]).map_err(surface_error)?;
                 Ok(Variant::Void)
             }
             Self::SaveStruct => {
-                let receiver = receiver.ok_or(ObjectError::CallNotServed)?;
+                let receiver = receiver.ok_or(invalid_object_context())?;
                 if !receiver.object.is_valid() {
                     return Err(ObjectError::InvalidObject);
                 }

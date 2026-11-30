@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// With a dictionary as its receiver, assignStruct copies the source's members.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); var v = (Dictionary.assignStruct incontextof b)(a); out = "" + b.k + "|" + typeof v;

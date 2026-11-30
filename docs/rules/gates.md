@@ -38,24 +38,25 @@ It runs the steps below in this order and stops at the first failure:
 | 12 | `native-arity` | check | the reference's zero-argument natives are not rejected |
 | 13 | `void-getter` | check | a native getter does not return a raw void where the reference returns an object |
 | 14 | `native-instance-lookup` | check | invalidated instances resolve by class; dispatch keeps the invalidation guard |
-| 15 | `cargo clippy --workspace --all-targets -- -D warnings` | cargo | the host build |
-| 16 | `cargo clippy -p platform --features platform-android --all-targets -- -D warnings` | cargo | the Android feature on the host |
-| 17 | `android-target` | check | no desktop-only backend leaks into the Android graph, or vice versa |
-| 18 | `apk-surface` | check | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script it cannot run resolves |
-| 19 | `surface-lock` | check | the live VM dispatch dump matches the committed baseline (D29) |
-| 20 | `l4-parity --no-doc` | check | the TJS2 class surface, the message table and the VM capabilities vs the reference |
-| 21 | `native-parity --no-doc` | check | the native class surface vs the reference |
-| 22 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
-| 23 | `host-facts` | check | every host seam has a production installer |
-| 24 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
-| 25 | `doc-lists` | check | the pages that list the gate's steps match the gate |
+| 15 | `c4-parity` | check | the C4 matrix: every C++ instruction and object operation has a Rust arm and a corpus case that proves it ran |
+| 16 | `cargo clippy --workspace --all-targets -- -D warnings` | cargo | the host build |
+| 17 | `cargo clippy -p platform --features platform-android --all-targets -- -D warnings` | cargo | the Android feature on the host |
+| 18 | `android-target` | check | no desktop-only backend leaks into the Android graph, or vice versa |
+| 19 | `apk-surface` | check | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script it cannot run resolves |
+| 20 | `surface-lock` | check | the live VM dispatch dump matches the committed baseline (D29) |
+| 21 | `l4-parity --no-doc` | check | the TJS2 class surface, the message table and the VM capabilities vs the reference |
+| 22 | `native-parity --no-doc` | check | the native class surface vs the reference |
+| 23 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
+| 24 | `host-facts` | check | every host seam has a production installer |
+| 25 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
+| 26 | `doc-lists` | check | the pages that list the gate's steps match the gate |
 
 The `cargo` steps are the integrator's, and a worker may not run cargo at all,
 so a worker may run a compiler-free check but never the build gate.
 `gate --no-cargo` runs the checks only, and `gate --keep-going` reports every
 failure instead of stopping at the first one.
 
-Steps 10, 12, 20, 21 and 22 — `storage-media`, `native-arity`, `l4-parity`,
+Steps 10, 12, 21, 22 and 23 — `storage-media`, `native-arity`, `l4-parity`,
 `native-parity` and `plugin-parity` — read the reference checkout, which is not
 part of this repository. It is `<repo>/reference` unless the run names another one:
 `krkr-gate --reference PATH <check>` sets `KRKR_REFERENCE` for the run, and
@@ -117,6 +118,7 @@ uv run --project scripts krkr-gate callback-objthis
 uv run --project scripts krkr-gate native-arity
 uv run --project scripts krkr-gate void-getter
 uv run --project scripts krkr-gate native-instance-lookup
+uv run --project scripts krkr-gate c4-parity
 uv run --project scripts krkr-gate host-facts
 uv run --project scripts krkr-gate android-target
 uv run --project scripts krkr-gate ci
@@ -147,6 +149,24 @@ it, and a row recorded `supported = false` is the gap the check counts, citing
 the entry that blocks it. A row whose test is missing or `#[ignore]`d fails. The
 report is `docs/vm/l4_parity.md`; the extracted reference surface is committed
 as `docs/vm/reference_surface.json` and moves only with `--update`.
+
+`c4-parity` is the executor's own denominator. It enumerates every opcode the
+vendored C++ switch dispatches, every Rust decoder arm and every `iTJSDispatch2`
+operation, then asks which are proved by a corpus case: a token in a comment or
+an uncalled function is not proof, and a construct the static proof cannot
+place is recorded as `unknown` and counted as a gap. A row is `covered`,
+`implemented-untested` or `unprovable`; the last needs a reviewed reason saying
+why no script can prove the operation (`NOP`, `CCL`, `OCTET`, `GetCount` and
+`GetCountByNum` have one), and a blank reason fails. An operation that no
+opcode can distinguish, such as a native registration shape, is proved by the
+manifest in the check naming a test file and a test function; the test must
+exist and not be `#[ignore]`d. The reviewed baseline
+`scripts/allowlists/c4_unproven.txt` holds the remaining untested rows as
+`<row>:untested -- <reason>`: an unlisted gap fails, and a line whose row is
+now covered or unprovable is stale and must be deleted in the same change. A
+missing Rust arm or a made-up arm also fails. The generated report is
+`docs/code/tjs/c4-matrix.md`; `--report` prints it by status with the baseline
+size, and `--write-report` regenerates it as a reviewed action.
 
 `native-instance-lookup` guards the native-instance ABI seam in
 `crates/tjs/cpp/tjs2_abi.cpp`: `tjs2_get_native_instance` must resolve a

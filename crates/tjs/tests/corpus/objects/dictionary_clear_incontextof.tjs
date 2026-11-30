@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:235-245
+// With a dictionary as its receiver, the same static drops every member.
+var b = new Dictionary(); b.k = 1; var v = (Dictionary.clear incontextof b)(); out = "" + b.count + "|" + typeof v;

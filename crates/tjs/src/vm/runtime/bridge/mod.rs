@@ -1195,7 +1195,23 @@ fn anchor_for_receiver(
     let root = root_of(globals);
     let key = dispatch_key(receiver)?;
     if let Some(anchor) = root.cached_anchor(key) {
-        return Ok(anchor.raw_id());
+        let id = anchor.raw_id();
+        let key_id = canonical_id(engine, id)?;
+        let since = root.mirrored_generation(key_id);
+        let generation = mirror_object(
+            engine,
+            MirrorRun {
+                anchor: id,
+                object: receiver,
+                globals,
+                stack: &mut Vec::new(),
+                preserve_properties: true,
+                since,
+                holder: None,
+            },
+        )?;
+        root.set_mirrored_generation(key_id, generation);
+        return Ok(id);
     }
     let anchor = engine
         .new_dictionary()
@@ -1276,7 +1292,18 @@ fn anchor_object(
         // back would replace the property with the value it once answered.
         let key_id = canonical_id(engine, id)?;
         let since = root.mirrored_generation(key_id);
-        let generation = mirror_object(engine, id, object, globals, stack, true, since)?;
+        let generation = mirror_object(
+            engine,
+            MirrorRun {
+                anchor: id,
+                object: object.as_ref(),
+                globals,
+                stack,
+                preserve_properties: true,
+                since,
+                holder: Some(object),
+            },
+        )?;
         root.set_mirrored_generation(key_id, generation);
         return engine
             .duplicate_retained(id)
@@ -1289,7 +1316,18 @@ fn anchor_object(
     root.cache_anchor(key, Rc::new(anchor));
     child_of(globals, id).set_host(Rc::clone(object));
     let key_id = canonical_id(engine, id)?;
-    let generation = mirror_object(engine, id, object, globals, stack, false, None)?;
+    let generation = mirror_object(
+        engine,
+        MirrorRun {
+            anchor: id,
+            object: object.as_ref(),
+            globals,
+            stack,
+            preserve_properties: false,
+            since: None,
+            holder: Some(object),
+        },
+    )?;
     root.set_mirrored_generation(key_id, generation);
     let token = root.register_host(Rc::clone(object));
     write_anchor_token(engine, id, token)?;
@@ -1310,7 +1348,7 @@ fn anchor_object(
 fn mirrored_receiver(
     engine: &Tjs2Engine,
     value: &Variant,
-    holder: &Rc<dyn Dispatch>,
+    holder: Option<&Rc<dyn Dispatch>>,
 ) -> Result<Option<Rc<dyn Dispatch>>, ObjectError> {
     let Variant::Object(closure) = value else {
         return Ok(None);
@@ -1318,12 +1356,7 @@ fn mirrored_receiver(
     if !is_rust_callable(engine, value)? {
         return Ok(None);
     }
-    Ok(Some(
-        closure
-            .objthis()
-            .cloned()
-            .unwrap_or_else(|| Rc::clone(holder)),
-    ))
+    Ok(closure.objthis().cloned().or_else(|| holder.cloned()))
 }
 
 /// Whether a Rust object is a function value the engine can call.
@@ -1466,21 +1499,38 @@ fn host_token(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Option<i64>, Objec
 /// property keeps that property: the Rust member is the value the property
 /// last answered, not the property itself. `since` is the generation the
 /// anchor last mirrored; `None` means every member is copied.
-fn mirror_object(
-    engine: &Tjs2Engine,
+/// One mirror run: the anchor to publish into and the object whose surface is
+/// published, with the walk state that run carries.
+struct MirrorRun<'a> {
     anchor: Tjs2ValueId,
-    object: &Rc<dyn Dispatch>,
-    globals: &SharedGlobals,
-    stack: &mut Vec<u64>,
+    object: &'a dyn Dispatch,
+    globals: &'a SharedGlobals,
+    stack: &'a mut Vec<u64>,
+    /// Keep the anchor's own native properties instead of overwriting them with
+    /// the values the Rust object holds.
     preserve_properties: bool,
+    /// The generation the anchor last mirrored, or `None` for a full publish.
     since: Option<u64>,
-) -> Result<u64, ObjectError> {
+    /// The owning handle, for a receiver whose members fall back to it.
+    holder: Option<&'a Rc<dyn Dispatch>>,
+}
+
+fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectError> {
+    let MirrorRun {
+        anchor,
+        object,
+        globals,
+        stack,
+        preserve_properties,
+        since,
+        holder,
+    } = run;
     let identity = object.object_id().ok_or(ObjectError::NoIdentity)?;
     if stack.contains(&identity) {
         return Ok(since.unwrap_or(0));
     }
     stack.push(identity);
-    mirror_class_names(engine, anchor, &**object)?;
+    mirror_class_names(engine, anchor, object)?;
     let changed = match since {
         Some(generation) => object.mirror_changes(generation)?,
         None => None,
@@ -1509,8 +1559,16 @@ fn mirror_object(
         {
             continue;
         }
-        let receiver = mirrored_receiver(engine, &value, object)?;
-        mirror_member(engine, anchor, &name, &value, globals, stack, receiver)?;
+        let receiver = mirrored_receiver(engine, &value, holder)?;
+        mirror_member(
+            engine,
+            anchor,
+            &name,
+            &value,
+            globals,
+            stack,
+            receiver.as_ref(),
+        )?;
     }
     stack.pop();
     Ok(generation)
@@ -1636,7 +1694,7 @@ fn mirror_member(
     value: &Variant,
     globals: &SharedGlobals,
     stack: &mut Vec<u64>,
-    receiver: Option<Rc<dyn Dispatch>>,
+    receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<(), ObjectError> {
     let member = name.to_string();
     match value {
@@ -1654,7 +1712,7 @@ fn mirror_member(
                         .map_err(|_| ObjectError::CallNotServed)?;
                     set_retained_member(engine, anchor, &member, duplicate)
                 } else {
-                    let nested = anchor_object(engine, object, globals, stack, receiver.as_ref())?;
+                    let nested = anchor_object(engine, object, globals, stack, receiver)?;
                     set_retained_member(engine, anchor, &member, nested)
                 }
             }
@@ -1704,7 +1762,7 @@ impl Dispatch for CHandle {
         self.live()?;
         if let Some(host) = &self.host {
             let root = self.root()?;
-            let receiver = mirrored_receiver(&self.engine, value, host)?;
+            let receiver = mirrored_receiver(&self.engine, value, Some(host))?;
             host.prop_set(name, flags, value, objthis)?;
             mirror_member(
                 &self.engine,
@@ -1713,7 +1771,7 @@ impl Dispatch for CHandle {
                 value,
                 &root,
                 &mut Vec::new(),
-                receiver,
+                receiver.as_ref(),
             )?;
             let canonical = canonical_id(&self.engine, self.id())?;
             let generation = host.mirror_generation().unwrap_or(0);

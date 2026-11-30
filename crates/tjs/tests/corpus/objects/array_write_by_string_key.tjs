@@ -1,4 +1,4 @@
+// PropSetByVS writes the array position a decimal-text name denotes
 // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1648
-// An indirect write whose name is a decimal text reaches the array position
 var a = new Array(); var k = "0"; a[k] = 9;
 out = a[0] + ":" + a.count;

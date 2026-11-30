@@ -1,0 +1,8 @@
+// A dictionary held as an object member keeps a key written through an indirect name
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1544
+function w(x) { return x; }
+var holder = %[];
+holder.d = new Dictionary();
+var key = w("button");
+holder.d[key] = w(7);
+out = holder.d.count + ":" + holder.d[key] + ":" + typeof holder.d[key];

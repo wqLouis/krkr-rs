@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:122-131
+// save needs a native instance too, so the class object cannot serve it.
+var a = new Dictionary(); Dictionary.save(); out = typeof a.k;

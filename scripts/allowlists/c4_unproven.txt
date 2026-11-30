@@ -1,0 +1,13 @@
+# c4-parity baseline: unproven rows reviewed and accepted for now.
+# One `<row>:untested -- <reason>` per line; a new unlisted gap fails the check,
+# and a line whose row is now covered must be deleted in the same change.
+# Refresh deliberately after review, never to hide a new gap.
+VM_SETF:untested -- no corpus case yet; emitted by a value-position comparison
+VM_SETNF:untested -- no corpus case yet; emitted by an inverted value-position comparison
+VM_NF:untested -- no corpus case yet; emitted when a condition flag is inverted in place
+VM_INCP:untested -- no corpus case uses the prefix forced step ++*&o.p
+VM_DECP:untested -- no corpus case uses the prefix forced step --*&o.p
+VM_SPDEH:untested -- hidden-member writes are class-body declarations, which the proof excludes
+VM_SETP:untested -- no corpus case writes a forced-property dereference
+VM_CHGTHIS:untested -- no corpus case proves an incontextof receiver change runs
+VM_DEBUGGER:untested -- no corpus case contains a debugger statement

@@ -1,0 +1,2 @@
+tjs2_native_method:untested -- fixture native shape has no corpus proof
+ADD:untested -- this row is covered by the corpus case

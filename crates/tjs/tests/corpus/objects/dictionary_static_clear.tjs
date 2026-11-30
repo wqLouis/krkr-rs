@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:235-245
+// reference/krkr2/cpp/core/tjs2/tjsError.h:297
+// clear needs the same instance lookup as assign, and answers its refusal.
+var b = new Dictionary(); b.k = 1; Dictionary.clear(b); out = typeof b.k;

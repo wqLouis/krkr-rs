@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-95
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:219-227
+// A method value taken from the class carries no receiver; calling it later
+// reaches the native method with no dictionary instance.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); var f = Dictionary.assign; f(b, a); out = typeof b.k;

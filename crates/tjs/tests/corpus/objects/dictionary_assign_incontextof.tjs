@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:186-209
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2189-2191
+// With a dictionary as its receiver, the same static copies the source's members.
+var a = new Dictionary(); a.k = 1; var b = new Dictionary(); var v = (Dictionary.assign incontextof b)(a); out = "" + b.k + "|" + typeof v;

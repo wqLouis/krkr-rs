@@ -38,7 +38,7 @@ use crate::vm::runtime::dictionary::{
 use crate::vm::runtime::hash::HashTable;
 use crate::vm::runtime::member::MemberMap;
 use crate::vm::runtime::object::{
-    CustomObject, Dispatch, MemberFlags, ObjectError, next_object_id,
+    CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context, next_object_id,
 };
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -1576,11 +1576,6 @@ fn empty_method() -> Variant {
 /// A method a class object publishes but cannot run without an instance.
 fn refused_method() -> Variant {
     method(|_arguments, _objthis| Err(ObjectError::CallNotServed))
-}
-
-/// The refusal of an instance member reached on its class object.
-fn invalid_object_context() -> ObjectError {
-    ObjectError::Engine(TjsString::from("Invalid object context"))
 }
 
 /// A method that refuses an instance member reached on its class object.

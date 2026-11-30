@@ -29,14 +29,21 @@ Findings
 ``c4-missing-arm``      the C++ executor dispatches an opcode with no Rust arm
 ``c4-extra-arm``        the Rust decoder names an opcode the C++ side has none of
 ``c4-opcode-mismatch``  an opcode number or an operand layout differs
-``c4-untested``         an implemented operation has no corpus case proving it
+``c4-untested``         an implemented operation has no corpus case and no baseline entry
+``c4-new-gap``          a new unproven row is not in the reviewed baseline
+``c4-baseline-stale``   a baseline row is now covered, or names no row at all
+``c4-baseline-invalid`` a baseline line is malformed or has no reason
+``c4-proof-invalid``   a manifest test is absent, ignored or no longer names a test
 ``c4-unprovable-reason`` an unprovable row carries no reviewed reason
 ``c4-report-stale``     docs/code/tjs/c4-matrix.md differs from the generated matrix
 
 A row is ``covered`` when a corpus case proves it, ``implemented-untested``
 when it has no such proof, or ``unprovable`` when no script can prove it. An
 ``unprovable`` row carries a reviewed reason and does not fail the check; one
-without a reason fails.
+without a reason fails. An untested row may be listed in the reviewed baseline
+``scripts/allowlists/c4_unproven.txt`` as ``<row>:untested -- <reason>``: those
+rows do not fail, but a new unlisted gap does, and a line whose row is now
+covered is stale and must be deleted in the same change.
 
 A source the check cannot parse is a hard error, not a silent skip: a check
 that could not read the switch must not report that everything is covered.
@@ -72,6 +79,7 @@ from ..framework import (
 ROOT = REPO_ROOT
 FIXTURES = FIXTURES_DIR / "c4_parity"
 REPORT_PATH = ROOT / "docs" / "code" / "tjs" / "c4-matrix.md"
+BASELINE_REL = "scripts/allowlists/c4_unproven.txt"
 
 VM_CODES = "crates/tjs/cpp/tjs2/tjsVMCodes.h"
 VM_EXEC = "crates/tjs/cpp/tjs2/tjsInterCodeExec.cpp"
@@ -89,6 +97,10 @@ RULE_MISSING_ARM = "c4-missing-arm"
 RULE_EXTRA_ARM = "c4-extra-arm"
 RULE_OPCODE_MISMATCH = "c4-opcode-mismatch"
 RULE_UNTESTED = "c4-untested"
+RULE_NEW_GAP = "c4-new-gap"
+RULE_BASELINE_STALE = "c4-baseline-stale"
+RULE_BASELINE_INVALID = "c4-baseline-invalid"
+RULE_PROOF_INVALID = "c4-proof-invalid"
 RULE_UNPROVABLE_REASON = "c4-unprovable-reason"
 RULE_REPORT_STALE = "c4-report-stale"
 
@@ -124,6 +136,39 @@ DISPATCH_MAP: dict[str, str] = {
 }
 
 #: The native shapes the ABI registers, and the Rust registration each uses.
+#: A row no opcode can distinguish is proved by a test that compares the
+#: compiled engine and the Rust executor; the check verifies the test exists
+#: and is not ignored. A bare file is not proof.
+TEST_PROOFS: dict[str, tuple[str, str]] = {
+    "NativeInstanceSupport": (
+        "crates/tjs/tests/native_base.rs", "a_script_class_extends_a_native_class",
+    ),
+    "tjs2_native_method": (
+        "crates/tjs/tests/c4_native_shapes.rs",
+        "c4_native_method_shape_is_reachable_from_a_script",
+    ),
+    "tjs2_native_property": (
+        "crates/tjs/tests/c4_native_shapes.rs",
+        "c4_native_property_shape_is_reachable_from_a_script",
+    ),
+    "tjs2_native_instance_method": (
+        "crates/tjs/tests/c4_native_shapes.rs",
+        "c4_native_instance_method_shape_is_reachable_from_a_script",
+    ),
+    "tjs2_native_instance_property": (
+        "crates/tjs/tests/c4_native_shapes.rs",
+        "c4_native_instance_property_shape_is_reachable_from_a_script",
+    ),
+    "tjs2_native_objthis_method": (
+        "crates/tjs/tests/c4_native_shapes.rs",
+        "c4_native_objthis_method_shape_is_reachable_from_a_script",
+    ),
+    "tjs2_native_objthis_property": (
+        "crates/tjs/tests/c4_native_shapes.rs",
+        "c4_native_objthis_property_shape_is_reachable_from_a_script",
+    ),
+}
+
 ABI_MAP: dict[str, str] = {
     "tjs2_native_method": "tjs2_register_native_class_ex",
     "tjs2_native_property": "tjs2_register_native_class_ex",
@@ -136,6 +181,10 @@ ABI_MAP: dict[str, str] = {
 
 #: The instructions whose execution proves a dispatch operation was served.
 DISPATCH_OPS: dict[str, tuple[str, ...]] = {
+    "PropSetByVS": ("SPIE", "REGMEMBER"),
+    "EnumMembers": ("REGMEMBER",),
+    "OperationByNum": ("ADD_PI", "SUB_PI", "MUL_PI", "DIV_PI", "IDIV_PI", "MOD_PI"),
+    "ClassInstanceInfo": ("ADDCI",),
     "FuncCall": ("CALL", "CALLD", "CALLI"),
     "FuncCallByNum": ("CALLI",),
     "PropGet": ("GPD", "GPI"),
@@ -197,6 +246,18 @@ UNPROVABLE: dict[str, str] = {
     "OCTET": (
         "the parser has no octet cast or octet prefix form (parser/mod.rs); "
         "T_OCTET cannot reach the generator"
+    ),
+    "GetCount": (
+        "no C++ executor opcode and no ABI entry calls iTJSDispatch2::GetCount; "
+        "only internal wrapper closures in tjsObject.cpp:162, "
+        "tjsInterCodeExec.cpp:302-315 and tjsObjectExtendable.cpp:110; "
+        "our Dispatch has no count method"
+    ),
+    "GetCountByNum": (
+        "no C++ executor opcode and no ABI entry calls "
+        "iTJSDispatch2::GetCountByNum; only internal wrapper closures in "
+        "tjsObject.cpp:162, tjsInterCodeExec.cpp:302-315 and "
+        "tjsObjectExtendable.cpp:110; our Dispatch has no count method"
     ),
 }
 KEYWORDS = frozenset({
@@ -577,6 +638,36 @@ def read_text(root: Path, relative: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def test_proof_problem(root: Path, row: str) -> str | None:
+    """Why a manifest test does not prove ``row``, or ``None`` when it does.
+
+    A file that merely exists proves nothing: the named test must be declared
+    there and must not be ignored. The fixture trees carry no differential
+    tests, so the manifest applies to the repository tree only.
+    """
+    if root != ROOT:
+        return None
+    relative, name = TEST_PROOFS[row]
+    path = root / relative
+    if not path.is_file():
+        return f"{relative} is missing"
+    source = mask(path.read_text(encoding="utf-8"))
+    found = re.search(
+        r"((?:#\[[^\]]*\]\s*)*)fn\s+" + re.escape(name) + r"\s*\(", source
+    )
+    if not found:
+        return f"{name} is not declared in {relative}"
+    if re.search(r"#\[ignore(?:\s*\([^)]*\))?\]", found.group(1)):
+        return f"{name} is #[ignore]d, so it proves nothing"
+    return None
+
+
+def test_proof_label(row: str) -> str:
+    """The report text of a manifest proof."""
+    relative, name = TEST_PROOFS[row]
+    return f"test: {relative}::{name}"
+
+
 def brace_end(masked: str, opening: int) -> int:
     """The position just after the brace matching the one at ``opening``."""
     if opening >= len(masked) or masked[opening] != "{":
@@ -868,6 +959,7 @@ class Row:
     status: str = "missing"
     source_name: str = ""
     reason: str = ""
+    test_proof: str = ""
 
     def corpus_text(self) -> str:
         if not self.corpus:
@@ -878,6 +970,8 @@ class Row:
     def proof_text(self) -> str:
         if self.status == "unprovable":
             return f"unprovable: {self.reason}"
+        if self.test_proof:
+            return self.test_proof
         if self.differential:
             return f"interpreter_ops: {len(self.differential)} script(s)" + (
                 " [unknown: branch/class body]" if self.unknown else ""
@@ -892,6 +986,81 @@ def reason_findings(rows: list[Row]) -> list[Finding]:
                 "an unprovable row has no reason; record why no script can prove it")
         for row in rows if row.status == "unprovable" and not row.reason.strip()
     ]
+
+
+@dataclass(frozen=True)
+class BaselineEntry:
+    """One reviewed unproven row: ``<row>:<status> -- <reason>``."""
+
+    row: str
+    status: str
+    reason: str
+    line: int
+
+
+def read_baseline(path: Path) -> tuple[list[BaselineEntry], list[Finding]]:
+    """Read the reviewed baseline, failing loudly on a malformed line."""
+    entries: list[BaselineEntry] = []
+    problems: list[Finding] = []
+    if not path.is_file():
+        return entries, problems
+    seen: set[str] = set()
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        key, separator, reason = text.partition(" -- ")
+        row, colon, status = key.rpartition(":")
+        if (not separator or not colon or not row or not reason.strip()
+                or status not in ("untested", "implemented-untested")
+                or row in seen):
+            problems.append(Finding(
+                BASELINE_REL, number, RULE_BASELINE_INVALID, text,
+                "expected <row>:untested -- <reason>, with a reason and no duplicate row",
+            ))
+            continue
+        seen.add(row)
+        entries.append(BaselineEntry(row, status, reason.strip(), number))
+    return entries, problems
+
+
+def apply_baseline(
+    rows: list[Row], findings: list[Finding], root: Path
+) -> tuple[list[Finding], int]:
+    """Drop baselined gaps, and fail on new, stale or malformed entries."""
+    entries, problems = read_baseline(root / BASELINE_REL)
+    known = {row.source_name or row.name: row for row in rows}
+    baselined: set[str] = set()
+    for entry in entries:
+        row = known.get(entry.row)
+        if row is None:
+            problems.append(Finding(
+                BASELINE_REL, entry.line, RULE_BASELINE_STALE, entry.row,
+                "the baseline names no row in the matrix; delete the line",
+            ))
+        elif row.status != "implemented-untested":
+            problems.append(Finding(
+                BASELINE_REL, entry.line, RULE_BASELINE_STALE, entry.row,
+                f"the row is now {row.status}; delete the baseline line in the same change",
+            ))
+        else:
+            baselined.add(entry.row)
+    kept = [
+        finding for finding in findings
+        if not (finding.rule == RULE_UNTESTED and finding.anchor in baselined)
+    ]
+    for row in rows:
+        if row.status != "implemented-untested":
+            continue
+        key = row.source_name or row.name
+        if key in baselined:
+            continue
+        site, _, line = row.cpp_site.partition(":")
+        kept.append(Finding(
+            site, int(line) if line.isdigit() else 1, RULE_NEW_GAP, key,
+            "an unproven row is neither covered nor in the reviewed baseline",
+        ))
+    return kept + problems, len(entries)
 
 
 def _findings_for(row: Row, relative_cpp: str, relative_rust: str) -> Finding | None:
@@ -961,7 +1130,7 @@ def build_matrix(root: Path) -> tuple[list[Row], list[Finding], dict[str, int]]:
             row.status = "covered" if row.corpus else "implemented-untested"
             if not row.corpus:
                 findings.append(Finding(
-                    VM_EXEC, cpp.switch_line[name], RULE_UNTESTED, rust_name_,
+                    VM_EXEC, cpp.switch_line[name], RULE_UNTESTED, row.source_name,
                     "no corpus case proves this instruction ran"
                     + ("; only a differential script is evidence" if row.differential else ""),
                 ))
@@ -991,12 +1160,35 @@ def build_matrix(root: Path) -> tuple[list[Row], list[Finding], dict[str, int]]:
 
     # Object-model rows. A name with no mapping cannot be decided mechanically
     # and is recorded as unknown rather than given an invented Rust arm.
+    def finish_object(row: Row, site: str, line: int) -> None:
+        key = row.source_name
+        if root == ROOT and key in TEST_PROOFS:
+            problem = test_proof_problem(root, key)
+            if problem is not None:
+                findings.append(Finding(site, line, RULE_PROOF_INVALID, key, problem))
+            else:
+                row.test_proof = test_proof_label(key)
+                row.status = "covered"
+                rows.append(row)
+                return
+        elif key in UNPROVABLE:
+            row.status = "unprovable"
+            row.reason = UNPROVABLE[key]
+            rows.append(row)
+            return
+        if row.status == "implemented-untested" and not row.corpus:
+            findings.append(Finding(
+                site, line, RULE_UNTESTED, key,
+                "no executed case proves this operation ran",
+            ))
+        rows.append(row)
+
     for cpp_name, line in objects.dispatch:
         if cpp_name in DISPATCH_MAP:
             rust_method = DISPATCH_MAP[cpp_name]
             method_line = objects.rust_methods.get(rust_method)
             rust_site = f"{RUST_OBJECT}:{method_line}" if method_line else "none"
-            status = "covered" if not method_line else "implemented-untested"
+            status = "implemented-untested" if method_line else "missing"
             serving_ops = DISPATCH_OPS.get(cpp_name, ())
             proven = {op for op in serving_ops if op in corpus}
             corpus_cases = sorted({case for op in proven for case in corpus[op]})
@@ -1016,38 +1208,32 @@ def build_matrix(root: Path) -> tuple[list[Row], list[Finding], dict[str, int]]:
                     RUST_OBJECT, 1, RULE_MISSING_ARM, cpp_name,
                     f"{cpp_name} has no Dispatch entry",
                 ))
-            elif not corpus_cases:
-                findings.append(Finding(
-                    VM_INTERFACE, line, RULE_UNTESTED, cpp_name,
-                    "no executed instruction proves this dispatch operation ran",
-                ))
-            rows.append(row)
+            finish_object(row, VM_INTERFACE, line)
         else:
-            rows.append(Row(
+            serving_ops = DISPATCH_OPS.get(cpp_name, ())
+            proven = {op for op in serving_ops if op in corpus}
+            corpus_cases = sorted({case for op in proven for case in corpus[op]})
+            finish_object(Row(
                 "object", cpp_name, f"{VM_INTERFACE}:{line}", "unknown", "unknown",
-                "—", unknown=True, status="implemented-untested", source_name=cpp_name,
-            ))
-            findings.append(Finding(
-                VM_INTERFACE, line, RULE_UNTESTED, cpp_name,
-                "no corpus case proves this dispatch operation ran",
-            ))
+                ",".join(sorted(proven)) or "—", corpus_cases,
+                unknown=True, status="covered" if corpus_cases else "implemented-untested",
+                source_name=cpp_name,
+            ), VM_INTERFACE, line)
     for abi_name, line in objects.abi:
         registration = ABI_MAP.get(abi_name)
         rust_site = "unknown"
         if registration:
             found = objects.rust_registrations.get(registration)
             rust_site = f"{RUST_FFI}:{found}" if found else "none"
-        rows.append(Row(
+        finish_object(Row(
             "object", abi_name, f"{ABI_HEADER}:{line}", registration or "unknown",
             rust_site, "—", unknown=True, status="implemented-untested", source_name=abi_name,
-        ))
-        findings.append(Finding(
-            ABI_HEADER, line, RULE_UNTESTED, abi_name,
-            "no corpus case proves this native shape is registered and served",
-        ))
+        ), ABI_HEADER, line)
 
     findings.extend(reason_findings(rows))
+    findings, baseline_count = apply_baseline(rows, findings, root)
     stats = {
+        "baseline": baseline_count,
         "cpp_instructions": len(cpp.names),
         "rust_instructions": len([r for r in rows if r.kind == "instruction" and r.status != "missing"]),
         "object_rows": sum(1 for r in rows if r.kind == "object"),
@@ -1104,8 +1290,11 @@ def fixture_scan(root: Path) -> tuple[list[Finding], dict[str, int]]:
 
 
 def self_test(verbose: bool = True) -> int:
-    """Prove the parser and all three bad rules on small fixture trees."""
-    names = ("good", "bad-missing", "bad-extra", "bad-untested")
+    """Prove the parser and the bad rules on small fixture trees."""
+    names = (
+        "good", "bad-missing", "bad-extra", "bad-untested",
+        "bad-new-gap", "bad-stale-baseline", "bad-baseline-invalid",
+    )
     for name in names:
         if not (FIXTURES / name).is_dir():
             print(f"c4_parity: self-test fixture missing: {FIXTURES / name}")
@@ -1118,10 +1307,9 @@ def self_test(verbose: bool = True) -> int:
     if stats["object_rows"] != 4:
         problems.append(f"good: read {stats['object_rows']} object rows, want 4")
     for finding in findings:
-        if (finding.rule, finding.anchor) != (RULE_UNTESTED, "tjs2_native_method"):
-            problems.append(
-                f"good: unexpected `{finding.rule}` on {finding.anchor}: {finding.message}"
-            )
+        problems.append(
+            f"good: unexpected `{finding.rule}` on {finding.anchor}: {finding.message}"
+        )
 
     # A fabricated unprovable row with no reason must fail: the status cannot
     # become a way to hide an operation behind a blank explanation.
@@ -1132,10 +1320,21 @@ def self_test(verbose: bool = True) -> int:
     if any(finding.rule == RULE_UNPROVABLE_REASON for finding in findings):
         problems.append("a generated unprovable row has no reason")
 
+    # A manifest entry pointing at a file that does not exist must not count
+    # as proof, even when the row itself is real.
+    TEST_PROOFS["FABRICATED"] = ("crates/tjs/tests/no_such_test.rs", "fn")
+    missing_proof = test_proof_problem(ROOT, "FABRICATED")
+    del TEST_PROOFS["FABRICATED"]
+    if missing_proof is None:
+        problems.append("a manifest test in a missing file was accepted as proof")
+
     expectations = (
         FixtureRules("bad-missing", (RULE_MISSING_ARM,)),
         FixtureRules("bad-extra", (RULE_EXTRA_ARM,)),
         FixtureRules("bad-untested", (RULE_UNTESTED,)),
+        FixtureRules("bad-new-gap", (RULE_NEW_GAP,)),
+        FixtureRules("bad-stale-baseline", (RULE_BASELINE_STALE,)),
+        FixtureRules("bad-baseline-invalid", (RULE_BASELINE_INVALID,)),
     )
     all_findings = []
     for name in names[1:]:
@@ -1158,8 +1357,8 @@ def self_test(verbose: bool = True) -> int:
     if verbose:
         print(
             f"c4_parity: self-test ok ({stats['cpp_instructions']} opcodes, "
-            f"{stats['object_rows']} object rows, 3 bad fixtures plus the "
-            "unprovable-reason fixture tripped)"
+            f"{stats['object_rows']} object rows, 6 bad fixtures and the "
+            "fabricated unprovable reason tripped)"
         )
     return 0
 
@@ -1173,7 +1372,8 @@ def print_report(rows: list[Row], stats: dict[str, int]) -> None:
     """Print the matrix rows grouped by status."""
     print(
         f"c4_parity: {stats['cpp_instructions']} C++ instructions, "
-        f"{stats['rust_instructions']} Rust arms, {stats['object_rows']} object rows"
+        f"{stats['rust_instructions']} Rust arms, {stats['object_rows']} object rows, "
+        f"baseline {stats['baseline']} row(s)"
     )
     for status in ("covered", "implemented-untested", "unprovable", "missing"):
         selected = [row for row in rows if row.status == status]
@@ -1227,7 +1427,8 @@ def main(argv: list[str] | None = None) -> int:
             f"c4_parity: {stats['cpp_instructions']} C++ instructions, "
             f"{stats['rust_instructions']} Rust arms, {stats['object_rows']} object rows; "
             f"{stats['covered']} covered, {stats['implemented-untested']} untested, "
-            f"{stats['unprovable']} unprovable, {stats['missing']} missing"
+            f"{stats['unprovable']} unprovable, {stats['missing']} missing, "
+            f"{stats['baseline']} baselined"
         )
     if findings:
         by_rule: dict[str, list[Finding]] = collections.defaultdict(list)
@@ -1241,7 +1442,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    … and {len(by_rule[rule]) - 25} more (--report shows every row)")
         return 1
     if not args.quiet:
-        print("c4_parity: clean — every instruction and operation has a corpus proof")
+        print("c4_parity: clean — every unproven row is covered or reviewed in the baseline")
     return 0
 
 

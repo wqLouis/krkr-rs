@@ -248,8 +248,9 @@ fire.
   vendored C++ opcodes, the Rust decoder and the corpus; `--write-report`
   regenerates it, and a plain run fails when the committed page differs. Its
   four fixture trees under `fixtures/c4_parity/` prove the missing-arm,
-  extra-arm and untested-op rules in the self-test; the self-test also
-  fabricates an unprovable row with no reason and asserts it fails.
+  extra-arm, stale/new-baseline and untested-op rules in the self-test; the
+  self-test also fabricates an unprovable row with no reason and a manifest
+  test in a missing file, and asserts both fail.
 - `native-parity`, `plugin-parity` and `l4-parity` regenerate their reports
   under `docs/` unless `--no-doc` is given; the gate passes `--no-doc` to all
   three, so a gate run never rewrites a report — regenerate one deliberately. The reports cite

@@ -1,0 +1,9 @@
+// A forced property write sets the property the object holds
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1481
+function w(x) { return x; }
+global.sets = 0; global.stored = 0;
+class A { property k { getter { return 1; } setter(v) { global.sets++; global.stored = v; } } }
+var a = new A();
+var p = (&a.k);
+*p = w(9);
+out = global.sets + ":" + global.stored + ":" + a.k;
