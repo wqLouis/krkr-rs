@@ -151,6 +151,15 @@ pub enum ObjectError {
     #[error("the object is invalid")]
     InvalidObject,
 
+    /// The object has no identity in its runtime, so no engine anchor can name
+    /// it.
+    #[error("the object has no identity in this runtime")]
+    NoIdentity,
+
+    /// The engine has no canonical retention for an id used as an anchor key.
+    #[error("the engine has no canonical id for the value")]
+    NoCanonicalId,
+
     /// The engine's own entry refused the operation, and its message is the
     /// text.
     ///
@@ -265,6 +274,8 @@ struct Member {
     /// The flags the member surface reports for the member, in the bits it
     /// reports them in.
     flags: u32,
+    /// The generation at which this member last took a new value.
+    changed: u64,
 }
 
 impl Member {
@@ -274,9 +285,13 @@ impl Member {
             value,
             property: None,
             flags: MemberFlags::NONE.bits(),
+            changed: 0,
         }
     }
 }
+
+/// The generation a mirror recorded and the members written since it.
+pub type MirrorChanges = (u64, Vec<(TjsString, Variant)>);
 
 /// The member surface of an object.
 ///
@@ -473,6 +488,36 @@ pub trait Dispatch {
     /// handle.
     fn engine_id(&self) -> Option<Tjs2ValueId> {
         None
+    }
+
+    /// This object's id in its runtime, when the object model gives it one.
+    ///
+    /// The id comes from a counter that moves forward for every object a
+    /// runtime makes and never hands an id out twice, so a freed object's id
+    /// cannot name a later one. It is the object's own identity and not an
+    /// address: a borrowed `&dyn Dispatch` names the same object as the `Rc`
+    /// that holds it. An object the object model does not number answers `None`,
+    /// and a bridge that has to name it as an anchor refuses instead of
+    /// deriving an identity from its address.
+    fn object_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// The generation of this object's member surface as the bridge mirrors
+    /// it, when the object keeps one.
+    fn mirror_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// The members whose values changed since `generation`, and the
+    /// generation after those changes.
+    ///
+    /// `Ok(None)` is an object that keeps no change log: every member has to
+    /// be mirrored again. An object that keeps one answers the current
+    /// generation and the current values of the names it recorded, so a
+    /// bridge can publish only what changed.
+    fn mirror_changes(&self, _generation: u64) -> Result<Option<MirrorChanges>, ObjectError> {
+        Ok(None)
     }
 
     /// Whether this value is a Rust-owned object published through an engine
@@ -690,6 +735,250 @@ pub(crate) fn property_context(object: &dyn Dispatch) -> Option<&ContextObject> 
         .filter(|context| context.kind() == ContextType::Property)
 }
 
+/// An identity an object model does not number itself gets when it is
+/// published.
+///
+/// A host can hand the runtime an object whose own surface carries no runtime
+/// id. The bridge still has to name its anchor without using its address, so
+/// the publication seam wraps it in this view, which delegates the whole
+/// surface and owns one id from the runtime's counter. The id is kept by every
+/// value that holds the view, so a later crossing finds the same anchor.
+pub(crate) struct Identified {
+    /// The object whose surface this view carries.
+    inner: Rc<dyn Dispatch>,
+    /// The id that names this view in its runtime.
+    id: u64,
+}
+
+impl Identified {
+    /// Gives `inner` an identity for publication.
+    pub(crate) fn over(inner: Rc<dyn Dispatch>) -> Self {
+        Self {
+            inner,
+            id: next_object_id(),
+        }
+    }
+}
+
+impl Dispatch for Identified {
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.prop_get(name, flags, objthis)
+    }
+
+    fn prop_get_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.prop_get_with(site, name, flags, objthis)
+    }
+
+    fn prop_get_default(&self, objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        self.inner.prop_get_default(objthis)
+    }
+
+    fn prop_set_default(
+        &self,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.prop_set_default(value, objthis)
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.prop_set(name, flags, value, objthis)
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.inner
+            .prop_set_through_with(site, name, flags, value, objthis)
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.inner.prop_set_through(name, flags, value, objthis)
+    }
+
+    fn delete_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.delete_member(name, flags, objthis)
+    }
+
+    fn enum_members(
+        &self,
+        flags: MemberFlags,
+        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        self.inner.enum_members(flags, callback)
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.inner.is_instance_of(class, objthis)
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        self.inner.class_names()
+    }
+
+    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.inner.add_class_name(name)
+    }
+
+    fn engine_id(&self) -> Option<Tjs2ValueId> {
+        self.inner.engine_id()
+    }
+
+    fn object_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.inner.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.inner.mirror_changes(generation)
+    }
+
+    fn is_host_proxy(&self) -> bool {
+        self.inner.is_host_proxy()
+    }
+
+    fn fallback(&self) -> Option<Rc<dyn Dispatch>> {
+        self.inner.fallback()
+    }
+
+    fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
+        self.inner.set_fallback(fallback)
+    }
+
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.define_member(name, value, objthis)
+    }
+
+    fn rust_member(&self, name: &TjsString) -> Option<Variant> {
+        self.inner.rust_member(name)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.inner.is_valid()
+    }
+
+    fn invalidate(&self) -> bool {
+        self.inner.invalidate()
+    }
+
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.inner.func_member(name, objthis)
+    }
+
+    fn func_call(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.func_call(name, argv, objthis)
+    }
+
+    fn func_call_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn CallerFrame,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.inner
+            .func_call_with_caller(name, argv, objthis, caller)
+    }
+
+    fn context(&self) -> Option<&crate::vm::runtime::exec::ContextObject> {
+        self.inner.context()
+    }
+
+    fn create_new(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.create_new(name, argv, objthis)
+    }
+
+    fn operation(
+        &self,
+        op: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.inner.operation(op, value, objthis)
+    }
+
+    fn prop_get_by_num(
+        &self,
+        index: i64,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.prop_get_by_num(index, flags, objthis)
+    }
+
+    fn prop_set_by_num(
+        &self,
+        index: i64,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.prop_set_by_num(index, flags, value, objthis)
+    }
+}
+
 /// The object a script dictionary and a plain script object both are.
 ///
 /// The members are a [`MemberMap`], so enumeration follows the object's bucket
@@ -707,21 +996,24 @@ pub struct CustomObject {
     fallback: RefCell<Option<Rc<dyn Dispatch>>>,
     /// Whether the object has been invalidated.
     invalid: Cell<bool>,
-    /// The id a member site remembers this object by.
+    /// The id a member site remembers this object by, and a bridge names it by.
     id: u64,
+    /// The generation of the member changes the bridge mirrors.
+    mirror_generation: Cell<u64>,
 }
 
 // The counter the next id comes from. An id is not a value any script sees: it
 // is what a member site remembers the object it read by, so that a site can
-// never name an object that is gone. A runtime is single-threaded — an object
-// is an `Rc` — so one counter per thread names every object of that thread's
+// never name an object that is gone, and what a bridge names an object by
+// without using its address. A runtime is single-threaded — an object is an
+// `Rc` — so one counter per thread names every object of that thread's
 // runtime, and an id is never handed out twice.
 thread_local! {
     static NEXT_OBJECT_ID: Cell<u64> = const { Cell::new(1) };
 }
 
-/// Takes the id of the next object.
-fn next_object_id() -> u64 {
+/// Takes the id of the next object in this runtime.
+pub(crate) fn next_object_id() -> u64 {
     NEXT_OBJECT_ID.with(|next| {
         let id = next.get();
         // sixty-four bits, and one id per object: a repeat is not reachable
@@ -800,7 +1092,16 @@ impl CustomObject {
             fallback: RefCell::new(None),
             invalid: Cell::new(false),
             id: next_object_id(),
+            mirror_generation: Cell::new(0),
         }
+    }
+
+    /// Records that `member` holds a new value, so a mirror of this object can
+    /// publish just the names changed since the generation it last saw.
+    fn record_change(&self, member: &mut Member) {
+        let generation = self.mirror_generation.get().wrapping_add(1);
+        self.mirror_generation.set(generation);
+        member.changed = generation;
     }
 
     /// Stores a property under `name`.
@@ -820,8 +1121,13 @@ impl CustomObject {
             value,
             property: Some(Property::new(getter, setter)),
             flags: MemberFlags::NONE.bits(),
+            changed: 0,
         };
-        self.members.borrow_mut().insert(name, member);
+        let mut members = self.members.borrow_mut();
+        members.insert(name.clone(), member);
+        if let Some(member) = members.get_mut(&name) {
+            self.record_change(member);
+        }
         Ok(())
     }
 
@@ -931,9 +1237,11 @@ impl CustomObject {
             return fallback.prop_get(name, flags, objthis);
         }
         Self::may_create(flags)?;
-        self.members
-            .borrow_mut()
-            .insert(name.clone(), Member::value(Variant::Void));
+        let mut members = self.members.borrow_mut();
+        members.insert(name.clone(), Member::value(Variant::Void));
+        if let Some(member) = members.get_mut(name) {
+            self.record_change(member);
+        }
         Ok(Variant::Void)
     }
 
@@ -983,7 +1291,11 @@ impl CustomObject {
         }
         let mut member = Member::value(value.clone());
         member.flags = flags.bits() & CARRIED_FLAGS;
-        self.members.borrow_mut().insert(name.clone(), member);
+        let mut members = self.members.borrow_mut();
+        members.insert(name.clone(), member);
+        if let Some(member) = members.get_mut(name) {
+            self.record_change(member);
+        }
         Ok(None)
     }
 
@@ -1051,6 +1363,7 @@ impl CustomObject {
         };
         let Some(property) = property else {
             member.value = value.clone();
+            self.record_change(member);
             return Ok(None);
         };
         // The setter runs with the map borrow gone: it may reach this object
@@ -1064,6 +1377,7 @@ impl CustomObject {
         let mut members = self.members.borrow_mut();
         let member = members.get_mut(name).ok_or(ObjectError::MemberNotFound)?;
         member.value = value.clone();
+        self.record_change(member);
         Ok(None)
     }
 }
@@ -1202,6 +1516,37 @@ impl Dispatch for CustomObject {
         Ok(self.class_names.borrow().contains(class))
     }
 
+    fn object_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        Some(self.mirror_generation.get())
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.check_valid()?;
+        let current = self.mirror_generation.get();
+        let mut stored = Vec::new();
+        for (name, member) in self.members.borrow().iter() {
+            if member.changed > generation {
+                stored.push((name.clone(), member.clone()));
+            }
+        }
+        let mut values = Vec::with_capacity(stored.len());
+        for (name, member) in stored {
+            let value = match member.property {
+                Some(property) => property.read(member.value, None)?,
+                None => member.value,
+            };
+            values.push((name, value));
+        }
+        Ok(Some((current, values)))
+    }
+
     fn fallback(&self) -> Option<Rc<dyn Dispatch>> {
         self.fallback.borrow().clone()
     }
@@ -1220,14 +1565,20 @@ impl Dispatch for CustomObject {
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         self.check_valid()?;
-        let mut members = self.members.borrow_mut();
-        match members.get_mut(name) {
-            Some(member) => {
-                member.value = value.clone();
-                member.flags = MemberFlags::NONE.bits();
-            }
-            None => {
-                members.insert(name.clone(), Member::value(value.clone()));
+        {
+            let mut members = self.members.borrow_mut();
+            match members.get_mut(name) {
+                Some(member) => {
+                    member.value = value.clone();
+                    member.flags = MemberFlags::NONE.bits();
+                    self.record_change(member);
+                }
+                None => {
+                    members.insert(name.clone(), Member::value(value.clone()));
+                    if let Some(member) = members.get_mut(name) {
+                        self.record_change(member);
+                    }
+                }
             }
         }
         Ok(())

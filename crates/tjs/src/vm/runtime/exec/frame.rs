@@ -319,6 +319,10 @@ impl ObjThisContext {
 }
 
 impl Dispatch for ObjThisContext {
+    fn object_id(&self) -> Option<u64> {
+        self.primary.object_id()
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,

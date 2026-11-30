@@ -262,13 +262,13 @@ fn call_member_value(
                 .is_some_and(|context| context.kind() == ContextType::Property)
         {
             let answer = machine
-                .member_get(object.as_ref(), &none, MemberFlags::NONE, reached, None)
+                .member_get(object.as_ref(), none, MemberFlags::NONE, reached, None)
                 .map_err(|fault| member_lookup_fault(fault, named))?;
             let reached = answer.objthis.as_ref().or(reached);
-            return call_value(machine, &answer.value, &none, argv, reached, false, caller);
+            return call_value(machine, &answer.value, none, argv, reached, false, caller);
         }
     }
-    call_value(machine, member, &none, argv, receiver, construct, caller)
+    call_value(machine, member, none, argv, receiver, construct, caller)
 }
 
 /// The caller's side of a call: the arguments the callee was handed, whether the
@@ -747,6 +747,10 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) ->
         // The engine ran the call and reported its own failure; its message is
         // the raise's text.
         ObjectError::Engine(text) => Unwind::raised(Raise::ScriptError).with_text(text),
+        ObjectError::NoIdentity => Unwind::raised(Raise::ScriptError)
+            .with_text(TjsString::from(ObjectError::NoIdentity.to_string())),
+        ObjectError::NoCanonicalId => Unwind::raised(Raise::ScriptError)
+            .with_text(TjsString::from(ObjectError::NoCanonicalId.to_string())),
     }
 }
 

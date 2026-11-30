@@ -454,6 +454,21 @@ impl ContextObject {
 }
 
 impl Dispatch for ContextObject {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     /// Reads a member from the context's own store.
     ///
     /// A class's base classes are not read here: their proxies are code, and

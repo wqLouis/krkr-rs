@@ -642,6 +642,10 @@ struct SiteWrite<'a> {
 }
 
 impl Dispatch for SiteWrite<'_> {
+    fn object_id(&self) -> Option<u64> {
+        self.object.object_id()
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,

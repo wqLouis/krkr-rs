@@ -14,7 +14,9 @@
 
 use std::rc::Rc;
 
-use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{
+    CustomObject, Dispatch, MemberFlags, ObjectError, next_object_id,
+};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 
@@ -160,7 +162,9 @@ impl Exception {
     fn member(&self, member: ExceptionMember, object: &Rc<dyn Dispatch>) -> Variant {
         match member {
             ExceptionMember::Finalize => {
-                let finalize: Rc<dyn Dispatch> = Rc::new(Finalizer);
+                let finalize: Rc<dyn Dispatch> = Rc::new(Finalizer {
+                    id: next_object_id(),
+                });
                 Variant::Object(Closure::with(Some(finalize), Some(object.clone())))
             }
             ExceptionMember::Message => self.message.clone(),
@@ -178,9 +182,16 @@ impl Exception {
 }
 
 /// The empty finalizer every instance carries.
-struct Finalizer;
+struct Finalizer {
+    /// The id that names this value in its runtime.
+    id: u64,
+}
 
 impl Dispatch for Finalizer {
+    fn object_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     fn prop_get(
         &self,
         _name: &TjsString,

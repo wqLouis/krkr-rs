@@ -106,7 +106,7 @@ use super::cache::MemberSite;
 use super::member::MemberMap;
 use super::natives::registry::NativeRegistry;
 use super::object::{
-    CustomObject, Dispatch, MemberFlags, MemberWrite, Missing, ObjectError, Through,
+    CustomObject, Dispatch, Identified, MemberFlags, MemberWrite, Missing, ObjectError, Through,
 };
 use super::string::TjsString;
 use super::variant::{Closure, Variant};
@@ -334,6 +334,27 @@ impl GlobalObject {
     /// overwriting it, and a write of the member itself lands on the member. A
     /// write of the member records the name for the engine's copy, and a write
     /// the value takes records nothing because the member kept its value.
+    /// Gives an object the host did not number an identity before it is
+    /// stored, so the value that reaches the bridge can name its anchor.
+    fn identified(value: &Variant) -> Variant {
+        let Variant::Object(closure) = value else {
+            return value.clone();
+        };
+        let Some(object) = closure.object() else {
+            return value.clone();
+        };
+        if object.object_id().is_some() || object.engine_id().is_some() {
+            return value.clone();
+        }
+        let identified: Rc<dyn Dispatch> = Rc::new(Identified::over(Rc::clone(object)));
+        let closure = match closure.objthis() {
+            Some(receiver) if Rc::ptr_eq(receiver, object) => Closure::bound(identified),
+            Some(receiver) => Closure::with(Some(identified), Some(Rc::clone(receiver))),
+            None => Closure::new(identified),
+        };
+        Variant::Object(closure)
+    }
+
     fn write(
         &self,
         name: &TjsString,
@@ -342,6 +363,8 @@ impl GlobalObject {
         objthis: Option<&dyn Dispatch>,
         through: Through,
     ) -> Result<Option<Closure>, ObjectError> {
+        let identified = Self::identified(value);
+        let value = &identified;
         // the object is the one every source is read through, so a write it
         // cannot take is refused before any source changes
         if !self.members.is_valid() {
@@ -604,6 +627,21 @@ impl Default for GlobalObject {
 }
 
 impl Dispatch for GlobalObject {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     fn prop_get_with(
         &self,
         site: Option<&MemberSite>,
@@ -809,6 +847,8 @@ impl Dispatch for GlobalObject {
                 | ObjectError::NotImplemented
                 | ObjectError::InvalidObject
                 | ObjectError::InvalidType
+                | ObjectError::NoIdentity
+                | ObjectError::NoCanonicalId
                 | ObjectError::Engine(_),
             ) => {}
         }

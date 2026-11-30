@@ -69,7 +69,7 @@ use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::global::GlobalObject;
 use crate::vm::runtime::message;
 use crate::vm::runtime::number::Number;
-use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{Dispatch, Identified, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -86,6 +86,9 @@ use crate::{CallAnswer, DetachedValue, MemberShape, Tjs2Engine, Tjs2ValueId, Tjs
 /// [`GlobalObject`], the table that gives a Rust object a stable token — so a
 /// later answer for the same engine object finds the Rust object it stands for
 /// — and the scope's clock, which says when the engine was last entered.
+type PublishedFunctionKey = (u64, Option<ReceiverId>);
+
+/// The process-global table the engine's script surface is published into.
 pub struct GlobalMembers {
     log: Option<LogSink>,
     parent: Option<Weak<GlobalMembers>>,
@@ -98,18 +101,20 @@ pub struct GlobalMembers {
     /// A construction runs the native base class with the new object as its
     /// receiver; the anchor that call writes to is the one every later call on
     /// the same object must use, or the native instance the base attached is
-    /// lost. The key is the object's address, because a Rust object has no
-    /// script-visible identity of its own.
-    anchors: RefCell<HashMap<*const (), Rc<DetachedValue>>>,
+    /// lost. The key is the object's runtime id, which a borrowed `&dyn
+    /// Dispatch` answers as well as the `Rc` that holds the object.
+    anchors: RefCell<HashMap<u64, Rc<DetachedValue>>>,
     /// The engine function value each callable Rust object already has in
     /// this scope, with the receiver it was published with.
     ///
     /// A callable is published as a native function object, not as a
-    /// dictionary anchor; the key is its address and its receiver's, like
-    /// `anchors`.
-    functions: RefCell<HashMap<(usize, usize), Rc<DetachedValue>>>,
+    /// dictionary anchor; the key is the object's id and its receiver's
+    /// identity.
+    functions: RefCell<HashMap<PublishedFunctionKey, Rc<DetachedValue>>>,
     /// The receiver each published native function keeps for its Rust context.
     function_receivers: RefCell<HashMap<Tjs2ValueId, Rc<dyn Dispatch>>>,
+    /// The generation an anchor last mirrored, keyed by canonical retained id.
+    mirrored: RefCell<HashMap<Tjs2ValueId, u64>>,
     /// The global object of this scope, once its first script call made it.
     global: RefCell<Option<Rc<GlobalObject>>>,
     /// The number of times this scope entered the engine.
@@ -124,6 +129,19 @@ pub struct GlobalMembers {
 
 /// What a refused engine call reports to.
 pub type LogSink = Rc<dyn Fn(&str)>;
+
+/// The identity a published callable keeps for its receiver.
+///
+/// An engine receiver is named by its canonical retained id; a receiver the
+/// Rust object model owns is named by its runtime object id. Neither is an
+/// address, and neither can name another object after it is freed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ReceiverId {
+    /// The canonical retained id of an engine object.
+    Engine(Tjs2ValueId),
+    /// The runtime id of an object the Rust object model owns.
+    Object(u64),
+}
 
 /// The hidden member an engine anchor carries so a later handle for the same
 /// object finds the Rust object it stands for.
@@ -148,6 +166,7 @@ impl GlobalMembers {
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             function_receivers: RefCell::new(HashMap::new()),
+            mirrored: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
             crossings: Rc::new(Cell::new(0)),
         }
@@ -165,6 +184,7 @@ impl GlobalMembers {
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             function_receivers: RefCell::new(HashMap::new()),
+            mirrored: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
             crossings: Rc::clone(&root.crossings),
         }
@@ -221,17 +241,27 @@ impl GlobalMembers {
     }
 
     /// The anchor a Rust object already has in this scope, when it has one.
-    fn cached_anchor(&self, key: *const ()) -> Option<Rc<DetachedValue>> {
+    fn cached_anchor(&self, key: u64) -> Option<Rc<DetachedValue>> {
         self.anchors.borrow().get(&key).cloned()
     }
 
     /// Remembers the anchor a Rust object published in this scope.
-    fn cache_anchor(&self, key: *const (), anchor: Rc<DetachedValue>) {
+    fn cache_anchor(&self, key: u64, anchor: Rc<DetachedValue>) {
         self.anchors.borrow_mut().insert(key, anchor);
     }
 
+    /// The generation an anchor last mirrored, when it has one.
+    fn mirrored_generation(&self, id: Tjs2ValueId) -> Option<u64> {
+        self.mirrored.borrow().get(&id).copied()
+    }
+
+    /// Remembers the generation an anchor mirrored.
+    fn set_mirrored_generation(&self, id: Tjs2ValueId, generation: u64) {
+        self.mirrored.borrow_mut().insert(id, generation);
+    }
+
     /// The function value a callable Rust object already has, when it has one.
-    fn cached_function(&self, key: (usize, usize)) -> Option<Rc<DetachedValue>> {
+    fn cached_function(&self, key: (u64, Option<ReceiverId>)) -> Option<Rc<DetachedValue>> {
         self.functions.borrow().get(&key).cloned()
     }
 
@@ -246,7 +276,7 @@ impl GlobalMembers {
     }
 
     /// Remembers the function value a callable Rust object published.
-    fn cache_function(&self, key: (usize, usize), function: Rc<DetachedValue>) {
+    fn cache_function(&self, key: (u64, Option<ReceiverId>), function: Rc<DetachedValue>) {
         self.functions.borrow_mut().insert(key, function);
     }
 }
@@ -758,9 +788,13 @@ impl CHandle {
         {
             let receiver_id = match receiver.engine_id() {
                 Some(id) => Some(id),
-                None => root
-                    .cached_anchor(dispatch_key(receiver))
-                    .map(|anchor| anchor.raw_id()),
+                None => match dispatch_key(receiver) {
+                    Ok(id) => root.cached_anchor(id).map(|anchor| anchor.raw_id()),
+                    Err(error) => {
+                        self.report(&error);
+                        None
+                    }
+                },
             };
             if let Some(id) = receiver_id
                 && id != self.id()
@@ -1127,17 +1161,23 @@ pub fn retain_host_object(
 
 /// The address that names a Rust object in its scope's anchor table.
 ///
-/// The address is not script-visible: it only allows a later call that reaches
-/// the same object to find the engine object that object already published,
-/// so a native base class keeps the instance state it attached to it.
-fn object_key(object: &Rc<dyn Dispatch>) -> *const () {
-    Rc::as_ptr(object) as *const ()
+/// The id is not script-visible: it only allows a later call that reaches the
+/// same object to find the engine object that object already published, so a
+/// native base class keeps the instance state it attached to it.
+fn object_key(object: &Rc<dyn Dispatch>) -> Result<u64, ObjectError> {
+    object.object_id().ok_or(ObjectError::NoIdentity)
 }
 
-/// The address that names a borrowed Rust object in its scope's anchor table.
-fn dispatch_key(object: &dyn Dispatch) -> *const () {
-    let pointer: *const dyn Dispatch = object;
-    pointer as *const ()
+/// The id that names a borrowed Rust object in its scope's anchor table.
+fn dispatch_key(object: &dyn Dispatch) -> Result<u64, ObjectError> {
+    object.object_id().ok_or(ObjectError::NoIdentity)
+}
+
+/// The retained id that keys an engine object's state in a scope.
+fn canonical_id(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Tjs2ValueId, ObjectError> {
+    engine
+        .find_retained_id(id)
+        .ok_or(ObjectError::NoCanonicalId)
 }
 
 /// The anchor a borrowed Rust receiver already has, or a fresh one it can be
@@ -1153,7 +1193,7 @@ fn anchor_for_receiver(
     globals: &SharedGlobals,
 ) -> Result<Tjs2ValueId, ObjectError> {
     let root = root_of(globals);
-    let key = dispatch_key(receiver);
+    let key = dispatch_key(receiver)?;
     if let Some(anchor) = root.cached_anchor(key) {
         return Ok(anchor.raw_id());
     }
@@ -1197,14 +1237,24 @@ fn anchor_object(
     engine: &Tjs2Engine,
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
-    stack: &mut Vec<*const ()>,
+    stack: &mut Vec<u64>,
     receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<DetachedValue, ObjectError> {
+    // An object a host did not number gets its identity here, at the seam that
+    // publishes it. The view carries one id for every value that holds it, so
+    // the anchor and the mirror are named without using the object's address.
+    let identified: Rc<dyn Dispatch>;
+    let object = if object.object_id().is_none() && object.engine_id().is_none() {
+        identified = Rc::new(Identified::over(Rc::clone(object)));
+        &identified
+    } else {
+        object
+    };
     let root = root_of(globals);
     if is_callable(engine, object)? {
         return function_object(engine, object, receiver, globals);
     }
-    let key = object_key(object);
+    let key = object_key(object)?;
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
         child_of(globals, id).set_host(Rc::clone(object));
@@ -1224,7 +1274,10 @@ fn anchor_object(
         // property member is a live object there. The Rust object may hold a
         // snapshot of that property's value from construction, and writing it
         // back would replace the property with the value it once answered.
-        mirror_object(engine, id, object, globals, stack, true)?;
+        let key_id = canonical_id(engine, id)?;
+        let since = root.mirrored_generation(key_id);
+        let generation = mirror_object(engine, id, object, globals, stack, true, since)?;
+        root.set_mirrored_generation(key_id, generation);
         return engine
             .duplicate_retained(id)
             .map_err(|_| ObjectError::CallNotServed);
@@ -1235,7 +1288,9 @@ fn anchor_object(
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
     child_of(globals, id).set_host(Rc::clone(object));
-    mirror_object(engine, id, object, globals, stack, false)?;
+    let key_id = canonical_id(engine, id)?;
+    let generation = mirror_object(engine, id, object, globals, stack, false, None)?;
+    root.set_mirrored_generation(key_id, generation);
     let token = root.register_host(Rc::clone(object));
     write_anchor_token(engine, id, token)?;
     engine
@@ -1341,12 +1396,14 @@ fn function_object(
     globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
     let root = root_of(globals);
-    let key = (
-        object_key(object) as usize,
-        receiver
-            .map(|receiver| dispatch_key(receiver.as_ref()) as usize)
-            .unwrap_or(0),
-    );
+    let receiver_key = match receiver {
+        Some(receiver) => match receiver.engine_id() {
+            Some(id) => Some(ReceiverId::Engine(canonical_id(engine, id)?)),
+            None => Some(ReceiverId::Object(dispatch_key(receiver.as_ref())?)),
+        },
+        None => None,
+    };
+    let key = (object_key(object)?, receiver_key);
     if let Some(function) = root.cached_function(key) {
         let id = function.raw_id();
         child_of(globals, id).set_host(Rc::clone(object));
@@ -1402,41 +1459,61 @@ fn host_token(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Option<i64>, Objec
     }
 }
 
-/// Copies a Rust object's class names and members onto its engine anchor.
+/// Copies a Rust object's class names and the members it changed onto its
+/// engine anchor, and answers the generation the mirror now holds.
 ///
 /// With `preserve_properties`, a name the anchor already holds as a native
 /// property keeps that property: the Rust member is the value the property
-/// last answered, not the property itself.
+/// last answered, not the property itself. `since` is the generation the
+/// anchor last mirrored; `None` means every member is copied.
 fn mirror_object(
     engine: &Tjs2Engine,
     anchor: Tjs2ValueId,
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
-    stack: &mut Vec<*const ()>,
+    stack: &mut Vec<u64>,
     preserve_properties: bool,
-) -> Result<(), ObjectError> {
-    let pointer = Rc::as_ptr(object) as *const ();
-    if stack.contains(&pointer) {
-        return Ok(());
+    since: Option<u64>,
+) -> Result<u64, ObjectError> {
+    let identity = object.object_id().ok_or(ObjectError::NoIdentity)?;
+    if stack.contains(&identity) {
+        return Ok(since.unwrap_or(0));
     }
-    stack.push(pointer);
+    stack.push(identity);
     mirror_class_names(engine, anchor, &**object)?;
-    let mut members = Vec::new();
-    object
-        .enum_members(MemberFlags::NONE, &mut |name, _flags, value| {
-            members.push((name.clone(), value.clone()));
-            true
-        })
-        .map_err(|_| ObjectError::CallNotServed)?;
+    let changed = match since {
+        Some(generation) => object.mirror_changes(generation)?,
+        None => None,
+    };
+    let generation = match &changed {
+        Some((generation, _)) => *generation,
+        None => 0,
+    };
+    let members = match changed {
+        Some((_, members)) => members,
+        None => {
+            let mut all = Vec::new();
+            object
+                .enum_members(MemberFlags::NONE, &mut |name, _flags, value| {
+                    all.push((name.clone(), value.clone()));
+                    true
+                })
+                .map_err(|_| ObjectError::CallNotServed)?;
+            all
+        }
+    };
     for (name, value) in members {
-        if preserve_properties && anchor_member_is_property(engine, anchor, &name)? {
+        if preserve_properties
+            && matches!(value, Variant::Object(_))
+            && anchor_member_is_property(engine, anchor, &name)?
+        {
             continue;
         }
         let receiver = mirrored_receiver(engine, &value, object)?;
         mirror_member(engine, anchor, &name, &value, globals, stack, receiver)?;
     }
     stack.pop();
-    Ok(())
+    Ok(generation)
 }
 
 /// Copies a Rust object's class names onto its engine anchor.
@@ -1558,7 +1635,7 @@ fn mirror_member(
     name: &TjsString,
     value: &Variant,
     globals: &SharedGlobals,
-    stack: &mut Vec<*const ()>,
+    stack: &mut Vec<u64>,
     receiver: Option<Rc<dyn Dispatch>>,
 ) -> Result<(), ObjectError> {
     let member = name.to_string();
@@ -1638,6 +1715,9 @@ impl Dispatch for CHandle {
                 &mut Vec::new(),
                 receiver,
             )?;
+            let canonical = canonical_id(&self.engine, self.id())?;
+            let generation = host.mirror_generation().unwrap_or(0);
+            root.set_mirrored_generation(canonical, generation);
             return Ok(());
         }
         self.enter()?;
@@ -1659,9 +1739,13 @@ impl Dispatch for CHandle {
         {
             let receiver_id = match receiver.engine_id() {
                 Some(id) => Some(id),
-                None => root
-                    .cached_anchor(dispatch_key(receiver))
-                    .map(|anchor| anchor.raw_id()),
+                None => match dispatch_key(receiver) {
+                    Ok(id) => root.cached_anchor(id).map(|anchor| anchor.raw_id()),
+                    Err(error) => {
+                        self.report(&error);
+                        None
+                    }
+                },
             };
             if let Some(id) = receiver_id
                 && id != self.id()
@@ -1731,6 +1815,10 @@ impl Dispatch for CHandle {
                 Err(error) if crate::is_missing_member(&error) => {}
                 Err(_) => return Err(ObjectError::CallNotServed),
             }
+            let canonical = canonical_id(&self.engine, self.id())?;
+            let generation = host.mirror_generation().unwrap_or(0);
+            let root = self.root()?;
+            root.set_mirrored_generation(canonical, generation);
             return answer;
         }
         self.enter()?;
@@ -1943,7 +2031,9 @@ impl Dispatch for CHandle {
                     // Only an object a class body already published has an
                     // anchor to fall through to. A method call does not give a
                     // plain Rust receiver one.
-                    if let Some(anchor) = root.cached_anchor(dispatch_key(receiver)) {
+                    if let Ok(id) = dispatch_key(receiver)
+                        && let Some(anchor) = root.cached_anchor(id)
+                    {
                         let id = anchor.raw_id();
                         sync_anchor_classes(&self.engine, id, receiver)?;
                         set_anchor_fallback(&self.engine, id, receiver, &root)?;
@@ -2207,6 +2297,59 @@ mod mirror_receiver_tests {
         )
         .expect("the callback runs");
         assert!(matches!(answer, Variant::Integer(1)), "{answer:?}");
+    }
+
+    /// A name the object gained after it was published is on the anchor the
+    /// next crossing reuses.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1311
+    #[test]
+    fn a_member_defined_after_publication_is_mirrored_on_the_next_crossing() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let globals = global_members();
+        let object = object_with_hits();
+        let anchor = retain_host_object(&engine, &object, &globals).expect("anchor");
+        set_member(&object, "late", &Variant::Integer(7));
+        set_member(&object, "hits", &Variant::Integer(3));
+        retain_host_object(&engine, &object, &globals).expect("re-publish");
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1311
+        let late = engine
+            .member_read_exact(
+                anchor.raw_id(),
+                "late",
+                crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
+            )
+            .expect("the name the object gained is on its anchor");
+        assert!(
+            matches!(late, MemberShape::Scalar(TjsValue::Integer(7))),
+            "the late member did not answer its new value"
+        );
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1311
+        let hits = engine
+            .member_read_exact(
+                anchor.raw_id(),
+                "hits",
+                crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
+            )
+            .expect("the value the object changed is on its anchor");
+        assert!(
+            matches!(hits, MemberShape::Scalar(TjsValue::Integer(3))),
+            "the changed member did not answer its new value"
+        );
+    }
+
+    /// A borrowed reference names the object the `Rc` holds, and another
+    /// object answers another id.
+    #[test]
+    fn object_identity_does_not_depend_on_how_the_object_is_held() {
+        let first = object_with_hits();
+        let second = object_with_hits();
+        let held = first.object_id().expect("the first object's id");
+        let borrowed = first.as_ref().object_id().expect("the borrowed id");
+        let other = second.object_id().expect("the second object's id");
+        assert_eq!(held, borrowed);
+        assert_ne!(held, other);
     }
 
     /// A callable that already carries a receiver keeps it when mirrored.

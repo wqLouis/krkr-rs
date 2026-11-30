@@ -1743,6 +1743,21 @@ fn clear_object(object: &dyn Dispatch) -> Result<(), ObjectError> {
 }
 
 impl Dispatch for Dictionary {
+    fn object_id(&self) -> Option<u64> {
+        self.object.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.object.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.object.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,

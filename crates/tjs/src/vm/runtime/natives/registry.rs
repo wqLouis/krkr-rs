@@ -37,7 +37,9 @@ use crate::vm::runtime::dictionary::{
 };
 use crate::vm::runtime::hash::HashTable;
 use crate::vm::runtime::member::MemberMap;
-use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{
+    CustomObject, Dispatch, MemberFlags, ObjectError, next_object_id,
+};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 
@@ -304,6 +306,21 @@ impl<C: Class + 'static> ClassObject<C> {
 }
 
 impl<C: Class + 'static> Dispatch for ClassObject<C> {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -1001,6 +1018,21 @@ impl TrackedRegExp {
 }
 
 impl Dispatch for TrackedRegExp {
+    fn object_id(&self) -> Option<u64> {
+        self.inner.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.inner.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.inner.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -1122,6 +1154,21 @@ struct RandomGeneratorObject {
 }
 
 impl Dispatch for RandomGeneratorObject {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -1275,6 +1322,21 @@ impl DateObject {
 }
 
 impl Dispatch for DateObject {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -1413,9 +1475,15 @@ impl Dispatch for DateObject {
 struct NativeMethod {
     /// The rule the call runs.
     call: Box<MethodCall>,
+    /// The id that names this method in its runtime.
+    id: u64,
 }
 
 impl Dispatch for NativeMethod {
+    fn object_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     fn prop_get(
         &self,
         _name: &TjsString,
@@ -1495,6 +1563,7 @@ fn method(
 ) -> Variant {
     let object: Rc<dyn Dispatch> = Rc::new(NativeMethod {
         call: Box::new(call),
+        id: next_object_id(),
     });
     object_value(object)
 }

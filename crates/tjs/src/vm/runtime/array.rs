@@ -1237,6 +1237,21 @@ impl Default for ArrayObject {
 }
 
 impl Dispatch for ArrayObject {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,

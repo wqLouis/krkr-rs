@@ -39,7 +39,9 @@ use crate::vm::runtime::array::{
     ArrayError, ArrayObject, SPLIT_INTERFACE, object_error as array_error,
 };
 use crate::vm::runtime::natives::string::Arity;
-use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{
+    CustomObject, Dispatch, MemberFlags, ObjectError, next_object_id,
+};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant, VariantError};
 
@@ -830,6 +832,21 @@ impl RegExpObject {
 }
 
 impl Dispatch for RegExpObject {
+    fn object_id(&self) -> Option<u64> {
+        self.members.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.members.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.members.mirror_changes(generation)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -852,6 +869,7 @@ impl Dispatch for RegExpObject {
                 state: self.state.clone(),
                 this: self.this.clone(),
                 member,
+                id: next_object_id(),
             });
             let objthis = self.this.upgrade().map(|object| object as Rc<dyn Dispatch>);
             return Ok(Variant::Object(Closure::with(Some(method), objthis)));
@@ -1014,9 +1032,15 @@ struct RegExpMethod {
     this: Weak<RegExpObject>,
     /// The member the method calls.
     member: RegExpMember,
+    /// The id that names this method in its runtime.
+    id: u64,
 }
 
 impl Dispatch for RegExpMethod {
+    fn object_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     fn prop_get(
         &self,
         _name: &TjsString,
