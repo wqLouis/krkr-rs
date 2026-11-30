@@ -401,7 +401,7 @@ fn member_name(bytes: &[u8], at: usize, form: PropertyForm) -> Name {
     }
 }
 
-/// The member site a read instruction records its lookups at, when the
+/// The member site a read or write instruction records its lookups at, when the
 /// instruction names its member the one way a site can keep.
 ///
 /// Only the direct form consults a site: its member is the instruction's own
@@ -409,7 +409,7 @@ fn member_name(bytes: &[u8], at: usize, form: PropertyForm) -> Name {
 /// indirect form's name is the value a register happens to hold, and a site
 /// remembers one answer about one name.
 #[inline]
-fn read_site<'a>(code: &'a Code, bytes: &[u8], at: usize, form: Form) -> Option<&'a MemberSite> {
+fn member_site<'a>(code: &'a Code, bytes: &[u8], at: usize, form: Form) -> Option<&'a MemberSite> {
     match form {
         Form::Direct => Some(code.stream.site(index(bytes, at))),
         Form::Indirect => None,
@@ -978,7 +978,7 @@ impl Machine {
                         let dst = slot(bytes, base);
                         let object = slot(bytes, base + 2);
                         let name = form_name(bytes, base + 4, form);
-                        let site = read_site(code, bytes, base + 8, form);
+                        let site = member_site(code, bytes, base + 8, form);
                         pc = at + tag::SIZE_READMEMBER_D;
                         attempt!('instruction, member::read(
                             self,
@@ -1001,6 +1001,7 @@ impl Machine {
                         let object = slot(bytes, base);
                         let value = slot(bytes, base + 6);
                         let name = form_name(bytes, base + 2, form);
+                        let site = member_site(code, bytes, base + 8, form);
                         pc = at + tag::SIZE_WRITEMEMBER_D;
                         attempt!('instruction, member::write(
                             self,
@@ -1013,6 +1014,7 @@ impl Machine {
                                 flags,
                             },
                             value,
+                            site,
                         ))
                     }
                     (tag::DELETEMEMBER_D..=tag::DELETEMEMBER_I) => {

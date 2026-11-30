@@ -74,6 +74,7 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use crate::vm::codegen::context::{ContextType, SourcePos};
+use crate::vm::runtime::cache::MemberSite;
 use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Target, Variant};
@@ -489,6 +490,18 @@ impl Dispatch for ContextObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Option<Closure>, ObjectError> {
         self.members.prop_set_through(name, flags, value, objthis)
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.members
+            .prop_set_through_with(site, name, flags, value, objthis)
     }
 
     fn delete_member(

@@ -333,6 +333,24 @@ pub trait Dispatch {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError>;
 
+    /// Writes `value` to the member `name`, remembering where a direct member
+    /// instruction found it in `site`.
+    ///
+    /// `None` is exactly [`Self::prop_set_through`]. A store that owns its
+    /// members answers an existing member at the site's location after checking
+    /// the object's id, the map's generation and the name's hash. A miss takes
+    /// [`Self::prop_set_through`]'s path and records only a member it found.
+    fn prop_set_through_with(
+        &self,
+        _site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.prop_set_through(name, flags, value, objthis)
+    }
+
     /// Writes `value` to the member `name`, and answers the property object the
     /// member holds instead when the write belongs to it.
     ///
@@ -689,6 +707,28 @@ pub(crate) enum Through {
     Held,
 }
 
+/// One write of a member on an object.
+///
+/// The store's lookup, property dispatch and missing-member rule all belong to
+/// this request, so adding another part of a write does not extend a parameter
+/// list.
+pub(crate) struct MemberWrite<'a> {
+    /// The member's name.
+    pub(crate) name: &'a TjsString,
+    /// The flags the write carries.
+    pub(crate) flags: MemberFlags,
+    /// The value being written.
+    pub(crate) value: &'a Variant,
+    /// The receiver the write is handed.
+    pub(crate) receiver: Option<&'a dyn Dispatch>,
+    /// What the write does with a held property object.
+    pub(crate) through: Through,
+    /// What the write makes of a name the store does not hold.
+    pub(crate) missing: Missing,
+    /// The instruction's member site, when it has one.
+    pub(crate) site: Option<&'a MemberSite>,
+}
+
 impl Through {
     /// The property object `held` takes the write with, when this write is one a
     /// member's value takes.
@@ -925,18 +965,40 @@ impl CustomObject {
     #[inline(always)]
     pub(crate) fn write_member(
         &self,
-        name: &TjsString,
-        flags: MemberFlags,
-        value: &Variant,
-        objthis: Option<&dyn Dispatch>,
-        through: Through,
-        missing: Missing,
+        write: MemberWrite<'_>,
     ) -> Result<Option<Closure>, ObjectError> {
+        let MemberWrite {
+            name,
+            flags,
+            value,
+            receiver: objthis,
+            through,
+            missing,
+            site,
+        } = write;
         self.check_valid()?;
         let mut members = self.members.borrow_mut();
-        let Some(member) = members.get_mut(name) else {
-            drop(members);
-            return self.write_miss(name, flags, value, objthis, through, missing);
+        let hash = name.member_hash();
+        let generation = members.generation();
+        let cached = site
+            .and_then(|site| site.location(self.id, generation))
+            .and_then(|location| members.at_mut(location, hash));
+        #[cfg(test)]
+        if site.is_some() {
+            tally::count(cached.is_some());
+        }
+        let member = match cached {
+            Some(member) => member,
+            None => {
+                let Some((location, member)) = members.locate_mut(hash, name) else {
+                    drop(members);
+                    return self.write_miss(name, flags, value, objthis, through, missing);
+                };
+                if let Some(site) = site {
+                    site.record(self.id, generation, location);
+                }
+                member
+            }
         };
         member.flags = flags.bits() & CARRIED_FLAGS;
         // a member whose value is a property object takes the write through it
@@ -1000,14 +1062,15 @@ impl Dispatch for CustomObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         // a plain write lands on the member, whatever the member holds
-        self.write_member(
+        self.write_member(MemberWrite {
             name,
             flags,
             value,
-            objthis,
-            Through::Store,
-            Missing::ByFlags,
-        )
+            receiver: objthis,
+            through: Through::Store,
+            missing: Missing::ByFlags,
+            site: None,
+        })
         .map(|_taken| ())
     }
 
@@ -1018,7 +1081,34 @@ impl Dispatch for CustomObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Option<Closure>, ObjectError> {
-        self.write_member(name, flags, value, objthis, Through::Held, Missing::ByFlags)
+        self.write_member(MemberWrite {
+            name,
+            flags,
+            value,
+            receiver: objthis,
+            through: Through::Held,
+            missing: Missing::ByFlags,
+            site: None,
+        })
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.write_member(MemberWrite {
+            name,
+            flags,
+            value,
+            receiver: objthis,
+            through: Through::Held,
+            missing: Missing::ByFlags,
+            site,
+        })
     }
 
     fn delete_member(

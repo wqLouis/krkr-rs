@@ -722,15 +722,16 @@ pub mod tag {
         39 READMEMBER_I     SIZE_READMEMBER_I      "ReadMemberIndirect"       11,
         40 READMEMBER_II    SIZE_READMEMBER_II     "ReadMemberIndirectIgnore" 11,
         // a member write: the two low bits are the flags it carries and
-        // the bit above them its form, so one form's four flag sets are a run
-        41 WRITEMEMBER_D    SIZE_WRITEMEMBER_D     "WriteMemberDirect"        9,
-        42 WRITEMEMBER_DE   SIZE_WRITEMEMBER_DE    "WriteMemberDirectEnsure"  9,
-        43 WRITEMEMBER_DEH  SIZE_WRITEMEMBER_DEH   "WriteMemberDirectHidden"  9,
-        44 WRITEMEMBER_DEI  SIZE_WRITEMEMBER_DEI   "WriteMemberDirectIgnore"  9,
-        45 WRITEMEMBER_I    SIZE_WRITEMEMBER_I     "WriteMemberIndirect"      9,
-        46 WRITEMEMBER_IE   SIZE_WRITEMEMBER_IE    "WriteMemberIndirectEnsure" 9,
-        47 WRITEMEMBER_IEH  SIZE_WRITEMEMBER_IEH   "WriteMemberIndirectHidden" 9,
-        48 WRITEMEMBER_IEI  SIZE_WRITEMEMBER_IEI   "WriteMemberIndirectIgnore" 9,
+        // the bit above them its form, so one form's four flag sets are a run;
+        // the trailing index names the instruction's own member site
+        41 WRITEMEMBER_D    SIZE_WRITEMEMBER_D     "WriteMemberDirect"        11,
+        42 WRITEMEMBER_DE   SIZE_WRITEMEMBER_DE    "WriteMemberDirectEnsure"  11,
+        43 WRITEMEMBER_DEH  SIZE_WRITEMEMBER_DEH   "WriteMemberDirectHidden"  11,
+        44 WRITEMEMBER_DEI  SIZE_WRITEMEMBER_DEI   "WriteMemberDirectIgnore"  11,
+        45 WRITEMEMBER_I    SIZE_WRITEMEMBER_I     "WriteMemberIndirect"      11,
+        46 WRITEMEMBER_IE   SIZE_WRITEMEMBER_IE    "WriteMemberIndirectEnsure" 11,
+        47 WRITEMEMBER_IEH  SIZE_WRITEMEMBER_IEH   "WriteMemberIndirectHidden" 11,
+        48 WRITEMEMBER_IEI  SIZE_WRITEMEMBER_IEI   "WriteMemberIndirectIgnore" 11,
         // the other member instructions: the low bit is the form
         49 DELETEMEMBER_D   SIZE_DELETEMEMBER_D    "DeleteMemberDirect"       9,
         50 DELETEMEMBER_I   SIZE_DELETEMEMBER_I    "DeleteMemberIndirect"     9,
@@ -950,7 +951,7 @@ pub struct Stream {
     arguments: Vec<Argument>,
     /// Every call of the stream, in one table.
     calls: Vec<Call>,
-    /// Every member read's site, in one table.
+    /// Every member read's or write's site, in one table.
     sites: Vec<MemberSite>,
     /// The word of the code area each instruction was decoded from, in order.
     words: Vec<usize>,
@@ -1016,12 +1017,12 @@ impl Stream {
             .ok_or(Fault::Broken("a call instruction names no call"))
     }
 
-    /// The member site of the read instruction at `index`.
+    /// The member site of the read or write instruction at `index`.
     ///
-    /// The index is one the encoder wrote into a read instruction, and the
-    /// encoder is the only writer: it gives each read the place its own entry
-    /// takes in the table, so an index a read carries names an entry the table
-    /// holds.
+    /// The index is one the encoder wrote into a read or write instruction, and
+    /// the encoder is the only writer: it gives each instruction the place its
+    /// own entry takes in the table, so an index an instruction carries names an
+    /// entry the table holds.
     #[inline]
     pub fn site(&self, index: u16) -> &MemberSite {
         &self.sites[usize::from(index)]
@@ -1926,6 +1927,7 @@ fn encode(
             push_slot(out, *object);
             push_name(out, name);
             push_slot(out, *value);
+            push_site(out, sites)?;
         }
         Op::DeleteMember {
             form,
@@ -2185,9 +2187,9 @@ fn push_gap(out: &mut Vec<u8>, len: usize) {
 
 /// One member site, which takes the entry's own place in the stream's table.
 ///
-/// The index is the entry's place, so a read instruction carries the index the
-/// table answers it at, and the entry starts empty: the first read of the
-/// instruction is the one that records where its member sits.
+/// The index is the entry's place, so a read or write instruction carries the
+/// index the table answers it at, and the entry starts empty: the first lookup
+/// of the instruction is the one that records where its member sits.
 fn push_site(out: &mut Vec<u8>, sites: &mut Vec<MemberSite>) -> Result<(), Fault> {
     let index = u16::try_from(sites.len())
         .map_err(|_| Fault::Broken("a stream holds more member sites than a site index holds"))?;
@@ -2537,9 +2539,18 @@ mod tests {
         let write = [vm::SPDEH, vm_reg_addr(2), vm_reg_addr(0), vm_reg_addr(3)];
         let stream = Stream::decode(&write, window(), 1).expect("the stream decodes");
         assert_eq!(stream.bytes()[0], tag::WRITEMEMBER_DEH);
+        assert_eq!(slot_of(stream.bytes(), 7), 5, "the value register");
+        assert_eq!(slot_of(stream.bytes(), 9), 0, "the write's own member site");
+        assert_eq!(stream.bytes().len(), 11);
         let write = [vm::SPI, vm_reg_addr(2), vm_reg_addr(3), vm_reg_addr(1)];
         let stream = Stream::decode(&write, window(), 0).expect("the stream decodes");
         assert_eq!(stream.bytes()[0], tag::WRITEMEMBER_I);
+        assert_eq!(
+            slot_of(stream.bytes(), 9),
+            0,
+            "the indirect write still carries a site index"
+        );
+        assert_eq!(stream.bytes().len(), 11);
     }
 
     /// The five instructions a script spends its time in are the five shortest,

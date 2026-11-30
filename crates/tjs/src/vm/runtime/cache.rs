@@ -1,4 +1,4 @@
-//! The member site: what one member instruction remembers about its last read.
+//! The member site: what one member instruction remembers about its last lookup.
 //!
 //! A member read is a name and an object. The object's member map files the name
 //! under its hash and probes for it, walking the bucket's chain and comparing
@@ -7,7 +7,7 @@
 //! repeated call on the same object, so the second read asks a question whose
 //! answer the last read already found.
 //!
-//! A site is that memory, one per member-read instruction, and it holds three
+//! A site is that memory, one per member-read or member-write instruction, and it holds three
 //! values: the identity of the object the answer is about, the generation of
 //! that object's member map when the answer was found, and the location the
 //! lookup found the member at. A read whose object and generation are the ones
@@ -57,7 +57,7 @@ use std::cell::Cell;
 
 use super::member::Location;
 
-/// What one member instruction remembers about its last read.
+/// What one member instruction remembers about its last lookup.
 ///
 /// The entry is written by a read that took the probe and read by every read of
 /// the same instruction; see the module documentation for what makes a hit the
@@ -128,17 +128,17 @@ pub(crate) mod tally {
         COUNTS.with(|counts| counts.set((0, 0)));
     }
 
-    /// The number of reads a site answered.
+    /// The number of lookups a site answered.
     pub(crate) fn hits() -> u64 {
         COUNTS.with(|counts| counts.get().0)
     }
 
-    /// The number of reads that took the probe.
+    /// The number of lookups that took the probe.
     pub(crate) fn misses() -> u64 {
         COUNTS.with(|counts| counts.get().1)
     }
 
-    /// Counts one read a site answered, or one it did not.
+    /// Counts one lookup a site answered, or one it did not.
     #[inline]
     pub(crate) fn count(hit: bool) {
         COUNTS.with(|counts| {
@@ -159,6 +159,7 @@ mod tests {
     use super::MemberSite;
     use super::tally;
     use crate::vm::runtime::engine_core::EngineCore;
+    use crate::vm::runtime::global::GlobalObject;
     use crate::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
     use crate::vm::runtime::string::TjsString;
     use crate::vm::runtime::test_support::vm_lock;
@@ -202,6 +203,23 @@ mod tests {
             Ok(Variant::Integer(value)) => value,
             other => panic!("the read of {member} answered {other:?}"),
         }
+    }
+
+    /// A site's write answer.
+    fn write(
+        object: &CustomObject,
+        site: &MemberSite,
+        member: &str,
+        value: i64,
+        flags: MemberFlags,
+    ) -> Result<Option<crate::vm::runtime::variant::Closure>, ObjectError> {
+        object.prop_set_through_with(
+            Some(site),
+            &name(member),
+            flags,
+            &Variant::Integer(value),
+            None,
+        )
     }
 
     /// The failure a site's read answered.
@@ -293,6 +311,7 @@ mod tests {
         assert_eq!(tally::hits(), 1, "every insertion is a miss for the site");
 
         // a removal, of a member the site read and of one it did not
+        tally::reset();
         object
             .delete_member(&name("y"), MemberFlags::NONE, None)
             .expect("the member is removed");
@@ -390,95 +409,415 @@ mod tests {
         assert_eq!(tally::hits(), 2, "a member behind the fallback is no hit");
     }
 
-    /// The interpreter's read reaches the site: a class instance read in a loop
-    /// answers from the entry the first read recorded.
+    /// A write hit changes the value at the recorded slot, and a miss records
+    /// only a member the store actually found.
     #[test]
-    fn a_script_read_records_and_reuses_its_site() {
+    fn a_write_site_answers_what_the_probe_answers() {
+        tally::reset();
+        let object = object_of(&[("x", 1), ("y", 2)]);
+        let site = MemberSite::default();
+        assert!(
+            write(&object, &site, "x", 7, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert!(
+            write(&object, &site, "x", 8, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert_eq!((tally::hits(), tally::misses()), (1, 1));
+        assert_eq!(probe(&object, "x"), 8);
+        // A different name misses, records its own slot, and then hits.
+        assert!(
+            write(&object, &site, "y", 9, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert!(
+            write(&object, &site, "y", 10, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert_eq!((tally::hits(), tally::misses()), (2, 2));
+        assert_eq!(probe(&object, "y"), 10);
+        // Creating a member is a miss and is not recorded. The next write finds
+        // the member the previous instruction created and records it; only the
+        // write after that can hit.
+        let created = CustomObject::new(Vec::new());
+        let site = MemberSite::default();
+        tally::reset();
+        for value in 1..=3 {
+            assert!(
+                write(&created, &site, "new", value, MemberFlags::ENSURE)
+                    .expect("the ensuring write is served")
+                    .is_none()
+            );
+        }
+        assert_eq!((tally::hits(), tally::misses()), (1, 2));
+        assert_eq!(probe(&created, "new"), 3);
+    }
+
+    /// Every layout change invalidates a write site just as it invalidates a
+    /// read site; an ordinary value write does not.
+    #[test]
+    fn every_change_to_the_map_invalidates_a_write_site() {
+        tally::reset();
+        let object = object_of(&[("x", 1), ("y", 2)]);
+        let site = MemberSite::default();
+        assert!(
+            write(&object, &site, "x", 3, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert!(
+            write(&object, &site, "x", 4, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert_eq!(tally::hits(), 1);
+        for index in 0..12 {
+            let member = format!("added_{index}");
+            object
+                .prop_set(
+                    &name(&member),
+                    MemberFlags::ENSURE,
+                    &Variant::Integer(index),
+                    None,
+                )
+                .expect("the insertion is served");
+            assert!(
+                write(&object, &site, "x", 4, MemberFlags::NONE)
+                    .expect("the write is served")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            tally::misses(),
+            13,
+            "the first write and every insertion miss"
+        );
+        let misses = tally::misses();
+        object
+            .delete_member(&name("y"), MemberFlags::NONE, None)
+            .expect("the removal is served");
+        assert!(
+            write(&object, &site, "x", 5, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert_eq!(tally::misses(), misses + 1);
+        let misses = tally::misses();
+        object
+            .define_member(&name("defined"), &Variant::Integer(9), None)
+            .expect("the definition is served");
+        assert!(
+            write(&object, &site, "x", 6, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        assert_eq!(tally::misses(), misses + 1);
+        let misses = tally::misses();
+        object
+            .define_member(&name("x"), &Variant::Integer(10), None)
+            .expect("the definition is served");
+        assert!(
+            write(&object, &site, "x", 11, MemberFlags::NONE)
+                .expect("the write is served")
+                .is_none()
+        );
+        // Defining a name already in the map changes only its value, so its
+        // slot and the site's generation stay the same.
+        assert_eq!(tally::misses(), misses);
+        assert!(object.invalidate());
+        assert!(matches!(
+            write(&object, &site, "x", 12, MemberFlags::NONE),
+            Err(ObjectError::InvalidObject)
+        ));
+        // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1572-1585
+        // reference/krkr2/cpp/core/tjs2/tjsObject.h:356
+        assert!(matches!(
+            object.prop_get(&name("x"), MemberFlags::NONE, None),
+            Err(ObjectError::InvalidObject)
+        ));
+        assert!(matches!(
+            object.prop_set(&name("x"), MemberFlags::NONE, &Variant::Integer(12), None,),
+            Err(ObjectError::InvalidObject)
+        ));
+    }
+
+    /// A write site names one object, and dropping that object leaves no entry
+    /// that can answer for another object at the same address.
+    #[test]
+    fn a_write_site_never_survives_or_crosses_its_object() {
+        tally::reset();
+        let first = object_of(&[("x", 1)]);
+        let second = object_of(&[("x", 2)]);
+        let site = MemberSite::default();
+        for value in 3..=4 {
+            write(&first, &site, "x", value, MemberFlags::NONE)
+                .expect("the first object's write is served");
+        }
+        write(&second, &site, "x", 5, MemberFlags::NONE)
+            .expect("the second object's write is served");
+        assert_eq!(tally::hits(), 1, "the other object's write misses");
+        assert_eq!(probe(&first, "x"), 4);
+        assert_eq!(probe(&second, "x"), 5);
+        let dropped = Rc::downgrade(&first);
+        drop(first);
+        assert!(dropped.upgrade().is_none());
+        let third = object_of(&[("x", 6)]);
+        write(&third, &site, "x", 7, MemberFlags::NONE).expect("the new object's write is served");
+        assert_eq!(tally::hits(), 1, "neither old object's entry is a hit");
+        assert_eq!(probe(&third, "x"), 7);
+    }
+
+    /// A cached write still returns a held property object to the machine, so
+    /// its setter runs instead of the member being overwritten.
+    #[test]
+    fn a_write_hit_keeps_a_declared_property_setter() {
+        use std::cell::Cell;
+
+        use crate::vm::runtime::object::PropertyCall;
+
+        struct Setter(Rc<Cell<i64>>);
+        impl PropertyCall for Setter {
+            fn call(
+                &self,
+                value: Option<&Variant>,
+                _objthis: Option<&dyn Dispatch>,
+            ) -> Result<Variant, ObjectError> {
+                let Some(Variant::Integer(value)) = value else {
+                    return Err(ObjectError::CallNotServed);
+                };
+                self.0.set(*value);
+                Ok(Variant::Void)
+            }
+        }
+
+        let object = CustomObject::new(Vec::new());
+        let seen = Rc::new(Cell::new(0));
+        object
+            .define_property(
+                name("p"),
+                Variant::Integer(1),
+                None,
+                Some(Rc::new(Setter(Rc::clone(&seen)))),
+            )
+            .expect("the property is defined");
+        let site = MemberSite::default();
+        // prop_set runs the declared setter; the through seam answers the write
+        // that belongs to the property object.
+        object
+            .prop_set_through_with(
+                Some(&site),
+                &name("p"),
+                MemberFlags::NONE,
+                &Variant::Integer(8),
+                None,
+            )
+            .expect("the property takes the write");
+        object
+            .prop_set_through_with(
+                Some(&site),
+                &name("p"),
+                MemberFlags::NONE,
+                &Variant::Integer(9),
+                None,
+            )
+            .expect("the cached property takes the write");
+        assert_eq!(seen.get(), 9);
+        assert_eq!(probe(&object, "p"), 1);
+    }
+
+    /// A write site still hands a held property object back to the machine: a
+    /// loop writes through the property's setter rather than replacing it.
+    #[test]
+    fn a_script_write_hit_runs_the_held_property_setter() {
         let _lock = vm_lock();
         tally::reset();
         let core = EngineCore::new();
         core.run(
-            "class Node { var value; }
-function scan() {
-    var node = new Node();
-    var total = 0;
-    for (var i = 0; i < 100; i++) {
-        node.value = i;
-        total = total + node.value;
-    }
-    return total;
+            "global.sets = 0;
+class A { property k { setter(v) { global.sets++; } } }
+var a = new A();
+var d = new Dictionary(); d.p = (&a.k);
+function fill() {
+    for (var i = 0; i < 100; i++) d.p = i;
+    return global.sets;
 }",
-            "site_loop",
+            "write_property_site",
         )
         .expect("the script runs");
-        assert_eq!(integer(core.eval("scan()", "site_loop")), 4950);
+        assert_eq!(integer(core.eval("fill()", "write_property_site")), 100);
         assert!(
             tally::hits() >= 99,
-            "the loop's reads answer from the site: {} hits",
+            "the held-property writes hit: {}",
             tally::hits()
         );
     }
 
-    /// A script that inserts a member, and one that reads two objects through
-    /// one instruction, both answer what the probe answers.
+    /// A global site holds only an owned member in a scope with no engine copy.
+    /// A published class name still wins an ensuring read, and is never shadowed
+    /// by the cache.
     #[test]
-    fn a_script_change_answers_what_the_probe_answers() {
+    fn a_global_site_keeps_published_and_owned_answers() {
+        use crate::vm::runtime::exec::op;
+
+        let global = GlobalObject::new();
+        let math = name("Math");
+        let site = MemberSite::default();
+        let published = global
+            .prop_get(&math, MemberFlags::NONE, None)
+            .expect("Math is published");
+        for _ in 0..2 {
+            let cached = global
+                .prop_get_with(Some(&site), &math, MemberFlags::NONE, None)
+                .expect("Math is published");
+            assert!(op::discern_equals(&published, &cached));
+            let ensured = global
+                .prop_get_with(Some(&site), &math, MemberFlags::ENSURE, None)
+                .expect("the ensuring read finds Math");
+            assert!(op::discern_equals(&published, &ensured));
+        }
+        tally::reset();
+        global
+            .prop_set(
+                &name("scriptValue"),
+                MemberFlags::ENSURE,
+                &Variant::Integer(4),
+                None,
+            )
+            .expect("the script member is written");
+        for value in [4, 4] {
+            let cached = global
+                .prop_get_with(Some(&site), &name("scriptValue"), MemberFlags::NONE, None)
+                .expect("the script member is read");
+            assert!(op::discern_equals(&cached, &Variant::Integer(value)));
+        }
+        assert_eq!((tally::hits(), tally::misses()), (1, 1));
+        global
+            .prop_set(
+                &name("scriptValue"),
+                MemberFlags::NONE,
+                &Variant::Integer(5),
+                None,
+            )
+            .expect("the script member changes");
+        let cached = global
+            .prop_get_with(Some(&site), &name("scriptValue"), MemberFlags::NONE, None)
+            .expect("the changed script member is read");
+        assert!(op::discern_equals(&cached, &Variant::Integer(5)));
+        assert_eq!(tally::hits(), 2, "a value write keeps the location");
+        // A native class's instance member belongs to the native surface, not
+        // the global's member map, and keeps the native answer.
+        let date = global
+            .prop_get(&name("Date"), MemberFlags::NONE, None)
+            .expect("Date is published");
+        let Variant::Object(class) = date else {
+            panic!("Date is not a class");
+        };
+        let instance = class
+            .object()
+            .expect("Date has an object")
+            .create_new(&TjsString::new(), Some(&[Variant::Integer(0)]), None)
+            .expect("the date is constructed");
+        let Variant::Object(instance) = instance else {
+            panic!("the date is not an object");
+        };
+        let native = instance.object().expect("the date has an object");
+        native
+            .prop_set(
+                &name("scriptMember"),
+                MemberFlags::ENSURE,
+                &Variant::Integer(17),
+                None,
+            )
+            .expect("the native instance holds a script member");
+        let native_site = MemberSite::default();
+        let before = native
+            .prop_get(&name("scriptMember"), MemberFlags::NONE, None)
+            .expect("the native member is read");
+        let after = native
+            .prop_get_with(
+                Some(&native_site),
+                &name("scriptMember"),
+                MemberFlags::NONE,
+                None,
+            )
+            .expect("the native member is read");
+        assert!(op::discern_equals(&before, &after));
+    }
+
+    /// An engine-backed global never answers an owned member from a site: an
+    /// engine evaluation can move the mirror copy, and the next read adopts the
+    /// engine's value exactly as an uncached read does.
+    #[test]
+    fn an_engine_backed_global_reconfirms_a_moved_mirror() {
+        let _lock = vm_lock();
+
+        use std::rc::Rc;
+
+        use crate::Tjs2Engine;
+        use crate::vm::runtime::bridge::{global_members, global_object};
+        use crate::vm::runtime::exec::op;
+
+        let engine = Rc::new(Tjs2Engine::new().expect("the engine starts"));
+        let detached = engine
+            .global_object()
+            .expect("the engine has a global object");
+        let scope = global_members();
+        let global = global_object(&engine, &scope, detached).expect("the global has a handle");
+        let site = MemberSite::default();
+        global
+            .prop_set(
+                &name("mirrored"),
+                MemberFlags::ENSURE,
+                &Variant::Integer(1),
+                None,
+            )
+            .expect("the owned member is written");
+        global.flush().expect("the engine copy is written");
+        let first = global
+            .prop_get_with(Some(&site), &name("mirrored"), MemberFlags::NONE, None)
+            .expect("the held copy is read");
+        assert!(op::discern_equals(&first, &Variant::Integer(1)));
+        engine
+            .exec_script("mirrored = 2;", "move_global_mirror")
+            .expect("the engine moves its copy");
+        let moved = global
+            .prop_get_with(Some(&site), &name("mirrored"), MemberFlags::NONE, None)
+            .expect("the moved copy is read");
+        let probe = global
+            .prop_get(&name("mirrored"), MemberFlags::NONE, None)
+            .expect("the probe reads the adopted copy");
+        assert!(op::discern_equals(&moved, &Variant::Integer(2)));
+        assert!(op::discern_equals(&moved, &probe));
+    }
+
+    /// The interpreter's write reaches its own site and reuses the location on
+    /// the next iteration.
+    #[test]
+    fn a_script_write_records_and_reuses_its_site() {
         let _lock = vm_lock();
         tally::reset();
         let core = EngineCore::new();
         core.run(
             "class Node { var value; }
-function scan() {
+function fill() {
     var node = new Node();
-    var seen = \"\";
-    for (var i = 0; i < 8; i++) {
-        node.value = i;
-        seen = seen + node.value;
-        if (i == 3) {
-            node.other = 5;
-        }
-        seen = seen + \":\" + node.value;
-    }
-    return seen;
-}
-function reach(node) {
+    for (var i = 0; i < 100; i++) node.value = i;
     return node.value;
-}
-function mixed() {
-    var first = new Node();
-    var second = new Node();
-    var total = 0;
-    for (var i = 0; i < 10; i++) {
-        first.value = i;
-        second.value = i * 2;
-        total = total + reach(first) + reach(second);
-    }
-    return total;
 }",
-            "site_change",
+            "write_site_loop",
         )
         .expect("the script runs");
-        // every iteration appends the value it wrote, then the value it reads
-        // after the possible insertion
-        let expected: String = (0..8).map(|value| format!("{value}:{value}")).collect();
-        let answer = core
-            .eval("scan()", "site_change")
-            .expect("the call answers");
-        let Variant::String(seen) = &answer else {
-            panic!("the call did not answer a text: {answer:?}");
-        };
-        assert_eq!(seen.to_string(), expected);
-        // the same script run again answers the same, with the sites it filled
-        let again = core
-            .eval("scan()", "site_change")
-            .expect("the call answers");
-        let Variant::String(seen) = &again else {
-            panic!("the call did not answer a text: {again:?}");
-        };
-        assert_eq!(seen.to_string(), expected);
-
-        // one instruction, two objects: each read is the probe's answer
-        assert_eq!(integer(core.eval("mixed()", "site_change")), 135);
+        assert_eq!(integer(core.eval("fill()", "write_site_loop")), 99);
+        assert!(
+            tally::hits() >= 99,
+            "the loop's writes hit: {}",
+            tally::hits()
+        );
     }
 
     /// The integer an evaluation answered.

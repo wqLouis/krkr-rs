@@ -102,9 +102,12 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::bridge::CHandle;
+use super::cache::MemberSite;
 use super::member::MemberMap;
 use super::natives::registry::NativeRegistry;
-use super::object::{CustomObject, Dispatch, MemberFlags, Missing, ObjectError, Through};
+use super::object::{
+    CustomObject, Dispatch, MemberFlags, MemberWrite, Missing, ObjectError, Through,
+};
 use super::string::TjsString;
 use super::variant::{Closure, Variant};
 use crate::Tjs2ValueId;
@@ -350,10 +353,15 @@ impl GlobalObject {
         if flags.contains(MemberFlags::ENSURE) && self.is_published(name) {
             return self.write_published(name, flags, value, objthis, through);
         }
-        match self
-            .members
-            .write_member(name, flags, value, objthis, through, Missing::ByFlags)
-        {
+        match self.members.write_member(MemberWrite {
+            name,
+            flags,
+            value,
+            receiver: objthis,
+            through,
+            missing: Missing::ByFlags,
+            site: None,
+        }) {
             Ok(Some(held)) => Ok(Some(held)),
             Ok(None) => {
                 self.record_write(name);
@@ -401,10 +409,15 @@ impl GlobalObject {
         objthis: Option<&dyn Dispatch>,
         through: Through,
     ) -> Result<Option<Closure>, ObjectError> {
-        match self
-            .members
-            .write_member(name, flags, value, objthis, through, Missing::Always)
-        {
+        match self.members.write_member(MemberWrite {
+            name,
+            flags,
+            value,
+            receiver: objthis,
+            through,
+            missing: Missing::Always,
+            site: None,
+        }) {
             // the property object the member holds takes the write, and the
             // member keeps it: nothing was written, so no record changes
             Ok(Some(held)) => Ok(Some(held)),
@@ -591,6 +604,26 @@ impl Default for GlobalObject {
 }
 
 impl Dispatch for GlobalObject {
+    fn prop_get_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        // Only an owned member in a scope with no engine behind it is a held
+        // value: without the fallback no engine can move a mirror copy, and an
+        // ensuring read may name a published class instead of the store.
+        if site.is_some() && self.fallback.is_none() && !flags.contains(MemberFlags::ENSURE) {
+            match self.members.prop_get_with(site, name, flags, objthis) {
+                Ok(value) => return Ok(value),
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.prop_get(name, flags, objthis)
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,

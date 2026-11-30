@@ -262,6 +262,32 @@ impl<V> MemberMap<V> {
         Some(&member.value)
     }
 
+    /// The value at `location` for change, when the member there is filed under
+    /// `hash`.
+    #[inline(always)]
+    pub(crate) fn at_mut(&mut self, location: Location, hash: u32) -> Option<&mut V> {
+        let member = match location {
+            Location::Primary(bucket) => self.buckets.get_mut(bucket)?.primary.as_mut()?,
+            Location::Chain(index) => self.overflow.get_mut(index as usize)?.as_mut()?,
+        };
+        if member.hash != hash {
+            return None;
+        }
+        Some(&mut member.value)
+    }
+
+    /// The member stored under the name `name` is filed under as `hash`, and
+    /// where the lookup found it, for change.
+    #[inline(always)]
+    pub(crate) fn locate_mut(&mut self, hash: u32, name: &TjsString) -> Option<(Location, &mut V)> {
+        let found = self.find(hash, name)?;
+        let member = match found {
+            Location::Primary(bucket) => &mut self.primary_mut(bucket).value,
+            Location::Chain(index) => &mut self.overflow_mut(index).value,
+        };
+        Some((found, member))
+    }
+
     /// The value stored under `name` for change, or `None` when the name is
     /// absent.
     ///

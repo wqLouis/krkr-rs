@@ -144,6 +144,7 @@ pub fn write(
     frame: &mut Frame,
     operands: Operands<'_>,
     written: Slot,
+    site: Option<&MemberSite>,
 ) -> Result<(), Unwind> {
     let Operands {
         holder,
@@ -158,10 +159,25 @@ pub fn write(
         // a text and a byte string cannot grow, and the refusal is an access
         // denial rather than a missing member
         Variant::String(_) | Variant::Octet(_) => Err(write_refused(name)),
-        _ => match object_set(machine, target, form, name, value, flags, frame) {
-            Ok(()) => Ok(()),
-            Err(fault) => Err(write_fault(fault, name, target)),
-        },
+        _ => {
+            let (object, receiver) =
+                write_target(target, frame).map_err(|fault| write_fault(fault, name, target))?;
+            match object_set(
+                machine,
+                object,
+                form,
+                MemberWrite {
+                    name,
+                    value,
+                    flags,
+                    receiver,
+                    site,
+                },
+            ) {
+                Ok(()) => Ok(()),
+                Err(fault) => Err(write_fault(fault, name, target)),
+            }
+        }
     }
 }
 
@@ -219,14 +235,19 @@ pub fn write_property(
     let target = frame.slot(holder);
     let value = frame.slot(written);
     let name = machine.empty_name();
+    let (object, receiver) =
+        write_target(target, frame).map_err(|fault| surface_fault(fault, name, target))?;
     object_set(
         machine,
-        target,
+        object,
         Form::Direct,
-        MemberName::Empty(name),
-        value,
-        MemberFlags::NONE,
-        frame,
+        MemberWrite {
+            name: MemberName::Empty(name),
+            value,
+            flags: MemberFlags::NONE,
+            receiver,
+            site: None,
+        },
     )
     .map_err(|fault| surface_fault(fault, name, target))
 }
@@ -523,6 +544,32 @@ fn object_get(
     }
 }
 
+/// One write through an object's member surface.
+struct MemberWrite<'a> {
+    /// The member's name.
+    name: MemberName<'a>,
+    /// The value being written.
+    value: &'a Variant,
+    /// The flags the write carries.
+    flags: MemberFlags,
+    /// The receiver the write is handed.
+    receiver: Option<&'a Rc<dyn Dispatch>>,
+    /// The instruction's member site, when it has one.
+    site: Option<&'a MemberSite>,
+}
+
+/// The object a write reaches and the receiver it is handed.
+type WriteTarget<'a> = (&'a dyn Dispatch, Option<&'a Rc<dyn Dispatch>>);
+
+/// Resolves the object a write reaches and the receiver it is handed.
+#[inline(always)]
+fn write_target<'a>(value: &'a Variant, frame: &'a Frame) -> Result<WriteTarget<'a>, MemberFault> {
+    let closure = as_closure(value)?;
+    let object = closure.object().ok_or_else(null_object)?;
+    let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+    Ok((object.as_ref(), receiver))
+}
+
 /// The member surface of an object, written.
 ///
 /// The receiver is the one the value's own closure carries and, when it carries
@@ -530,24 +577,117 @@ fn object_get(
 #[inline(always)]
 fn object_set(
     machine: &Machine,
-    value: &Variant,
+    object: &dyn Dispatch,
     form: Form,
-    name: MemberName<'_>,
-    written: &Variant,
-    flags: MemberFlags,
-    frame: &Frame,
+    write: MemberWrite<'_>,
 ) -> Result<(), MemberFault> {
-    let closure = as_closure(value)?;
-    let object = closure.object().ok_or_else(null_object)?;
-    let objthis = closure.objthis().or_else(|| frame.receiver_ref());
+    let MemberWrite {
+        name,
+        value,
+        flags,
+        receiver,
+        site,
+    } = write;
     match (form, name.value()) {
         (Form::Indirect, Some(Variant::Integer(index))) => object
-            .prop_set_by_num(*index, flags, written, objthis.map(|handle| &**handle))
+            .prop_set_by_num(*index, flags, value, receiver.map(|handle| &**handle))
             .map_err(MemberFault::Surface),
         _ => {
             let text = name.text()?;
-            machine.member_set(object.as_ref(), &text, flags, written, objthis)
+            match site {
+                Some(site) => {
+                    machine.member_set(&SiteWrite { object, site }, &text, flags, value, receiver)
+                }
+                None => machine.member_set(object, &text, flags, value, receiver),
+            }
         }
+    }
+}
+
+/// A write target that carries an instruction's site through the one member
+/// write path.
+///
+/// The machine owns base-class traversal and property dispatch. This view leaves
+/// both in place and changes only the store call, which receives the site.
+struct SiteWrite<'a> {
+    object: &'a dyn Dispatch,
+    site: &'a MemberSite,
+}
+
+impl Dispatch for SiteWrite<'_> {
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.object.prop_get(name, flags, objthis)
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.object.prop_set(name, flags, value, objthis)
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.object
+            .prop_set_through_with(Some(self.site), name, flags, value, objthis)
+    }
+
+    fn delete_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.object.delete_member(name, flags, objthis)
+    }
+
+    fn enum_members(
+        &self,
+        flags: MemberFlags,
+        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        self.object.enum_members(flags, callback)
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.object.is_instance_of(class, objthis)
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        self.object.class_names()
+    }
+
+    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.object.add_class_name(name)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.object.is_valid()
+    }
+
+    fn invalidate(&self) -> bool {
+        self.object.invalidate()
+    }
+
+    fn context(&self) -> Option<&crate::vm::runtime::exec::ContextObject> {
+        self.object.context()
     }
 }
 
