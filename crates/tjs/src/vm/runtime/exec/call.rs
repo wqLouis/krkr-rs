@@ -363,14 +363,8 @@ fn call_value<'a>(
         // because the surface has no frame and no machine to run one in
         if !construct
             && !named.is_empty()
-            && let Some(answer) = comparator_sort(
-                machine,
-                surface,
-                value,
-                named,
-                borrowed(receiver),
-                arguments,
-            )
+            && let Some(answer) =
+                comparator_sort(machine, surface, named, borrowed(receiver), arguments)
         {
             return answer;
         }
@@ -386,14 +380,10 @@ fn call_value<'a>(
         };
         match called {
             Ok(answer) => Ok(answer),
-            Err(error) if !construct && !named.is_empty() => Err(named_call_fault(
-                surface,
-                named,
-                borrowed(receiver),
-                error,
-                value,
-            )),
-            Err(error) => Err(call_fault(error, Some(named), value)),
+            Err(error) if !construct && !named.is_empty() => {
+                Err(named_call_fault(surface, named, borrowed(receiver), error))
+            }
+            Err(error) => Err(call_fault(error, Some(named))),
         }
     })
 }
@@ -409,7 +399,6 @@ fn call_value<'a>(
 fn comparator_sort(
     machine: &Machine,
     holder: &dyn Dispatch,
-    callee: &Variant,
     named: &TjsString,
     receiver: Option<&dyn Dispatch>,
     arguments: &[Variant],
@@ -421,7 +410,7 @@ fn comparator_sort(
     let answer = sort
         .sort(holder, &mut script)
         .map_err(|failure| match failure {
-            SortFailure::Refused(error) => named_call_fault(holder, named, receiver, error, callee),
+            SortFailure::Refused(error) => named_call_fault(holder, named, receiver, error),
             SortFailure::Raised(unwind) => unwind,
         });
     Some(answer)
@@ -700,10 +689,9 @@ fn named_call_fault(
     name: &TjsString,
     receiver: Option<&dyn Dispatch>,
     error: ObjectError,
-    callee: &Variant,
 ) -> Unwind {
     if !matches!(error, ObjectError::CallNotServed) {
-        return call_fault(error, Some(name), callee);
+        return call_fault(error, Some(name));
     }
     let absent = matches!(
         holder.prop_get(
@@ -725,7 +713,7 @@ fn named_call_fault(
 /// A value that cannot serve a call is not a failure of the object surface but
 /// the language's own "this is not callable", so it travels as a raise a script
 /// can catch rather than as a refusal the caller cannot see.
-fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) -> Unwind {
+fn call_fault(error: ObjectError, name: Option<&TjsString>) -> Unwind {
     match error {
         ObjectError::CallNotServed => Raise::NotCallable.into(),
         ObjectError::ParameterCount => Raise::ParameterCount.into(),
@@ -736,9 +724,7 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) ->
             Some(name) => member_not_found(name),
             None => Unwind::from(error),
         },
-        ObjectError::InvalidObject => {
-            Unwind::raised(Raise::Convert { to: "Object" }).with_value(callee)
-        }
+        ObjectError::InvalidObject => Raise::InvalidObject.into(),
         // a call names a member, and a value that has no default member is the
         // same language failure as a value that cannot be called
         ObjectError::InvalidType => Raise::NotCallable.into(),

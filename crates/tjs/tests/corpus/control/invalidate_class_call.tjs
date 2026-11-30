@@ -1,0 +1,6 @@
+// invalidating a class instance makes its method call raise the engine's invalidated-object failure
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1074
+class C { function f() { return 1; } }
+var c = new C(); invalidate c;
+try { var x = c.f(); out = "no raise"; }
+catch (e) { out = typeof e + ":" + typeof e.message + ":" + e.message; }

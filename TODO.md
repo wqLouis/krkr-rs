@@ -745,10 +745,16 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
   stays visible:
   * a divergence the recorded rows cannot see: `Array.split` answers a **fresh**
     array where the engine answers the receiver itself, so a script's
-    `var r = a.split(...); r === a` is 0 here and 1 there (`array.rs`). The
-    recorded `ret` rows observe only the class question and the count, so they
-    pass. Making it exact needs a receiver handle on the dispatch surface, which
-    the split path does not carry.
+    `var r = a.split(...); r === a` is 0 here and 1 there. On the engine-backed
+    path the corpus takes, `Array` is the engine's class reached through a
+    `CHandle`: the engine's `split` returns its receiver, but the bridge wraps
+    that answer in a second `CHandle`, and `===` compares the two handles by
+    pointer and by their own retained ids, which differ for two retentions of
+    one engine object. The Rust `Array` class is not installed when the global
+    has an engine fallback, so its receiver answer never runs. Making it exact
+    needs canonical engine identity for a `CHandle` (bridge) or a call-surface
+    rule that answers the receiver for `Array.split` on both the instance and
+    class-object routes. No corpus case records this until one of those lands.
   * `crates/tjs/tests/trace_live.rs` — `Scripts.getTraceString` while a
     call is running. A frame reads `"inner at code position 3"` where the
     engine names its block, line, context kind and member. The trace column

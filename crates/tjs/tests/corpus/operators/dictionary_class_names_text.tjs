@@ -1,0 +1,5 @@
+// a dictionary answers its own class name and Object, and no other class name
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1759
+function w(x) { return x; }
+var d = new Dictionary();
+out = (w(d) instanceof "Dictionary") + ":" + (w(d) instanceof "Object") + ":" + (w(d) instanceof "Array");

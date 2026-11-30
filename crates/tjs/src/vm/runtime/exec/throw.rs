@@ -390,6 +390,7 @@ pub fn message_of(unwind: &Unwind) -> String {
         Raise::DivideByZero => required(TJS_DIVIDE_BY_ZERO, &[]),
         Raise::IntegerOutOfRange => required(TJS_INTEGER_OUT_OF_RANGE, &[]),
         Raise::NullAccess => required(TJS_NULL_ACCESS, &[]),
+        Raise::InvalidObject => required("TJSInvalidObject", &[]),
         Raise::UnknownPackTemplate => required(TJS_UNKNOWN_PACK_UNPACK_TEMPLATE, &[]),
         Raise::UnknownBitString => required(TJS_UNKNOWN_BIT_STRING_CHARACTER, &[]),
         Raise::UnknownHexString => required(TJS_UNKNOWN_HEX_STRING_CHARACTER, &[]),

@@ -1,0 +1,6 @@
+// two handles to one class instance answer 1 and equal-content instances answer 0
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:810
+function w(x) { return x; }
+class C { var k = 1; }
+var a = new C(); var b = a; var c = new C();
+out = (w(a) === w(b)) + ":" + (w(a) === w(c));

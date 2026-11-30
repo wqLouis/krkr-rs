@@ -1,0 +1,5 @@
+// invalidating a dictionary makes a member write raise the engine's invalidated-object failure
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1074
+var d = new Dictionary(); invalidate d;
+try { d.k = 1; out = "no raise"; }
+catch (e) { out = typeof e + ":" + typeof e.message + ":" + e.message; }

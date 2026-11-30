@@ -108,6 +108,8 @@ pub enum Raise {
     /// The engine reads a null closure before it reads anything else, so this is
     /// the failure of every operation on one, whatever member it named.
     NullAccess,
+    /// A member is reached on an object that has been invalidated.
+    InvalidObject,
     /// A pack or unpack template names no kind it reads.
     UnknownPackTemplate,
     /// A bit run of a template holds a character that is not a bit.
@@ -217,7 +219,10 @@ impl std::error::Error for Fault {}
 
 impl From<ObjectError> for Fault {
     fn from(error: ObjectError) -> Self {
-        Self::Object(error)
+        match error {
+            ObjectError::InvalidObject => Self::Raised(Raise::InvalidObject),
+            other => Self::Object(other),
+        }
     }
 }
 

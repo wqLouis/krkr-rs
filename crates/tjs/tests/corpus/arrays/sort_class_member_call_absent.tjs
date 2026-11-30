@@ -1,0 +1,5 @@
+// the class object's sort has no Function.call member to reach it through
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:596
+var a = new Array(); a[0] = 3; a[1] = 1; a[2] = 2;
+try { Array.sort.call(a, function(x, y) { return x > y; }); out = "no raise"; }
+catch (e) { out = typeof e + ":" + e.message; }

@@ -1,0 +1,5 @@
+// String.split answers a fresh array on each call
+// reference/krkr2/cpp/core/tjs2/tjsString.cpp:484
+function w(x) { return x; }
+var s = "a,b"; var x = w(s).split(","); var y = w(s).split(",");
+out = (w(x) === w(y)) + ":" + (w(x) === w(s));
