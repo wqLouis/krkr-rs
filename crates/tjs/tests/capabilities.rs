@@ -187,8 +187,8 @@ fn capability_bytecode_script() {
         .expect("the engine compiles the text");
     let container = fs::read(&path).expect("the compiled container is written");
 
-    // reference/krkr2/cpp/core/tjs2/tjsByteCodeLoader.cpp:18-24 — the first
-    // eight bytes are the file tag `TJS2100`.
+    // reference/krkr2/cpp/core/tjs2/tjsScriptBlock.cpp:522-525 — the writer's
+    // eight-byte file tag is `TJS2100`; :563-566 writes it before the size.
     assert_eq!(
         &container[..8],
         b"TJS2100\0",

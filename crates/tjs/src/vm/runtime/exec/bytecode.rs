@@ -137,13 +137,6 @@ pub enum BytecodeError {
     #[error("{}", BROKEN_MESSAGE)]
     NotBytecode,
 
-    /// The version tag is not the one this reader knows.
-    #[error("{}", BROKEN_MESSAGE)]
-    Version {
-        /// The four bytes the file holds.
-        found: [u8; 4],
-    },
-
     /// The size the file declares is not the size it has.
     #[error("{}", BROKEN_MESSAGE)]
     Size {
@@ -616,17 +609,11 @@ impl Container {
     /// Reads the container's sections.
     fn read(bytes: &[u8]) -> Result<Self, BytecodeError> {
         let mut reader = Reader::new(bytes);
-        // the container's tag is its magic and its version, four bytes each,
-        // and the file's size follows them
-        let magic = reader.take(4, "the container's magic")?;
-        if magic != b"TJS2" {
+        // the writer emits one eight-byte file tag, and the file's size
+        // follows it
+        let tag = reader.take(TAG.len(), "the container's tag")?;
+        if tag != TAG {
             return Err(BytecodeError::NotBytecode);
-        }
-        let version = reader.take(4, "the container's version")?;
-        if version != b"100\0" {
-            return Err(BytecodeError::Version {
-                found: [version[0], version[1], version[2], version[3]],
-            });
         }
         let declared = reader.u32("the file's size")?;
         match usize::try_from(declared) {
@@ -1139,19 +1126,7 @@ mod tests {
             Some(BytecodeError::NotBytecode)
         ));
 
-        // the tag is the magic and the version, four bytes each
-        let mut versioned = b"TJS2".to_vec();
-        versioned.extend_from_slice(b"200\0");
-        versioned.extend_from_slice(&12u32.to_le_bytes());
-        assert!(matches!(
-            load(&versioned).err(),
-            Some(BytecodeError::Version {
-                found: [b'2', b'0', b'0', 0]
-            })
-        ));
-
-        let mut sized = b"TJS2".to_vec();
-        sized.extend_from_slice(b"100\0");
+        let mut sized = TAG.to_vec();
         sized.extend_from_slice(&7u32.to_le_bytes());
         assert!(matches!(
             load(&sized).err(),
@@ -1172,12 +1147,10 @@ mod tests {
     fn every_refused_container_reads_as_the_bytecode_read_error() {
         const MESSAGE: &str = "Bytecode read error. File is broken or it's not bytecode file.";
 
-        let mut wrong_version = b"TJS2".to_vec();
-        wrong_version.extend_from_slice(b"200\0");
-        wrong_version.extend_from_slice(&12u32.to_le_bytes());
+        let mut wrong_file_tag = b"TJS2101\0".to_vec();
+        wrong_file_tag.extend_from_slice(&12u32.to_le_bytes());
 
-        let mut wrong_size = b"TJS2".to_vec();
-        wrong_size.extend_from_slice(b"100\0");
+        let mut wrong_size = TAG.to_vec();
         wrong_size.extend_from_slice(&7u32.to_le_bytes());
 
         let mut wrong_tag = b"TJS2100\0".to_vec();
@@ -1186,7 +1159,7 @@ mod tests {
 
         for bytes in [
             b"not a compiled script".as_slice(),
-            &wrong_version,
+            &wrong_file_tag,
             &wrong_size,
             b"TJS2100\0",
             &wrong_tag,
