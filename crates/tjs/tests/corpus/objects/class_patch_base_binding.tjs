@@ -1,0 +1,13 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2909-2945
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1608-1616
+// A member a class does not hold is the caller's to create and is not written
+// through a native base onto the receiver, so a patch that writes a class beside
+// a native base leaves the global binding alone while the class the extends
+// clause names still answers super
+global.K = "sentinel";
+class Base { function Base() { } function who() { return "base"; } }
+class Patched extends Base { function Patched() { super.Base(); } function who() { return "patched/" + super.who(); } }
+class Holder extends Array { }
+Holder.K = Patched;
+var made = new Holder.K();
+out = made.who() + "|" + (global.K === Patched) + "|" + (Holder.K === Patched);

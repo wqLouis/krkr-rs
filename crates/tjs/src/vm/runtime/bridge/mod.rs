@@ -1632,11 +1632,18 @@ impl Dispatch for CHandle {
         self.enter()?;
         let root = self.root()?;
         let answer = self.store_member_on(self.id(), &root, name, flags, value);
-        // An instance property of a native class lives on the receiver's
-        // object, and the class object's own write cannot carry a receiver.
-        // When the write through the class refuses, the receiver is the object
-        // the member belongs to.
-        if answer.is_err()
+        // An instance member of a native class is a member of the instance, and
+        // the class object's own write cannot carry the receiver that member
+        // needs. Only a member the class object holds can be one: a name it does
+        // not hold is refused for every receiver, and it is the caller's to
+        // create, not the receiver's. So the receiver is written only when the
+        // class object refused a member it has.
+        let absent = matches!(
+            &answer,
+            Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist)
+        );
+        if !absent
+            && answer.is_err()
             && let Some(receiver) = objthis
         {
             let receiver_id = match receiver.engine_id() {
