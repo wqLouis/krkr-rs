@@ -1,4 +1,13 @@
 //! The engine writer's smallest container through the runtime reader.
+//!
+//! The real-file acceptance run uses test3's `system/conductor.tjs` without
+//! committing the game file:
+//!
+//! ```text
+//! printf 'class KAGParser {}\n' > /tmp/conductor-prelude.tjs
+//! cargo run -q -p tjs --example bytecode_roundtrip -- --execute \
+//!   --prelude /tmp/conductor-prelude.tjs /tmp/cond.bin
+//! ```
 
 use std::fs;
 use std::sync::{Mutex, MutexGuard};

@@ -70,7 +70,7 @@
 use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
-use crate::vm::codegen::opcode::{vm_code_addr, vm_reg_addr};
+use crate::vm::codegen::opcode::{vm as opcode, vm_code_addr, vm_reg_addr};
 use crate::vm::runtime::object::{Dispatch, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
@@ -880,7 +880,14 @@ fn code_of(
     built: &[Option<Rc<ContextObject>>],
 ) -> Result<Code, BytecodeError> {
     let mut words = raw.code.clone();
-    translate(&mut words).map_err(|error| BytecodeError::Stream { context, error })?;
+    let required_frame_count =
+        translate(&mut words).map_err(|error| BytecodeError::Stream { context, error })?;
+    if raw.max_frame_count < 0 {
+        return Err(BytecodeError::Invalid {
+            what: "a context's frame count",
+        });
+    }
+    let max_frame_count = raw.max_frame_count.max(required_frame_count);
     let mut data = Vec::with_capacity(raw.data.len());
     for &(slot, index) in &raw.data {
         let value = match i32::from(slot) {
@@ -900,7 +907,7 @@ fn code_of(
         data,
         max_variable_count: raw.max_variable_count,
         variable_reserve_count: raw.variable_reserve_count,
-        max_frame_count: raw.max_frame_count,
+        max_frame_count,
         func_decl_arg_count: raw.func_decl_arg_count,
         func_decl_collapse_base: raw.func_decl_collapse_base,
         func_decl_unnamed_arg_array_base: raw.func_decl_unnamed_arg_array_base,
@@ -1030,21 +1037,29 @@ fn context_kind(kind: i32) -> Result<ContextType, BytecodeError> {
 /// The stride of each instruction is the decoder's own, so a stream this
 /// function accepts is a stream [`Stream`](super::instruction::Stream)
 /// decodes: the operand walk is checked against the decoder's stride, and a
-/// disagreement refuses the stream instead of running a misaligned one.
-fn translate(words: &mut [i32]) -> Result<(), Fault> {
+/// disagreement refuses the stream instead of running a misaligned one. The
+/// result is the highest positive frame register the stream uses; constant-slot
+/// operands are scaled but do not occupy a frame register.
+fn translate(words: &mut [i32]) -> Result<i32, Fault> {
+    let mut required_frame_count = 0;
     let mut at = 0;
     while at < words.len() {
         let length = decode::length(words, at)?;
         let opcode = decode::word(words, at)?;
         let layout = decode::layout_of(opcode).ok_or(Fault::InvalidOpcode(opcode))?;
         let mut slot = at + 1;
-        for kind in layout.fixed.iter().take(layout.fixed_count) {
+        for (operand_index, kind) in layout.fixed.iter().take(layout.fixed_count).enumerate() {
             let word = operand(words, slot)?;
             match kind {
                 // a register number and a word position are both signed
                 // sixteen-bit values in the container, so the scaled address
                 // cannot leave a thirty-two-bit integer
-                ArgKind::Reg => words[slot] = vm_reg_addr(word),
+                ArgKind::Reg => {
+                    if is_frame_register(opcode, operand_index) {
+                        required_frame_count = required_frame_count.max(word);
+                    }
+                    words[slot] = vm_reg_addr(word);
+                }
                 ArgKind::Code => words[slot] = vm_code_addr(word),
                 ArgKind::Plain => {}
             }
@@ -1071,6 +1086,7 @@ fn translate(words: &mut [i32]) -> Result<(), Fault> {
                             .and_then(|offset| slot.checked_add(offset))
                             .ok_or(Fault::Broken("an argument list is too long"))?;
                         let word = operand(words, register)?;
+                        required_frame_count = required_frame_count.max(word);
                         words[register] = vm_reg_addr(word);
                     }
                     slot = pairs
@@ -1087,6 +1103,7 @@ fn translate(words: &mut [i32]) -> Result<(), Fault> {
                             .checked_add(offset)
                             .ok_or(Fault::Broken("an argument list is too long"))?;
                         let word = operand(words, register)?;
+                        required_frame_count = required_frame_count.max(word);
                         words[register] = vm_reg_addr(word);
                     }
                     slot = slot
@@ -1102,7 +1119,19 @@ fn translate(words: &mut [i32]) -> Result<(), Fault> {
         }
         at += length;
     }
-    Ok(())
+    Ok(required_frame_count)
+}
+
+/// Whether a register-shaped operand names a frame register rather than a
+/// constant slot. The container scales both, but only one occupies the frame.
+fn is_frame_register(opcode: i32, operand: usize) -> bool {
+    match opcode {
+        opcode::CONST => operand != 1,
+        opcode::GPD | opcode::GPDS | opcode::DELD | opcode::TYPEOFD => operand != 2,
+        opcode::SPD | opcode::SPDE | opcode::SPDEH | opcode::SPDS => operand != 1,
+        opcode::CALLD | opcode::CALLI => operand != 2,
+        _ => true,
+    }
 }
 
 /// The word at `slot`, or the failure that says the stream ended.
@@ -1193,19 +1222,26 @@ mod tests {
     fn the_translation_scales_a_register() {
         // %2 = #0, then answer %2
         let mut words = vec![vm::CONST, 2, 0, vm::SRV, 2, vm::RET];
-        translate(&mut words).expect("the stream translates");
+        assert_eq!(translate(&mut words).expect("the stream translates"), 2);
         assert_eq!(words[1], vm_reg_addr(2));
         assert_eq!(words[2], vm_reg_addr(0));
         assert_eq!(words[4], vm_reg_addr(2));
         assert_eq!(words[3], vm::SRV);
         assert_eq!(words[5], vm::RET);
+
+        let mut constant_slot = vec![vm::CONST, 1, 15, vm::SRV, 1, vm::RET];
+        assert_eq!(
+            translate(&mut constant_slot).expect("the stream translates"),
+            1,
+            "a constant slot does not enlarge the temporary frame"
+        );
     }
 
     /// A jump operand is a word position and is scaled to a code address.
     #[test]
     fn the_translation_scales_a_jump() {
         let mut words = vec![vm::JMP, 3];
-        translate(&mut words).expect("the stream translates");
+        assert_eq!(translate(&mut words).expect("the stream translates"), 0);
         assert_eq!(words[1], vm_code_addr(3));
     }
 
@@ -1215,7 +1251,7 @@ mod tests {
     fn the_translation_scales_a_call_list() {
         // the result register, the object register, three arguments
         let mut words = vec![vm::CALL, 1, 2, 3, 3, 4, 5];
-        translate(&mut words).expect("the stream translates");
+        assert_eq!(translate(&mut words).expect("the stream translates"), 5);
         assert_eq!(words[1], vm_reg_addr(1));
         assert_eq!(words[2], vm_reg_addr(2));
         assert_eq!(words[3], 3, "the argument count is a value");
@@ -1229,7 +1265,7 @@ mod tests {
     #[test]
     fn the_translation_leaves_a_forwarding_call_alone() {
         let mut words = vec![vm::CALL, 1, 2, -1];
-        translate(&mut words).expect("the stream translates");
+        assert_eq!(translate(&mut words).expect("the stream translates"), 2);
         assert_eq!(words[1], vm_reg_addr(1));
         assert_eq!(words[2], vm_reg_addr(2));
         assert_eq!(words[3], -1, "the forwarding marker is a value");
@@ -1241,13 +1277,56 @@ mod tests {
     fn the_translation_scales_an_expanded_list() {
         // two pairs: (0, register 4) and (1, register 5)
         let mut words = vec![vm::CALL, 1, 2, -2, 2, 0, 4, 1, 5];
-        translate(&mut words).expect("the stream translates");
+        assert_eq!(translate(&mut words).expect("the stream translates"), 5);
         assert_eq!(words[3], -2, "the expansion marker is a value");
         assert_eq!(words[4], 2, "the pair count is a value");
         assert_eq!(words[5], 0, "a pair's kind is a value");
         assert_eq!(words[6], vm_reg_addr(4));
         assert_eq!(words[7], 1, "a pair's kind is a value");
         assert_eq!(words[8], vm_reg_addr(5));
+    }
+
+    /// A container can declare fewer temporary registers than its stream uses;
+    /// the stream's highest positive register is the frame size execution needs.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:264-285 sets the class
+    /// frame minimum before the extends expression is emitted;
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:640-648 lays the frame
+    /// base out from the context counts.
+    #[test]
+    fn a_stream_sizes_its_frame_from_the_registers_it_uses() {
+        let raw = RawContext {
+            parent: None,
+            name: None,
+            kind: ContextType::Function,
+            max_variable_count: 0,
+            variable_reserve_count: 2,
+            max_frame_count: 1,
+            func_decl_arg_count: 0,
+            func_decl_unnamed_arg_array_base: 0,
+            func_decl_collapse_base: -1,
+            prop_setter: None,
+            prop_getter: None,
+            super_class_getter: None,
+            code: vec![vm::CP, 2, 1, vm::RET],
+            data: Vec::new(),
+            super_class_places: Vec::new(),
+            members: Vec::new(),
+        };
+        let code = code_of(&Pool::default(), &raw, 0, &[None])
+            .expect("the underreported frame is sized from its stream");
+        assert_eq!(code.max_frame_count, 2);
+
+        let negative = RawContext {
+            max_frame_count: -1,
+            ..raw
+        };
+        assert!(matches!(
+            code_of(&Pool::default(), &negative, 0, &[None]),
+            Err(BytecodeError::Invalid {
+                what: "a context's frame count"
+            })
+        ));
     }
 
     /// A stream that ends inside an instruction is refused rather than
