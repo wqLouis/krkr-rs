@@ -105,10 +105,10 @@ impl Default for EventAdapter {
 impl EventAdapter {
     /// The default dispatch budget.
     ///
-    /// The default adapter drains the frame's whole event batch. A caller that
-    /// needs a bounded dispatch slice uses
-    /// [`EventAdapter::with_dispatch_budget`].
-    pub const DEFAULT_DISPATCH_BUDGET: Duration = Duration::MAX;
+    /// A frame dispatches for at most this long and defers the rest to the
+    /// next frame. A caller that must drain the whole batch in one frame uses
+    /// [`EventAdapter::with_dispatch_budget`] with `Duration::MAX`.
+    pub const DEFAULT_DISPATCH_BUDGET: Duration = Duration::from_millis(4);
 
     /// Create an adapter.
     pub fn new() -> Self {
@@ -1237,12 +1237,15 @@ mod tests {
         assert_eq!(primary_offset(&scene, child), (45, 37));
     }
 
-    /// The production adapter drains the input queue rather than deferring it by wall clock.
-    ///
-    /// reference/krkr2/cpp/core/base/EventIntf.cpp:436-460 — the input queue is
-    /// drained in arrival order before normal script events are delivered.
+    /// The production adapter bounds one frame's dispatch, and a whole batch
+    /// is still available to a caller that asks for it.
     #[test]
-    fn the_default_adapter_drains_the_whole_input_batch() {
-        assert_eq!(EventAdapter::DEFAULT_DISPATCH_BUDGET, Duration::MAX);
+    fn the_default_budget_bounds_a_frame_and_can_be_lifted() {
+        assert_eq!(
+            EventAdapter::DEFAULT_DISPATCH_BUDGET,
+            Duration::from_millis(4)
+        );
+        let unbounded = EventAdapter::with_dispatch_budget(Duration::MAX);
+        assert_eq!(unbounded.dispatch_budget, Duration::MAX);
     }
 }

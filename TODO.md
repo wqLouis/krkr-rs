@@ -905,9 +905,10 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
 * **The deferred input queue grows without bound.** The dispatch budget is
   wall-clock time and the queue replays in arrival order and never drops an
   event, so with a finite budget arrivals that outpace it accumulate; the
-  queue's own per-frame cost is linear in its length. The default budget is
-  now unlimited, so the queue drains every frame and only an adapter built
-  with `with_dispatch_budget` can defer at all. A storm of 1000 moves takes 26
+  queue's own per-frame cost is linear in its length. The reference has no
+  budget at all (it drains the queue in arrival order), so the 4 ms default is
+  a knowing approximation; an adapter built with
+  `with_dispatch_budget(Duration::MAX)` drains the whole batch. A storm of 1000 moves takes 26
   frames to drain at the default budget.
 * **The move event's discardable mechanics are not readable in the vendored
   tree.** The reference marks the window's move event discardable
