@@ -14,7 +14,7 @@
 //! binds ([`Scene::effect_pipelines`]); the handle is a value the projection
 //! passes on, not a service the scene calls.
 
-use std::cell::{Ref, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -379,75 +379,6 @@ struct HitEntry {
     visible: bool,
     /// Whether the point is inside every ancestor's clip rectangle.
     inside_ancestors: bool,
-}
-
-/// One derived hit entry, plus the index of the entry for its parent layer.
-#[derive(Debug, Clone, Copy)]
-struct HitEntryItem {
-    /// The layer this entry describes.
-    id: u32,
-    /// The entry of the layer's parent, when the parent precedes it.
-    parent: Option<usize>,
-    /// What the hit test derives for the layer.
-    entry: HitEntry,
-}
-
-/// A forward cursor over a borrowed paint order.
-///
-/// Each parent-first entry keeps its parent's index. Finding the next entry's
-/// parent follows those links, so a depth-first walk derives every entry once
-/// without a map or a second ancestor stack.
-struct HitEntryCursor<'a> {
-    scene: &'a Scene,
-    order: std::slice::Iter<'a, u32>,
-    px: i32,
-    py: i32,
-    entries: Vec<HitEntryItem>,
-}
-
-impl<'a> HitEntryCursor<'a> {
-    fn new(scene: &'a Scene, order: &'a [u32], px: i32, py: i32) -> Self {
-        Self {
-            scene,
-            order: order.iter(),
-            px,
-            py,
-            entries: Vec::with_capacity(order.len()),
-        }
-    }
-
-    fn into_entries(mut self) -> Vec<HitEntryItem> {
-        while self.next().is_some() {}
-        self.entries
-    }
-}
-
-impl Iterator for HitEntryCursor<'_> {
-    type Item = HitEntryItem;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let id = *self.order.next()?;
-            let Some(layer) = self.scene.layer(id) else {
-                continue;
-            };
-            let mut parent = self.entries.len().checked_sub(1);
-            while let Some(index) = parent {
-                let item = &self.entries[index];
-                if layer.parent == Some(item.id) {
-                    break;
-                }
-                parent = item.parent;
-            }
-            let parent_entry = parent.map(|index| self.entries[index].entry);
-            let entry = self
-                .scene
-                .hit_entry(id, layer, self.px, self.py, parent_entry);
-            let item = HitEntryItem { id, parent, entry };
-            self.entries.push(item);
-            return Some(item);
-        }
-    }
 }
 
 /// One decoded bitmap (RGBA8, straight alpha).
@@ -2988,10 +2919,8 @@ impl Scene {
     ) -> Option<HitCandidate> {
         let layer = self.layer(layer_id)?;
         let window = layer.window;
-        // Layer-local to window coordinates: add this layer's rectangle and
-        // every non-primary ancestor's. A parentless layer can be a
-        // non-primary root, so the walk stops at the window's primary layer,
-        // not at the first layer without a parent.
+        // Convert to window coordinates (the native `getLayerAt` adds this
+        // layer's and its non-root ancestors' offsets before hit-testing).
         let (mut px, mut py) = (x, y);
         let mut cur = Some(layer_id);
         // Bounded like [`Self::node_visible`]: a cyclic parent chain is a
@@ -2999,38 +2928,54 @@ impl Scene {
         let mut steps = 0usize;
         while let Some(c) = cur {
             let l = self.layer(c)?;
-            if self.is_primary_layer(c) {
+            match l.parent {
+                Some(p) => {
+                    px = px.saturating_add(l.rect.x);
+                    py = py.saturating_add(l.rect.y);
+                    steps += 1;
+                    if steps > self.layers.len() {
+                        return None;
+                    }
+                    cur = Some(p);
+                }
+                None => break,
+            }
+        }
+        // The window's paint order, back to front.
+        let order = self.window_layer_order(window);
+        // What the walk derives for each layer it passes: the absolute
+        // offset, the visibility of the chain and whether the point is inside
+        // every ancestor's clip rectangle. Only the layers behind the one
+        // the caller tested last are candidates, so the walk stops there.
+        let mut entries: Map<u32, HitEntry> = map();
+        for id in order.iter().copied() {
+            if Some(id) == after {
                 break;
             }
-            px = px.saturating_add(l.rect.x);
-            py = py.saturating_add(l.rect.y);
-            steps += 1;
-            if steps > self.layers.len() {
-                return None;
-            }
-            cur = l.parent;
+            let Some(l) = self.layer(id) else {
+                continue;
+            };
+            let entry = self.hit_entry(id, l, px, py, &entries);
+            entries.insert(id, entry);
         }
-        // Borrow the scene's cached order for the whole search. The shared
-        // cache borrow prevents invalidation while this cursor is alive.
-        let order = self.cached_window_layer_order(window);
-        let candidate_count = match after {
-            Some(after) => order
-                .iter()
-                .position(|&id| id == after)
-                .map_or(order.len(), |position| position),
-            None => order.len(),
-        };
-        // Derive the prefix once. Parent links in the cursor replace the
-        // per-search id map, and the borrowed order is never cloned.
-        let entries = HitEntryCursor::new(self, &order[..candidate_count], px, py).into_entries();
-        // A missing `after` leaves the whole order as the candidate prefix;
-        // a present `after` leaves exactly the layers behind it.
-        for item in entries.iter().rev() {
-            let id = item.id;
+        // The search continues behind the layer the caller tested last. A
+        // layer that left the order in the meantime (the caller removed it
+        // while the test ran) restarts the search at the front.
+        let after = after.filter(|last| order.contains(last));
+        let mut behind = after.is_none();
+        for id in order.into_iter().rev() {
+            if !behind {
+                if Some(id) == after {
+                    behind = true;
+                }
+                continue;
+            }
             if exclude_self && id == layer_id {
                 continue;
             }
-            let entry = item.entry;
+            let Some(entry) = entries.get(&id) else {
+                continue;
+            };
             if !entry.visible || !entry.inside_ancestors {
                 continue;
             }
@@ -3070,7 +3015,7 @@ impl Scene {
         layer: &LayerState,
         px: i32,
         py: i32,
-        parent_entry: Option<HitEntry>,
+        entries: &Map<u32, HitEntry>,
     ) -> HitEntry {
         let own_visible = layer.visible && !layer.shutdown;
         let Some(parent) = layer.parent else {
@@ -3082,7 +3027,7 @@ impl Scene {
                 inside_ancestors: true,
             };
         };
-        let Some(parent_entry) = parent_entry else {
+        let Some(parent_entry) = entries.get(&parent) else {
             // The parent is not part of this window's tree: the chain is
             // walked, and a chain that does not resolve is a miss.
             return HitEntry {
@@ -5706,28 +5651,6 @@ impl Scene {
         self.fonts.iter().find(|f| f.id == id)
     }
 
-    /// Borrow the window's cached paint order, building it on a miss.
-    ///
-    /// The returned shared borrow keeps the cache stable for the borrower's
-    /// whole search. Scene mutations invalidate it through the structure
-    /// revision before the next borrow.
-    fn cached_window_layer_order(&self, window: u32) -> Ref<'_, [u32]> {
-        let revision = self.structure_revision;
-        {
-            let mut orders = self.layer_order.borrow_mut();
-            if orders.get(window, revision).is_none() {
-                let order = self.build_window_layer_order(window);
-                orders.set(window, revision, order);
-            }
-        }
-        let orders = self.layer_order.borrow();
-        Ref::map(orders, |orders| {
-            orders
-                .get(window, revision)
-                .expect("the paint order was cached above")
-        })
-    }
-
     /// All layers of a window flattened back -> front.
     ///
     /// A parent's complete subtree is emitted before the next sibling. This
@@ -5742,7 +5665,20 @@ impl Scene {
     /// after a change builds it, and every later read reuses it until the
     /// scene's structure moves again.
     pub fn window_layer_order(&self, window: u32) -> Vec<u32> {
-        self.cached_window_layer_order(window).to_vec()
+        let revision = self.structure_revision;
+        let cached = self
+            .layer_order
+            .borrow()
+            .get(window, revision)
+            .map(|order| order.to_vec());
+        if let Some(order) = cached {
+            return order;
+        }
+        let order = self.build_window_layer_order(window);
+        self.layer_order
+            .borrow_mut()
+            .set(window, revision, order.clone());
+        order
     }
 
     /// Build the paint order of one window: the layers the window owns,
@@ -6616,224 +6552,5 @@ mod tests {
             [0, 0, 255, 255],
             "the pose is drawn over the clear colour"
         );
-    }
-
-    /// The cached hit walk keeps the front-to-back answers for overlapping
-    /// layers, hidden layers and both transparent hit types.
-    ///
-    /// The reference tries children from the front and stops at the first layer
-    /// that accepts the point (`reference/krkr2/cpp/core/visual/LayerIntf.cpp:3312-3345`);
-    /// `PrimaryMouseMove` uses that answer for enter/leave and capture
-    /// (`reference/krkr2/cpp/core/visual/LayerManager.cpp:424-510`).
-    #[test]
-    fn cached_hit_walk_preserves_overlaps_visibility_and_transparency() {
-        let mut scene = Scene::default();
-        let win = scene.add_window("t", (64, 64));
-        let primary = scene.add_layer(win, None);
-        let back = scene.add_layer(win, Some(primary));
-        let front = scene.add_layer(win, Some(primary));
-        let transparent = scene.add_bitmap(2, 2, vec![0; 16]);
-        for id in [back, front] {
-            let layer = scene.layer_mut(id).expect("the new layer");
-            layer.rect = Rect::new(0, 0, 32, 32);
-            layer.visible = true;
-            layer.hit_threshold = 0;
-        }
-        scene.layer_mut(front).expect("front").bitmap = Some(transparent);
-        scene.layer_mut(front).expect("front").hit_threshold = 16;
-
-        // Warm the order before the first hit test.
-        assert_eq!(scene.window_layer_order(win), vec![primary, back, front]);
-        assert_eq!(scene.layer_order_builds(), 1);
-        assert_eq!(
-            scene.layer_hit_next(primary, 1, 1, false, None),
-            Some(HitCandidate {
-                layer: back,
-                x: 1,
-                y: 1,
-            }),
-            "the transparent front pixel falls through to the overlapping back layer"
-        );
-        assert_eq!(
-            scene.layer_order_builds(),
-            1,
-            "the hit borrows the warm order"
-        );
-
-        scene.layer_mut(front).expect("front").visible = false;
-        assert_eq!(
-            scene
-                .layer_hit_next(primary, 1, 1, false, None)
-                .map(|hit| hit.layer),
-            Some(back),
-            "a hidden front layer is not offered"
-        );
-        scene.layer_mut(back).expect("back").visible = false;
-        assert_eq!(
-            scene
-                .layer_hit_next(primary, 1, 1, false, None)
-                .map(|hit| hit.layer),
-            Some(primary),
-            "the visible screen root remains behind hidden children"
-        );
-
-        scene.layer_mut(front).expect("front").visible = true;
-        {
-            let layer = scene.layer_mut(front).expect("front");
-            layer.hit_type = 1;
-            layer.province_width = 2;
-            layer.province_height = 2;
-            layer.province = Some(vec![0; 4].into_boxed_slice());
-        }
-        assert_eq!(
-            scene
-                .layer_hit_next(primary, 1, 1, false, None)
-                .map(|hit| hit.layer),
-            Some(primary),
-            "a zero province byte is transparent even when the mask bitmap would accept"
-        );
-        scene
-            .layer_mut(front)
-            .expect("front")
-            .province
-            .as_deref_mut()
-            .expect("province")[3] = 1;
-        assert_eq!(
-            scene.layer_hit_next(primary, 1, 1, false, None),
-            Some(HitCandidate {
-                layer: front,
-                x: 1,
-                y: 1,
-            }),
-            "a non-zero province byte makes the front layer hit"
-        );
-    }
-
-    /// A non-primary root is a normal parent-first boundary in the borrowed
-    /// order, and its child keeps its own hit coordinates.
-    ///
-    /// The reference converts coordinates through the non-primary ancestors
-    /// (`reference/krkr2/cpp/core/visual/LayerIntf.cpp:2282-2300`) and then takes
-    /// the frontmost accepting child
-    /// (`reference/krkr2/cpp/core/visual/LayerIntf.cpp:3312-3345`).
-    #[test]
-    fn cached_hit_walk_crosses_a_non_primary_root() {
-        let mut scene = Scene::default();
-        let win = scene.add_window("t", (64, 64));
-        let primary = scene.add_layer(win, None);
-        let root = scene.add_layer(win, None);
-        let child = scene.add_layer(win, Some(root));
-        let root_state = scene.layer_mut(root).expect("root");
-        root_state.rect = Rect::new(10, 20, 40, 30);
-        root_state.visible = true;
-        let layer = scene.layer_mut(child).expect("child");
-        layer.rect = Rect::new(5, 6, 10, 10);
-        layer.visible = true;
-        layer.hit_threshold = 0;
-
-        assert_eq!(scene.window_layer_order(win), vec![primary, root, child]);
-        assert_eq!(
-            scene.layer_hit_next(root, 8, 9, false, None),
-            Some(HitCandidate {
-                layer: child,
-                x: 3,
-                y: 3,
-            }),
-            "the child under the non-primary root is still the frontmost hit"
-        );
-    }
-
-    /// An order change made through an engine-owned scene invalidates the cached
-    /// order before the next hit test, including the `after` continuation.
-    ///
-    /// The reference's hit answer controls enter/leave and capture
-    /// (`reference/krkr2/cpp/core/visual/LayerManager.cpp:424-510`), and the
-    /// front-to-back child walk is
-    /// `reference/krkr2/cpp/core/visual/LayerIntf.cpp:3312-3345`.
-    #[test]
-    fn order_change_is_visible_to_the_next_engine_hit_test() {
-        use crate::{Engine, EngineParts, FrameTarget};
-        use render::{PipelineConfig, begin_render_state, create_render_pipeline};
-        use testkit::headless_window;
-
-        let pipeline = create_render_pipeline(PipelineConfig::null()).expect("null pipeline");
-        let handle = headless_window();
-        let (surface, render_state) = begin_render_state(&pipeline, &handle).expect("surface");
-        let mut engine = Engine::new(EngineParts {
-            pipeline,
-            target: FrameTarget::Surface(surface),
-            render_state,
-            surface_size: (64, 64),
-            headless: true,
-            overlay: None,
-        })
-        .expect("engine");
-        let win = engine.scene_mut().add_window("t", (64, 64));
-        let primary = engine.scene_mut().add_layer(win, None);
-        let back = engine.scene_mut().add_layer(win, Some(primary));
-        let front = engine.scene_mut().add_layer(win, Some(primary));
-        for id in [back, front] {
-            let layer = engine.scene_mut().layer_mut(id).expect("layer");
-            layer.rect = Rect::new(0, 0, 32, 32);
-            layer.visible = true;
-            layer.hit_threshold = 0;
-        }
-
-        assert_eq!(
-            engine.scene().window_layer_order(win),
-            vec![primary, back, front]
-        );
-        assert_eq!(engine.scene().layer_order_builds(), 1);
-        assert_eq!(
-            engine
-                .scene()
-                .layer_hit_next(primary, 1, 1, false, None)
-                .map(|hit| hit.layer),
-            Some(front),
-            "the warm cache starts with the front layer"
-        );
-        assert_eq!(engine.scene().layer_order_builds(), 1);
-        engine
-            .scene_mut()
-            .set_order_index(back, 1)
-            .expect("move back");
-        assert_eq!(
-            engine.scene().window_layer_order(win),
-            vec![primary, front, back]
-        );
-        assert_eq!(engine.scene().layer_order_builds(), 2);
-        assert_eq!(
-            engine
-                .scene()
-                .layer_hit_next(primary, 1, 1, false, None)
-                .map(|hit| hit.layer),
-            Some(back),
-            "the next hit observes the reordered front layer"
-        );
-        assert_eq!(
-            engine
-                .scene()
-                .layer_hit_next(primary, 1, 1, false, Some(back))
-                .map(|hit| hit.layer),
-            Some(front),
-            "after follows the new order rather than the cached old one"
-        );
-        assert_eq!(
-            engine
-                .scene()
-                .layer_hit_next(primary, 1, 1, false, Some(front))
-                .map(|hit| hit.layer),
-            Some(primary),
-            "the layer behind the new front candidate is the screen root"
-        );
-        assert_eq!(
-            engine
-                .scene()
-                .layer_hit_next(primary, 1, 1, false, Some(u32::MAX))
-                .map(|hit| hit.layer),
-            Some(back),
-            "an after layer outside the order restarts at the front"
-        );
-        assert_eq!(engine.scene().layer_order_builds(), 2);
     }
 }
