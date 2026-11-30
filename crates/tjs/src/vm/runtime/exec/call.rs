@@ -238,6 +238,39 @@ fn dispatch(
     }
 }
 
+/// Calls the value a named lookup reached.
+///
+/// An object that carries no call of its own is called through its default
+/// member: a property answers a call of its name with its getter, and the
+/// value the getter answered takes the call. The property's own receiver wins
+/// over the receiver the lookup was handed.
+fn call_member_value(
+    machine: &Machine,
+    member: &Variant,
+    named: &TjsString,
+    argv: Argv<'_>,
+    receiver: Option<&Rc<dyn Dispatch>>,
+    construct: bool,
+    caller: &mut Caller<'_, '_>,
+) -> Result<Variant, Unwind> {
+    let none = machine.empty_name();
+    if !construct && let Variant::Object(closure) = member {
+        let reached = closure.objthis().or(receiver);
+        if let Some(object) = closure.object()
+            && object
+                .context()
+                .is_some_and(|context| context.kind() == ContextType::Property)
+        {
+            let answer = machine
+                .member_get(object.as_ref(), &none, MemberFlags::NONE, reached, None)
+                .map_err(|fault| member_lookup_fault(fault, named))?;
+            let reached = answer.objthis.as_ref().or(reached);
+            return call_value(machine, &answer.value, &none, argv, reached, false, caller);
+        }
+    }
+    call_value(machine, member, &none, argv, receiver, construct, caller)
+}
+
 /// The caller's side of a call: the arguments the callee was handed, whether the
 /// caller keeps the answer, and the writes the callee made to those arguments.
 ///
@@ -299,8 +332,7 @@ fn call_value<'a>(
     if !named.is_empty()
         && let Some(member) = surface.rust_member(named)
     {
-        let none = machine.empty_name();
-        return call_value(machine, &member, none, argv, receiver, construct, caller);
+        return call_member_value(machine, &member, named, argv, receiver, construct, caller);
     }
     // a value whose call is code is run by the machine, which is the only part
     // that has a frame to run it in
@@ -322,8 +354,7 @@ fn call_value<'a>(
         if !matches!(&member, Variant::Object(_)) {
             return Err(not_callable());
         }
-        let none = machine.empty_name();
-        return call_value(machine, &member, none, argv, receiver, construct, caller);
+        return call_member_value(machine, &member, named, argv, receiver, construct, caller);
     }
     // from here the member surface takes the values themselves and not a view of
     // a frame, so a register list is gathered into the list the machine keeps

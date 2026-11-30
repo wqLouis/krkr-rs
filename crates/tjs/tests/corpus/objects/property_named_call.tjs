@@ -1,0 +1,6 @@
+// A named call of a property member runs its getter and calls the function it answers.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1184
+function w(x) { return x; }
+function answer(x) { return x + w(1); }
+property called { getter() { return answer; } }
+out = called(w(9));
