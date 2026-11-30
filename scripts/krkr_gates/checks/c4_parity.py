@@ -62,6 +62,7 @@ from __future__ import annotations
 import argparse
 import collections
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -642,6 +643,30 @@ def emitted_ops(tokens: list[Token]) -> set[str]:
     return ops
 
 
+def tracked_cases(root: Path, corpus_dir: Path) -> list[Path]:
+    """The corpus cases git tracks, in path order.
+
+    The report names the cases that prove each row, so it must describe the
+    committed corpus: a case that is still being written, or a probe left in
+    the tree, would otherwise move the report and fail the check for a reason
+    that is not in the change.
+    """
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", str(corpus_dir.relative_to(root))],
+            cwd=root,
+            capture_output=True,
+            check=True,
+        ).stdout.decode()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"c4-parity: git cannot list {CORPUS_DIR}: {error}")
+    return sorted(
+        path
+        for path in (root / name for name in listed.split("\0") if name)
+        if path.suffix == ".tjs" and path.is_file()
+    )
+
+
 def read_case(path: Path) -> set[str]:
     """The instructions a corpus case provably runs."""
     return emitted_ops(executed(lex(path.read_text(encoding="utf-8"))))
@@ -1125,7 +1150,7 @@ def build_matrix(root: Path) -> tuple[list[Row], list[Finding], dict[str, int]]:
     corpus_dir = root / CORPUS_DIR
     if not corpus_dir.is_dir():
         raise SystemExit(f"c4-parity: {CORPUS_DIR} is missing; there is no proof corpus")
-    cases = sorted(corpus_dir.rglob("*.tjs"))
+    cases = tracked_cases(root, corpus_dir)
     if not cases:
         raise SystemExit(f"c4-parity: {CORPUS_DIR} holds no corpus case")
     for path in cases:

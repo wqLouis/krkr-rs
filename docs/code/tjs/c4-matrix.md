@@ -16,7 +16,7 @@ place; they are gaps, not coverage.
 | C++ name | Rust arm / site | Operands | Corpus case(s) | Other proof | Status |
 |---|---|---|---|---|---|
 | `VM_NOP` | crates/tjs/src/vm/runtime/exec/instruction.rs:1273 | `none` | none | unprovable: the front end emits it only as padding after a superclass getter's RET (codegen/extends.rs); no script path reaches it | unprovable |
-| `VM_CONST` | crates/tjs/src/vm/runtime/exec/instruction.rs:1275 | `Reg,Reg` | 346 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 41 script(s) [unknown: branch/class body] | covered |
+| `VM_CONST` | crates/tjs/src/vm/runtime/exec/instruction.rs:1275 | `Reg,Reg` | 345 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 41 script(s) [unknown: branch/class body] | covered |
 | `VM_CP` | crates/tjs/src/vm/runtime/exec/instruction.rs:1279 | `Reg,Reg` | 24 case(s): arrays/array_struct_assign_struct_detached.tjs, arrays/join_purge.tjs … | interpreter_ops: 11 script(s) [unknown: branch/class body] | covered |
 | `VM_CL` | crates/tjs/src/vm/runtime/exec/instruction.rs:1283 | `Reg` | 3 case(s): control/with_block.tjs, operators/decrement_void.tjs … | none | covered |
 | `VM_CCL` | crates/tjs/src/vm/runtime/exec/instruction.rs:1284 | `Reg,Plain` | none | unprovable: the front end emits no CCL; the opcode exists for a foreign bytecode stream (runtime/exec/decode.rs) | unprovable |
@@ -73,7 +73,7 @@ place; they are gaps, not coverage.
 | `VM_SRPD` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg,Reg,Reg` | 1 case(s): operators/compound_unsigned_shift_right_property.tjs | none | covered |
 | `VM_SRPI` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg,Reg,Reg` | 1 case(s): operators/compound_unsigned_shift_right_property.tjs | none | covered |
 | `VM_SRP` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg,Reg` | 1 case(s): operators/compound_unsigned_shift_right_property.tjs | none | covered |
-| `VM_ADD` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg` | 187 case(s): arrays/array_plus_array.tjs, arrays/assign_copies.tjs … | interpreter_ops: 17 script(s) [unknown: branch/class body] | covered |
+| `VM_ADD` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg` | 186 case(s): arrays/array_plus_array.tjs, arrays/assign_copies.tjs … | interpreter_ops: 17 script(s) [unknown: branch/class body] | covered |
 | `VM_ADDPD` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg,Reg,Reg` | 3 case(s): operators/compound_absent_member.tjs, operators/compound_add_property.tjs … | interpreter_ops: 1 script(s) [unknown: branch/class body] | covered |
 | `VM_ADDPI` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg,Reg,Reg` | 3 case(s): objects/array_compound_by_num.tjs, operators/compound_add_property.tjs … | interpreter_ops: 1 script(s) [unknown: branch/class body] | covered |
 | `VM_ADDP` | crates/tjs/src/vm/runtime/exec/instruction.rs:operator_of | `Reg,Reg,Reg` | 1 case(s): operators/compound_add_property.tjs | none | covered |
@@ -117,12 +117,12 @@ place; they are gaps, not coverage.
 | `VM_CALL` | crates/tjs/src/vm/runtime/exec/instruction.rs:1416 | `Reg,Reg+RegList` | 223 case(s): arrays/array_struct_assign_struct_detached.tjs, arrays/sort_comparator_boolean.tjs … | interpreter_ops: 81 script(s) [unknown: branch/class body] | covered |
 | `VM_CALLD` | crates/tjs/src/vm/runtime/exec/instruction.rs:1432 | `Reg,Reg,Reg+RegList` | 109 case(s): arrays/add_returns.tjs, arrays/array_struct_assign_bad_clear_flag.tjs … | interpreter_ops: 1 script(s) [unknown: branch/class body] | covered |
 | `VM_CALLI` | crates/tjs/src/vm/runtime/exec/instruction.rs:1440 | `Reg,Reg,Reg+RegList` | 2 case(s): objects/bound_method_in_container.tjs, objects/closure_loop_variable.tjs | interpreter_ops: 1 script(s) [unknown: branch/class body] | covered |
-| `VM_NEW` | crates/tjs/src/vm/runtime/exec/instruction.rs:1424 | `Reg,Reg+RegList` | 228 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 2 script(s) [unknown: branch/class body] | covered |
+| `VM_NEW` | crates/tjs/src/vm/runtime/exec/instruction.rs:1424 | `Reg,Reg+RegList` | 227 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 2 script(s) [unknown: branch/class body] | covered |
 | `VM_GPD` | crates/tjs/src/vm/runtime/exec/instruction.rs:1355 | `Reg,Reg,Reg` | 138 case(s): arrays/array_struct_assign_bad_clear_flag.tjs, arrays/array_struct_assign_struct_detached.tjs … | interpreter_ops: 16 script(s) [unknown: branch/class body] | covered |
 | `VM_SPD` | crates/tjs/src/vm/runtime/exec/instruction.rs:1383 | `Reg,Reg,Reg` | 1 case(s): objects/class_patch_base_binding.tjs | none | covered |
 | `VM_SPDE` | crates/tjs/src/vm/runtime/exec/instruction.rs:1384 | `Reg,Reg,Reg` | 60 case(s): arrays/count_write.tjs, control/delete_with_direct.tjs … | interpreter_ops: 9 script(s) [unknown: branch/class body] | covered |
 | `VM_SPDEH` | crates/tjs/src/vm/runtime/exec/instruction.rs:1385 | `Reg,Reg,Reg` | none | unprovable: there is no source-level emitter: codegen/opcode.rs:232 only defines the constant, the class-body writes choose SPD/SPDE/SPI/SPIE/SPDS/SPIS (codegen/objects.rs:389-404, codegen/emit.rs:292-300), and support is decode/runtime only (instruction.rs:1385, decode.rs:24-31, exec/mod.rs:2564-2567) | unprovable |
-| `VM_GPI` | crates/tjs/src/vm/runtime/exec/instruction.rs:1369 | `Reg,Reg,Reg` | 65 case(s): arrays/assign_copies.tjs, arrays/assign_then_change.tjs … | interpreter_ops: 5 script(s) [unknown: branch/class body] | covered |
+| `VM_GPI` | crates/tjs/src/vm/runtime/exec/instruction.rs:1369 | `Reg,Reg,Reg` | 64 case(s): arrays/assign_copies.tjs, arrays/assign_then_change.tjs … | interpreter_ops: 5 script(s) [unknown: branch/class body] | covered |
 | `VM_SPI` | crates/tjs/src/vm/runtime/exec/instruction.rs:1390 | `Reg,Reg,Reg` | 1 case(s): objects/dictionary_indirect_member_write.tjs | none | covered |
 | `VM_SPIE` | crates/tjs/src/vm/runtime/exec/instruction.rs:1391 | `Reg,Reg,Reg` | 57 case(s): arrays/array_plus_array.tjs, arrays/array_struct_assign_bad_clear_flag.tjs … | interpreter_ops: 7 script(s) [unknown: branch/class body] | covered |
 | `VM_GPDS` | crates/tjs/src/vm/runtime/exec/instruction.rs:1362 | `Reg,Reg,Reg` | 4 case(s): objects/forced_property_write.tjs, objects/property_reference_read.tjs … | interpreter_ops: 1 script(s) [unknown: branch/class body] | covered |
@@ -145,8 +145,8 @@ place; they are gaps, not coverage.
 | `VM_DEBUGGER` | crates/tjs/src/vm/runtime/exec/instruction.rs:1274 | `none` | 1 case(s): control/debugger_statement.tjs | interpreter_ops: 1 script(s) [unknown: branch/class body] | covered |
 | `FuncCall` | crates/tjs/src/vm/runtime/object.rs:625 | `CALL,CALLD,CALLI` | 327 case(s): arrays/add_returns.tjs, arrays/array_struct_assign_bad_clear_flag.tjs … | interpreter_ops: 81 script(s) | covered |
 | `FuncCallByNum` | crates/tjs/src/vm/runtime/object.rs:625 | `CALLI` | 2 case(s): objects/bound_method_in_container.tjs, objects/closure_loop_variable.tjs | interpreter_ops: 1 script(s) | covered |
-| `PropGet` | crates/tjs/src/vm/runtime/object.rs:314 | `GPD,GPI` | 164 case(s): arrays/array_struct_assign_bad_clear_flag.tjs, arrays/array_struct_assign_struct_detached.tjs … | interpreter_ops: 21 script(s) | covered |
-| `PropGetByNum` | crates/tjs/src/vm/runtime/object.rs:720 | `GPI` | 65 case(s): arrays/assign_copies.tjs, arrays/assign_then_change.tjs … | interpreter_ops: 5 script(s) | covered |
+| `PropGet` | crates/tjs/src/vm/runtime/object.rs:314 | `GPD,GPI` | 163 case(s): arrays/array_struct_assign_bad_clear_flag.tjs, arrays/array_struct_assign_struct_detached.tjs … | interpreter_ops: 21 script(s) | covered |
+| `PropGetByNum` | crates/tjs/src/vm/runtime/object.rs:720 | `GPI` | 64 case(s): arrays/assign_copies.tjs, arrays/assign_then_change.tjs … | interpreter_ops: 5 script(s) | covered |
 | `PropSet` | crates/tjs/src/vm/runtime/object.rs:378 | `SPD,SPDE,SPI,SPIE` | 115 case(s): arrays/array_plus_array.tjs, arrays/array_struct_assign_bad_clear_flag.tjs … | interpreter_ops: 16 script(s) | covered |
 | `PropSetByNum` | crates/tjs/src/vm/runtime/object.rs:735 | `SPIE` | 57 case(s): arrays/array_plus_array.tjs, arrays/array_struct_assign_bad_clear_flag.tjs … | interpreter_ops: 7 script(s) | covered |
 | `GetCount` | unknown | `—` | none | unprovable: no C++ executor opcode and no ABI entry calls iTJSDispatch2::GetCount; only internal wrapper closures in tjsObject.cpp:162, tjsInterCodeExec.cpp:302-315 and tjsObjectExtendable.cpp:110; our Dispatch has no count method | unprovable |
@@ -159,8 +159,8 @@ place; they are gaps, not coverage.
 | `InvalidateByNum` | crates/tjs/src/vm/runtime/object.rs:603 | `INV` | 6 case(s): control/invalidate_class_call.tjs, control/invalidate_dictionary.tjs … | interpreter_ops: 1 script(s) | covered |
 | `IsValid` | crates/tjs/src/vm/runtime/object.rs:600 | `CHKINV` | 2 case(s): control/invalidate_dictionary.tjs, operators/unary_invalidate_integer.tjs | interpreter_ops: 1 script(s) | covered |
 | `IsValidByNum` | crates/tjs/src/vm/runtime/object.rs:600 | `CHKINV` | 2 case(s): control/invalidate_dictionary.tjs, operators/unary_invalidate_integer.tjs | interpreter_ops: 1 script(s) | covered |
-| `CreateNew` | crates/tjs/src/vm/runtime/object.rs:672 | `NEW` | 228 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 2 script(s) | covered |
-| `CreateNewByNum` | crates/tjs/src/vm/runtime/object.rs:672 | `NEW` | 228 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 2 script(s) | covered |
+| `CreateNew` | crates/tjs/src/vm/runtime/object.rs:672 | `NEW` | 227 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 2 script(s) | covered |
+| `CreateNewByNum` | crates/tjs/src/vm/runtime/object.rs:672 | `NEW` | 227 case(s): arrays/add_returns.tjs, arrays/array_plus_array.tjs … | interpreter_ops: 2 script(s) | covered |
 | `IsInstanceOf` | crates/tjs/src/vm/runtime/object.rs:468 | `CHKINS` | 11 case(s): exceptions/exception_instanceof.tjs, exceptions/exception_subclass.tjs … | none | covered |
 | `IsInstanceOfByNum` | crates/tjs/src/vm/runtime/object.rs:468 | `CHKINS` | 11 case(s): exceptions/exception_instanceof.tjs, exceptions/exception_subclass.tjs … | none | covered |
 | `Operation` | crates/tjs/src/vm/runtime/object.rs:703 | `ADD_P,ADD_PD,ADD_PI,DIV_P,DIV_PD,DIV_PI,IDIV_P,IDIV_PD,IDIV_PI,MOD_P,MOD_PD,MOD_PI,MUL_P,MUL_PD,MUL_PI,SUB_P,SUB_PD,SUB_PI` | 10 case(s): objects/array_compound_by_num.tjs, operators/compound_absent_member.tjs … | interpreter_ops: 3 script(s) | covered |
