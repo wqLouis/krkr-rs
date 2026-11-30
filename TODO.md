@@ -903,9 +903,11 @@ native OS popup would be a deliberate divergence, and Linux has nothing to call
   cliff. The fix is a search that keeps the order and advances through it, so
   it changes the engine's hit-test contract and belongs in its own change.
 * **The deferred input queue grows without bound.** The dispatch budget is
-  wall-clock time (4 ms) and the queue replays in arrival order and never
-  drops an event, so arrivals that outpace the budget accumulate; the queue's
-  own per-frame cost is linear in its length. A storm of 1000 moves takes 26
+  wall-clock time and the queue replays in arrival order and never drops an
+  event, so with a finite budget arrivals that outpace it accumulate; the
+  queue's own per-frame cost is linear in its length. The default budget is
+  now unlimited, so the queue drains every frame and only an adapter built
+  with `with_dispatch_budget` can defer at all. A storm of 1000 moves takes 26
   frames to drain at the default budget.
 * **The move event's discardable mechanics are not readable in the vendored
   tree.** The reference marks the window's move event discardable

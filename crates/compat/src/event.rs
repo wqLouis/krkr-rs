@@ -22,7 +22,6 @@ use crate::engine_api::Scene;
 use platform::{InputEvent, MouseButton, PlatformEvent};
 use tjs::TjsValue;
 
-use crate::native_util::object_is_valid;
 use crate::natives::input::shift_state::{TVP_SS_ALT, TVP_SS_CTRL, TVP_SS_SHIFT};
 use crate::natives::input::{MOUSE_CLICK_MAX_MOVE, mouse_button, shift_flags, vk_from_physical};
 use crate::natives::visual::{ObjectKind, duplicate_object};
@@ -50,12 +49,13 @@ impl TjsEvent {
     /// (`reference/cpp/core/visual/LayerIntf.cpp:3844-3877`,
     /// `reference/cpp/core/visual/LayerIntf.cpp:10294-10319`). Every other
     /// input event carries the same arguments to both.
-    fn window_args(&self) -> Vec<EventValue> {
-        match self.name {
-            "onKeyDown" | "onKeyUp" => self.args.iter().take(2).cloned().collect(),
-            "onKeyPress" => self.args.iter().take(1).cloned().collect(),
-            _ => self.args.clone(),
-        }
+    fn window_args(&self) -> &[EventValue] {
+        let count = match self.name {
+            "onKeyDown" | "onKeyUp" => 2,
+            "onKeyPress" => 1,
+            _ => self.args.len(),
+        };
+        &self.args[..count.min(self.args.len())]
     }
 }
 
@@ -103,15 +103,12 @@ impl Default for EventAdapter {
 }
 
 impl EventAdapter {
-    /// The wall-clock time one frame may spend dispatching events.
+    /// The default dispatch budget.
     ///
-    /// This is a presentation policy, not a compatibility rule: a frame
-    /// that collects a flood of events dispatches as many of them as fit in
-    /// the budget and defers the rest to the next frame, so one frame
-    /// cannot spend seconds in the event loop. The budget is a quarter of a
-    /// 60 fps frame, which leaves the rest of the frame for the
-    /// presentation, and it is far above the cost of ordinary input.
-    pub const DEFAULT_DISPATCH_BUDGET: Duration = Duration::from_millis(4);
+    /// The default adapter drains the frame's whole event batch. A caller that
+    /// needs a bounded dispatch slice uses
+    /// [`EventAdapter::with_dispatch_budget`].
+    pub const DEFAULT_DISPATCH_BUDGET: Duration = Duration::MAX;
 
     /// Create an adapter.
     pub fn new() -> Self {
@@ -266,40 +263,31 @@ impl EventAdapter {
     ///
     /// This is the batch entry point the VM host's frame body uses: every
     /// event is applied to the L2 input state, mapped and delivered, in the
-    /// order the platform produced it. Two of the deliveries are narrowed:
+    /// order the platform produced them. Two of the deliveries are narrowed:
     ///
     /// * the window's `onMouseMove` is posted discardable, so a newer move of
-    ///   the batch replaces the pending one and the window's handler runs once,
-    ///   with the newest position;
+    ///   the new batch replaces the pending one and the window's handler runs
+    ///   once, with the newest position;
     /// * the layer's `onMouseMove` fires only when the pointer position changed
     ///   since the previous move; the hit test still runs on every move.
     ///
-    /// Every other event is delivered as it arrived.
+    /// Deferred moves have already waited a frame and each reaches the window.
     ///
-    /// The frame stops dispatching when its dispatch time reaches the
-    /// budget (see [`EventAdapter::with_dispatch_budget`]). The events that
-    /// did not fit stay queued and the next call delivers them **first**, in
-    /// the same order, so the delivery order is the arrival order. The
-    /// budget is checked after an event was dispatched, so every frame
-    /// delivers at least one event and no event waits forever.
+    /// The default adapter drains the whole batch. A caller-provided finite
+    /// budget stops the frame after an event was dispatched and keeps the
+    /// rest queued for the next call, oldest first.
     pub fn dispatch_frame(
         &mut self,
         ctx: &mut CompatCtx,
         events: &[PlatformEvent],
     ) -> Result<(), CompatError> {
-        let started = Instant::now();
+        let started = (self.dispatch_budget != Duration::MAX).then(|| Instant::now());
         // The events the last frame did not dispatch come first.
         let mut deferred = std::mem::take(&mut self.deferred);
         let deferred_len = deferred.len();
-        // The window's move event is discardable: the pending move event is
-        // dropped when a newer one arrives, so only the newest move of the
-        // frame reaches the window. The position of that move in the frame's
-        // batch is the one the window sees.
-        let last_move = events
-            .iter()
-            .rposition(is_move_event)
-            .map(|index| deferred_len + index)
-            .or_else(|| deferred.iter().rposition(is_move_event));
+        // Only moves in the new batch replace one another. A move already in
+        // the deferred queue is delivered even when the budget stops the frame.
+        let last_move = events.iter().rposition(is_move_event);
         let mut queued = 0;
         let mut index = 0;
         loop {
@@ -310,12 +298,6 @@ impl EventAdapter {
             } else {
                 break;
             };
-            // The event's position in the frame's batch.
-            let position = if queued < deferred_len {
-                queued
-            } else {
-                deferred_len + index
-            };
             self.apply_input_event(ctx, event);
             if let Some(mapped) = self.map(event) {
                 // The layer's move event fires only when the pointer position
@@ -325,7 +307,7 @@ impl EventAdapter {
                 self.dispatch_event(
                     ctx,
                     &mapped,
-                    Some(position) == last_move,
+                    queued < deferred_len || Some(index) == last_move,
                     deliver_layer_move,
                 )?;
             }
@@ -336,7 +318,7 @@ impl EventAdapter {
             }
             // The budget is checked after the dispatch, so a frame always
             // delivers at least one event.
-            if started.elapsed() >= self.dispatch_budget {
+            if started.is_some_and(|started| started.elapsed() >= self.dispatch_budget) {
                 break;
             }
         }
@@ -416,9 +398,16 @@ impl EventAdapter {
         // The window that receives the event is resolved once: the window
         // delivery, the enter a move posts and the click a release posts all
         // go to the same window. The pointer belongs to the window that owns
-        // the layer it hit; without a hit it belongs to the topmost window.
+        // the layer it hit; a leave uses the last entered layer's window; a
+        // window-only event belongs to the topmost window.
         let window = pointer_layer
             .and_then(|id| layer_window(ctx, id))
+            .or_else(|| {
+                (event.name == "onMouseLeave")
+                    .then(|| last_mouse_layer(ctx))
+                    .flatten()
+                    .and_then(|id| layer_window(ctx, id))
+            })
             .or_else(|| top_window(ctx));
 
         // The window receives every mapped event but its move event, which
@@ -427,12 +416,14 @@ impl EventAdapter {
         if let Some(id) = window
             && (event.name != "onMouseMove" || deliver_window_move)
         {
-            deliver_checked(ctx, event.name, &event.window_args(), Target::Window(id));
+            deliver_checked(ctx, event.name, event.window_args(), Target::Window(id));
         }
 
         // The layer receives the input events that hit it or have focus.
         let layer = match event.name {
-            "onKeyDown" | "onKeyUp" | "onKeyPress" | "onMouseWheel" => focused_layer(ctx),
+            "onKeyDown" | "onKeyUp" | "onKeyPress" | "onMouseWheel" => {
+                window.and_then(|window| focused_layer(ctx, window))
+            }
             name if is_pointer_event(name) => pointer_layer,
             "onTouchDown" | "onTouchMove" | "onTouchUp" => self.touch_layer(ctx, event),
             _ => None,
@@ -467,15 +458,16 @@ impl EventAdapter {
         if matches!(event.name, "onMouseMove" | "onMouseDown") {
             track_layer_enter_leave(ctx, layer);
         } else if event.name == "onMouseLeave" {
-            track_layer_enter_leave(ctx, None);
+            if active_capture_layer(ctx).is_none() {
+                track_layer_enter_leave(ctx, None);
+            }
             set_pointer_inside(ctx, false);
         }
 
         if let Some(id) = layer
             && deliver_layer_move
         {
-            let args = self.layer_args(ctx, event, id);
-            deliver_checked(ctx, event.name, &args, Target::Layer(id));
+            deliver_layer_checked(ctx, event, id);
         }
 
         // A pointer move that re-enters the window posts the window-level
@@ -493,52 +485,13 @@ impl EventAdapter {
             && let Some(click) = self.click_event(ctx, event)
         {
             if let Some(id) = pointer_layer {
-                let args = self.layer_args(ctx, &click, id);
-                deliver_checked(ctx, click.name, &args, Target::Layer(id));
+                deliver_layer_checked(ctx, &click, id);
             }
             if let Some(id) = window {
                 deliver_checked(ctx, click.name, &click.args, Target::Window(id));
             }
         }
         Ok(())
-    }
-
-    /// The layer-level argument list for `event`, converting the pointer
-    /// position from window coordinates into the layer's own coordinates by
-    /// subtracting the offset to the primary layer. The window handler keeps
-    /// the window coordinates.
-    fn layer_args(&self, ctx: &CompatCtx, event: &TjsEvent, layer_id: u32) -> Vec<EventValue> {
-        if !matches!(
-            event.name,
-            "onMouseMove"
-                | "onMouseDown"
-                | "onMouseUp"
-                | "onClick"
-                | "onDoubleClick"
-                | "onTouchDown"
-                | "onTouchMove"
-                | "onTouchUp"
-        ) {
-            return event.args.clone();
-        }
-        let mut args = event.args.clone();
-        let (Some(x), Some(y)) = (args.first().cloned(), args.get(1).cloned()) else {
-            return args;
-        };
-        let (local_x, local_y) = match (x, y) {
-            (EventValue::Int(x), EventValue::Int(y)) => {
-                let (local_x, local_y) = to_layer_local_int(ctx, layer_id, x, y);
-                (EventValue::Int(local_x), EventValue::Int(local_y))
-            }
-            (EventValue::Real(x), EventValue::Real(y)) => {
-                let (local_x, local_y) = to_layer_local(ctx, layer_id, x, y);
-                (EventValue::Real(local_x), EventValue::Real(local_y))
-            }
-            _ => return args,
-        };
-        args[0] = local_x;
-        args[1] = local_y;
-        args
     }
 
     /// The layer a touch event targets, honouring the touch capture
@@ -602,6 +555,9 @@ impl EventAdapter {
         };
         let button = mouse_button(index)?;
         let state = input(ctx)?;
+        if !state.is_button_released(button) {
+            return None;
+        }
         let count = state.button_click_count(button);
         if count == 0 {
             return None;
@@ -690,11 +646,7 @@ fn pointer_moved(ctx: &CompatCtx, event: &TjsEvent) -> bool {
 
 /// Resolve a pointer event's layer, honouring the mouse capture.
 fn resolve_pointer(ctx: &CompatCtx, name: &str) -> Option<u32> {
-    let stored = capture_layer(ctx);
-    let captured = stored.filter(|id| scene(ctx).is_some_and(|scene| scene.layer(*id).is_some()));
-    if stored.is_some() && captured.is_none() {
-        set_capture_layer(ctx, None);
-    }
+    let captured = active_capture_layer(ctx);
     let hit = captured.or_else(|| {
         let (x, y) = pointer(ctx)?;
         hit_layer(ctx, x, y)
@@ -846,10 +798,13 @@ fn touch_hit(ctx: &CompatCtx, event: &TjsEvent) -> Option<u32> {
     hit_layer(ctx, x.round() as i32, y.round() as i32)
 }
 
-/// The focused layer of the first window.
-fn focused_layer(ctx: &CompatCtx) -> Option<u32> {
-    let window = scene(ctx)?.windows.first()?;
-    window.focused_layer
+/// The focused layer of `window`.
+fn focused_layer(ctx: &CompatCtx, window: u32) -> Option<u32> {
+    scene(ctx)?
+        .windows
+        .iter()
+        .find(|candidate| candidate.id == window)
+        .and_then(|candidate| candidate.focused_layer)
 }
 
 /// The topmost visible window's id.
@@ -913,6 +868,23 @@ fn any_mouse_button_down(ctx: &CompatCtx) -> bool {
         || input.is_button_down(MouseButton::Middle)
 }
 
+/// The layer that captured the mouse, if it is still in the scene.
+fn active_capture_layer(ctx: &CompatCtx) -> Option<u32> {
+    let stored = capture_layer(ctx);
+    let captured = stored.filter(|id| scene(ctx).is_some_and(|scene| scene.layer(*id).is_some()));
+    if stored.is_some() && captured.is_none() {
+        set_capture_layer(ctx, None);
+    }
+    captured
+}
+
+/// The layer that last received `onMouseEnter`.
+fn last_mouse_layer(ctx: &CompatCtx) -> Option<u32> {
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    services.state::<InputDispatchState>().last_mouse_layer
+}
+
 /// Whether the pointer is currently inside the window.
 fn pointer_inside(ctx: &CompatCtx) -> bool {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
@@ -954,15 +926,11 @@ fn track_layer_enter_leave(ctx: &CompatCtx, new_layer: Option<u32>) {
     services.state::<InputDispatchState>().last_mouse_layer = new_layer;
 }
 
-/// Sum of the rect offsets of `layer_id` and its non-primary ancestors.
-fn layer_primary_offset(ctx: &CompatCtx, layer_id: u32) -> (i64, i64) {
-    let Some(scene) = scene(ctx) else {
-        return (0, 0);
-    };
+fn primary_offset(scene: &Scene, layer_id: u32) -> (i64, i64) {
     let mut offset = (0i64, 0i64);
     let mut current = scene.layer(layer_id);
     while let Some(layer) = current {
-        if layer.parent.is_none() {
+        if layer.is_primary {
             break;
         }
         offset.0 += i64::from(layer.rect.x);
@@ -970,23 +938,6 @@ fn layer_primary_offset(ctx: &CompatCtx, layer_id: u32) -> (i64, i64) {
         current = layer.parent.and_then(|parent| scene.layer(parent));
     }
     offset
-}
-
-/// Convert a window-space point into `layer_id`'s coordinate space.
-///
-/// Mirrors the reference `FromPrimaryCoordinates`: each layer's rect offset
-/// is subtracted while walking up the parent chain
-/// (`reference/cpp/core/visual/LayerIntf.cpp:2282-2297`).
-fn to_layer_local(ctx: &CompatCtx, layer_id: u32, x: f64, y: f64) -> (f64, f64) {
-    let (offset_x, offset_y) = layer_primary_offset(ctx, layer_id);
-    (x - offset_x as f64, y - offset_y as f64)
-}
-
-/// Integer form of [`to_layer_local`], matching the reference's integer
-/// coordinate subtraction exactly.
-fn to_layer_local_int(ctx: &CompatCtx, layer_id: u32, x: i64, y: i64) -> (i64, i64) {
-    let (offset_x, offset_y) = layer_primary_offset(ctx, layer_id);
-    (x - offset_x, y - offset_y)
 }
 
 /// The layer that captured the mouse, if any.
@@ -1005,7 +956,61 @@ fn set_capture_layer(ctx: &CompatCtx, layer: Option<u32>) {
 
 /// Deliver a mapped event and report a missing or throwing handler.
 fn deliver_checked(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Target) {
-    if let Err(error) = deliver(ctx, name, args, target) {
+    let result = deliver_with(ctx, name, target, || {
+        args.iter().map(event_value_to_tjs).collect()
+    });
+    report_delivery(name, result);
+}
+
+/// Deliver a layer event with its first two positional arguments in layer coordinates.
+fn deliver_layer_checked(ctx: &CompatCtx, event: &TjsEvent, layer_id: u32) {
+    let positional = matches!(
+        event.name,
+        "onMouseMove"
+            | "onMouseDown"
+            | "onMouseUp"
+            | "onClick"
+            | "onDoubleClick"
+            | "onTouchDown"
+            | "onTouchMove"
+            | "onTouchUp"
+    );
+    let result = deliver_with(ctx, event.name, Target::Layer(layer_id), || {
+        if positional {
+            layer_event_values(ctx, event, layer_id)
+        } else {
+            event.args.iter().map(event_value_to_tjs).collect()
+        }
+    });
+    report_delivery(event.name, result);
+}
+
+fn layer_event_values(ctx: &CompatCtx, event: &TjsEvent, layer_id: u32) -> Vec<TjsValue> {
+    match (event.args.first(), event.args.get(1)) {
+        (Some(EventValue::Int(x)), Some(EventValue::Int(y))) => {
+            let (offset_x, offset_y) =
+                scene(ctx).map_or((0, 0), |scene| primary_offset(&scene, layer_id));
+            let mut values = Vec::with_capacity(event.args.len());
+            values.push(TjsValue::Integer(x.saturating_sub(offset_x)));
+            values.push(TjsValue::Integer(y.saturating_sub(offset_y)));
+            values.extend(event.args.iter().skip(2).map(event_value_to_tjs));
+            values
+        }
+        (Some(EventValue::Real(x)), Some(EventValue::Real(y))) => {
+            let (offset_x, offset_y) =
+                scene(ctx).map_or((0, 0), |scene| primary_offset(&scene, layer_id));
+            let mut values = Vec::with_capacity(event.args.len());
+            values.push(TjsValue::Real(*x - offset_x as f64));
+            values.push(TjsValue::Real(*y - offset_y as f64));
+            values.extend(event.args.iter().skip(2).map(event_value_to_tjs));
+            values
+        }
+        _ => event.args.iter().map(event_value_to_tjs).collect(),
+    }
+}
+
+fn report_delivery(name: &str, result: Result<(), String>) {
+    if let Err(error) = result {
         if is_missing_member(&error) {
             log::debug!("event adapter: {name} has no handler ({error})");
         } else if !is_invalid_object(&error) {
@@ -1016,7 +1021,10 @@ fn deliver_checked(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Tar
 
 /// Call `name` on the target's registered script object with `args` as
 /// positional arguments.
-fn deliver(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Target) -> Result<(), String> {
+fn deliver_with<F>(ctx: &CompatCtx, name: &str, target: Target, values: F) -> Result<(), String>
+where
+    F: FnOnce() -> Vec<TjsValue>,
+{
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let host = unsafe { ctx.engine() };
     let (kind, id) = match target {
@@ -1026,11 +1034,16 @@ fn deliver(ctx: &CompatCtx, name: &str, args: &[EventValue], target: Target) -> 
     let Some(object) = duplicate_object(ctx, host, kind, id) else {
         return Err(format!("event target {id} has no script object"));
     };
-    if !object_is_valid(host, &object) {
+    if invalidated_answer(host.is_valid(object.raw_id())) {
         return Ok(());
     }
-    let values: Vec<TjsValue> = args.iter().map(event_value_to_tjs).collect();
+    let values = values();
     host.call_member(object.raw_id(), name, &values).map(|_| ())
+}
+
+/// Whether the engine answered that the target was invalidated.
+fn invalidated_answer(answer: Result<bool, String>) -> bool {
+    matches!(answer, Ok(false))
 }
 
 /// Whether a member call failed because the member is absent.
@@ -1143,6 +1156,7 @@ fn mouse_button_code(button: MouseButton) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_api::Rect;
 
     /// Both executors' invalid-object spellings name the rule; no other
     /// failure is mistaken for it.
@@ -1158,5 +1172,77 @@ mod tests {
         assert!(!is_invalid_object(
             "Not a function or invalid method/property type"
         ));
+    }
+
+    /// A failed validity question is not an invalidated-object answer.
+    ///
+    /// reference/krkr2/cpp/core/base/EventIntf.cpp:97-99 — only a target whose
+    /// validity answer is false is dropped.
+    #[test]
+    fn only_a_known_invalid_answer_drops_the_target() {
+        assert!(invalidated_answer(Ok(false)));
+        assert!(!invalidated_answer(Ok(true)));
+        assert!(!invalidated_answer(Err("the object is not known".into())));
+    }
+
+    /// The window receives the whole argument list except for the key prefixes.
+    ///
+    /// reference/krkr2/cpp/core/visual/WindowIntf.cpp:984-1010,1130-1160 — the
+    /// window key handlers take two arguments and `onKeyPress` takes one.
+    #[test]
+    fn the_window_argument_list_is_a_borrowed_prefix() {
+        let key = TjsEvent {
+            name: "onKeyDown",
+            args: vec![EventValue::Int(13), EventValue::Int(1), EventValue::Int(1)],
+        };
+        assert_eq!(
+            key.window_args(),
+            &[EventValue::Int(13), EventValue::Int(1)]
+        );
+
+        let press = TjsEvent {
+            name: "onKeyPress",
+            args: vec![EventValue::Str("x".into()), EventValue::Int(1)],
+        };
+        assert_eq!(press.window_args(), &[EventValue::Str("x".into())]);
+
+        let short = TjsEvent {
+            name: "onKeyUp",
+            args: vec![EventValue::Int(13)],
+        };
+        assert_eq!(short.window_args(), &[EventValue::Int(13)]);
+    }
+
+    /// A non-primary root contributes its own rectangle to layer-local input coordinates.
+    ///
+    /// reference/krkr2/cpp/core/visual/LayerIntf.cpp:2282-2300 —
+    /// `FromPrimaryCoordinates` subtracts every non-primary layer's rect.
+    #[test]
+    fn a_non_primary_root_contributes_its_own_offset() {
+        let mut scene = Scene::default();
+        let window = scene.add_window("input", (320, 240));
+        let primary = scene.add_layer(window, None);
+        scene
+            .layer_mut(primary)
+            .expect("the primary layer")
+            .is_primary = true;
+        let root = scene.add_layer(window, None);
+        scene.layer_mut(root).expect("the root layer").rect = Rect::new(40, 30, 100, 50);
+        let child = scene.add_layer(window, Some(root));
+        scene.layer_mut(child).expect("the child layer").rect = Rect::new(5, 7, 20, 20);
+
+        assert_eq!(primary_offset(&scene, primary), (0, 0));
+        assert_eq!(primary_offset(&scene, root), (40, 30));
+        // reference/krkr2/cpp/core/visual/LayerIntf.cpp:2282-2300
+        assert_eq!(primary_offset(&scene, child), (45, 37));
+    }
+
+    /// The production adapter drains the input queue rather than deferring it by wall clock.
+    ///
+    /// reference/krkr2/cpp/core/base/EventIntf.cpp:436-460 — the input queue is
+    /// drained in arrival order before normal script events are delivered.
+    #[test]
+    fn the_default_adapter_drains_the_whole_input_batch() {
+        assert_eq!(EventAdapter::DEFAULT_DISPATCH_BUDGET, Duration::MAX);
     }
 }
