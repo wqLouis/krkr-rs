@@ -1,0 +1,13 @@
+// A method stored in a container keeps the receiver it carried.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:179-199
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:222-227
+class Runner {
+    function run() { report(); }
+    function report() { global.hits = global.hits + 1; }
+}
+global.hits = 0;
+var runner = new Runner();
+var callbacks = [];
+callbacks.add(runner.run);
+callbacks[0]();
+out = global.hits;

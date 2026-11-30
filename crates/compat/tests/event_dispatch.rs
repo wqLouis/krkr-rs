@@ -47,6 +47,75 @@ fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
 use api::host::TouchPhase;
 use common::{Env, vm_lock};
 use platform::{InputEvent, MouseButton, PhysicalKey, PlatformEvent};
+use tjs::MemberRead;
+
+/// A handler assigned to a constructed native `Window` is the member a named
+/// dispatch resolves, on both executors.
+///
+/// `tTJSCustomObject::FuncCall` finds the member on the object before the class
+/// chain (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1200-1229`), and the
+/// window's `onMouseMove` is the named target the input adapter calls
+/// (`reference/krkr2/cpp/core/visual/WindowIntf.cpp:1023-1035`).
+#[test]
+fn a_runtime_assigned_window_handler_is_resolved_by_named_dispatch() {
+    let _lock = vm_lock();
+    const SCRIPT: &str = r#"
+var w = new Window();
+global.directHits = 0;
+global.dispatchedHits = 0;
+w.onMouseMove = function(x, y, shift) {
+    global.directHits = global.directHits + 1;
+    global.dispatchedHits = global.dispatchedHits + 1;
+};
+w.onMouseMove(1, 2, 0);
+global.directResult = global.dispatchedHits;
+global.dispatchedHits = 0;
+"#;
+
+    for compiled in [true, false] {
+        let env = Env::new();
+        if compiled {
+            env.run_cpp(SCRIPT);
+        } else {
+            env.run_rust(SCRIPT);
+        }
+        let read = |expression| {
+            if compiled {
+                env.eval_int(expression)
+            } else {
+                env.eval_rust_int(expression)
+            }
+        };
+        assert_eq!(read("global.directResult"), 1, "compiled={compiled}");
+
+        let global = env.engine().global_object().expect("global object");
+        let MemberRead::Object(window) = env
+            .engine()
+            .member_read(global.raw_id(), "w")
+            .expect("script window")
+        else {
+            panic!("the script global w is not an object");
+        };
+        env.engine()
+            .call_member(
+                window.raw_id(),
+                "onMouseMove",
+                &[
+                    tjs::TjsValue::Integer(5),
+                    tjs::TjsValue::Integer(6),
+                    tjs::TjsValue::Integer(0),
+                ],
+            )
+            .expect("named host call");
+        assert_eq!(read("global.dispatchedHits"), 1, "compiled={compiled}");
+
+        env.dispatch_events(&[PlatformEvent::Input(InputEvent::PointerMoved {
+            x: 3.0,
+            y: 4.0,
+        })]);
+        assert_eq!(read("global.dispatchedHits"), 2, "compiled={compiled}");
+    }
+}
 
 /// A pointer press is delivered to the layer under the cursor with the
 /// reference positional arguments `(x, y, button, shift)`, and the release

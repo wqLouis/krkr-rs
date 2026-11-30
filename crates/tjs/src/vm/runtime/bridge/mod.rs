@@ -107,6 +107,8 @@ pub struct GlobalMembers {
     /// dictionary anchor; the key is its address and its receiver's, like
     /// `anchors`.
     functions: RefCell<HashMap<(usize, usize), Rc<DetachedValue>>>,
+    /// The receiver each published native function keeps for its Rust context.
+    function_receivers: RefCell<HashMap<Tjs2ValueId, Rc<dyn Dispatch>>>,
     /// The global object of this scope, once its first script call made it.
     global: RefCell<Option<Rc<GlobalObject>>>,
     /// The number of times this scope entered the engine.
@@ -144,6 +146,7 @@ impl GlobalMembers {
             next_host: Cell::new(1),
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
+            function_receivers: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
             crossings: Rc::new(Cell::new(0)),
         }
@@ -160,6 +163,7 @@ impl GlobalMembers {
             next_host: Cell::new(1),
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
+            function_receivers: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
             crossings: Rc::clone(&root.crossings),
         }
@@ -228,6 +232,16 @@ impl GlobalMembers {
     /// The function value a callable Rust object already has, when it has one.
     fn cached_function(&self, key: (usize, usize)) -> Option<Rc<DetachedValue>> {
         self.functions.borrow().get(&key).cloned()
+    }
+
+    /// The receiver a published native function keeps, when it has one.
+    fn function_receiver(&self, id: Tjs2ValueId) -> Option<Rc<dyn Dispatch>> {
+        self.function_receivers.borrow().get(&id).cloned()
+    }
+
+    /// Remembers the receiver a published native function keeps.
+    fn cache_function_receiver(&self, id: Tjs2ValueId, receiver: Rc<dyn Dispatch>) {
+        self.function_receivers.borrow_mut().insert(id, receiver);
     }
 
     /// Remembers the function value a callable Rust object published.
@@ -373,6 +387,8 @@ pub struct CHandle {
     /// The Rust object this handle stands in front of, when it is a proxy for
     /// one that crossed into the engine.
     host: Option<Rc<dyn Dispatch>>,
+    /// The receiver a published native function keeps for its Rust context.
+    receiver: Option<Rc<dyn Dispatch>>,
     /// Whether the engine object is an anchor, whose dictionary members only
     /// mirror the Rust object's.
     mirror: bool,
@@ -508,6 +524,9 @@ impl CHandle {
         // object does not hold is looked for on the anchor, whose dictionary
         // members are only the copy the object published.
         let mirror = token.is_some();
+        let receiver = engine
+            .find_retained_id(id)
+            .and_then(|canonical| root.function_receiver(canonical));
         let log = globals.log().or_else(|| root.log());
         Ok(Self {
             retained: Rc::new(value),
@@ -517,6 +536,7 @@ impl CHandle {
             root: Rc::downgrade(root),
             crossings: Rc::clone(&root.crossings),
             host,
+            receiver,
             mirror,
             log,
         })
@@ -544,24 +564,63 @@ impl CHandle {
     /// its own, so the call entry hands the caller's receiver to a function it
     /// answers.
     pub(super) fn anchored_member(&self, name: &TjsString) -> Option<Variant> {
-        let root = self.root().ok()?;
+        let root = match self.root() {
+            Ok(root) => root,
+            Err(error) => {
+                self.report(&error);
+                return None;
+            }
+        };
         if !root.has_hosts() {
             return None;
         }
-        let shape = self
-            .engine
-            .member_read_exact(
-                self.id(),
-                &name.to_string(),
-                crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
-            )
-            .ok()?;
-        let MemberShape::Object(object) = shape else {
-            return None;
+        let shape = match self.engine.member_read_exact(
+            self.id(),
+            &name.to_string(),
+            crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
+        ) {
+            Ok(shape) => shape,
+            Err(error) => {
+                self.report(&ObjectError::Engine(TjsString::from(error)));
+                return None;
+            }
         };
-        let handle = CHandle::with_root(self.engine.clone(), object, root).ok()?;
-        handle.host.as_ref()?;
-        Some(object_value(handle))
+        let value = match shape {
+            MemberShape::Object(object) => {
+                let handle = match CHandle::with_root(self.engine.clone(), object, root) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        self.report(&error);
+                        return None;
+                    }
+                };
+                handle.host.as_ref()?;
+                object_value(handle)
+            }
+            MemberShape::BoundObject(object, receiver) => {
+                let handle = match CHandle::with_root(self.engine.clone(), object, root.clone()) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        self.report(&error);
+                        return None;
+                    }
+                };
+                handle.host.as_ref()?;
+                match bound_object_value(handle, receiver, &root) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.report(&error);
+                        return None;
+                    }
+                }
+            }
+            MemberShape::Absent
+            | MemberShape::Void
+            | MemberShape::Null
+            | MemberShape::Octet(_)
+            | MemberShape::Scalar(_) => return None,
+        };
+        Some(value)
     }
 
     /// The engine the object belongs to.
@@ -960,15 +1019,37 @@ fn object_value(handle: CHandle) -> Variant {
     // an instance run on the frame's `this`, which is the instance. Every
     // other engine object is its own receiver.
     let own_receiver = handle.context().is_none() && !handle.class_names().is_empty();
+    let published_receiver = handle.receiver.clone();
     let object: Rc<dyn Dispatch> = match handle.host.clone() {
         Some(host) => host,
         None => Rc::new(handle),
     };
-    if own_receiver {
-        Variant::Object(Closure::bound(object))
-    } else {
-        Variant::Object(Closure::new(object))
+    let receiver = published_receiver.or_else(|| own_receiver.then(|| Rc::clone(&object)));
+    match receiver {
+        Some(receiver) => Variant::Object(Closure::with(Some(object), Some(receiver))),
+        None => Variant::Object(Closure::new(object)),
     }
+}
+
+/// The object value an engine read answers when its closure carries a distinct
+/// receiver.
+fn bound_object_value(
+    handle: CHandle,
+    receiver: DetachedValue,
+    root: &SharedGlobals,
+) -> Result<Variant, ObjectError> {
+    let receiver = CHandle::with_root(handle.engine.clone(), receiver, Rc::clone(root))?;
+    let Variant::Object(receiver) = object_value(receiver) else {
+        return Err(ObjectError::CallNotServed);
+    };
+    let receiver = receiver
+        .object()
+        .cloned()
+        .ok_or(ObjectError::CallNotServed)?;
+    let Variant::Object(object) = object_value(handle) else {
+        return Err(ObjectError::CallNotServed);
+    };
+    Ok(Variant::Object(object.rebind(Some(receiver))))
 }
 
 /// The member a read answered, as a variant.
@@ -986,6 +1067,10 @@ fn read_member(
         Ok(MemberShape::Object(object)) => {
             let handle = CHandle::with_root(engine.clone(), object, Rc::clone(root))?;
             Ok(object_value(handle))
+        }
+        Ok(MemberShape::BoundObject(object, receiver)) => {
+            let handle = CHandle::with_root(engine.clone(), object, Rc::clone(root))?;
+            bound_object_value(handle, receiver, root)
         }
         Ok(MemberShape::Octet(bytes)) => Ok(Variant::Octet(Octet::from_vec(bytes))),
         Ok(MemberShape::Scalar(value)) => to_variant(value),
@@ -1206,6 +1291,9 @@ fn function_object(
     if let Some(function) = root.cached_function(key) {
         let id = function.raw_id();
         child_of(globals, id).set_host(Rc::clone(object));
+        if let Some(receiver) = receiver {
+            root.cache_function_receiver(id, Rc::clone(receiver));
+        }
         return engine
             .duplicate_retained(id)
             .map_err(|_| ObjectError::CallNotServed);
@@ -1226,6 +1314,9 @@ fn function_object(
     let id = function.raw_id();
     root.cache_function(key, Rc::new(function));
     child_of(globals, id).set_host(Rc::clone(object));
+    if let Some(receiver) = receiver {
+        root.cache_function_receiver(id, Rc::clone(receiver));
+    }
     engine
         .duplicate_retained(id)
         .map_err(|_| ObjectError::CallNotServed)
@@ -1339,12 +1430,13 @@ fn anchor_member_is_property(
         // A native function does not implement the class question: it is code,
         // not a property, so the mirror records the member as a function without
         // asking the engine a question it refuses.
-        Ok(MemberShape::Object(_)) if callable => Ok(false),
-        Ok(MemberShape::Object(object)) => match engine.is_instance_of(object.raw_id(), "Property")
-        {
-            Ok(answer) => Ok(answer),
-            Err(_) => Err(ObjectError::CallNotServed),
-        },
+        Ok(MemberShape::Object(_) | MemberShape::BoundObject(_, _)) if callable => Ok(false),
+        Ok(MemberShape::Object(object) | MemberShape::BoundObject(object, _)) => {
+            match engine.is_instance_of(object.raw_id(), "Property") {
+                Ok(answer) => Ok(answer),
+                Err(_) => Err(ObjectError::CallNotServed),
+            }
+        }
         Ok(
             MemberShape::Absent
             | MemberShape::Void
@@ -1352,9 +1444,8 @@ fn anchor_member_is_property(
             | MemberShape::Octet(_)
             | MemberShape::Scalar(_),
         ) => Ok(false),
-        // The read requires the member to exist, so absence is the missing
-        // member; any other refusal is the engine's and travels.
-        Err(error) if crate::is_missing_member(&error) => Ok(false),
+        // The exact read reports absence as a shape; every other refusal is
+        // the engine's and travels.
         Err(_) => Err(ObjectError::CallNotServed),
     }
 }
@@ -1838,7 +1929,9 @@ mod mirror_receiver_tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::vm::runtime::engine::{ScriptOptions, eval_with_members_options};
+    use crate::vm::runtime::engine::{
+        ScriptOptions, eval_with_members_options, run_with_members_options,
+    };
     use crate::vm::runtime::object::CustomObject;
     use crate::vm::runtime::test_support::vm_lock;
 
@@ -1889,12 +1982,10 @@ mod mirror_receiver_tests {
 
     /// The callable the engine anchor holds under `name`.
     fn mirrored_member(engine: &Tjs2Engine, anchor: Tjs2ValueId, name: &str) -> DetachedValue {
-        let MemberShape::Object(mirrored) =
-            engine.member_read_exact(anchor, name, 0).expect("read")
-        else {
-            panic!("the anchor did not hold {name}");
-        };
-        mirrored
+        match engine.member_read_exact(anchor, name, 0).expect("read") {
+            MemberShape::Object(mirrored) | MemberShape::BoundObject(mirrored, _) => mirrored,
+            _ => panic!("the anchor did not hold {name}"),
+        }
     }
 
     /// A callable member mirrored onto an engine anchor runs with the object
@@ -1967,6 +2058,52 @@ mod mirror_receiver_tests {
             .call_detached(&mirrored, &[])
             .expect("the mirrored call");
         assert_eq!(hits(&object), 2, "the written member ran on its object");
+    }
+
+    // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1311
+    #[test]
+    fn an_exact_read_reports_an_absent_member_as_a_shape() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let object = engine.new_dictionary().expect("dictionary");
+        let shape = engine
+            .member_read_exact(
+                object.raw_id(),
+                "missing",
+                crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
+            )
+            .expect("exact read");
+        assert!(matches!(shape, MemberShape::Absent));
+    }
+
+    // reference/krkr2/cpp/core/tjs2/tjsVariant.h:179-199
+    // reference/krkr2/cpp/core/tjs2/tjsVariant.h:222-227
+    #[test]
+    fn a_published_method_read_from_a_container_keeps_its_receiver() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let globals = global_members();
+        let answer = run_with_members_options(
+            Rc::clone(&engine),
+            "class Runner { \
+             function run() { report(); } \
+             function report() { global.hits = global.hits + 1; } \
+             } \
+             global.hits = 0; \
+             var runner = new Runner(); \
+             var callbacks = []; \
+             callbacks.add(runner.run); \
+             callbacks[0](); \
+             return global.hits;",
+            "published-method-test",
+            globals,
+            ScriptOptions {
+                result_needed: true,
+                ..ScriptOptions::default()
+            },
+        )
+        .expect("the callback runs");
+        assert!(matches!(answer, Variant::Integer(1)), "{answer:?}");
     }
 
     /// A callable that already carries a receiver keeps it when mirrored.

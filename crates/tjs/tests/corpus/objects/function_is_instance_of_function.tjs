@@ -1,0 +1,4 @@
+// A script function is an instance of Function.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2949-2980
+function callback() {}
+out = callback instanceof "Function";

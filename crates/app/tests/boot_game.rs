@@ -1,10 +1,10 @@
 //! Boot a real KiriKiri game through the CLI's [`GameHost`], end to end.
-//! Ignored by default.
+//! Skipped when `KRKR_TEST_GAME` is unset.
 //!
 //! Set `KRKR_TEST_GAME` to the game directory and run:
 //!
 //! ```text
-//! KRKR_TEST_GAME=/path/to/game cargo test -p app --test boot_game -- --ignored --nocapture
+//! KRKR_TEST_GAME=/path/to/game cargo test -p app --test boot_game -- --nocapture
 //! ```
 //!
 //! This is the compatibility oracle: it mounts the game's archives (explicit
@@ -20,7 +20,6 @@ use std::path::Path;
 use app::{GameHost, Host, HostConfig, InjectedFrameTime};
 
 #[test]
-#[ignore = "needs KRKR_TEST_GAME pointing at a real game"]
 fn boots_the_real_game() {
     let Ok(dir) = std::env::var("KRKR_TEST_GAME") else {
         eprintln!("skipping: set KRKR_TEST_GAME to a game directory");

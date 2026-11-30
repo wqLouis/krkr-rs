@@ -1,0 +1,10 @@
+// A native instance calls the member assigned to it after construction.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1200-1229
+var native = [];
+global.hits = 0;
+native.push = function(value) {
+    global.hits = global.hits + 1;
+    return value;
+};
+var answer = native.push(7);
+out = "" + answer + "|" + global.hits + "|" + native.count;

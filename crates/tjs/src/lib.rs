@@ -1125,6 +1125,9 @@ pub(crate) enum MemberShape {
     Null,
     /// The member holds an object; the handle owns the retention.
     Object(DetachedValue),
+    /// The member holds an object with a distinct closure receiver; each handle
+    /// owns its retention.
+    BoundObject(DetachedValue, DetachedValue),
     /// The member holds a byte string; the bytes are a copy of the variant's.
     Octet(Vec<u8>),
     /// The member holds an integer, a real or a text.
@@ -2986,7 +2989,9 @@ name), and none was available"
     pub fn member_read(&self, id: Tjs2ValueId, membername: &str) -> Result<MemberRead, String> {
         Ok(match self.member_read_exact(id, membername, 0)? {
             MemberShape::Absent | MemberShape::Void | MemberShape::Null => MemberRead::Void,
-            MemberShape::Object(object) => MemberRead::Object(object),
+            MemberShape::Object(object) | MemberShape::BoundObject(object, _) => {
+                MemberRead::Object(object)
+            }
             MemberShape::Octet(bytes) => MemberRead::Octet(bytes),
             MemberShape::Scalar(value) => MemberRead::Scalar(value),
         })
@@ -2996,10 +3001,11 @@ name), and none was available"
     /// absence, `void` and `null` apart.
     ///
     /// `flags` is the TJS `PropGet` flag set: [`TJS_IGNOREPROP`] reads a
-    /// property's own value, and [`TJS_MEMBERMUSTEXIST`] makes an absent
-    /// member an error rather than the empty variant. A dictionary answers an
-    /// absent member with `void` unless `TJS_MEMBERMUSTEXIST` is asked for,
-    /// which is why the flag travels with the read.
+    /// property's own value. An absent member is [`MemberShape::Absent`], not
+    /// an error, whether or not [`TJS_MEMBERMUSTEXIST`] is set. A dictionary
+    /// answers an absent member with `void` unless `TJS_MEMBERMUSTEXIST` is
+    /// asked for, which is why the flag travels with the read. An object's
+    /// closure receiver is retained separately when it differs from the object.
     ///
     /// # Errors
     ///
@@ -3043,6 +3049,19 @@ name), and none was available"
                 }
             };
             return Ok(MemberShape::Octet(bytes));
+        }
+        if raw.ty == VAL_OBJECT {
+            let CallAnswer::Object(object) = self.answer_shape(&raw)? else {
+                return Err("the object member has no object answer".into());
+            };
+            let receiver = raw.object_objthis();
+            if receiver.is_null() || receiver == raw.object_handle() {
+                return Ok(MemberShape::Object(object));
+            }
+            let receiver = self
+                .retain_object_detached(Tjs2ValueId::from_raw(receiver))
+                .map_err(|error| format!("the member receiver could not be retained: {error}"))?;
+            return Ok(MemberShape::BoundObject(object, receiver));
         }
         Ok(match self.answer_shape(&raw)? {
             CallAnswer::Null => MemberShape::Null,

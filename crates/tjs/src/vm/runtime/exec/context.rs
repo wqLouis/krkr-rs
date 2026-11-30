@@ -529,6 +529,18 @@ impl Dispatch for ContextObject {
         if class.eq_str("Object") {
             return Ok(true);
         }
+        let intrinsic = match self.kind {
+            ContextType::Function | ContextType::ExprFunction => Some("Function"),
+            ContextType::Property => Some("Property"),
+            ContextType::Class => Some("Class"),
+            ContextType::TopLevel
+            | ContextType::PropertySetter
+            | ContextType::PropertyGetter
+            | ContextType::SuperClassGetter => None,
+        };
+        if intrinsic.is_some_and(|name| class.eq_str(name)) {
+            return Ok(true);
+        }
         Ok(self.chain().iter().any(|name| name == class))
     }
 
@@ -749,6 +761,29 @@ mod tests {
         );
         drop(parent);
         assert!(child.parent().is_none(), "the link holds no reference");
+    }
+
+    // reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2949-2980
+    #[test]
+    fn a_context_answers_its_intrinsic_class() {
+        for (kind, name) in [
+            (ContextType::Function, "Function"),
+            (ContextType::ExprFunction, "Function"),
+            (ContextType::Property, "Property"),
+            (ContextType::Class, "Class"),
+        ] {
+            let object = context(kind, "Probe");
+            assert!(
+                object
+                    .is_instance_of(&text(name), None)
+                    .expect("class question")
+            );
+            assert!(
+                !object
+                    .is_instance_of(&text("Missing"), None)
+                    .expect("class question")
+            );
+        }
     }
 
     /// The class names of a chain answer the class question, the child's name

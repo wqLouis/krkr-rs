@@ -1,7 +1,7 @@
 //! The real game's title screen receives every input event kind headlessly.
 //!
 //! The test boots the game through [`GameHost`] with the offscreen host and
-//! creates a script `Window` subclass over the title. A layer under that window
+//! assigns handlers on the game's own `Window`. A layer under that window
 //! covers START and records the same events a user produces, while the game's
 //! own scripts continue to drive the frame.
 
@@ -26,7 +26,7 @@ const FORCE_TITLE: &str = "if (game.getScene(SCENE_LOGO) !== void) \
      game.getScene(SCENE_LOGO).close(); \
      game.changeScene(SCENE_TITLE, false);";
 
-/// Installs a script Window subclass over the title and records window and layer deliveries.
+/// Assigns handlers on the game's Window and records window and layer deliveries.
 const INSTALL_PROBE: &str = r#"
 var krkrInputButton = game.getScene(SCENE_TITLE).btnStart;
 global.krkrInputCounts = %[
@@ -40,39 +40,36 @@ global.krkrInputCounts = %[
     windowX: -1, windowY: -1, layerX: -1, layerY: -1,
     button: -1, wheelDelta: 0, key: -1, process: -1, keyText: ''
 ];
-class KrkrInputProbeWindow extends Window {
-    function KrkrInputProbeWindow() { super.Window(); }
-    function onMouseMove(x, y, shift) {
-        krkrInputCounts.windowMove += 1;
-        krkrInputCounts.windowX = x; krkrInputCounts.windowY = y;
-    }
-    function onMouseDown(x, y, button, shift) {
-        krkrInputCounts.windowDown += 1; krkrInputCounts.button = button;
-    }
-    function onMouseUp(x, y, button, shift) {
-        krkrInputCounts.windowUp += 1; krkrInputCounts.button = button;
-    }
-    function onClick(x, y) { krkrInputCounts.windowClick += 1; }
-    function onMouseWheel(shift, delta, x, y) {
-        krkrInputCounts.windowWheel += 1; krkrInputCounts.wheelDelta = delta;
-        krkrInputCounts.windowX = x; krkrInputCounts.windowY = y;
-    }
-    function onKeyDown(key, shift) {
-        krkrInputCounts.windowKeyDown += 1; krkrInputCounts.key = key;
-    }
-    function onKeyUp(key, shift) {
-        krkrInputCounts.windowKeyUp += 1; krkrInputCounts.key = key;
-    }
-    function onKeyPress(key) {
-        krkrInputCounts.windowKeyPress += 1; krkrInputCounts.keyText = '' + key;
-    }
-    function onMouseEnter() { krkrInputCounts.windowEnter += 1; }
-    function onMouseLeave() { krkrInputCounts.windowLeave += 1; }
-    function onResize() { krkrInputCounts.windowResize += 1; }
-    function onActivate() { krkrInputCounts.windowActivate += 1; }
-    function onDeactivate() { krkrInputCounts.windowDeactivate += 1; }
-}
-var krkrInputWindow = new KrkrInputProbeWindow();
+var krkrInputWindow = Window.mainWindow;
+krkrInputWindow.onMouseMove = function(x, y, shift) {
+    krkrInputCounts.windowMove += 1;
+    krkrInputCounts.windowX = x; krkrInputCounts.windowY = y;
+};
+krkrInputWindow.onMouseDown = function(x, y, button, shift) {
+    krkrInputCounts.windowDown += 1; krkrInputCounts.button = button;
+};
+krkrInputWindow.onMouseUp = function(x, y, button, shift) {
+    krkrInputCounts.windowUp += 1; krkrInputCounts.button = button;
+};
+krkrInputWindow.onClick = function(x, y) { krkrInputCounts.windowClick += 1; };
+krkrInputWindow.onMouseWheel = function(shift, delta, x, y) {
+    krkrInputCounts.windowWheel += 1; krkrInputCounts.wheelDelta = delta;
+    krkrInputCounts.windowX = x; krkrInputCounts.windowY = y;
+};
+krkrInputWindow.onKeyDown = function(key, shift) {
+    krkrInputCounts.windowKeyDown += 1; krkrInputCounts.key = key;
+};
+krkrInputWindow.onKeyUp = function(key, shift) {
+    krkrInputCounts.windowKeyUp += 1; krkrInputCounts.key = key;
+};
+krkrInputWindow.onKeyPress = function(key) {
+    krkrInputCounts.windowKeyPress += 1; krkrInputCounts.keyText = '' + key;
+};
+krkrInputWindow.onMouseEnter = function() { krkrInputCounts.windowEnter += 1; };
+krkrInputWindow.onMouseLeave = function() { krkrInputCounts.windowLeave += 1; };
+krkrInputWindow.onResize = function() { krkrInputCounts.windowResize += 1; };
+krkrInputWindow.onActivate = function() { krkrInputCounts.windowActivate += 1; };
+krkrInputWindow.onDeactivate = function() { krkrInputCounts.windowDeactivate += 1; };
 krkrInputWindow.setSize(game.getScene(SCENE_TITLE).width, game.getScene(SCENE_TITLE).height);
 krkrInputWindow.visible = true;
 var krkrInputRoot = new Layer(krkrInputWindow, null);
@@ -142,11 +139,10 @@ krkrInputCounts.wheelDelta = 0; krkrInputCounts.key = -1;
 krkrInputCounts.process = -1; krkrInputCounts.keyText = '';
 "#;
 
-/// Removes the probe window and its layers.
+/// Removes the probe layers and leaves the game's own window open.
 const REMOVE_PROBE: &str = r#"
 invalidate krkrInputProbe;
 invalidate krkrInputRoot;
-invalidate krkrInputWindow;
 "#;
 
 /// Reads an integer the probe's script derives.
