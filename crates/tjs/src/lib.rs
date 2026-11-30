@@ -665,6 +665,24 @@ unsafe extern "C" {
         value: *const Value,
         out_error: *mut *mut c_char,
     ) -> c_int;
+    /// Read the default member of a retained object value: `PropGet` with the
+    /// null member name, run with `objthis` as the receiver.
+    fn tjs2_prop_get_default(
+        engine: *mut Engine,
+        id: Tjs2ValueId,
+        objthis: Tjs2ValueId,
+        out: *mut Value,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
+    /// Write the default member of a retained object value: `PropSet` with the
+    /// null member name, run with `objthis` as the receiver.
+    fn tjs2_prop_set_default(
+        engine: *mut Engine,
+        id: Tjs2ValueId,
+        objthis: Tjs2ValueId,
+        value: *const Value,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
     /// Create a fresh TJS Array object and retain it for the caller.
     /// Returns a null id on failure; the reason is a malloc'd UTF-8 message
     /// in `out_error`.
@@ -3026,6 +3044,70 @@ name), and none was available"
             Err(error) if is_missing_member(&error) => return Ok(MemberShape::Absent),
             Err(error) => return Err(error),
         };
+        self.member_shape(raw)
+    }
+
+    /// Read a retained object value's default member: the member `*(&value
+    /// incontextof receiver)` reaches, which has no name at all.
+    ///
+    /// A property object answers it with its getter, run with `objthis` as the
+    /// receiver; an object that declares no default member refuses it, and the
+    /// refusal arrives as the engine's own message. A named read cannot express
+    /// this: the empty name is a name with nothing in it.
+    pub(crate) fn default_member_read_exact(
+        &self,
+        id: Tjs2ValueId,
+        objthis: Option<Tjs2ValueId>,
+    ) -> Result<MemberShape, String> {
+        let receiver = objthis.unwrap_or_else(Tjs2ValueId::null);
+        let mut out = Value {
+            ty: VAL_VOID,
+            integer: 0,
+            real: 0.0,
+            string: ptr::null(),
+            array: ptr::null(),
+            array_count: 0,
+            retained: 0,
+        };
+        let mut error: *mut c_char = ptr::null_mut();
+        let out_ptr = &mut out;
+        let error_ptr = &mut error;
+        // SAFETY: self.inner is a live engine and id is a live retained id; the
+        // receiver is a live retained id or the null id, and out follows the
+        // ABI contract for the duration of the call.
+        let rc = unsafe { tjs2_prop_get_default(self.inner, id, receiver, out_ptr, error_ptr) };
+        if rc != 0 {
+            return Err(take_error_string(error));
+        }
+        self.member_shape(out)
+    }
+
+    /// Write a retained object value's default member, which is the write
+    /// `*(&value incontextof receiver) = x` makes. The value follows
+    /// [`Self::set_member_with_flags`]'s consumption rules.
+    pub(crate) fn set_default_member(
+        &self,
+        id: Tjs2ValueId,
+        objthis: Option<Tjs2ValueId>,
+        value: &TjsValue,
+    ) -> Result<(), String> {
+        let mut strings = Vec::new();
+        let ffi = value_to_ffi(value, &mut strings)?;
+        let receiver = objthis.unwrap_or_else(Tjs2ValueId::null);
+        let mut error: *mut c_char = ptr::null_mut();
+        // SAFETY: self.inner is a live engine and id is a live retained id; the
+        // receiver is a live retained id or the null id, and the value (with
+        // the string storage in `strings`) follows the ABI contract for the
+        // duration of the call.
+        let rc = unsafe { tjs2_prop_set_default(self.inner, id, receiver, &ffi, &mut error) };
+        if rc != 0 {
+            return Err(take_error_string(error));
+        }
+        Ok(())
+    }
+
+    /// The shape of the raw value a read answered.
+    fn member_shape(&self, raw: Value) -> Result<MemberShape, String> {
         if raw.ty == VAL_VOID {
             return Ok(MemberShape::Void);
         }

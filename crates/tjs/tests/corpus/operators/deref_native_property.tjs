@@ -1,0 +1,8 @@
+// `&` takes a native property itself and `*` reads it through that property's
+// own getter, run with the receiver the reference was bound to; the property's
+// value is not a member of the object it hangs on and cannot be found by name.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1470
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:177
+var a = new Array(); a[0] = w(1); a[1] = w(2);
+function w(x) { return x; }
+out = *(&a.count incontextof a);

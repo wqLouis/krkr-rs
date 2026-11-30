@@ -574,6 +574,37 @@ int tjs2_prop_set(void *engine, tjs2_value_id id, const char *membername,
                   char **out_error);
 
 /*
+ * Read a retained object value's default member: PropGet with the null member
+ * name. That is the read the `*` operator makes, and a named read cannot
+ * express it, because an empty name is a name with nothing in it rather than
+ * the absence of one.
+ *
+ * A property object answers it with its getter, run with `objthis` as the
+ * receiver; an object that declares no default member refuses it with
+ * TJS_E_INVALIDTYPE. `objthis` is a retained object id, or 0 for no receiver;
+ * the id is not consumed.
+ *
+ * Returns 0 on success and, if out is non-NULL, fills it. On failure (an
+ * unknown id, a value that is not an object, or a refusal) returns non-zero
+ * and, if out_error is non-NULL, points it at a malloc'd UTF-8 message (free
+ * with tjs2_free_string).
+ */
+int tjs2_prop_get_default(void *engine, tjs2_value_id id,
+                          tjs2_value_id objthis, tjs2_value *out,
+                          char **out_error);
+
+/*
+ * Write a retained object value's default member: PropSet with the null member
+ * name, which is the write `*(&value incontextof receiver) = x` makes. A
+ * property object runs its setter; an object that declares no default member
+ * refuses it with TJS_E_INVALIDTYPE. `value` follows tjs2_prop_set's rules and
+ * is consumed. Same error convention as tjs2_prop_get_default.
+ */
+int tjs2_prop_set_default(void *engine, tjs2_value_id id,
+                          tjs2_value_id objthis, const tjs2_value *value,
+                          char **out_error);
+
+/*
  * Create a fresh TJS Array object and retain it for the caller.
  *
  * The object is the VM's own array class (the reference's

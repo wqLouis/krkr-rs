@@ -1076,23 +1076,34 @@ fn read_member(
     flags: MemberFlags,
     root: &SharedGlobals,
 ) -> Result<Variant, ObjectError> {
-    match engine.member_read_exact(id, name, flags.bits()) {
-        Ok(MemberShape::Absent) => Err(ObjectError::MemberNotFound),
-        Ok(MemberShape::Void) => Ok(Variant::Void),
-        Ok(MemberShape::Null) => Ok(Variant::Object(Closure::null())),
-        Ok(MemberShape::Object(object)) => {
+    let shape = engine
+        .member_read_exact(id, name, flags.bits())
+        // The engine ran the read and reported its own failure; the text is its
+        // message, not a refusal of the object surface.
+        .map_err(|error| ObjectError::Engine(TjsString::from(error)))?;
+    member_value(engine, shape, root)
+}
+
+/// The variant a member's shape crosses back as.
+fn member_value(
+    engine: &Rc<Tjs2Engine>,
+    shape: MemberShape,
+    root: &SharedGlobals,
+) -> Result<Variant, ObjectError> {
+    match shape {
+        MemberShape::Absent => Err(ObjectError::MemberNotFound),
+        MemberShape::Void => Ok(Variant::Void),
+        MemberShape::Null => Ok(Variant::Object(Closure::null())),
+        MemberShape::Object(object) => {
             let handle = CHandle::with_root(engine.clone(), object, Rc::clone(root))?;
             Ok(object_value(handle))
         }
-        Ok(MemberShape::BoundObject(object, receiver)) => {
+        MemberShape::BoundObject(object, receiver) => {
             let handle = CHandle::with_root(engine.clone(), object, Rc::clone(root))?;
             bound_object_value(handle, receiver, root)
         }
-        Ok(MemberShape::Octet(bytes)) => Ok(Variant::Octet(Octet::from_vec(bytes))),
-        Ok(MemberShape::Scalar(value)) => to_variant(value),
-        // The engine ran the read and reported its own failure; the text is its
-        // message, not a refusal of the object surface.
-        Err(error) => Err(ObjectError::Engine(TjsString::from(error))),
+        MemberShape::Octet(bytes) => Ok(Variant::Octet(Octet::from_vec(bytes))),
+        MemberShape::Scalar(value) => to_variant(value),
     }
 }
 
@@ -1660,6 +1671,49 @@ impl Dispatch for CHandle {
             }
         }
         answer
+    }
+
+    /// Reads the value's default member, the member that has no name.
+    ///
+    /// An anchor's default member belongs to the Rust object it carries; the
+    /// engine dictionary behind an anchor declares none of its own. Every other
+    /// handle asks the engine object, which is where a native property's getter
+    /// and an object's refusal live.
+    fn prop_get_default(&self, objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.prop_get_default(objthis);
+        }
+        let root = self.root()?;
+        let receiver = receiver_id(&self.engine, &root, objthis)?;
+        self.enter()?;
+        let shape = self
+            .engine
+            .default_member_read_exact(self.id(), receiver)
+            .map_err(|error| ObjectError::Engine(TjsString::from(error)))?;
+        member_value(&self.engine, shape, &root)
+    }
+
+    /// Writes the value's default member; see [`Self::prop_get_default`].
+    fn prop_set_default(
+        &self,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.prop_set_default(value, objthis);
+        }
+        let root = self.root()?;
+        let receiver = receiver_id(&self.engine, &root, objthis)?;
+        let mut keep = Vec::new();
+        let crossing = to_value(&self.engine, value, &root, &mut keep)?;
+        self.enter()?;
+        let answer = self
+            .engine
+            .set_default_member(self.id(), receiver, &crossing);
+        drop(keep);
+        answer.map_err(|error| ObjectError::Engine(TjsString::from(error)))
     }
 
     fn delete_member(

@@ -3906,6 +3906,119 @@ int tjs2_prop_set(void *engine, tjs2_value_id id, const char *membername,
     }
 }
 
+// Read the default member of a retained object value: PropGet with the null
+// member name. `objthis` is the receiver the read runs with, which is what a
+// property object's getter needs; no retained id is consumed.
+int tjs2_prop_get_default(void *engine, tjs2_value_id id,
+                          tjs2_value_id objthis, tjs2_value *out,
+                          char **out_error) {
+    tjs2_engine *e = (tjs2_engine *)engine;
+    if(!e || !id) {
+        if(out_error)
+            *out_error = make_error_string("invalid retained value");
+        return 1;
+    }
+    try {
+        if(out) {
+            out->type = TJS2_VAL_VOID;
+            out->integer = 0;
+            out->real = 0.0;
+            out->string = nullptr;
+            out->array = nullptr;
+            out->array_count = 0;
+            out->retained = nullptr;
+        }
+        TJS::iTJSDispatch2 *receiver = nullptr;
+        if(!resolve_objthis(e, objthis, receiver, out_error))
+            return 1;
+        auto it = e->retained.find((uintptr_t)id);
+        if(it == e->retained.end()) {
+            if(out_error)
+                *out_error = make_error_string("invalid retained value");
+            return 1;
+        }
+        TJS::tTJSVariant result;
+        TJS::tTJSVariantClosure clo =
+            it->second.AsObjectClosureNoAddRef(); // throws if not an object
+        tjs_error hr = clo.PropGet(0, nullptr, nullptr, &result, receiver);
+        if(TJS_FAILED(hr))
+            TJSThrowFrom_tjs_error(hr, nullptr); // -> catch below
+        variant_to_value(e, result, out);
+        if(out_error)
+            *out_error = nullptr;
+        return 0;
+    } catch(const TJS::eTJS &err) {
+        if(out_error)
+            *out_error = make_error_message(err);
+        return 1;
+    } catch(const std::exception &err) {
+        if(out_error) {
+            std::string m = std::string("C++ exception: ") + err.what();
+            char *buf = (char *)malloc(m.size() + 1);
+            if(buf)
+                std::memcpy(buf, m.c_str(), m.size() + 1);
+            *out_error = buf;
+        }
+        return 1;
+    } catch(...) {
+        if(out_error)
+            *out_error = make_error_string("default member read failed");
+        return 1;
+    }
+}
+
+// Write the default member of a retained object value: PropSet with the null
+// member name. The value conversion runs first, because it can consume a
+// retained id the target or the receiver names; both are looked up afterwards.
+int tjs2_prop_set_default(void *engine, tjs2_value_id id,
+                          tjs2_value_id objthis, const tjs2_value *value,
+                          char **out_error) {
+    tjs2_engine *e = (tjs2_engine *)engine;
+    if(!e || !id || !value) {
+        if(out_error)
+            *out_error = make_error_string("invalid retained value");
+        return 1;
+    }
+    try {
+        TJS::tTJSVariant var;
+        value_to_variant(e, value, &var);
+        TJS::iTJSDispatch2 *receiver = nullptr;
+        if(!resolve_objthis(e, objthis, receiver, out_error))
+            return 1;
+        auto it = e->retained.find((uintptr_t)id);
+        if(it == e->retained.end()) {
+            if(out_error)
+                *out_error = make_error_string("invalid retained value");
+            return 1;
+        }
+        TJS::tTJSVariantClosure clo =
+            it->second.AsObjectClosureNoAddRef(); // throws if not an object
+        tjs_error hr = clo.PropSet(0, nullptr, nullptr, &var, receiver);
+        if(TJS_FAILED(hr))
+            TJSThrowFrom_tjs_error(hr, nullptr); // -> catch below
+        if(out_error)
+            *out_error = nullptr;
+        return 0;
+    } catch(const TJS::eTJS &err) {
+        if(out_error)
+            *out_error = make_error_message(err);
+        return 1;
+    } catch(const std::exception &err) {
+        if(out_error) {
+            std::string m = std::string("C++ exception: ") + err.what();
+            char *buf = (char *)malloc(m.size() + 1);
+            if(buf)
+                std::memcpy(buf, m.c_str(), m.size() + 1);
+            *out_error = buf;
+        }
+        return 1;
+    } catch(...) {
+        if(out_error)
+            *out_error = make_error_string("default member write failed");
+        return 1;
+    }
+}
+
 // Create a fresh TJS Array object and retain it for the caller.
 //
 // The reference's value conversion builds its arrays with the VM's own
