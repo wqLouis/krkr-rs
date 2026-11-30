@@ -24,6 +24,9 @@ pub mod statements;
 pub mod token;
 pub mod value;
 
+#[cfg(test)]
+mod unary_forms;
+
 use std::rc::Rc;
 
 use context::{Context, ContextType, NonLocalFunctionDecl};

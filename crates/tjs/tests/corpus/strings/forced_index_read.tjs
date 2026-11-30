@@ -1,0 +1,3 @@
+// &obj[key] reads an indirect member without invoking its property getter
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1207
+var h = new Dictionary(); h.k = 5; var key = "k"; out = &h[key];

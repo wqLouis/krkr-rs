@@ -1,0 +1,8 @@
+// A step on a named member and on an array element
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:974
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:950
+function w(x) { return x; }
+
+var o = new Dictionary(); o.p = 5; var od = o.p--;
+var a = [5]; var ai = a[0]--;
+out = od + ":" + o.p + ":" + ai + ":" + a[0];

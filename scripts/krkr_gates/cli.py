@@ -6,7 +6,7 @@ Usage::
 
 ``<check>`` is one of ``stateless``, ``error-handling``, ``house-style``,
 ``layering``, ``host-facts``, ``android-target``, ``ci``, ``surface-lock``,
-``bench``, ``l4-parity``, ``native-parity``, ``plugin-parity``,
+``bench``, ``l4-parity``, ``c4-parity``, ``native-parity``, ``plugin-parity``,
 ``callback-objthis``, ``native-arity``, ``void-getter``,
 ``native-instance-lookup``, or the ``extract-xp3`` helper.
 ``gate`` runs the full ordered sequence; its ``cargo`` steps are for the main
@@ -28,6 +28,7 @@ from .checks import (
     android_target,
     apk_surface,
     bench,
+    c4_parity,
     callback_objthis,
     ci,
     doc_lists,
@@ -68,6 +69,7 @@ CHECKS: dict[str, Callable[[list[str]], int]] = {
     "native-arity": native_arity.main,
     "void-getter": void_getter.main,
     "native-instance-lookup": native_instance_lookup.main,
+    "c4-parity": c4_parity.main,
     "host-facts": host_facts.main,
     "android-target": android_target.main,
     "apk-surface": apk_surface.main,
@@ -111,6 +113,7 @@ GATE_SEQUENCE: list[tuple[str, str, str, list[str]]] = [
     ("native-arity", "check", "native-arity", []),
     ("void-getter", "check", "void-getter", []),
     ("native-instance-lookup", "check", "native-instance-lookup", []),
+    ("c4-parity", "check", "c4-parity", []),
     (
         "cargo clippy",
         "cargo",
@@ -176,6 +179,8 @@ Checks:
   native-arity     reference zero-argument native methods rejected by a Rust guard
   void-getter      native getters returning a raw void where the reference returns an object
   native-instance-lookup invalidated native instances resolve by class; dispatch stays guarded
+  c4-parity        the C4 matrix: every C++ instruction and object operation has a Rust
+                   arm and a corpus case that proves it ran
   host-facts       host seams with no production installer
   android-target   per-target backend-feature resolution
   ci               the release workflow: v* -> gate -> Linux + Android -> one release

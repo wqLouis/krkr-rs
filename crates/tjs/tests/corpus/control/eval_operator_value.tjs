@@ -1,0 +1,4 @@
+// the eval operator compiles its operand text as an expression and keeps the result
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1133
+function eval() { return "1+2"; }
+out = eval()!;

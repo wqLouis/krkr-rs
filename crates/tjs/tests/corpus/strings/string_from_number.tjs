@@ -1,0 +1,4 @@
+// string converts a number to text
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1108
+function String(x) { return string(x); }
+var n = 42; out = String(n);

@@ -1,0 +1,4 @@
+// invalidate marks an object invalid and isvalid then reports false
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1074
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1086
+var d = new Dictionary(); invalidate d; out = isvalid d;

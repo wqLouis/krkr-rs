@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1792
+// A compound assignment to a numeric array position applies to that element
+var a = new Array(); a[0] = 1; var k = 0; a[k] += 41;
+out = a[0] + ":" + a.count;

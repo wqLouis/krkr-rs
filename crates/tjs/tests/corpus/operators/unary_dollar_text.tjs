@@ -1,0 +1,4 @@
+// $ reads a numeric text as an integer code
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862
+function w(x) { return x; }
+out = $w("65");

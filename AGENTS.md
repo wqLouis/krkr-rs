@@ -234,8 +234,8 @@ uv run --project scripts krkr-gate gate
 It runs the ordered **static** gate: `cargo fmt --all -- --check`; the
 `stateless`, `error-handling`, `house-style`, `log-format`, `layering`,
 `storage-boundary`, `native-construction`, `lifecycle-order`,
-`storage-media`, `callback-objthis`, `native-arity`, `void-getter` and
-`native-instance-lookup` checks;
+`storage-media`, `callback-objthis`, `native-arity`, `void-getter`,
+`native-instance-lookup` and `c4-parity` checks;
 `cargo clippy --workspace --all-targets -- -D warnings`;
 `cargo clippy -p platform --features platform-android --all-targets -- -D warnings`;
 `android-target`; `apk-surface`; `surface-lock`; `native-parity --no-doc`;

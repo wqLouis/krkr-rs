@@ -23,7 +23,7 @@ The static gate sequence is `cargo fmt` → `stateless` → `error-handling` →
 `house-style` → `log-format` → `layering` → `storage-boundary` →
 `native-construction` → `lifecycle-order` → `storage-media` →
 `callback-objthis` → `native-arity` → `void-getter` →
-`native-instance-lookup` → `cargo clippy` →
+`native-instance-lookup` → `c4-parity` → `cargo clippy` →
 `cargo clippy platform-android` → `android-target` → `apk-surface` →
 `surface-lock` → `l4-parity --no-doc` →
 `native-parity --no-doc` → `plugin-parity --no-doc` → `host-facts` → `ci` →
@@ -118,8 +118,8 @@ Deleting one makes that check's self-test fail.
 `storage-boundary`, `native-construction`, `lifecycle-order`, `storage-media`,
 `callback-objthis`, `native-arity`, `void-getter`, `native-instance-lookup`,
 `host-facts`, `android-target`, `apk-surface`, `ci`, `surface-lock`, `bench`,
-`l4-parity`, `native-parity`, `plugin-parity`, `doc-lists`, the `extract-xp3`
-helper, and `gate`.
+`l4-parity`, `c4-parity`, `native-parity`, `plugin-parity`, `doc-lists`, the
+`extract-xp3` helper, and `gate`.
 
 `stateless` fails a process-global mutable state in the bottom-core crates
 (`static mut`, `thread_local!`, `lazy_static!`, `LazyLock`, `OnceLock`,
@@ -244,6 +244,12 @@ fire.
   `--update` (the integrator's reviewed action). `--report` writes a report
   only when it is passed, so a plain run never rewrites the tree.
 - No third-party runtime dependencies; the build backend is hatchling.
+- `c4-parity` derives the matrix in `docs/code/tjs/c4-matrix.md` from the
+  vendored C++ opcodes, the Rust decoder and the corpus; `--write-report`
+  regenerates it, and a plain run fails when the committed page differs. Its
+  four fixture trees under `fixtures/c4_parity/` prove the missing-arm,
+  extra-arm and untested-op rules in the self-test; the self-test also
+  fabricates an unprovable row with no reason and asserts it fails.
 - `native-parity`, `plugin-parity` and `l4-parity` regenerate their reports
   under `docs/` unless `--no-doc` is given; the gate passes `--no-doc` to all
   three, so a gate run never rewrites a report — regenerate one deliberately. The reports cite

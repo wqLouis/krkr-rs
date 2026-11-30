@@ -416,6 +416,7 @@ page states in §2–§8 and in [`arch_rules.md`](arch_rules.md).
 | `native-arity` | a native method whose reference form takes zero arguments has a zero-argument branch |
 | `void-getter` | a native getter never hands the script a raw `void` where the reference returns a value |
 | `native-instance-lookup` | an invalidated native instance resolves by class, and the dispatch keeps the invalidation guard |
+| `c4-parity` | every instruction the C++ executor dispatches has a Rust arm, every Rust arm has a counterpart, and each instruction and object-model operation is proven by a corpus case |
 | `android-target` | no backend-feature leak into the Android target, and the two backends are never enabled together |
 | `apk-surface` | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script resolves |
 | `surface-lock` | the script-visible surface is the committed baseline |

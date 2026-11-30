@@ -1,0 +1,4 @@
+// delete .name removes the member of the with-object
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1238
+var d = new Dictionary(); d.k = 5; with (d) { delete .k; }
+out = (d.k === void) + ":" + typeof d.k;

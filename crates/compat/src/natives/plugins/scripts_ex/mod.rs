@@ -453,9 +453,10 @@ pub(crate) fn data_member_names(
 /// `EnumMembers`, which a TJS `Array` rejects with `TJS_E_NOTIMPL`
 /// (`crates/tjs/cpp/tjs2/tjsArray.h:216-219`) — see [`get_object_keys`].
 fn object_keys(engine: &Tjs2Engine, target: &DetachedValue) -> Result<DetachedValue, String> {
+    let names = engine.enum_members(target.raw_id())?;
     let keys = construct::array(engine)?;
-    for (key, _) in enumerate_entries(engine, target)? {
-        engine.call_member(keys.raw_id(), "add", &[TjsValue::String(key)])?;
+    for name in names {
+        engine.call_member(keys.raw_id(), "add", &[TjsValue::String(name)])?;
     }
     // The reference sorts the returned keys with the TJS `sort`.
     engine.call_member(keys.raw_id(), "sort", &[])?;

@@ -1,0 +1,3 @@
+// int converts a string to an integer
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1098
+var s = "3.9"; out = int(s);

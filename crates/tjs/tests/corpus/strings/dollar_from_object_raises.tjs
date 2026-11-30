@@ -1,0 +1,3 @@
+// $ of an object refuses the integer conversion
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862
+var o = new Dictionary(); out = $o;

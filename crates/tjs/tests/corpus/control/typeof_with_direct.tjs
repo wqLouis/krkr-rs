@@ -1,0 +1,3 @@
+// typeof .name on a with-object reads the member and reports its type
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1123
+var d = new Dictionary(); d.k = 7; with (d) { out = typeof .k; }

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1290
+// A class body registers its methods and its class name on each instance
+class Shape { function area() { return 6; } }
+var s = new Shape(); out = s.area() + ":" + (s instanceof "Shape");

@@ -1,0 +1,5 @@
+// the expression form of the eval operator runs its text without keeping a result
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1142
+function eval() { return "global.result = 41"; }
+eval()!;
+out = global.result + 1;

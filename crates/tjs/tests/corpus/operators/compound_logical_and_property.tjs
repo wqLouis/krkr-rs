@@ -1,0 +1,14 @@
+// A compound &&= on a named member, an array element and a forced property
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1014
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:920
+class Holder {
+    var _value;
+    function Holder(value) { _value = value; }
+    property value { getter { return _value; } setter(v) { _value = v; } }
+}
+function w(x) { return x; }
+
+var o = new Dictionary(); o.p = 1; o.p &&= w(1);
+var a = [1]; a[0] &&= w(1);
+var h = new Holder(w(1)); *&h.value &&= w(1);
+out = (w(1) && w(2)) + ":" + o.p + ":" + a[0] + ":" + h.value;

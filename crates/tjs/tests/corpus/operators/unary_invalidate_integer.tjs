@@ -1,0 +1,3 @@
+// invalidate of a non-object leaves the value valid
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1074
+var n = 7; invalidate n; out = isvalid n;

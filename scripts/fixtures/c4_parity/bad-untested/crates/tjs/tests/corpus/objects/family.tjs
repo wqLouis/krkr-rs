@@ -1,0 +1,2 @@
+// ADD ADD_PD INC_PI; nothing executes
+var x = 1; out = x;

@@ -1,0 +1,3 @@
+// # on an octet refuses the conversion to text
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1054
+var o = <%41 42%>; out = #o;

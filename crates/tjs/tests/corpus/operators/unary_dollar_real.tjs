@@ -1,0 +1,4 @@
+// $ truncates a real to a code unit before it makes the text
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862
+function w(x) { return x; }
+out = $w(65.9);

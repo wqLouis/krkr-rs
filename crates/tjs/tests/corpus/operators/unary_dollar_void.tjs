@@ -1,0 +1,4 @@
+// $ of an empty value is the empty text
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2676
+function w(x) { return x; }
+out = $w(void);

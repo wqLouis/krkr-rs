@@ -160,6 +160,21 @@ fn object_keys_are_sorted_and_counted() {
     assert_eq!(env.int("arrayCount"), 0);
 }
 
+/// A dictionary the script engine created is still enumerated by `EnumMembers`
+/// when the plugin is called through the Rust executor. The key list must not
+/// depend on the dictionary having been written by the Rust object model
+/// (`reference/cpp/plugins/scriptsEx.cpp:438-450`).
+#[test]
+fn object_keys_enumerate_an_engine_dictionary() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.run("var engineDict = %[b: 2, a: 1];");
+    env.run("var keys = Scripts.getObjectKeys(engineDict);");
+    assert_eq!(env.int("keys.count"), 2);
+    assert_eq!(env.string("keys[0]"), "a");
+    assert_eq!(env.string("keys[1]"), "b");
+}
+
 /// A TJS `Array` reports no *object members* through the reference's two
 /// introspection helpers:
 ///
