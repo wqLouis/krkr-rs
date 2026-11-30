@@ -1,0 +1,9 @@
+// A member that is an engine class object keeps its kind and stays constructible when the dictionary holding it is written into an array.
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:442-457
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1580-1587
+var holder = %[];
+holder.kind = Array;
+var list = [];
+list[0] = holder;
+var made = new (list[0].kind)();
+out = (typeof list[0].kind) + "|" + (list[0].kind instanceof "Class") + "|" + (made.count);

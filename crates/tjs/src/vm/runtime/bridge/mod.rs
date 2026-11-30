@@ -67,6 +67,7 @@ use std::rc::{Rc, Weak};
 
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::global::GlobalObject;
+use crate::vm::runtime::message;
 use crate::vm::runtime::number::Number;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
@@ -1189,7 +1190,7 @@ fn anchor_object(
     receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<DetachedValue, ObjectError> {
     let root = root_of(globals);
-    if is_callable(object)? {
+    if is_callable(engine, object)? {
         return function_object(engine, object, receiver, globals);
     }
     let key = object_key(object);
@@ -1241,13 +1242,14 @@ fn anchor_object(
 ///
 /// `None` is a value that is not code, which is mirrored as itself.
 fn mirrored_receiver(
+    engine: &Tjs2Engine,
     value: &Variant,
     holder: &Rc<dyn Dispatch>,
 ) -> Result<Option<Rc<dyn Dispatch>>, ObjectError> {
     let Variant::Object(closure) = value else {
         return Ok(None);
     };
-    if !is_rust_callable(value)? {
+    if !is_rust_callable(engine, value)? {
         return Ok(None);
     }
     Ok(Some(
@@ -1263,24 +1265,55 @@ fn mirrored_receiver(
 /// A context is code, so its call needs a machine and the object cannot be
 /// held as a member table. A native function value has no context and reports
 /// itself as a `Function`; the member-table objects answer neither and keep
-/// the dictionary anchor. The question itself is a member-surface read, so a
-/// refusal is reported instead of silently choosing the dictionary.
-fn is_callable(object: &Rc<dyn Dispatch>) -> Result<bool, ObjectError> {
+/// the dictionary anchor. An object the engine owns is asked the engine, which
+/// is the only source that knows what its classes carry, and a refusal of that
+/// question is reported instead of silently choosing the dictionary.
+fn is_callable(engine: &Tjs2Engine, object: &Rc<dyn Dispatch>) -> Result<bool, ObjectError> {
     if let Some(context) = object.context() {
         return Ok(context.kind() != ContextType::Property);
     }
-    object.is_instance_of(&TjsString::from("Function"), None)
+    match object.engine_id() {
+        Some(id) if !object.is_host_proxy() => engine_instance_of(engine, id, "Function"),
+        _ => object.is_instance_of(&TjsString::from("Function"), None),
+    }
 }
 
 /// Whether a Rust value's call runs code.
-fn is_rust_callable(value: &Variant) -> Result<bool, ObjectError> {
+fn is_rust_callable(engine: &Tjs2Engine, value: &Variant) -> Result<bool, ObjectError> {
     match value {
         Variant::Object(closure) => match closure.object() {
-            Some(object) => is_callable(object),
+            Some(object) => is_callable(engine, object),
             None => Ok(false),
         },
         _ => Ok(false),
     }
+}
+
+/// Whether an engine object belongs to `class`, for a question the bridge asks
+/// about a value it has to mirror.
+///
+/// A native class answers the names it carries and refuses every other: a
+/// native function names itself `Function`, a native property names itself
+/// `Property`, and a native class names itself `Class` and its own class name.
+/// That refusal is the object's answer for a name it does not carry, which is
+/// the question's negative and not a fault of the object surface; every other
+/// refusal travels.
+fn engine_instance_of(
+    engine: &Tjs2Engine,
+    id: Tjs2ValueId,
+    class: &str,
+) -> Result<bool, ObjectError> {
+    match engine.is_instance_of(id, class) {
+        Ok(answer) => Ok(answer),
+        Err(refusal) if class_question_refused(&refusal) => Ok(false),
+        Err(_) => Err(ObjectError::CallNotServed),
+    }
+}
+
+/// Whether an engine refusal is the answer of a class asked for a name it does
+/// not carry.
+fn class_question_refused(refusal: &str) -> bool {
+    message::default_text(message::TJS_NOT_IMPLEMENTED) == Some(refusal)
 }
 
 /// Publishes a callable Rust object as a native function value.
@@ -1385,11 +1418,10 @@ fn mirror_object(
         })
         .map_err(|_| ObjectError::CallNotServed)?;
     for (name, value) in members {
-        let receiver = mirrored_receiver(&value, object)?;
-        let callable = receiver.is_some();
-        if preserve_properties && anchor_member_is_property(engine, anchor, &name, callable)? {
+        if preserve_properties && anchor_member_is_property(engine, anchor, &name)? {
             continue;
         }
+        let receiver = mirrored_receiver(engine, &value, object)?;
         mirror_member(engine, anchor, &name, &value, globals, stack, receiver)?;
     }
     stack.pop();
@@ -1431,26 +1463,21 @@ fn mirror_class_names(
 }
 
 /// Whether the anchor's member is a native class property rather than a value.
+///
+/// The member is the engine's, so the question is the engine's class question;
+/// a class that answers no name at all answers `Property` with a no.
 fn anchor_member_is_property(
     engine: &Tjs2Engine,
     anchor: Tjs2ValueId,
     name: &TjsString,
-    callable: bool,
 ) -> Result<bool, ObjectError> {
     match engine.member_read_exact(
         anchor,
         &name.to_string(),
         crate::TJS_IGNOREPROP | crate::TJS_MEMBERMUSTEXIST,
     ) {
-        // A native function does not implement the class question: it is code,
-        // not a property, so the mirror records the member as a function without
-        // asking the engine a question it refuses.
-        Ok(MemberShape::Object(_) | MemberShape::BoundObject(_, _)) if callable => Ok(false),
         Ok(MemberShape::Object(object) | MemberShape::BoundObject(object, _)) => {
-            match engine.is_instance_of(object.raw_id(), "Property") {
-                Ok(answer) => Ok(answer),
-                Err(_) => Err(ObjectError::CallNotServed),
-            }
+            engine_instance_of(engine, object.raw_id(), "Property")
         }
         Ok(
             MemberShape::Absent
@@ -1589,7 +1616,7 @@ impl Dispatch for CHandle {
         self.live()?;
         if let Some(host) = &self.host {
             let root = self.root()?;
-            let receiver = mirrored_receiver(value, host)?;
+            let receiver = mirrored_receiver(&self.engine, value, host)?;
             host.prop_set(name, flags, value, objthis)?;
             mirror_member(
                 &self.engine,
