@@ -1,0 +1,10 @@
+// an instance's text names the class it was made from, native or script
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-210
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1977-1983
+function w(x) { return x; }
+class C0 { var k0; function C0() { this.k0 = w(1); } }
+var c0 = new C0();
+var d = new Dictionary();
+var a = new Array();
+var p = %[];
+out = c0 + ":" + d + ":" + a + ":" + p;

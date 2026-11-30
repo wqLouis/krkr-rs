@@ -1,0 +1,6 @@
+// The text a message quotes is escaped the way the readable form escapes it, so
+// a quote inside it is written as a backslash and a quote.
+// reference/krkr2/cpp/core/tjs2/tjsUtils.cpp:145-150
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = [].assign(w("a\"b"));

@@ -1,0 +1,6 @@
+// A text beside an octet compares as a number, and the octet is the operand
+// whose conversion fails.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:884-902
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w("2") <= w(<%01%>);

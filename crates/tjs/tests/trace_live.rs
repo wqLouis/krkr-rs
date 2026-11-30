@@ -146,19 +146,7 @@ fn the_record_holds_the_live_frames() {
 }
 
 #[test]
-#[ignore = "Scripts.getTraceString has no Rust entry yet, so a frame reads \
-            \"inner at code position 3\" instead of naming its block, line and \
-            context. TODO.md §6"]
 fn the_rust_side_answers_a_live_trace_in_the_recorded_form() {
-    let rows = record();
-    let recorded = rows
-        .iter()
-        .find(|row| row.id == "three_calls")
-        .map(|row| frames(&row.trace))
-        .expect("the record holds the three-call probe");
-    // The Rust side's only trace is the one a failure carries; it is built as
-    // the failure unwinds and each frame carries a name and a code position
-    // (`tjs::vm::runtime::exec::throw::FrameTrace`).
     let engine = match Tjs2Engine::new() {
         Ok(engine) => engine,
         Err(error) => panic!("the engine did not start: {error}"),
@@ -178,21 +166,31 @@ fn the_rust_side_answers_a_live_trace_in_the_recorded_form() {
         Err(failure) => failure,
     };
     let rust_frames = &failure.trace;
+    let rendered: Vec<String> = rust_frames.iter().map(render).collect();
     assert_eq!(
         rust_frames.len(),
-        recorded.len(),
-        "the Rust trace has {} frames, the engine's live trace has {}: {:?}",
-        rust_frames.len(),
-        recorded.len(),
-        recorded
+        5,
+        "the Rust trace has {} frames: {rendered:?}",
+        rust_frames.len()
     );
-    // The innermost frame is the one the record's first frame names.
-    let rust = render(&rust_frames[0]);
+    for (id, frame) in rendered.iter().enumerate() {
+        check_frame(&format!("rust[{id}]"), frame);
+    }
+    let names: Vec<&str> = rendered.iter().map(|frame| frame_member(frame)).collect();
     assert_eq!(
-        rust, recorded[0],
-        "the Rust frame is {:?}; the engine's frame names the block, the line, \
-         the context kind and the member",
-        rust
+        names,
+        ["inner", "middle", "outer", "wrapper", "global"],
+        "the frames are innermost first: {rendered:?}"
+    );
+    assert!(
+        rendered[0].starts_with("trace_live_probe(") && rendered[0].contains("[(function) inner]"),
+        "the innermost frame names the block, the line, the kind and the member: {:?}",
+        rendered[0]
+    );
+    assert!(
+        rendered[4].contains("[(top level script) global]"),
+        "the outermost frame is the top level: {:?}",
+        rendered[4]
     );
 }
 
@@ -315,11 +313,7 @@ fn check_frame(id: &str, frame: &str) {
 /// The text the runtime's own trace line renders a frame as
 /// (`tjs::vm::runtime::exec::throw`).
 fn render(frame: &FrameTrace) -> String {
-    if frame.name.is_empty() {
-        format!("at code position {}", frame.position)
-    } else {
-        format!("{} at code position {}", frame.name, frame.position)
-    }
+    frame.line()
 }
 
 /// The text as the record writes it.

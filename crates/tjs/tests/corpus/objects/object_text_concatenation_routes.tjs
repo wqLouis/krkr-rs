@@ -1,0 +1,7 @@
+// concatenation in both orders reaches the one text form
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-210
+function w(x) { return x; }
+class C0 { function C0() { } }
+var c0 = new C0();
+var d = new Dictionary();
+out = ((c0 + "") == ("" + c0)) + ":" + ((d + "") == ("" + d)) + ":" + ((C0 + "") == ("" + C0));

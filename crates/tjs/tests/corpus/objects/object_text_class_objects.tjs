@@ -1,0 +1,5 @@
+// a script class object has no class name of its own; a native class object names its class
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-210
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:236-242
+class C0 { }
+out = C0 + ":" + Dictionary + ":" + Math;

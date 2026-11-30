@@ -1,0 +1,6 @@
+// Two operands that both refuse a conversion name the first one converted,
+// which is the left operand.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:884-902
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(null) <= w(null);

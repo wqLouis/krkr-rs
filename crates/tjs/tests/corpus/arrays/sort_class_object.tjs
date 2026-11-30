@@ -1,0 +1,5 @@
+// Array.sort reached as a class-object member is callable on an array through the receiver
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:602
+var a = [3, 1, 2];
+(Array.sort incontextof a)(function(l, r) { return l < r; });
+out = a.join(",");

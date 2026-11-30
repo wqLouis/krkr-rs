@@ -1,0 +1,4 @@
+// a dictionary literal is an instance of Dictionary and of Object
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:30
+var d = %[];
+out = (d instanceof "Dictionary") + "," + (d instanceof "Object");

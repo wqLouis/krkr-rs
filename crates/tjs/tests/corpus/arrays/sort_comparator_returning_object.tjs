@@ -1,0 +1,7 @@
+// a comparator's answer is read as truthiness, and an object answers true, so
+// this comparator puts its first element first for every pair
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:200-215
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:911-931
+var a = new Array(); a[0] = 3; a[1] = 1; a[2] = 2;
+a.sort(function(x, y) { return new Dictionary(); });
+out = a[0] + ":" + a[1] + ":" + a[2];

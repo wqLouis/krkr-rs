@@ -1,0 +1,8 @@
+// An empty subscript is the null member name on an array as well: the type
+// failure, and the array keeps its one element.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1490-1531
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1285-1290
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a0 = [w(0)];
+out = "" + a0[w("")];

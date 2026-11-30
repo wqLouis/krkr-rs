@@ -1,0 +1,6 @@
+// a comparator that returns nothing answers void, and void is false
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:200-215
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:911-916
+var a = new Array(); a[0] = 3; a[1] = 1; a[2] = 2;
+a.sort(function(x, y) { return; });
+out = a[0] + ":" + a[1] + ":" + a[2];

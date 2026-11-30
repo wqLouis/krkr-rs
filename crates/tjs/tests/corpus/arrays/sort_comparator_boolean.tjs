@@ -1,0 +1,12 @@
+// a pair of a number and a text compares as numbers and a pair of two texts by
+// their code units: 2 < "0x10", "0x10" < "A" and "A" < 2, so the pairs of this
+// array contradict each other and the elements keep the order the sort leaves
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:200-215
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:856-882
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:706-712
+function w(x) { return x; }
+var a = [w(2), w("A")];
+a.add(w("0x10"));
+a.insert(w(1), w("0x10"));
+a.sort(function(x, y) { return x < y; });
+out = a.count + ":" + a.join(",");

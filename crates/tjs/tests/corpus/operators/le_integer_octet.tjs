@@ -1,0 +1,7 @@
+// The comparison names the octet, not the integer beside it, and the strict
+// comparison after it sees the same two values.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:884-902
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var s0 = w(true); var s1 = w(<% %>);
+out = "" + (s0 <= s1) + ":" + (s1 !== s0);

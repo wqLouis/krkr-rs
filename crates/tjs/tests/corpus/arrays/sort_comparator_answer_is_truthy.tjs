@@ -1,0 +1,7 @@
+// the answer of a comparator is read as truthiness and not as a sign: 1 and -1
+// both mean that the first argument goes first, so this comparator orders
+// nothing and the elements keep an order of the sort's own
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:200-215
+var a = new Array(); a[0] = 3; a[1] = 1; a[2] = 2;
+a.sort(function(x, y) { return x < y ? 1 : -1; });
+out = a[0] + ":" + a[1] + ":" + a[2];

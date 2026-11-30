@@ -1,0 +1,13 @@
+// the same pairs, ordered by a stable sort: two elements that compare equal
+// keep the order they were read in
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:644-647
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:706-712
+var a = new Array();
+for (var i = 0; i < 12; i = i + 1) {
+    if (i % 3 == 0) { a[i] = i; }
+    else if (i % 3 == 1) { a[i] = "A" + i; }
+    else { a[i] = "0x" + i; }
+}
+a[4] = 0;
+a.sort(function(x, y) { return x < y; }, true);
+out = a.join(",");

@@ -1,0 +1,11 @@
+// the comparator answers truthiness and its answers contradict each other: a
+// number beside a text compares as numbers, two texts by their code units. The
+// sort is then a partial order and the answer is the permutation it leaves,
+// which is not sorted by any total order; both executors leave this one
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:200-215
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:706-712
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:856-882
+function w(x) { return x; }
+var a0 = [w(2), w("A"), w("10"), w("2")];
+a0.sort(function (x0, y0) { return x0 < y0; });
+out = a0.count + ":" + a0.join(",");

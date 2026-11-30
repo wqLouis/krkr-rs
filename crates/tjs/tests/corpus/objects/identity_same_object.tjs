@@ -1,0 +1,7 @@
+// === answers 1 for two handles naming the same object, and 0 for different objects with equal content
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:1021
+var a = %[];
+var b = a;
+var c = %[x:1];
+var d = %[x:1];
+out = "" + (a === b) + "," + (c === d);

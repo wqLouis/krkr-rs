@@ -1,0 +1,8 @@
+// A subscript that names no member reaches an array's default member, which an
+// array does not declare: the language's type failure, not a member name.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1490-1531
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1285-1290
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+var a0 = [w(0)]; a0[void] = w(2);
+out = typeof a0[void] + ":" + ("" + a0[void]) + ":" + a0.count;

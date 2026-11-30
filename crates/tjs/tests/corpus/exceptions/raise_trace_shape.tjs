@@ -1,0 +1,9 @@
+// A raise the engine makes carries a live trace: the frames, innermost first, name the block, the line, the kind and the member
+// reference/krkr2/cpp/core/tjs2/tjsDebug.cpp:617-656
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeContext.cpp:286-289
+function inner() { var d = %[]; invalidate d; return d.k; }
+function outer() { return inner(); }
+try { outer(); } catch(e) {
+  var t = e.trace;
+  out = (t.indexOf("outer") >= 0 ? 1 : 0) + "," + (t.indexOf("global") >= 0 ? 1 : 0) + "," + (t.indexOf(" <-- ") >= 0 ? 1 : 0);
+}

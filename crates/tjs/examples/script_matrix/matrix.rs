@@ -174,15 +174,13 @@ pub enum Status {
     Unanswered,
 }
 
-impl Status {
-    /// The word a report names the status by.
-    pub fn word(self) -> &'static str {
-        match self {
-            Status::Same => "SAME",
-            Status::Diverge => "DIVERGE",
-            Status::ErrorOnlyOneSide => "ERROR-ONE-SIDE",
-            Status::Unanswered => "UNANSWERED",
-        }
+/// The word a report names a status by.
+pub fn status_word(status: Status) -> &'static str {
+    match status {
+        Status::Same => "SAME",
+        Status::Diverge => "DIVERGE",
+        Status::ErrorOnlyOneSide => "ERROR-ONE-SIDE",
+        Status::Unanswered => "UNANSWERED",
     }
 }
 
@@ -580,7 +578,7 @@ pub fn tally(runs: &[Run]) -> (Tally, BTreeMap<String, Tally>) {
 pub fn line(run: &Run) -> String {
     format!(
         "{} {}: rust=rust {} engine=cpp {}",
-        run.status.word(),
+        status_word(run.status),
         run.name,
         visible(&run.rust.text()),
         visible(&run.engine.text())
@@ -605,7 +603,7 @@ pub fn baseline(runs: &[Run]) -> String {
         let _ = writeln!(
             text,
             "{}\t{}\trust=rust {}\tengine=cpp {}",
-            run.status.word(),
+            status_word(run.status),
             run.name,
             visible(&run.rust.text()),
             visible(&run.engine.text())
@@ -644,7 +642,7 @@ pub fn json(runs: &[Run]) -> String {
             "{{\"name\":{},\"area\":{},\"status\":{},\"rust\":{},\"engine\":{}}}",
             json_string(&run.name),
             json_string(&run.area),
-            json_string(run.status.word()),
+            json_string(status_word(run.status)),
             json_side(&run.rust),
             json_side(&run.engine)
         );

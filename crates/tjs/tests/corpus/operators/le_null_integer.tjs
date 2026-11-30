@@ -1,0 +1,7 @@
+// A refused comparison conversion names the operand whose conversion failed,
+// which is the first one here.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:1068-1073
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:884-902
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = w(null) <= w(2);

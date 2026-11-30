@@ -1,0 +1,7 @@
+// A text the language cannot convert is quoted in the message, as its readable
+// form writes it, and it is the operand the conversion was asked of.
+// reference/krkr2/cpp/core/tjs2/tjsUtils.cpp:145-150
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:146-163
+// `w` is a call the generator cannot fold, so the operator runs.
+function w(x) { return x; }
+out = *w("abc");
