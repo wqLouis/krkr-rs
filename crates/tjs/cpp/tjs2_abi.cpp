@@ -2587,6 +2587,49 @@ int tjs2_add_class_name(tjs2_engine *e, tjs2_value_id obj,
     }
 }
 
+int tjs2_set_class_display(tjs2_engine *e, tjs2_value_id obj,
+                           const char *name_utf8, char **out_error) {
+    if(out_error)
+        *out_error = nullptr;
+    if(!e || !obj || !name_utf8) {
+        if(out_error)
+            *out_error = make_error_string("invalid object argument");
+        return -1;
+    }
+    try {
+        TJS::iTJSDispatch2 *dsp = resolve_retained_object(e, obj);
+        if(!dsp) {
+            if(out_error)
+                *out_error = make_error_string("invalid retained object");
+            return 1;
+        }
+        std::u16string name16 = utf8_to_u16(name_utf8);
+        ttstr display(TJS_W("instance of class "));
+        display += ttstr(name16.c_str());
+        TJS::TJSObjectHashSetType(dsp, display);
+        return 0;
+    } catch(const TJS::eTJS &err) {
+        if(out_error)
+            *out_error = make_error_message(err);
+        return 1;
+    } catch(const std::exception &err) {
+        std::string m = std::string("C++ exception: ") + err.what();
+        char *buf = (char *)malloc(m.size() + 1);
+        if(buf)
+            std::memcpy(buf, m.c_str(), m.size() + 1);
+        *out_error = buf;
+        return 1;
+    } catch(...) {
+        if(out_error) {
+            char *buf = (char *)malloc(8);
+            if(buf)
+                std::memcpy(buf, "unknown", 8);
+            *out_error = buf;
+        }
+        return 1;
+    }
+}
+
 int tjs2_enum_members(tjs2_engine *e, tjs2_value_id obj, tjs2_value *out,
                       char **out_error) {
     if(out_error)

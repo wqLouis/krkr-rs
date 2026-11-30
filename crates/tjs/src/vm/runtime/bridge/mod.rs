@@ -1186,7 +1186,10 @@ fn canonical_id(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Tjs2ValueId, Obj
 /// The class's own code runs in a Rust object, but the `extends` call hands
 /// the native base class that object as its receiver. The anchor is the
 /// engine's stand-in for it; a later crossing fills in the host and the
-/// members the Rust object has by then.
+/// members the Rust object has by then. The class names are the exception: a
+/// fresh anchor carries them at once, so the engine's copy of a receiver
+/// answers a class question the same way on the call that made the anchor and
+/// on every call after it.
 fn anchor_for_receiver(
     engine: &Tjs2Engine,
     receiver: &dyn Dispatch,
@@ -1194,14 +1197,6 @@ fn anchor_for_receiver(
 ) -> Result<Tjs2ValueId, ObjectError> {
     let root = root_of(globals);
     let key = dispatch_key(receiver)?;
-    eprintln!(
-        "TRACE AR key={key} class_names={:?}",
-        receiver
-            .class_names()
-            .iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-    );
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
         let key_id = canonical_id(engine, id)?;
@@ -1227,7 +1222,7 @@ fn anchor_for_receiver(
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
     write_anchor_token(engine, id, NO_HOST)?;
-    eprintln!("TRACE AR created anchor={:?}", id);
+    mirror_class_names(engine, id, receiver)?;
     Ok(id)
 }
 
@@ -1280,15 +1275,6 @@ fn anchor_object(
         return function_object(engine, object, receiver, globals);
     }
     let key = object_key(object)?;
-    eprintln!(
-        "TRACE AO key={key} class_names={:?} cached={}",
-        object
-            .class_names()
-            .iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>(),
-        root.cached_anchor(key).is_some()
-    );
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
         child_of(globals, id).set_host(Rc::clone(object));
@@ -1607,22 +1593,15 @@ fn mirror_class_names(
     object: &dyn Dispatch,
 ) -> Result<(), ObjectError> {
     let names = object.class_names();
-    eprintln!(
-        "TRACE MC mirroring {:?} onto {:?}",
-        names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
-        anchor
-    );
     if names.is_empty() {
         return Ok(());
     }
+    let class = names.first().cloned();
     let present = engine
         .class_names(anchor)
         .map_err(|_| ObjectError::CallNotServed)?;
     let mut present = names_of(engine, present)?;
-    eprintln!(
-        "TRACE MC present before {:?}",
-        present.iter().map(|n| n.to_string()).collect::<Vec<_>>()
-    );
+    let mut added = false;
     for name in names {
         if present.contains(&name) {
             continue;
@@ -1631,6 +1610,15 @@ fn mirror_class_names(
             .add_class_name(anchor, &name.to_string())
             .map_err(|_| ObjectError::CallNotServed)?;
         present.push(name);
+        added = true;
+    }
+    if added && let Some(class) = class {
+        // The engine prints the class name its object registered first, and
+        // the anchor registered the container it was made as. The engine's
+        // copy of this object prints the class the Rust object carries.
+        engine
+            .set_class_display(anchor, &class.to_string())
+            .map_err(|_| ObjectError::CallNotServed)?;
     }
     Ok(())
 }
@@ -2089,22 +2077,10 @@ impl Dispatch for CHandle {
     }
 
     fn class_names(&self) -> Vec<TjsString> {
-        let names = match &self.host {
+        match &self.host {
             Some(host) => host.class_names(),
             None => self.class_names.borrow().clone(),
-        };
-        eprintln!(
-            "TRACE CN id={:?} host={} cached={:?} answers={:?}",
-            self.id(),
-            self.host.is_some(),
-            self.class_names
-                .borrow()
-                .iter()
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>(),
-            names.iter().map(|n| n.to_string()).collect::<Vec<_>>()
-        );
-        names
+        }
     }
 
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {

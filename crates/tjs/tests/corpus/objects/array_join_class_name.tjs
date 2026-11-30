@@ -1,0 +1,5 @@
+// an object a native constructor built renders in a join as the class it was constructed as
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:556-594
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1971-1983
+var a = [1, new Exception("m")];
+out = a.join(",");

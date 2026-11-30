@@ -512,6 +512,13 @@ unsafe extern "C" {
         obj: Tjs2ValueId,
         out_error: *mut *mut c_char,
     ) -> c_int;
+    /// Set the class a retained object's text form names.
+    fn tjs2_set_class_display(
+        e: *mut Engine,
+        obj: Tjs2ValueId,
+        name: *const c_char,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
     /// Add a class name to a retained object.
     fn tjs2_add_class_name(
         e: *mut Engine,
@@ -3495,6 +3502,24 @@ name), and none was available"
         // SAFETY: self.inner is a live engine and obj is a live retained id;
         // name is a NUL-terminated string for the duration of the call.
         let rc = unsafe { tjs2_add_class_name(self.inner, obj, name.as_ptr(), &mut error) };
+        if rc != 0 {
+            return Err(take_error_string(error));
+        }
+        Ok(())
+    }
+
+    /// Set the class a retained object's text form names.
+    ///
+    /// An object's form prints the first class name it registered, which is
+    /// the class its creation named it by. A name registered later does not
+    /// change that, so this entry names the class the form carries.
+    pub(crate) fn set_class_display(&self, obj: Tjs2ValueId, name: &str) -> Result<(), String> {
+        let name = std::ffi::CString::new(name)
+            .map_err(|_| "class name contains a NUL byte".to_string())?;
+        let mut error: *mut c_char = ptr::null_mut();
+        // SAFETY: self.inner is a live engine and obj is a live retained id;
+        // name is a NUL-terminated string for the duration of the call.
+        let rc = unsafe { tjs2_set_class_display(self.inner, obj, name.as_ptr(), &mut error) };
         if rc != 0 {
             return Err(take_error_string(error));
         }

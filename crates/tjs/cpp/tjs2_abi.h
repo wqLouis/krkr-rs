@@ -316,6 +316,18 @@ int tjs2_add_class_name(tjs2_engine *e, tjs2_value_id obj,
                         const char *name_utf8, char **out_error);
 
 /*
+ * Set the class an object's text form names. An instance's creation registers
+ * its class name first and the form prints that first name; an object whose
+ * name was registered later still prints the earlier one. This entry names the
+ * class the form carries. `name_utf8` is a NUL-terminated UTF-8 class name.
+ * Returns 0 on success; on failure returns non-zero with a malloc'd UTF-8
+ * message in *out_error.
+ */
+int tjs2_set_class_display(tjs2_engine *e, tjs2_value_id obj,
+                           const char *name_utf8, char **out_error);
+
+
+/*
  * Enumerate the members of a retained object (reference
  * `Scripts.getObjectKeys` / `ScriptsAdd::_getKeys`): walk the object's
  * `iTJSDispatch2::EnumMembers` with `TJS_IGNOREPROP | TJS_ENUM_NO_VALUE`

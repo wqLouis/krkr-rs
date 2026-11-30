@@ -1,0 +1,6 @@
+// an object stored in a dictionary and read back renders as the class it was constructed as
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1971-1983
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:292-293
+var d = new Dictionary();
+d.k = new Exception("m");
+out = "" + d.k;

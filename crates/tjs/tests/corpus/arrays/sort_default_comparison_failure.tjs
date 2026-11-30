@@ -1,0 +1,7 @@
+// the default sort comparison converts an object element and names the class it carries
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:650-660
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1971-1983
+var a = [1, new Exception("m")];
+var r = "";
+try { a.sort(); } catch (e) { r = "" + e.message; }
+out = r;

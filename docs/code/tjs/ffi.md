@@ -180,6 +180,7 @@ Reference anchors: `tTJSCustomObject::CreateNew`
 | `tjs2_make_native_function` | `:2712` | `make_native_function` | 0 `compat`, **1 rt** (`bridge/mod.rs`) | Publishes a Rust callable as a TJS function object whose destructor runs `release(host)` exactly once |
 | `tjs2_get_class_names` | `:2472` | `class_names` | 5 | A retained TJS `Array` of the object's class names |
 | `tjs2_add_class_name` | `:2544` | `add_class_name` (private) | 0 `compat`, **2 rt** (`bridge/mod.rs`: an anchor's names, and a class added to a value) | Appends one class name to a TJS object |
+| `tjs2_set_class_display` | `:2590` | `set_class_display` (private) | 0 `compat`, **1 rt** (`bridge/mod.rs`: an anchor's class display) | Names the class the object's text form carries, as an instance creation names the class of the object it built |
 | `tjs2_enum_members` | `:2590` | `enum_members` | 4 (`kag/mod.rs`), 1 rt (`bridge/mod.rs`, an ordered walk over a handle) | A retained TJS `Array` of the object's member names, read with the `TJS_IGNOREPROP` and `TJS_ENUM_NO_VALUE` flags |
 | `tjs2_set_call_missing` | `:2660` | `set_call_missing` | 1 (`Scripts.setCallMissing`) | `ClassInstanceInfo(TJS_CII_SET_MISSING, "missing")` |
 
