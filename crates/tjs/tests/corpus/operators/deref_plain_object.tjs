@@ -1,0 +1,5 @@
+// `*` on an object that declares no default member is the language's type
+// failure, not a member named with nothing that it could not find.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1470
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1287
+class Holder { } var holder = new Holder(); out = *holder;

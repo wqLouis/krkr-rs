@@ -1,0 +1,6 @@
+// A compound operation on `*x` reaches the value's default member through the
+// object's own operation entry, which a plain object answers as its type failure.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1686
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224
+function w(x) { return x; }
+class Holder { } var holder = new Holder(); *holder += w(1);

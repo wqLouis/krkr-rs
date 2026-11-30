@@ -1,0 +1,4 @@
+// `*` reads the value's default member, so a value the member read answered as
+// void has none: the dereference refuses the conversion to an object.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1470
+var d = new Dictionary(); out = *d.missing;

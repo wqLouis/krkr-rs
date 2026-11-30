@@ -258,10 +258,11 @@ pub fn write_property(
 /// apply the operation into an answer of its own, and write the answer back
 /// through the same surface a plain write uses. The left-operand read keeps the
 /// object's own missing-member rule and ensures a name that reads as void before
-/// the operation runs. The closure form asks the object's own `operation` entry
-/// first: an object that serves the operator has already applied it to its
-/// member, and one that answers that it does not serve it takes the same three
-/// steps.
+/// the operation runs. The closure form names no member: it asks the object's own
+/// `operation` entry first, because an object that serves the operator has
+/// already applied it to its default member, and one that answers that it does
+/// not serve it takes the same three steps on the default member, which is what
+/// a property object's accessors are.
 ///
 /// # Why the named forms do not consult the object's own entry
 ///
@@ -314,24 +315,23 @@ pub(super) fn operate(
         let operator = TjsString::from(operator);
         let served = holder.operation(&operator, parameter, receiver.map(|handle| &**handle))?;
         if !served {
-            let current = operation_operand(machine, holder.as_ref(), &text, receiver, reached)?;
+            let current = machine
+                .default_member_get(holder.as_ref(), receiver)
+                .map_err(|fault| surface_fault(fault, machine.empty_name(), reached))?
+                .value;
             let mut answer = Variant::Void;
             apply_operation(what, &current, parameter, &mut answer)?;
             machine
-                .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
-                .map_err(|fault| surface_fault(fault, &text, reached))?;
+                .default_member_set(holder.as_ref(), receiver, &answer)
+                .map_err(|fault| surface_fault(fault, machine.empty_name(), reached))?;
             frame.store(target, answer);
             return Ok(());
         }
+        // the object applied the operation to its own default member, and that
+        // member is what the instruction answers with
         let answer = machine
-            .member_get(
-                holder.as_ref(),
-                &text,
-                MemberFlags::IGNORE_PROPERTY,
-                receiver,
-                None,
-            )
-            .map_err(|fault| surface_fault(fault, &text, reached))?;
+            .default_member_get(holder.as_ref(), receiver)
+            .map_err(|fault| surface_fault(fault, machine.empty_name(), reached))?;
         frame.store(target, answer.value);
         return Ok(());
     }
@@ -457,6 +457,12 @@ pub fn delete(
 }
 
 /// The type of a member: `%d = typeof %o[@k]` and its indirect form.
+///
+/// The forms do not answer a refusal alike. The indirect form's text branch
+/// answers the text `undefined` for every refusal of the read, because the
+/// engine writes that text without asking what the read failed with; the direct
+/// form and the by-number branch answer it for an absent member alone and raise
+/// anything else.
 pub fn type_of(
     machine: &Machine,
     code: &Code,
@@ -486,15 +492,24 @@ pub fn type_of(
         Variant::Octet(octet) => type_of_value(&octet_get(octet, name)?),
         _ => match object_get(machine, value, form, name, flags, frame, None) {
             Ok(read) => type_of_value(&read),
-            // an absent member is the text `undefined`, and no other failure is
-            Err(MemberFault::Surface(
-                ObjectError::MemberNotFound | ObjectError::MemberMustExist,
-            )) => Variant::String(TjsString::from("undefined")),
-            Err(MemberFault::Surface(error)) => {
-                return Err(member_fault(error, name.text()?.as_ref(), value));
+            Err(fault) => {
+                // an absent member is the text `undefined` in every form, and
+                // the indirect form's text branch answers that text for every
+                // refusal the read made
+                let absent = matches!(
+                    &fault,
+                    MemberFault::Surface(
+                        ObjectError::MemberNotFound | ObjectError::MemberMustExist
+                    )
+                );
+                let indirect_text =
+                    form == Form::Indirect && !matches!(name.value(), Some(Variant::Integer(_)));
+                if absent || (indirect_text && is_refusal(&fault)) {
+                    Variant::String(TjsString::from("undefined"))
+                } else {
+                    return Err(surface_fault(fault, name.text()?.as_ref(), value));
+                }
             }
-            // a raise out of the code that reaches a base class is the code's
-            Err(MemberFault::Raised(unwind)) => return Err(unwind),
         },
     };
     frame.store(destination, answer);
@@ -504,6 +519,18 @@ pub fn type_of(
 /// The type of a value: its kind, in the language's spelling.
 fn type_of_value(value: &Variant) -> Variant {
     Variant::String(TjsString::from(value.type_name()))
+}
+
+/// Whether a failed member read is a refusal rather than code that failed.
+///
+/// A property that declares no accessor for the operation refuses it without
+/// running anything, which is a refusal; a getter that ran and failed is code
+/// that failed, and that travels however the instruction reads it.
+fn is_refusal(fault: &MemberFault) -> bool {
+    match fault {
+        MemberFault::Surface(_) => true,
+        MemberFault::Raised(unwind) => matches!(unwind.fault(), Fault::Raised(Raise::AccessDenied)),
+    }
 }
 
 /// The member surface of an object, read.
@@ -982,6 +1009,10 @@ fn member_fault(error: ObjectError, name: &TjsString, receiver: &Variant) -> Unw
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => {
             Unwind::raised(Raise::MemberNotFound).with_text(name.clone())
         }
+        // the null member name: the value is not a function and declares no
+        // default method or property, which the language reports as its own type
+        // failure rather than as a name it could not find
+        ObjectError::InvalidType => Unwind::raised(Raise::NotCallable),
         other => {
             let text = match receiver_class(receiver) {
                 Some(class) if name.is_empty() => {
@@ -1210,32 +1241,38 @@ mod tests {
         );
     }
 
-    /// A property object answers its default member, which the engine names with
-    /// a null member name and this surface spells as the empty text
-    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1468-1491`).
+    /// The null member name reaches a value's default member, which an object
+    /// that declares none answers as its own type failure rather than as a name
+    /// it could not find — and a write cannot create it either, because there is
+    /// no name to hold
+    /// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1285-1290`, `tTJSCustomObject::PropGet`
+    /// and `:1363-1368`, `tTJSCustomObject::PropSet`).
     #[test]
-    fn a_property_object_is_read_and_written_by_its_default_member() {
+    fn an_object_without_a_default_member_refuses_the_null_name() {
         let object: Rc<dyn Dispatch> = Rc::new(CustomObject::new(vec![TjsString::from("Object")]));
         let machine = Machine::new();
         let name = TjsString::new();
-        // nothing answers the default member yet, so the read refuses
         assert!(matches!(
             machine.member_get(object.as_ref(), &name, MemberFlags::NONE, None, None),
-            Err(MemberFault::Surface(ObjectError::MemberNotFound))
+            Err(MemberFault::Surface(ObjectError::InvalidType))
         ));
-        machine
-            .member_set(
+        // the ensuring flag asks for a member to create, and the null name is
+        // no member: the write is the same refusal
+        assert!(matches!(
+            machine.member_set(
                 object.as_ref(),
                 &name,
                 MemberFlags::ENSURE,
                 &integer(7),
-                None,
-            )
-            .expect("a default-member write");
-        let answer = machine
-            .member_get(object.as_ref(), &name, MemberFlags::NONE, None, None)
-            .expect("a read");
-        assert!(same(&answer.value, &integer(7)));
+                None
+            ),
+            Err(MemberFault::Surface(ObjectError::InvalidType))
+        ));
+        // the refused write created nothing: the read still refuses
+        assert!(matches!(
+            machine.member_get(object.as_ref(), &name, MemberFlags::NONE, None, None),
+            Err(MemberFault::Surface(ObjectError::InvalidType))
+        ));
     }
 
     /// Runs a script on both executors and compares the Rust answer with the

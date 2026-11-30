@@ -1,0 +1,4 @@
+// A write of the null member name has no member to create either.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1576
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1360
+var d = new Dictionary(); d[""] = 1; out = d.count;

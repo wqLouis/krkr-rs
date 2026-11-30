@@ -1,0 +1,12 @@
+// `*(&p incontextof r) = v` runs the property's setter with that receiver.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1483
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2857
+class Holder {
+    var _value;
+    function Holder(value) { _value = value; }
+    property value { getter { return _value; } setter(v) { _value = v; } }
+}
+function w(x) { return x; }
+var holder = new Holder(w(4));
+*(&holder.value incontextof holder) = w(9);
+out = holder.value;

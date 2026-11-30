@@ -1,0 +1,4 @@
+// A value that is not an object has no default member to read.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1470
+function w(x) { return x; }
+out = *w(1);

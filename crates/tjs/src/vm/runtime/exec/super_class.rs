@@ -126,10 +126,11 @@ impl Machine {
     /// Reads `name` from `object`, with the base classes of a class object
     /// answering the names its own store does not hold.
     ///
-    /// A property object answers the null member name with its getter, and a
-    /// member whose value is a property object is served by that object, which is
-    /// what a plain read of a property is. The receiver travels as a handle
-    /// because running the getter is running code, and the accessor runs with the
+    /// The null member name is not a name: a read of it reaches the object's
+    /// default member, and [`Self::default_member_get`] answers it. A member
+    /// whose value is a property object is served by that object, which is what
+    /// a plain read of a property is. The receiver travels as a handle because
+    /// running the getter is running code, and the accessor runs with the
     /// receiver the read was handed.
     ///
     /// `site` is the member site of the instruction the read belongs to, when it
@@ -144,10 +145,8 @@ impl Machine {
         receiver: Option<&Rc<dyn Dispatch>>,
         site: Option<&MemberSite>,
     ) -> Result<Answer, MemberFault> {
-        if name.is_empty()
-            && let Some(property) = property_context(object)
-        {
-            return self.property_read(property, receiver);
+        if name.is_empty() {
+            return self.default_member_get(object, receiver);
         }
         let objthis = receiver.map(|handle| &**handle);
         let answer = match object.prop_get_with(site, name, flags, objthis) {
@@ -197,6 +196,9 @@ impl Machine {
     /// object's setter, which is what a plain write of a property is. The object
     /// answers that value with the write it could not take, so the test and the
     /// write share one lookup of the member.
+    ///
+    /// The null member name is not a name: a write of it reaches the object's
+    /// default member, and [`Self::default_member_set`] takes it.
     pub(crate) fn member_set(
         &self,
         object: &dyn Dispatch,
@@ -205,10 +207,8 @@ impl Machine {
         value: &Variant,
         receiver: Option<&Rc<dyn Dispatch>>,
     ) -> Result<(), MemberFault> {
-        if name.is_empty()
-            && let Some(property) = property_context(object)
-        {
-            return self.property_write(property, receiver, value);
+        if name.is_empty() {
+            return self.default_member_set(object, receiver, value);
         }
         let objthis = receiver.map(|handle| &**handle);
         let Some(proxy) = class_with_bases(object) else {
@@ -289,6 +289,48 @@ impl Machine {
             },
             Err(error) => Err(MemberFault::Surface(error)),
         }
+    }
+
+    /// Reads the null member name from `object`: the value's default member.
+    ///
+    /// A property object answers it with its getter, and every other object with
+    /// the default-member entry of its own surface — which for an object that
+    /// declares no default member is the language's type failure, not an absent
+    /// name. The name is not looked up, so no base class is asked and nothing is
+    /// created, and the receiver is the value's own closure's or the caller's.
+    pub(super) fn default_member_get(
+        &self,
+        object: &dyn Dispatch,
+        receiver: Option<&Rc<dyn Dispatch>>,
+    ) -> Result<Answer, MemberFault> {
+        if let Some(property) = property_context(object) {
+            return self.property_read(property, receiver);
+        }
+        let objthis = receiver.map(|handle| &**handle);
+        object
+            .prop_get_default(objthis)
+            .map(|value| Answer {
+                value,
+                objthis: None,
+            })
+            .map_err(MemberFault::Surface)
+    }
+
+    /// Writes the null member name on `object`: the value's default member; see
+    /// [`Self::default_member_get`].
+    pub(super) fn default_member_set(
+        &self,
+        object: &dyn Dispatch,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        value: &Variant,
+    ) -> Result<(), MemberFault> {
+        if let Some(property) = property_context(object) {
+            return self.property_write(property, receiver, value);
+        }
+        let objthis = receiver.map(|handle| &**handle);
+        object
+            .prop_set_default(value, objthis)
+            .map_err(MemberFault::Surface)
     }
 
     /// Reads a property object's null member name: its getter, run with the

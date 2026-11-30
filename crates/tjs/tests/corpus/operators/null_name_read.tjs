@@ -1,0 +1,5 @@
+// The empty member name is the null one, which no object holds: the read is the
+// object's default member and not a lookup of a name with nothing in it.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1516
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1287
+var d = new Dictionary(); d.p = 1; out = d[""];

@@ -120,10 +120,10 @@ pub enum Raise {
     AccessDenied,
     /// A subscript is outside the value it indexes.
     RangeError,
-    /// A value a call instruction named cannot be called.
-    ///
-    /// The engine answers this as the language's own failure rather than as a
-    /// refusal of the object surface, so a script sees it.
+    /// A value is not a function of the kind the instruction reached for: a call
+    /// it cannot serve, or a default member it does not declare. The engine
+    /// answers this as the language's own failure rather than as a refusal of
+    /// the object surface, so a script sees it.
     NotCallable,
     /// A member's call gives a number of parameters it does not accept.
     ParameterCount,
@@ -1435,6 +1435,105 @@ mod tests {
         crate::vm::codegen::opcode::vm_reg_addr(number)
     }
 
+    /// A value that declares a default member: what a property object is to the
+    /// instructions that reach one through `*`.
+    ///
+    /// The value keeps the member, so a stream that reads, operates and writes it
+    /// back shows in it; every named member is refused, which is what an object
+    /// with no member store does.
+    struct DefaultMember {
+        value: std::cell::Cell<i64>,
+    }
+
+    impl DefaultMember {
+        fn new(value: i64) -> Self {
+            Self {
+                value: std::cell::Cell::new(value),
+            }
+        }
+    }
+
+    impl Dispatch for DefaultMember {
+        fn prop_get(
+            &self,
+            _name: &TjsString,
+            _flags: MemberFlags,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<Variant, ObjectError> {
+            Err(ObjectError::MemberNotFound)
+        }
+
+        fn prop_set(
+            &self,
+            _name: &TjsString,
+            _flags: MemberFlags,
+            _value: &Variant,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<(), ObjectError> {
+            Err(ObjectError::MemberNotFound)
+        }
+
+        fn prop_get_default(
+            &self,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<Variant, ObjectError> {
+            Ok(Variant::Integer(self.value.get()))
+        }
+
+        fn prop_set_default(
+            &self,
+            value: &Variant,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<(), ObjectError> {
+            let Variant::Integer(value) = value else {
+                return Err(ObjectError::InvalidType);
+            };
+            self.value.set(*value);
+            Ok(())
+        }
+
+        fn delete_member(
+            &self,
+            _name: &TjsString,
+            _flags: MemberFlags,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<(), ObjectError> {
+            Err(ObjectError::MemberNotFound)
+        }
+
+        fn enum_members(
+            &self,
+            _flags: MemberFlags,
+            _callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+        ) -> Result<(), ObjectError> {
+            Ok(())
+        }
+
+        fn is_instance_of(
+            &self,
+            _class: &TjsString,
+            _objthis: Option<&dyn Dispatch>,
+        ) -> Result<bool, ObjectError> {
+            Ok(false)
+        }
+
+        fn class_names(&self) -> Vec<TjsString> {
+            Vec::new()
+        }
+
+        fn add_class_name(&self, _name: &TjsString) -> Result<(), ObjectError> {
+            Ok(())
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+
+        fn invalidate(&self) -> bool {
+            false
+        }
+    }
+
     /// The milestone: a hand-built stream answers the constant it stores
     /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1244-1252`: the
     /// result is copied to the caller and the return answers it).
@@ -2541,22 +2640,14 @@ mod tests {
     }
 
     /// A member operation in the closure form asks the object for the operator
-    /// and, when the object does not serve it, reads the member, applies the
-    /// operation and writes the result back
+    /// and, when the object does not serve it, reads the value's default member,
+    /// applies the operation and writes the result back
     /// (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:224-252`; the form itself is
     /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1686-1706`).
     #[test]
     fn a_closure_form_operation_reads_applies_and_writes_when_it_is_not_served() {
-        let holder = CustomObject::new(Vec::new());
-        holder
-            .prop_set(
-                &TjsString::new(),
-                MemberFlags::ENSURE,
-                &Variant::Integer(5),
-                None,
-            )
-            .expect("the default member holds a value");
-        let object: Rc<dyn Dispatch> = Rc::new(holder);
+        let holder = Rc::new(DefaultMember::new(5));
+        let object: Rc<dyn Dispatch> = holder.clone();
         let code = code_of(
             &[
                 vm::CONST,
@@ -2584,13 +2675,7 @@ mod tests {
             op::discern_equals(&answer, &Variant::Integer(7)),
             "the answer is the operated value"
         );
-        let stored = object
-            .prop_get(&TjsString::new(), MemberFlags::NONE, None)
-            .expect("the default member");
-        assert!(
-            op::discern_equals(&stored, &Variant::Integer(7)),
-            "the member holds the operated value"
-        );
+        assert_eq!(holder.value.get(), 7, "the default member holds the answer");
     }
 
     /// The step form of the closure reads, steps and writes the same way
@@ -2598,16 +2683,8 @@ mod tests {
     /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:975-1008`).
     #[test]
     fn a_closure_form_step_reads_steps_and_writes_when_it_is_not_served() {
-        let holder = CustomObject::new(Vec::new());
-        holder
-            .prop_set(
-                &TjsString::new(),
-                MemberFlags::ENSURE,
-                &Variant::Integer(5),
-                None,
-            )
-            .expect("the default member holds a value");
-        let object: Rc<dyn Dispatch> = Rc::new(holder);
+        let holder = Rc::new(DefaultMember::new(5));
+        let object: Rc<dyn Dispatch> = holder.clone();
         let code = code_of(
             &[
                 vm::CONST,
@@ -2628,13 +2705,7 @@ mod tests {
             op::discern_equals(&answer, &Variant::Integer(6)),
             "the answer is the stepped value"
         );
-        let stored = object
-            .prop_get(&TjsString::new(), MemberFlags::NONE, None)
-            .expect("the default member");
-        assert!(
-            op::discern_equals(&stored, &Variant::Integer(6)),
-            "the member holds the stepped value"
-        );
+        assert_eq!(holder.value.get(), 6, "the default member holds the answer");
     }
 
     /// The frame's receiver is reachable from the code

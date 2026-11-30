@@ -708,6 +708,9 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>, callee: &Variant) ->
         ObjectError::InvalidObject => {
             Unwind::raised(Raise::Convert { to: "Object" }).with_value(callee)
         }
+        // a call names a member, and a value that has no default member is the
+        // same language failure as a value that cannot be called
+        ObjectError::InvalidType => Raise::NotCallable.into(),
         ObjectError::ArgumentOutOfRange => Unwind::raised(Raise::ScriptError)
             .with_text(TjsString::from(ObjectError::ArgumentOutOfRange.to_string())),
         // The engine ran the call and reported its own failure; its message is

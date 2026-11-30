@@ -1,0 +1,6 @@
+// The indirect form of `typeof` answers the text `undefined` for a read the
+// object refused, while the direct form raises the same refusal.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1944
+class Holder { property value { setter(v) { } } }
+var holder = new Holder();
+out = typeof holder["value"];

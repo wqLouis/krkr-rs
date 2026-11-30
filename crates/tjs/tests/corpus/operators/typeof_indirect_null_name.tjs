@@ -1,0 +1,4 @@
+// The null member name read through an object's default member: the indirect
+// form of `typeof` answers the text `undefined` for that refusal too.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1944
+var d = new Dictionary(); d.p = 1; out = typeof d[""];

@@ -808,6 +808,7 @@ impl Dispatch for GlobalObject {
                 | ObjectError::ArgumentOutOfRange
                 | ObjectError::NotImplemented
                 | ObjectError::InvalidObject
+                | ObjectError::InvalidType
                 | ObjectError::Engine(_),
             ) => {}
         }

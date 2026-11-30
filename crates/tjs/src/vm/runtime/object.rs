@@ -128,6 +128,12 @@ pub enum ObjectError {
     #[error("the object cannot serve the call")]
     CallNotServed,
 
+    /// The object has no default member: the memberless read or write reaches a
+    /// value that is not a function and declares no default method or property
+    /// of its own.
+    #[error("the object has no default member")]
+    InvalidType,
+
     /// The member takes a different number of arguments than the call gave.
     #[error("the member does not accept this many arguments")]
     ParameterCount,
@@ -315,6 +321,34 @@ pub trait Dispatch {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
         self.prop_get(name, flags, objthis)
+    }
+
+    /// Reads the object's default member: the member a value reached through
+    /// `&` and then read through `*` answers with.
+    ///
+    /// A default member belongs to the object and to no name: a property object
+    /// answers it with its getter, and an object that declares none answers
+    /// [`ObjectError::InvalidType`], which is the language's answer for a value
+    /// that is not a function and has no method or property of that kind. The
+    /// entry takes no name and no flags, because there is no member to look up
+    /// and no store to keep the answer in.
+    fn prop_get_default(&self, _objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        if !self.is_valid() {
+            return Err(ObjectError::InvalidObject);
+        }
+        Err(ObjectError::InvalidType)
+    }
+
+    /// Writes the object's default member; see [`Self::prop_get_default`].
+    fn prop_set_default(
+        &self,
+        _value: &Variant,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        if !self.is_valid() {
+            return Err(ObjectError::InvalidObject);
+        }
+        Err(ObjectError::InvalidType)
     }
 
     /// Writes `value` to the member `name`.
