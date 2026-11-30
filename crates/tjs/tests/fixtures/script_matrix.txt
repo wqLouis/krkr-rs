@@ -1,11 +1,1 @@
 # every case whose two executors disagree, recorded by `crates/tjs/examples/script_matrix`; the corpus test in `crates/tjs/tests/script_matrix.rs` compares this record with the live run
-DIVERGE	exceptions/exception_subclass	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp raise|Object/object|String|Member "message" does not exist
-ERROR-ONE-SIDE	objects/extends_native_date	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
-ERROR-ONE-SIDE	objects/extends_native_dictionary	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
-ERROR-ONE-SIDE	objects/extends_native_exception	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
-ERROR-ONE-SIDE	objects/extends_native_math	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
-ERROR-ONE-SIDE	objects/extends_native_regexp	rust=rust raise|Object/object|String|Not a function or invalid method/property type	engine=cpp ok|String|Object
-ERROR-ONE-SIDE	operators/bitand_huge_real	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|0
-ERROR-ONE-SIDE	operators/cp_convert_int_huge_real	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|-9223372036854775808
-ERROR-ONE-SIDE	operators/cp_convert_int_infinity	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|-9223372036854775808
-ERROR-ONE-SIDE	operators/cp_convert_int_nan	rust=rust raise|Object/object|String|The integer result is out of range	engine=cpp ok|Integer|-9223372036854775808

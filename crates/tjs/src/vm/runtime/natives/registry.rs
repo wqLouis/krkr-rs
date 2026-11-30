@@ -448,7 +448,20 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
         argv: Option<&[Variant]>,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        if name.is_empty() || name == &self.name {
+        if name.is_empty() {
+            // A class body calls its base with the new instance as receiver.
+            let Some(engine) = self.engine_class()? else {
+                return Err(ObjectError::CallNotServed);
+            };
+            let answer = engine.func_call(name, argv, objthis)?;
+            if let Some(receiver) = objthis
+                && !receiver.class_names().contains(&self.name)
+            {
+                receiver.add_class_name(&self.name)?;
+            }
+            return Ok(answer);
+        }
+        if name == &self.name {
             return Err(ObjectError::CallNotServed);
         }
         // the class object is not one of its instances, so a member that takes
@@ -1787,7 +1800,24 @@ fn posix_part(text: Option<&str>) -> Result<i64, ZoneError> {
 #[cfg(test)]
 mod tests {
     use super::NativeRegistry;
+    use crate::Tjs2Engine;
     use crate::vm::runtime::string::TjsString;
+    use crate::vm::runtime::test_support::vm_lock;
+
+    /// Compares the Rust executor with the compiled engine's live answer.
+    fn compare_script_answer(name: &str, script: &str) {
+        let engine = Tjs2Engine::new().expect("the compiled engine starts");
+        let compiled = engine
+            .exec_script_cpp(script, name)
+            .map_err(|error| error.to_string());
+        drop(engine);
+
+        let engine = Tjs2Engine::new().expect("the Rust engine starts");
+        let rust = engine
+            .exec_script_rust(script, name)
+            .map_err(|error| error.to_string());
+        assert_eq!(rust, compiled, "{name}: the Rust executor's live answer");
+    }
 
     /// Every name the registry lists resolves through the same table, so a
     /// class cannot be half registered.
@@ -1804,6 +1834,79 @@ mod tests {
         assert!(
             seen.contains(&"Dictionary"),
             "the dictionary class is absent"
+        );
+    }
+
+    /// A native base is initialized by a default call on the new instance, not
+    /// by its named constructor. The call adds the base class name and its
+    /// non-static members before the subclass body and constructor run.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:3604-3627
+    /// (`CreateExtendsExprCode`: the base is called with the new instance as its
+    /// receiver); reference/krkr2/cpp/core/tjs2/tjsNative.cpp:307-384 (the empty
+    /// native-class call installs the class name, native instance and members);
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2909-2930 (the subclass
+    /// constructor runs after the class body and its answer is ignored).
+    #[test]
+    fn native_base_initialization_matches_engine() {
+        let _lock = vm_lock();
+        for (base, member, arguments) in [
+            ("Dictionary", "count", ""),
+            ("Exception", "finalize", ""),
+            ("Date", "getTime", "0"),
+            ("Math", "finalize", ""),
+            ("RegExp", "test", "\"a\""),
+            ("Array", "count", ""),
+        ] {
+            let script = format!(
+                "class S extends {base} {{ }} var s = new S({arguments}); \
+                 var present; try {{ present = typeof (s.{member}); }} \
+                 catch (e) {{ present = 'missing'; }} \
+                 return typeof s + ':' + present + ':' + \
+                 (s instanceof 'S') + ':' + (s instanceof '{base}') + ':' + \
+                 (s instanceof 'Object');"
+            );
+            compare_script_answer(&format!("{base} empty subclass"), &script);
+
+            let script = format!(
+                "class S extends {base} {{ function S(value) {{ \
+                 global.constructorThis = this; \
+                 global.constructorMember = typeof (this.{member}); \
+                 this.value = value; return 'ignored'; }} }} \
+                 var s = new S({arguments}); \
+                 return (constructorThis === s) + ':' + constructorMember + ':' + \
+                 s.value + ':' + typeof s;"
+            );
+            compare_script_answer(&format!("{base} subclass constructor"), &script);
+        }
+    }
+
+    /// The base's named constructor is not run for an empty subclass: invalid
+    /// Date and RegExp constructor arguments are not consumed, and Exception's
+    /// constructor does not create the message member.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:46-91 (the named Date
+    /// constructor parses its first argument);
+    /// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:627-654 (the named RegExp
+    /// constructor compiles its pattern);
+    /// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28-49 (the named Exception
+    /// constructor writes message and trace).
+    #[test]
+    fn native_base_constructor_is_not_implicitly_run() {
+        let _lock = vm_lock();
+        for (base, arguments) in [("Date", "'not a date'"), ("RegExp", "'('")] {
+            let script = format!(
+                "class S extends {base} {{ }} var s = new S({arguments}); return typeof s;"
+            );
+            compare_script_answer(&format!("{base} constructor arguments"), &script);
+        }
+
+        compare_script_answer(
+            "Exception subclass message",
+            "class MyError extends Exception { } var e = new MyError('m'); \
+             var message; try { message = e.message; } \
+             catch (missing) { message = missing.message; } \
+             return (e instanceof 'Exception') + ':' + message;",
         );
     }
 }
