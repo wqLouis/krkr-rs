@@ -143,7 +143,9 @@ fn trace_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         Vec::new()
     } else {
-        text.lines().collect()
+        // reference/krkr2/cpp/core/tjs2/tjsDebug.cpp:397-417 -- the form joins
+        // the frames it holds with this delimiter.
+        text.split(" <-- ").collect()
     }
 }
 
