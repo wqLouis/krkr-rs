@@ -1853,6 +1853,16 @@ tree's differ in a way no script and no native in this tree can observe today,
 recorded with the evidence that makes that true — never because a difference is
 inconvenient.
 
+**A bridged object's class list still begins with the container.** The form an
+object prints is now named by the class its Rust side carries, but the anchor is
+made as a dictionary, so the engine's copy of a Rust object answers a class
+*question* with the container name first: `instanceof Dictionary` and the class
+list read back from the engine see `Dictionary` beside the real name. Fixing the
+class list needs a bare custom-object anchor whose Rust names are added first
+and a marker name last, which changes what `with_store` recognises an anchor by
+(`crates/tjs/src/vm/runtime/bridge/mod.rs`), so it is a change of its own rather
+than a line beside the display name.
+
 **An out-parameter write is applied when the native returns.** A native that
 writes its caller's argument *i* and then reads its own argument *i* back in the
 same call reads the reference's written value there and the call-time value
