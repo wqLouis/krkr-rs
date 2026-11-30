@@ -223,9 +223,18 @@ UNARY = {"~": "BNOT", "#": "ASC", "$": "CHR", "+": "NUM", "-": "CHS"}
 #: the flag store that follows it depends on whether the value is needed, so
 #: only the comparison itself is proved here.
 COMPARE = {
-    "==": "CEQ", "!=": "CEQ", "===": "CDEQ", "!==": "CDEQ",
-    "<": "CLT", ">=": "CLT", ">": "CGT", "<=": "CGT",
+    "==": ("CEQ", "SETF"), "!=": ("CEQ", "SETNF"),
+    "===": ("CDEQ", "SETF"), "!==": ("CDEQ", "SETNF"),
+    "<": ("CLT", "SETF"), ">=": ("CLT", "SETNF"),
+    ">": ("CGT", "SETF"), "<=": ("CGT", "SETNF"),
 }
+#: The tokens that make a surrounding expression a branch condition, where
+#: the generator keeps the comparison in the condition flag and emits no
+#: flag store (codegen/operations.rs:354-367).
+CONDITION_PREFIX = ("if", "while", "for", "switch")
+#: A comparison in a value position stores the flag into a register: an
+#: assignment's right side, a return, an argument or a concatenation operand.
+VALUE_PREFIX = ("=", "return", "(", ",", "+", ":")
 KEY_UNARY = {
     "invalidate": ("INV",), "isvalid": ("CHKINV",), "typeof": ("TYPEOF",),
     "int": ("INT",), "real": ("REAL",), "string": ("STR",),
@@ -238,6 +247,19 @@ UNPROVABLE: dict[str, str] = {
     "NOP": (
         "the front end emits it only as padding after a superclass getter's "
         "RET (codegen/extends.rs); no script path reaches it"
+    ),
+    "NF": (
+        "codegen/operations.rs:349 emits it only when a short-circuit's "
+        "inversion disagrees with the condition-register identity "
+        "(inverted != (resaddr2 == GNC_CFLAG_I)); no source shape reaches "
+        "that state under a static proof"
+    ),
+    "SPDEH": (
+        "there is no source-level emitter: codegen/opcode.rs:232 only defines "
+        "the constant, the class-body writes choose SPD/SPDE/SPI/SPIE/SPDS/SPIS "
+        "(codegen/objects.rs:389-404, codegen/emit.rs:292-300), and support is "
+        "decode/runtime only (instruction.rs:1385, decode.rs:24-31, "
+        "exec/mod.rs:2564-2567)"
     ),
     "CCL": (
         "the front end emits no CCL; the opcode exists for a foreign bytecode "
@@ -451,7 +473,20 @@ def emitted_ops(tokens: list[Token]) -> set[str]:
 
         if token.kind == "OP" and token.text in COMPARE:
             if not (literal(index - 1) and literal(index + 1)):
-                ops.add(COMPARE[token.text])
+                compare, flag = COMPARE[token.text]
+                ops.add(compare)
+                # A condition keeps the result in the flag and emits no
+                # store. Elsewhere the pair's second instruction stores it.
+                condition = False
+                for back in range(index - 1, -1, -1):
+                    word = at(back)
+                    if word in CONDITION_PREFIX:
+                        condition = True
+                        break
+                    if word in (";", "{", "}"):
+                        break
+                if not condition:
+                    ops.add(flag)
 
         if token.kind == "OP" and token.text in UNARY:
             prefix = previous in ("=", "(", ",", "[", ";", ":", "{", "}", "return", "&&", "||",
@@ -574,6 +609,8 @@ def emitted_ops(tokens: list[Token]) -> set[str]:
             ops.add("DEBUGGER")
         if token.kind == "ID" and token.text == "instanceof":
             ops.add("CHKINS")
+        if token.kind == "ID" and token.text == "incontextof":
+            ops.add("CHGTHIS")
         if token.kind == "ID" and following == "(" and previous not in (".", "new", "function"):
             if token.text not in KEYWORDS:
                 ops.add("CALL")

@@ -1,0 +1,4 @@
+// A debugger statement runs and execution continues after it.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1299
+debugger;
+out = "after";

@@ -156,8 +156,8 @@ operation, then asks which are proved by a corpus case: a token in a comment or
 an uncalled function is not proof, and a construct the static proof cannot
 place is recorded as `unknown` and counted as a gap. A row is `covered`,
 `implemented-untested` or `unprovable`; the last needs a reviewed reason saying
-why no script can prove the operation (`NOP`, `CCL`, `OCTET`, `GetCount` and
-`GetCountByNum` have one), and a blank reason fails. An operation that no
+why no script can prove the operation (`NOP`, `CCL`, `NF`, `OCTET`, `SPDEH`,
+`GetCount` and `GetCountByNum` have one), and a blank reason fails. An operation that no
 opcode can distinguish, such as a native registration shape, is proved by the
 manifest in the check naming a test file and a test function; the test must
 exist and not be `#[ignore]`d. The reviewed baseline
