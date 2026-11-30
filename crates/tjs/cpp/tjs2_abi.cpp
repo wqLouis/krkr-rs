@@ -3452,7 +3452,8 @@ char *tjs2_invalidate_error_message(void *engine) {
 static int tjs2_call_value_impl(void *engine, tjs2_value_id id, int argc,
                                 const tjs2_value *argv, void *objthis,
                                 tjs2_value_id objthis_id, bool retain_object,
-                                tjs2_value *out, char **out_error) {
+                                bool result_needed, tjs2_value *out,
+                                char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
     if(!e || !id || argc < 0 || (argc > 0 && !argv)) {
         if(out_error)
@@ -3502,16 +3503,21 @@ static int tjs2_call_value_impl(void *engine, tjs2_value_id id, int argc,
         TJS::tTJSVariant result;
         TJS::tTJSVariantClosure clo =
             it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        tjs_error hr = clo.FuncCall(0, nullptr, nullptr, &result, argc,
-                                    params.empty() ? nullptr : params.data(),
-                                    receiver);
+        // The compiled engine passes a null result when the caller drops the
+        // value. The flag also reaches a native method this call runs.
+        tjs2_result_needed_guard result_guard(e, result_needed);
+        tjs_error hr = clo.FuncCall(
+            0, nullptr, nullptr, result_needed ? &result : nullptr, argc,
+            params.empty() ? nullptr : params.data(), receiver);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(hr, nullptr); // -> catch(eTJS) below
 
-        if(retain_object)
-            variant_to_retained_value(e, result, out);
-        else
-            variant_to_value(e, result, out);
+        if(out && result_needed) {
+            if(retain_object)
+                variant_to_retained_value(e, result, out);
+            else
+                variant_to_value(e, result, out);
+        }
         if(out_error)
             *out_error = nullptr;
         return 0;
@@ -3543,22 +3549,23 @@ int tjs2_call_value(void *engine, tjs2_value_id id, int argc,
                     const tjs2_value *argv, tjs2_value *out,
                     char **out_error) {
     return tjs2_call_value_impl(engine, id, argc, argv, nullptr, nullptr,
-                                false, out, out_error);
+                                false, out != nullptr, out, out_error);
 }
 
 int tjs2_call_value_with_objthis(void *engine, tjs2_value_id id, int argc,
                                  const tjs2_value *argv, void *objthis,
                                  tjs2_value *out, char **out_error) {
     return tjs2_call_value_impl(engine, id, argc, argv, objthis, nullptr,
-                                false, out, out_error);
+                                false, out != nullptr, out, out_error);
 }
 
 int tjs2_call_value_with_objthis_retained(void *engine, tjs2_value_id id,
                                           int argc, const tjs2_value *argv,
                                           tjs2_value_id objthis,
-                                          tjs2_value *out, char **out_error) {
+                                          int result_needed, tjs2_value *out,
+                                          char **out_error) {
     return tjs2_call_value_impl(engine, id, argc, argv, nullptr, objthis, true,
-                                out, out_error);
+                                result_needed != 0, out, out_error);
 }
 
 // Invoke a named member on a retained object value (e.g. the timer
@@ -3575,7 +3582,8 @@ static int tjs2_call_member_impl(void *engine, tjs2_value_id id,
                                  const char *membername, int argc,
                                  const tjs2_value *argv,
                                  tjs2_value_id objthis_id, bool retain_object,
-                                 tjs2_value *out, char **out_error) {
+                                 bool result_needed, tjs2_value *out,
+                                 char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
     if(!e || !id || !membername || argc < 0 || (argc > 0 && !argv)) {
         if(out_error)
@@ -3618,17 +3626,19 @@ static int tjs2_call_member_impl(void *engine, tjs2_value_id id,
         TJS::tTJSVariant result;
         TJS::tTJSVariantClosure clo =
             it->second.AsObjectClosureNoAddRef(); // throws if not an object
-        tjs_error hr = clo.FuncCall(0, member16.c_str(), nullptr, &result,
-                                    argc,
-                                    params.empty() ? nullptr : params.data(),
-                                    objthis);
+        tjs2_result_needed_guard result_guard(e, result_needed);
+        tjs_error hr = clo.FuncCall(
+            0, member16.c_str(), nullptr, result_needed ? &result : nullptr,
+            argc, params.empty() ? nullptr : params.data(), objthis);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(hr, member16.c_str()); // -> catch(eTJS) below
 
-        if(retain_object)
-            variant_to_retained_value(e, result, out);
-        else
-            variant_to_value(e, result, out);
+        if(out && result_needed) {
+            if(retain_object)
+                variant_to_retained_value(e, result, out);
+            else
+                variant_to_value(e, result, out);
+        }
         if(out_error)
             *out_error = nullptr;
         return 0;
@@ -3660,15 +3670,16 @@ int tjs2_call_member(void *engine, tjs2_value_id id, const char *membername,
                      int argc, const tjs2_value *argv, tjs2_value *out,
                      char **out_error) {
     return tjs2_call_member_impl(engine, id, membername, argc, argv, nullptr,
-                                 false, out, out_error);
+                                 false, out != nullptr, out, out_error);
 }
 
 int tjs2_call_member_retained(void *engine, tjs2_value_id id,
                               const char *membername, int argc,
                               const tjs2_value *argv, tjs2_value_id objthis,
-                              tjs2_value *out, char **out_error) {
+                              int result_needed, tjs2_value *out,
+                              char **out_error) {
     return tjs2_call_member_impl(engine, id, membername, argc, argv, objthis,
-                                 true, out, out_error);
+                                 true, result_needed != 0, out, out_error);
 }
 
 // Construct through a retained value, optionally through a named member and
@@ -3679,7 +3690,8 @@ static int tjs2_create_new_impl(void *engine, tjs2_value_id id,
                                 const char *membername, int argc,
                                 const tjs2_value *argv,
                                 tjs2_value_id objthis_id, bool retain_object,
-                                tjs2_value *out, char **out_error) {
+                                bool result_needed, tjs2_value *out,
+                                char **out_error) {
     tjs2_engine *e = (tjs2_engine *)engine;
     if(!e || !id || argc < 0 || (argc > 0 && !argv)) {
         if(out_error)
@@ -3727,8 +3739,9 @@ static int tjs2_create_new_impl(void *engine, tjs2_value_id id,
         TJS::tTJSVariantClosure clo =
             it->second.AsObjectClosureNoAddRef(); // throws if not an object
         TJS::iTJSDispatch2 *created = nullptr;
+        tjs2_result_needed_guard result_guard(e, result_needed);
         tjs_error hr = clo.CreateNew(
-            0, member, nullptr, &created, argc,
+            0, member, nullptr, result_needed ? &created : nullptr, argc,
             params.empty() ? nullptr : params.data(), objthis);
         if(TJS_FAILED(hr))
             TJSThrowFrom_tjs_error(hr, member); // -> catch(eTJS) below
@@ -3740,10 +3753,12 @@ static int tjs2_create_new_impl(void *engine, tjs2_value_id id,
             result = TJS::tTJSVariant(created, created);
             created->Release();
         }
-        if(retain_object)
-            variant_to_retained_value(e, result, out);
-        else
-            variant_to_value(e, result, out);
+        if(out && result_needed) {
+            if(retain_object)
+                variant_to_retained_value(e, result, out);
+            else
+                variant_to_value(e, result, out);
+        }
         if(out_error)
             *out_error = nullptr;
         return 0;
@@ -3770,9 +3785,10 @@ static int tjs2_create_new_impl(void *engine, tjs2_value_id id,
 int tjs2_create_new_named(void *engine, tjs2_value_id id,
                           const char *membername, int argc,
                           const tjs2_value *argv, tjs2_value_id objthis,
-                          tjs2_value *out, char **out_error) {
+                          int result_needed, tjs2_value *out,
+                          char **out_error) {
     return tjs2_create_new_impl(engine, id, membername, argc, argv, objthis,
-                                true, out, out_error);
+                                true, result_needed != 0, out, out_error);
 }
 
 // Read a named property from a retained object value through its class

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:412-421
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A save's storage name is a text; a byte string carries its conversion refusal.
+var a = new Array(); a.save(<% 01 %>); out = "served";

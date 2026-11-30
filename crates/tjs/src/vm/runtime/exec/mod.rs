@@ -594,6 +594,11 @@ impl Machine {
         start: usize,
     ) -> Result<Variant, throw::Unwind> {
         let bytes = code.stream.bytes();
+        // A block with no code has nothing to truncate: it answers the empty
+        // value, as an evaluation of empty text does.
+        if bytes.is_empty() {
+            return Ok(Variant::Void);
+        }
         let registers = frame.registers();
         let mut pc = start;
         let mut flag = false;
@@ -2606,6 +2611,16 @@ mod tests {
         let mut machine = Machine::new();
         let answer = machine.run(&code, None, &[]).expect("the stream runs");
         assert!(op::discern_equals(&answer, &Variant::Integer(5)));
+    }
+
+    /// An empty block runs to the empty value rather than to a fault
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2645-2655`).
+    #[test]
+    fn an_empty_stream_answers_void() {
+        let code = Code::default().decoded().expect("the stream decodes");
+        let mut machine = Machine::new();
+        let answer = machine.run(&code, None, &[]).expect("the stream runs");
+        assert!(matches!(answer, Variant::Void));
     }
 
     /// A code stream that ends inside an instruction is refused when the block

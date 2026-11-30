@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:186-209
+// A null source raises the copy rule's own null access.
+var d = new Dictionary(); (Dictionary.assign incontextof d)(null); out = "served";

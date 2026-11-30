@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:195-203
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// The clear flag is an integer, and a byte string carries its own refusal.
+var s = new Dictionary(); s.k = 1; var d = new Dictionary(); (Dictionary.assign incontextof d)(s, <% 01 %>); out = "served";

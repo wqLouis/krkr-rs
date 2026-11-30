@@ -671,6 +671,22 @@ pub trait Dispatch {
         Err(ObjectError::CallNotServed)
     }
 
+    /// Constructs an object with the caller's frame in hand.
+    ///
+    /// A construction whose entry needs whether the caller keeps the answer
+    /// overrides this. The default ignores the frame and calls
+    /// [`Self::create_new`], which is the entry for a construction with no
+    /// caller frame.
+    fn create_new_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        _caller: &mut dyn CallerFrame,
+    ) -> Result<Variant, ObjectError> {
+        self.create_new(name, argv, objthis)
+    }
+
     /// Applies a compound assignment to a member.
     ///
     /// `op` names the operator and `value` is the right operand. `Ok(false)`
@@ -958,6 +974,17 @@ impl Dispatch for Identified {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
         self.inner.create_new(name, argv, objthis)
+    }
+
+    fn create_new_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn CallerFrame,
+    ) -> Result<Variant, ObjectError> {
+        self.inner
+            .create_new_with_caller(name, argv, objthis, caller)
     }
 
     fn operation(

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:148-153
+// The mode is a text after conversion, so a byte string is refused before save.
+var d = new Dictionary(); var v = (Dictionary.saveStruct incontextof d)("name", <% 01 %>); out = typeof v;

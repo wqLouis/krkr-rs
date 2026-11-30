@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:243-245
+// A load without a name has too few parameters.
+var a = new Array(); a.load(); out = "served";

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// A receiver of another class cannot serve the dictionary static.
+var a = new Array(); (Dictionary.assignStruct incontextof a)(null); out = "served";

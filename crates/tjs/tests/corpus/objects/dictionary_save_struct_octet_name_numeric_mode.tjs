@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:147-153
+// The name converts before the numeric mode selects the text form.
+var d = new Dictionary(); var v = (Dictionary.saveStruct incontextof d)(<% 01 %>, 1); out = typeof v;

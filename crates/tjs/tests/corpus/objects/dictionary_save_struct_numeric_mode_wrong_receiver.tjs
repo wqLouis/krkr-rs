@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:148-153
+// A numeric mode converts to text, but a wrong receiver is refused first.
+var a = new Array(); var v = (Dictionary.saveStruct incontextof a)("name", 1); out = typeof v;

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:752-772
+// reference/krkr2/cpp/core/tjs2/tjsError.h:263
+// An integer has no object form, so the copy raises the null access.
+var a = new Array(); a.assignStruct(5); out = "served";

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// The empty value has no object form either.
+var d = new Dictionary(); (Dictionary.assign incontextof d)(void); out = "served";

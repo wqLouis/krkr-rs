@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:242-250
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A text mode is read as a text; a byte string is refused before the stream opens.
+var a = new Array(); a.load("name", <% 01 %>); out = "served";

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A byte string has no object form.
+var d = new Dictionary(); (Dictionary.assign incontextof d)(<% 01 02 %>); out = "served";

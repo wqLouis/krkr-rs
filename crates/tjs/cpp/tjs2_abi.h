@@ -491,11 +491,14 @@ int tjs2_call_value_with_objthis(void *engine, tjs2_value_id id, int argc,
  * caller and crosses as TJS2_VAL_RETAINED (its `retained` slot owns the
  * release); `objthis` is a retained object id, or 0 for no fallback receiver.
  * A null answer stays TJS2_VAL_NULL, and a byte string stays TJS2_VAL_OCTET.
+ * A zero `result_needed` passes a null result slot to the callee, as the
+ * compiled VM does when the caller drops the value; `out` then stays void.
  */
 int tjs2_call_value_with_objthis_retained(void *engine, tjs2_value_id id,
                                           int argc, const tjs2_value *argv,
                                           tjs2_value_id objthis,
-                                          tjs2_value *out, char **out_error);
+                                          int result_needed, tjs2_value *out,
+                                          char **out_error);
 
 /*
  * Invoke a named member of a retained object value (FuncCall with the member
@@ -516,24 +519,29 @@ int tjs2_call_member(void *engine, tjs2_value_id id, const char *membername,
 /*
  * Like tjs2_call_member, but an object answer is retained for the caller and
  * crosses as TJS2_VAL_RETAINED; `objthis` is a retained object id, or 0 for no
- * fallback receiver. The retained id in `objthis` is not consumed.
+ * fallback receiver. The retained id in `objthis` is not consumed. A zero
+ * `result_needed` passes a null result slot to the callee, as the compiled VM
+ * does when the caller drops the value; `out` then stays void.
  */
 int tjs2_call_member_retained(void *engine, tjs2_value_id id,
                               const char *membername, int argc,
                               const tjs2_value *argv, tjs2_value_id objthis,
-                              tjs2_value *out, char **out_error);
+                              int result_needed, tjs2_value *out,
+                              char **out_error);
 
 /*
  * Construct through a named member of a retained value, with a retained
  * receiver, and retain an object answer for the caller. `membername` is the
  * member to construct through, or NULL/empty for the value's default member.
  * `objthis` is a retained object id, or 0 for no fallback receiver. An object
- * answer crosses as TJS2_VAL_RETAINED.
+ * answer crosses as TJS2_VAL_RETAINED. A zero `result_needed` passes a null
+ * result slot to the callee; `out` then stays void.
  */
 int tjs2_create_new_named(void *engine, tjs2_value_id id,
                           const char *membername, int argc,
                           const tjs2_value *argv, tjs2_value_id objthis,
-                          tjs2_value *out, char **out_error);
+                          int result_needed, tjs2_value *out,
+                          char **out_error);
 
 /*
  * Read a named property from a retained object value (PropGet through the

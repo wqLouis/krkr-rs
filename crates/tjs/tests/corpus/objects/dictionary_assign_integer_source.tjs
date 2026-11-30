@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:195-203
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A source the language cannot read as an object carries its own message.
+var d = new Dictionary(); (Dictionary.assign incontextof d)(5); out = "served";

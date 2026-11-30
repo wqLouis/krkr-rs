@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:434-443
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A structured save's mode is a text; a byte string is refused before a form is chosen.
+var a = new Array(); a.saveStruct("name", <% 01 %>); out = "served";

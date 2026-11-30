@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// The class object has no instance to assign into.
+Dictionary.assignStruct(null); out = "served";

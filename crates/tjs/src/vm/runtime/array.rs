@@ -280,8 +280,8 @@ impl ArrayMember {
     /// [`ObjectError::ParameterCount`] when the call gives fewer arguments than
     /// the member needs, [`ObjectError::CallNotServed`] when the member is a
     /// property or the operation refused the call, and the operation's own
-    /// failure otherwise. A save or a load that the form refuses reports the
-    /// refusal through the surface's own failure, whose text is not the form's.
+    /// failure otherwise. A save or a load the form refuses carries the text
+    /// the form reports to a script.
     pub fn call(self, array: &ArrayObject, arguments: &[Variant]) -> Result<Variant, ObjectError> {
         let Some(required) = self.min_params() else {
             return Err(ObjectError::NotImplemented);
@@ -293,29 +293,39 @@ impl ArrayMember {
             Self::Load => {
                 let name = text_argument(Some(&arguments[0]))?;
                 let mode = text_argument(arguments.get(1))?;
-                array.load(&name, &mode).map_err(struct_error)?;
+                array
+                    .load(&name, &mode)
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::LoadStruct => {
                 let name = text_argument(Some(&arguments[0]))?;
                 let mode = text_argument(arguments.get(1))?;
-                array.load_struct(&name, &mode).map_err(struct_error)?;
+                array
+                    .load_struct(&name, &mode)
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::Save => {
                 let name = text_argument(Some(&arguments[0]))?;
                 let mode = text_argument(arguments.get(1))?;
-                array.save(&name, &mode).map_err(struct_error)?;
+                array
+                    .save(&name, &mode)
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::SaveStruct => {
                 let name = text_argument(Some(&arguments[0]))?;
                 let mode = text_argument(arguments.get(1))?;
-                array.save_struct(&name, &mode).map_err(struct_error)?;
+                array
+                    .save_struct(&name, &mode)
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::AssignStruct => {
-                array.assign_struct(&arguments[0]).map_err(struct_error)?;
+                array
+                    .assign_struct(&arguments[0])
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::Split => {
@@ -1471,13 +1481,14 @@ impl Dispatch for ArrayObject {
 ///
 /// The operation's own range, conversion and pack messages travel as the
 /// engine's refusal; the dispatch's own member errors keep their identity.
+/// Both range failures name the one message the engine raises for a value
+/// outside the range an operation accepts.
 pub(crate) fn object_error(error: ArrayError) -> ObjectError {
     match error {
         ArrayError::InvalidObject => ObjectError::InvalidObject,
-        ArrayError::IndexOutOfRange => {
+        ArrayError::IndexOutOfRange | ArrayError::LengthOutOfRange => {
             ObjectError::Engine(TjsString::from("The value is out of the range"))
         }
-        ArrayError::LengthOutOfRange => ObjectError::CallNotServed,
         ArrayError::Convert { message, .. } => ObjectError::Engine(message),
         ArrayError::Pack(error) => pack_error(error),
         ArrayError::Dispatch(error) => error,
@@ -1536,11 +1547,6 @@ fn text_argument(value: Option<&Variant>) -> Result<TjsString, ObjectError> {
             .to_string()
             .map_err(|error| object_error(conversion(value, error))),
     }
-}
-
-/// Maps the structured form's failure onto the dispatch surface.
-fn struct_error(_error: StructError) -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The lines of a text, as a text save reads them back.
@@ -1995,9 +2001,12 @@ fn store_elements(receiver: &dyn Dispatch, values: &[Variant]) -> Result<(), Sor
 
 #[cfg(test)]
 mod tests {
-    use super::{ArrayError, ArrayObject, SortOrder, Variant, script_index};
+    use super::{ArrayError, ArrayObject, SortOrder, Variant, object_error, script_index};
+    use crate::vm::runtime::dictionary::StructError;
     use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+    use crate::vm::runtime::stream::StreamError;
     use crate::vm::runtime::string::TjsString;
+    use crate::vm::runtime::variant::VariantError;
 
     /// A name.
     fn text(name: &str) -> TjsString {
@@ -2175,16 +2184,19 @@ mod tests {
             )
             .expect("the count shrinks the array");
         assert_eq!(array.len(), 1);
-        // a negative length cannot be held
-        assert!(matches!(
+        // A negative length cannot be held. The reference resizes with an
+        // unsigned cast of the value, so the same request aborts there on the
+        // allocation; the refusal is ours to raise, and it names the range.
+        // reference/cpp/core/tjs2/tjsArray.cpp:1013-1021
+        assert_eq!(
             array.prop_set(
                 &text("length"),
                 MemberFlags::NONE,
                 &Variant::from(-1i64),
                 None
             ),
-            Err(ObjectError::CallNotServed)
-        ));
+            Err(ObjectError::Engine(text("The value is out of the range")))
+        );
     }
 
     // reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1002-1022
@@ -2237,5 +2249,56 @@ mod tests {
             .to_string()
             .expect("the field has a text");
         assert_eq!(last, TjsString::from("b"));
+    }
+
+    // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:242-250
+    // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:341-386
+    // reference/krkr2/cpp/core/tjs2/tjsError.h:263,267,272,294,330
+    #[test]
+    fn a_structured_failure_carries_the_text_a_script_reads() {
+        let cases = [
+            (
+                StructError::Stream(StreamError::CannotOpen {
+                    name: text("absent.bin"),
+                }),
+                "Cannot open storage absent.bin",
+            ),
+            (
+                StructError::Text(VariantError::Convert { to: "string" }),
+                "the value cannot be converted to string",
+            ),
+            (StructError::Read, "Read error"),
+            (StructError::InvalidArgument, "Invalid argument"),
+            (
+                StructError::NotAContainer,
+                "Specify a Dictionary object or an Array object",
+            ),
+            (StructError::NullAccess, "Accessing to nullptr object"),
+            (StructError::LengthOutOfRange, "the length is out of range"),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(
+                error.into_dispatch_error(),
+                ObjectError::Engine(text(expected))
+            );
+        }
+        assert_eq!(
+            StructError::Members(ObjectError::CallNotServed).into_dispatch_error(),
+            ObjectError::CallNotServed
+        );
+        assert_eq!(
+            StructError::InvalidObject.into_dispatch_error(),
+            ObjectError::InvalidObject
+        );
+    }
+
+    // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1518-1527
+    // reference/krkr2/cpp/core/tjs2/tjsError.h:294
+    #[test]
+    fn a_length_out_of_range_names_the_engines_range_message() {
+        assert_eq!(
+            object_error(ArrayError::LengthOutOfRange),
+            ObjectError::Engine(text("The value is out of the range"))
+        );
     }
 }

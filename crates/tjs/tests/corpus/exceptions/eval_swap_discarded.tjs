@@ -1,0 +1,6 @@
+// A swap evaluated with no result slot swaps the two values and answers the script.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:1211-1216
+global.swap_a = 1;
+global.swap_b = 2;
+"global.swap_a <-> global.swap_b"!;
+out = "" + global.swap_a + ":" + global.swap_b;

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:752-772
+// reference/krkr2/cpp/core/tjs2/tjsError.h:263
+// A structured copy with no object to copy raises the null access.
+var a = new Array(); a.assignStruct(null); out = "served";

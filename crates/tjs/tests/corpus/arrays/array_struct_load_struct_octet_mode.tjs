@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:341-349
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A structured load's mode is a text; a byte string is refused before the stream opens.
+var a = new Array(); a.loadStruct("name", <% 01 %>); out = "served";

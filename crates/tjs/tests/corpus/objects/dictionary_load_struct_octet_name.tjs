@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:70-72
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// The storage name is a text; a byte string carries its conversion message.
+var v = Dictionary.loadStruct(<% 01 %>); out = typeof v;

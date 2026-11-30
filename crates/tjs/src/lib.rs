@@ -632,12 +632,14 @@ unsafe extern "C" {
     ) -> c_int;
     /// Like [`Self::tjs2_call_value_with_objthis`], but an object result is
     /// retained and crosses as `VAL_RETAINED`; `objthis` is a retained id.
+    /// A zero `result_needed` passes a null result slot to the callee.
     fn tjs2_call_value_with_objthis_retained(
         engine: *mut Engine,
         id: Tjs2ValueId,
         argc: c_int,
         argv: *const Value,
         objthis: Tjs2ValueId,
+        result_needed: c_int,
         out: *mut Value,
         out_error: *mut *mut c_char,
     ) -> c_int;
@@ -748,7 +750,8 @@ unsafe extern "C" {
         out_error: *mut *mut c_char,
     ) -> c_int;
     /// Invoke a named member with a retained receiver and retain an object
-    /// answer as `VAL_RETAINED`.
+    /// answer as `VAL_RETAINED`. A zero `result_needed` passes a null result
+    /// slot to the callee.
     fn tjs2_call_member_retained(
         engine: *mut Engine,
         id: Tjs2ValueId,
@@ -756,12 +759,14 @@ unsafe extern "C" {
         argc: c_int,
         argv: *const Value,
         objthis: Tjs2ValueId,
+        result_needed: c_int,
         out: *mut Value,
         out_error: *mut *mut c_char,
     ) -> c_int;
     /// Construct through a named member (or the default member when the name
     /// is empty) with a retained receiver, retaining an object answer as
-    /// `VAL_RETAINED`.
+    /// `VAL_RETAINED`. A zero `result_needed` passes a null result slot to
+    /// the callee.
     fn tjs2_create_new_named(
         engine: *mut Engine,
         id: Tjs2ValueId,
@@ -769,6 +774,7 @@ unsafe extern "C" {
         argc: c_int,
         argv: *const Value,
         objthis: Tjs2ValueId,
+        result_needed: c_int,
         out: *mut Value,
         out_error: *mut *mut c_char,
     ) -> c_int;
@@ -2788,13 +2794,15 @@ name), and none was available"
     ///
     /// `objthis` is the retained id of the receiver the caller computed, or
     /// `None` to let the engine select the value's own receiver. An object
-    /// answer is retained and returned as [`CallAnswer::Object`].
+    /// answer is retained and returned as [`CallAnswer::Object`]. `result_needed`
+    /// is the caller's: a discarded value reaches the callee as a null result.
     pub(crate) fn call_member_answer(
         &self,
         id: Tjs2ValueId,
         membername: &str,
         args: &[TjsValue],
         objthis: Option<Tjs2ValueId>,
+        result_needed: bool,
     ) -> Result<CallAnswer, String> {
         let name = std::ffi::CString::new(membername)
             .map_err(|_| "member name contains a NUL byte".to_string())?;
@@ -2823,6 +2831,7 @@ name), and none was available"
                     ffi_args.as_ptr()
                 },
                 objthis.unwrap_or(Tjs2ValueId::null()),
+                c_int::from(result_needed),
                 &mut out,
                 &mut error,
             )
@@ -2834,13 +2843,14 @@ name), and none was available"
     }
 
     /// Invoke a retained value's default member and keep the shape of its
-    /// answer. `objthis` has the same meaning as in
+    /// answer. `objthis` and `result_needed` have the same meaning as in
     /// [`Self::call_member_answer`].
     pub(crate) fn call_value_answer(
         &self,
         id: Tjs2ValueId,
         args: &[TjsValue],
         objthis: Option<Tjs2ValueId>,
+        result_needed: bool,
     ) -> Result<CallAnswer, String> {
         let (_strings, ffi_args) = ffi_arguments(args)?;
         let mut out = Value {
@@ -2866,6 +2876,7 @@ name), and none was available"
                     ffi_args.as_ptr()
                 },
                 objthis.unwrap_or(Tjs2ValueId::null()),
+                c_int::from(result_needed),
                 &mut out,
                 &mut error,
             )
@@ -2877,13 +2888,15 @@ name), and none was available"
     }
 
     /// Construct through a named member (or the default member when `name` is
-    /// empty) and keep the shape of the answer.
+    /// empty) and keep the shape of the answer. `objthis` and `result_needed`
+    /// have the same meaning as in [`Self::call_member_answer`].
     pub(crate) fn create_new_answer(
         &self,
         id: Tjs2ValueId,
         name: &str,
         args: &[TjsValue],
         objthis: Option<Tjs2ValueId>,
+        result_needed: bool,
     ) -> Result<CallAnswer, String> {
         let membername = std::ffi::CString::new(name)
             .map_err(|_| "member name contains a NUL byte".to_string())?;
@@ -2912,6 +2925,7 @@ name), and none was available"
                     ffi_args.as_ptr()
                 },
                 objthis.unwrap_or(Tjs2ValueId::null()),
+                c_int::from(result_needed),
                 &mut out,
                 &mut error,
             )

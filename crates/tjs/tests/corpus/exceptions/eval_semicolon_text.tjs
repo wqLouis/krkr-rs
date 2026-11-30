@@ -1,0 +1,3 @@
+// An evaluated text with no statement compiles to no code and answers void.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2645-2655
+out = typeof (";"!) + ":" + (""!);

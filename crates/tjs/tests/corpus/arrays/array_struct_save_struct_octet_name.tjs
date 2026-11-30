@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:434-443
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A structured save's storage name is a text; a byte string carries its refusal.
+var a = new Array(); a.saveStruct(<% 01 %>); out = "served";

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// An array is not the container a structured copy takes.
+var a = new Array(); var d = new Dictionary(); (Dictionary.assignStruct incontextof d)(a); out = "served";

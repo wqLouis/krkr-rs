@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:343-345
+// A structured load without a name has too few parameters.
+var a = new Array(); a.loadStruct(); out = "served";

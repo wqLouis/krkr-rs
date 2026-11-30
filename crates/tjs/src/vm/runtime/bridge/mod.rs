@@ -69,7 +69,7 @@ use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::global::GlobalObject;
 use crate::vm::runtime::message;
 use crate::vm::runtime::number::Number;
-use crate::vm::runtime::object::{Dispatch, Identified, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{CallerFrame, Dispatch, Identified, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -1741,6 +1741,122 @@ fn set_retained_member(
     answer.map_err(|_| ObjectError::CallNotServed)
 }
 
+impl CHandle {
+    /// Invokes this engine object through the ABI with the caller's answer flag.
+    ///
+    /// The flag decides whether the engine receives a result slot: a call whose
+    /// value the caller drops must reach a native member as a null result, so
+    /// the member compiles its own scripts without requiring a value.
+    fn func_call_with_needed(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        result_needed: bool,
+    ) -> Result<Variant, ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.func_call(name, argv, objthis);
+        }
+        let root = self.root()?;
+        let receiver = receiver_id(&self.engine, &root, objthis)?;
+        let mut keep = Vec::new();
+        let args = arguments(&self.engine, argv, &root, &mut keep)?;
+        // A named call goes through the object's class chain; the value's own
+        // call is its default member. The computed receiver crosses as its
+        // retained id, so the engine's own receiver preference still wins.
+        self.enter()?;
+        let answer = if name.is_empty() {
+            self.engine
+                .call_value_answer(self.id(), &args, receiver, result_needed)
+        } else {
+            self.engine.call_member_answer(
+                self.id(),
+                &name.to_string(),
+                &args,
+                receiver,
+                result_needed,
+            )
+        };
+        drop(keep);
+        // The engine ran the call and reported its own failure; its message is
+        // the raise the script reads, so it travels instead of becoming "this
+        // value cannot be called". The engine records a caught failure in its
+        // own log, so the same record is kept here on the way out.
+        let answer = answer.map_err(|error| {
+            if let Some(sink) = root.log() {
+                sink(&error);
+            }
+            ObjectError::Engine(TjsString::from(error))
+        })?;
+        if let Some(receiver) = objthis {
+            // The engine attached the native class to the receiver's anchor,
+            // not to the class object this call was made on. The class's own
+            // code runs in the Rust object, which falls through to that anchor
+            // for a member it does not hold.
+            match receiver.engine_id() {
+                Some(id) => {
+                    if let Some(host) = child_of(&root, id).host() {
+                        sync_anchor_classes(&self.engine, id, host.as_ref())?;
+                        set_anchor_fallback(&self.engine, id, host.as_ref(), &root)?;
+                    }
+                }
+                None => {
+                    // Only an object a class body already published has an
+                    // anchor to fall through to. A method call does not give a
+                    // plain Rust receiver one.
+                    if let Ok(id) = dispatch_key(receiver)
+                        && let Some(anchor) = root.cached_anchor(id)
+                    {
+                        let id = anchor.raw_id();
+                        sync_anchor_classes(&self.engine, id, receiver)?;
+                        set_anchor_fallback(&self.engine, id, receiver, &root)?;
+                    }
+                }
+            }
+        }
+        call_answer(&self.engine, answer, &root)
+    }
+
+    /// Constructs this engine object through the ABI with the caller's answer
+    /// flag.
+    fn create_new_with_needed(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        result_needed: bool,
+    ) -> Result<Variant, ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.create_new(name, argv, objthis);
+        }
+        let root = self.root()?;
+        let receiver = receiver_id(&self.engine, &root, objthis)?;
+        let mut keep = Vec::new();
+        let args = arguments(&self.engine, argv, &root, &mut keep)?;
+        self.enter()?;
+        let answer = self.engine.create_new_answer(
+            self.id(),
+            &name.to_string(),
+            &args,
+            receiver,
+            result_needed,
+        );
+        drop(keep);
+        // The engine ran the construction and reported its own failure; its
+        // message is the raise the script reads.
+        match answer.map_err(|error| ObjectError::Engine(TjsString::from(error)))? {
+            CallAnswer::Object(object) => Ok(object_value(CHandle::with_root(
+                self.engine.clone(),
+                object,
+                root,
+            )?)),
+            CallAnswer::Null | CallAnswer::Scalar(_) => Err(ObjectError::CallNotServed),
+        }
+    }
+}
+
 impl Dispatch for CHandle {
     fn prop_get(
         &self,
@@ -2044,62 +2160,17 @@ impl Dispatch for CHandle {
         argv: Option<&[Variant]>,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        self.live()?;
-        if let Some(host) = &self.host {
-            return host.func_call(name, argv, objthis);
-        }
-        let root = self.root()?;
-        let receiver = receiver_id(&self.engine, &root, objthis)?;
-        let mut keep = Vec::new();
-        let args = arguments(&self.engine, argv, &root, &mut keep)?;
-        // A named call goes through the object's class chain; the value's own
-        // call is its default member. The computed receiver crosses as its
-        // retained id, so the engine's own receiver preference still wins.
-        self.enter()?;
-        let answer = if name.is_empty() {
-            self.engine.call_value_answer(self.id(), &args, receiver)
-        } else {
-            self.engine
-                .call_member_answer(self.id(), &name.to_string(), &args, receiver)
-        };
-        drop(keep);
-        // The engine ran the call and reported its own failure; its message is
-        // the raise the script reads, so it travels instead of becoming "this
-        // value cannot be called". The engine records a caught failure in its
-        // own log, so the same record is kept here on the way out.
-        let answer = answer.map_err(|error| {
-            if let Some(sink) = root.log() {
-                sink(&error);
-            }
-            ObjectError::Engine(TjsString::from(error))
-        })?;
-        if let Some(receiver) = objthis {
-            // The engine attached the native class to the receiver's anchor,
-            // not to the class object this call was made on. The class's own
-            // code runs in the Rust object, which falls through to that anchor
-            // for a member it does not hold.
-            match receiver.engine_id() {
-                Some(id) => {
-                    if let Some(host) = child_of(&root, id).host() {
-                        sync_anchor_classes(&self.engine, id, host.as_ref())?;
-                        set_anchor_fallback(&self.engine, id, host.as_ref(), &root)?;
-                    }
-                }
-                None => {
-                    // Only an object a class body already published has an
-                    // anchor to fall through to. A method call does not give a
-                    // plain Rust receiver one.
-                    if let Ok(id) = dispatch_key(receiver)
-                        && let Some(anchor) = root.cached_anchor(id)
-                    {
-                        let id = anchor.raw_id();
-                        sync_anchor_classes(&self.engine, id, receiver)?;
-                        set_anchor_fallback(&self.engine, id, receiver, &root)?;
-                    }
-                }
-            }
-        }
-        call_answer(&self.engine, answer, &root)
+        self.func_call_with_needed(name, argv, objthis, true)
+    }
+
+    fn func_call_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn CallerFrame,
+    ) -> Option<Result<Variant, ObjectError>> {
+        Some(self.func_call_with_needed(name, argv, objthis, caller.result_needed()))
     }
 
     fn create_new(
@@ -2108,29 +2179,17 @@ impl Dispatch for CHandle {
         argv: Option<&[Variant]>,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        self.live()?;
-        if let Some(host) = &self.host {
-            return host.create_new(name, argv, objthis);
-        }
-        let root = self.root()?;
-        let receiver = receiver_id(&self.engine, &root, objthis)?;
-        let mut keep = Vec::new();
-        let args = arguments(&self.engine, argv, &root, &mut keep)?;
-        self.enter()?;
-        let answer = self
-            .engine
-            .create_new_answer(self.id(), &name.to_string(), &args, receiver);
-        drop(keep);
-        // The engine ran the construction and reported its own failure; its
-        // message is the raise the script reads.
-        match answer.map_err(|error| ObjectError::Engine(TjsString::from(error)))? {
-            CallAnswer::Object(object) => Ok(object_value(CHandle::with_root(
-                self.engine.clone(),
-                object,
-                root,
-            )?)),
-            CallAnswer::Null | CallAnswer::Scalar(_) => Err(ObjectError::CallNotServed),
-        }
+        self.create_new_with_needed(name, argv, objthis, true)
+    }
+
+    fn create_new_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn CallerFrame,
+    ) -> Result<Variant, ObjectError> {
+        self.create_new_with_needed(name, argv, objthis, caller.result_needed())
     }
 
     fn operation(

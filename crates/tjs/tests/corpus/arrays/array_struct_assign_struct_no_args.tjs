@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:755-757
+// A structured copy without a source has too few parameters.
+var a = new Array(); a.assignStruct(); out = "served";

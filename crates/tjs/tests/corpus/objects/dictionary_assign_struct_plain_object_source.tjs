@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// An object that is not a container carries the copy's own message.
+var d = new Dictionary(); (Dictionary.assignStruct incontextof d)(new Date()); out = "served";

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-95
+// reference/krkr2/cpp/core/tjs2/tjsError.h:297
+// A dictionary receiver cannot serve the array's structured load.
+var d = new Dictionary(); (Array.loadStruct incontextof d)("name"); out = "served";

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:344-411
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A pair key an array supplies is a text, and a byte string carries its refusal.
+var a = new Array(); a[0] = <% 01 %>; a[1] = 7; var d = new Dictionary(); (Dictionary.assign incontextof d)(a); out = "served";

@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:211-233
+// A null source raises the deep copy's own null access.
+var d = new Dictionary(); (Dictionary.assignStruct incontextof d)(null); out = "served";

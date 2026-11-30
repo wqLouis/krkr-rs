@@ -374,15 +374,15 @@ fn call_value<'a>(
         {
             return answer;
         }
-        let with_caller = if construct {
-            None
+        let called = if construct {
+            surface.create_new_with_caller(named, Some(arguments), borrowed(receiver), caller)
         } else {
-            surface.func_call_with_caller(named, Some(arguments), borrowed(receiver), caller)
-        };
-        let called = match with_caller {
-            Some(answer) => answer,
-            None if construct => surface.create_new(named, Some(arguments), borrowed(receiver)),
-            None => surface.func_call(named, Some(arguments), borrowed(receiver)),
+            let answer =
+                surface.func_call_with_caller(named, Some(arguments), borrowed(receiver), caller);
+            match answer {
+                Some(answer) => answer,
+                None => surface.func_call(named, Some(arguments), borrowed(receiver)),
+            }
         };
         match called {
             Ok(answer) => Ok(answer),

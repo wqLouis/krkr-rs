@@ -1,0 +1,5 @@
+// A swap whose value the evaluation keeps raises where the engine requires a result.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:1211-1216
+global.swap_a = 1;
+global.swap_b = 2;
+out = "global.swap_a <-> global.swap_b"!;

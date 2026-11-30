@@ -104,12 +104,13 @@
 use std::rc::Rc;
 
 use super::array::ArrayObject;
+use super::natives::conversion_error;
 use super::number::Number;
 use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context};
 use super::octet::Octet;
 use super::stream::{self, StreamError};
 use super::string::TjsString;
-use super::variant::{Closure, Variant, VariantError};
+use super::variant::{Closure, Target, Variant, VariantError};
 
 /// The line break every structured text writes.
 const LINE_BREAK: &str = "\r\n";
@@ -490,7 +491,7 @@ fn array_count(object: &dyn Dispatch) -> Result<usize, StructError> {
     let count = object.prop_get(&TjsString::from("count"), MemberFlags::NONE, None)?;
     let count = count
         .to_integer()
-        .map_err(|_| StructError::Members(ObjectError::CallNotServed))?;
+        .map_err(|error| StructError::Members(conversion_error(&count, error)))?;
     if count < 0 {
         return Err(StructError::Members(ObjectError::CallNotServed));
     }
@@ -1314,17 +1315,19 @@ impl DictionaryMember {
     /// `loadStruct` takes no receiver and reads a throw-away dictionary; every
     /// other member needs one and refuses a receiver that is not an instance.
     /// That refusal precedes the argument check, so a call that reaches the
-    /// class object itself is refused whatever it was handed. A member whose
-    /// failure is the structured form's answers the call surface's own refusal,
-    /// which keeps the failure a raise a script can catch.
+    /// class object itself is refused whatever it was handed. A name and a
+    /// mode are the texts the arguments convert to: a number becomes its
+    /// decimal text, and a byte string has no text form. A failure carries its
+    /// own message to the script instead of being collapsed into one refusal.
     ///
     /// # Errors
     ///
     /// [`invalid_object_context`] when a member that needs an instance has no
     /// receiver, [`ObjectError::ParameterCount`] when the call gives fewer
-    /// arguments than the member needs, [`ObjectError::CallNotServed`] when the
-    /// rule refused the call, and the receiver's own failure when it has been
-    /// invalidated.
+    /// arguments than the member needs, [`ObjectError::InvalidObject`] when
+    /// the receiver has been invalidated, and [`ObjectError::Engine`] with the
+    /// failure's own message for a conversion or a structured form that
+    /// refused the call.
     pub fn call(
         self,
         arguments: &[Variant],
@@ -1356,14 +1359,18 @@ impl DictionaryMember {
                     Some(value) => value
                         .to_integer()
                         .map(|number| number != 0)
-                        .map_err(|_| ObjectError::CallNotServed)?,
+                        .map_err(|error| conversion_error(value, error))?,
                 };
-                assign_into(receiver.object, &arguments[0], clear).map_err(surface_error)?;
+                source_object(&arguments[0])?;
+                assign_into(receiver.object, &arguments[0], clear)
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::AssignStruct => {
                 let receiver = receiver.ok_or(invalid_object_context())?;
-                assign_struct_into(receiver.object, &arguments[0]).map_err(surface_error)?;
+                source_object(&arguments[0])?;
+                assign_struct_into(receiver.object, &arguments[0])
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(Variant::Void)
             }
             Self::SaveStruct => {
@@ -1373,45 +1380,65 @@ impl DictionaryMember {
                 }
                 let name = argument_text(arguments, 0)?;
                 let mode = optional_text(arguments.get(1))?;
-                save_struct_object(receiver.object, &name, &mode).map_err(surface_error)?;
+                save_struct_object(receiver.object, &name, &mode)
+                    .map_err(StructError::into_dispatch_error)?;
                 Ok(receiver.handle.clone().unwrap_or(Variant::Void))
             }
             Self::LoadStruct => {
                 let name = argument_text(arguments, 0)?;
                 let mode = optional_text(arguments.get(1))?;
-                load_struct_into(receiver, &name, &mode).map_err(surface_error)
+                load_struct_into(receiver, &name, &mode).map_err(StructError::into_dispatch_error)
             }
         }
     }
 }
 
+/// The object a copy needs, or the message its conversion refused with.
+///
+/// A value that is not an object has no member walk to make. The null object
+/// is an object value, and its own failure is raised by the copy.
+fn source_object(value: &Variant) -> Result<(), ObjectError> {
+    match value {
+        Variant::Object(_) => Ok(()),
+        _ => Err(conversion_error(
+            value,
+            VariantError::Convert {
+                to: Target::Object.name(),
+            },
+        )),
+    }
+}
+
 /// The text a required argument names.
 fn argument_text(arguments: &[Variant], index: usize) -> Result<TjsString, ObjectError> {
-    arguments
-        .get(index)
-        .ok_or(ObjectError::ParameterCount)?
+    let value = arguments.get(index).ok_or(ObjectError::ParameterCount)?;
+    value
         .to_string()
-        .map_err(|_| ObjectError::CallNotServed)
+        .map_err(|error| conversion_error(value, error))
 }
 
 /// The text an optional argument names; an absent or empty argument is empty.
 fn optional_text(value: Option<&Variant>) -> Result<TjsString, ObjectError> {
     match value {
         None | Some(Variant::Void) => Ok(TjsString::new()),
-        Some(value) => value.to_string().map_err(|_| ObjectError::CallNotServed),
+        Some(value) => value
+            .to_string()
+            .map_err(|error| conversion_error(value, error)),
     }
 }
 
-/// The call surface's answer for a structured form's failure.
-///
-/// The structured form's texts belong to the direct surface; a member call can
-/// only answer the call surface's own refusal, which is the same raise every
-/// other refused member gives.
-fn surface_error(error: StructError) -> ObjectError {
-    match error {
-        StructError::Members(error) => error,
-        StructError::InvalidObject => ObjectError::InvalidObject,
-        _ => ObjectError::CallNotServed,
+impl StructError {
+    /// The dispatch failure this error is.
+    ///
+    /// A structured form's message is the one a script reads, so every failure
+    /// but two travels as engine text; the member walk already carries its own
+    /// dispatch error, and an invalidated receiver keeps that refusal.
+    pub(super) fn into_dispatch_error(self) -> ObjectError {
+        match self {
+            StructError::Members(error) => error,
+            StructError::InvalidObject => ObjectError::InvalidObject,
+            other => ObjectError::Engine(TjsString::from(other.to_string())),
+        }
     }
 }
 
@@ -1659,7 +1686,7 @@ pub fn assign_into(
             let name = array_element(&**object, index)?;
             let name = name
                 .to_string()
-                .map_err(|_| StructError::Members(ObjectError::CallNotServed))?;
+                .map_err(|error| StructError::Members(conversion_error(&name, error)))?;
             index += 1;
             if index >= count {
                 break;
