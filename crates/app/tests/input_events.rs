@@ -262,7 +262,7 @@ fn the_real_title_receives_each_input_event_kind_headlessly() {
     // reference/krkr2/cpp/core/visual/LayerIntf.cpp:3438-3447 — a move reaches
     // the window and the hit layer, and the layer receives local coordinates.
     reset(&game);
-    step(&mut game, &[moved.clone()]);
+    step(&mut game, std::slice::from_ref(&moved));
     assert_eq!(
         eval_int(&game, "krkrInputCounts.windowMove", "window moves"),
         1

@@ -281,7 +281,7 @@ impl EventAdapter {
         ctx: &mut CompatCtx,
         events: &[PlatformEvent],
     ) -> Result<(), CompatError> {
-        let started = (self.dispatch_budget != Duration::MAX).then(|| Instant::now());
+        let started = (self.dispatch_budget != Duration::MAX).then(Instant::now);
         // The events the last frame did not dispatch come first.
         let mut deferred = std::mem::take(&mut self.deferred);
         let deferred_len = deferred.len();
@@ -989,7 +989,7 @@ fn layer_event_values(ctx: &CompatCtx, event: &TjsEvent, layer_id: u32) -> Vec<T
     match (event.args.first(), event.args.get(1)) {
         (Some(EventValue::Int(x)), Some(EventValue::Int(y))) => {
             let (offset_x, offset_y) =
-                scene(ctx).map_or((0, 0), |scene| primary_offset(&scene, layer_id));
+                scene(ctx).map_or((0, 0), |scene| primary_offset(scene, layer_id));
             let mut values = Vec::with_capacity(event.args.len());
             values.push(TjsValue::Integer(x.saturating_sub(offset_x)));
             values.push(TjsValue::Integer(y.saturating_sub(offset_y)));
@@ -998,7 +998,7 @@ fn layer_event_values(ctx: &CompatCtx, event: &TjsEvent, layer_id: u32) -> Vec<T
         }
         (Some(EventValue::Real(x)), Some(EventValue::Real(y))) => {
             let (offset_x, offset_y) =
-                scene(ctx).map_or((0, 0), |scene| primary_offset(&scene, layer_id));
+                scene(ctx).map_or((0, 0), |scene| primary_offset(scene, layer_id));
             let mut values = Vec::with_capacity(event.args.len());
             values.push(TjsValue::Real(*x - offset_x as f64));
             values.push(TjsValue::Real(*y - offset_y as f64));

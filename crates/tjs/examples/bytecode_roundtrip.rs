@@ -11,7 +11,6 @@
 //! global names it adds. `--prelude` runs one text script in that same global
 //! object first.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -54,11 +53,11 @@ fn main() -> ExitCode {
         }
     };
     let globals = global_members();
-    if let Some(path) = options.prelude.as_deref() {
-        if let Err(error) = run_prelude(Rc::clone(&engine), Rc::clone(&globals), path) {
-            eprintln!("FAIL\t{}\t{error}", path.display());
-            return ExitCode::FAILURE;
-        }
+    if let Some(path) = options.prelude.as_deref()
+        && let Err(error) = run_prelude(Rc::clone(&engine), Rc::clone(&globals), path)
+    {
+        eprintln!("FAIL\t{}\t{error}", path.display());
+        return ExitCode::FAILURE;
     }
     let nonce = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos(),
@@ -106,9 +105,9 @@ fn read_options() -> Result<Options, String> {
     let mut paths = Vec::new();
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
-        if argument == OsString::from("--execute") {
+        if argument == "--execute" {
             execute = true;
-        } else if argument == OsString::from("--prelude") {
+        } else if argument == "--prelude" {
             let path = arguments
                 .next()
                 .ok_or_else(|| "--prelude needs a script path".to_string())?;
