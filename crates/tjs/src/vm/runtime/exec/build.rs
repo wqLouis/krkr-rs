@@ -1020,6 +1020,25 @@ mod tests {
         assert!(same(&answer, &Variant::Integer(14)), "4 + 10");
     }
 
+    /// A class whose extender is a member expression uses a second temporary
+    /// register, and the generated frame count must include it.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:3607-3617 emits the
+    /// extender expression and calls its result;
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:640-648 lays the frame
+    /// base out from the context counts, while :578-587 shows the pooled
+    /// executor's allocation slack.
+    #[test]
+    fn a_class_extends_member_expression_builds_with_its_temporary_frame() {
+        let block = compiled("class C extends global.B {}", false);
+        let class = block
+            .contexts()
+            .iter()
+            .find(|record| record.object().kind() == ContextType::Class)
+            .expect("the class is a context");
+        assert!(class.object().code().max_frame_count >= 2);
+    }
+
     /// The builder attaches every context to the context that holds it, after
     /// every object exists: a context is built before the one that holds it, so
     /// the link cannot be made when the context's own object is.
