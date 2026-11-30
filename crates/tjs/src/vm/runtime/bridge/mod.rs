@@ -1039,6 +1039,21 @@ fn bound_object_value(
     root: &SharedGlobals,
 ) -> Result<Variant, ObjectError> {
     let receiver = CHandle::with_root(handle.engine.clone(), receiver, Rc::clone(root))?;
+    // A property published through a dictionary anchor reads back with the
+    // anchor as its receiver. The anchor is publication state; the member's
+    // holder is the receiver the property accessor must take.
+    if handle
+        .context()
+        .is_some_and(|context| context.kind() == crate::vm::codegen::context::ContextType::Property)
+        && receiver.host.as_ref().is_some_and(|receiver_host| {
+            handle
+                .host
+                .as_ref()
+                .is_some_and(|property_host| Rc::ptr_eq(property_host, receiver_host))
+        })
+    {
+        return Ok(object_value(handle));
+    }
     let Variant::Object(receiver) = object_value(receiver) else {
         return Err(ObjectError::CallNotServed);
     };

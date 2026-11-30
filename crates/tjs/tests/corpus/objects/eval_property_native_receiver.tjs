@@ -1,0 +1,8 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1233-1340
+// An evaluated property stored on a native object reads with that object as this
+var receiver = [];
+receiver.__propertyHook = %[value: "ok"];
+receiver.install = function () { 'property p { getter { return __propertyHook.value; } setter(v) { __propertyHook.value = v; } }'!; };
+receiver.install();
+receiver.p = "next";
+out = receiver.p + ":" + receiver.__propertyHook.value;

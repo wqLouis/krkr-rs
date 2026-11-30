@@ -3055,7 +3055,10 @@ name), and none was available"
                 return Err("the object member has no object answer".into());
             };
             let receiver = raw.object_objthis();
-            if receiver.is_null() || receiver == raw.object_handle() {
+            // The receiver is the object itself when the two handles name the
+            // same value; the comparison is between ids, not addresses.
+            let receiver_id = Tjs2ValueId::from_raw(receiver);
+            if receiver.is_null() || receiver_id == Tjs2ValueId::from_raw(raw.object_handle()) {
                 return Ok(MemberShape::Object(object));
             }
             let receiver = self
