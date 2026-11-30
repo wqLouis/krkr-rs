@@ -79,14 +79,16 @@ pub enum EventValue {
 /// build the positional arguments the reference input events carry.
 ///
 /// The adapter also holds the events a frame did not dispatch: the dispatch
-/// budget stops a frame, and the next frame delivers what was left.
+/// budget stops a frame, and the next frame delivers what was left. A pointer
+/// move holds at most one slot of that queue, so a burst of motion samples
+/// cannot make the queue grow with the sample rate.
 pub struct EventAdapter {
     /// The latest L2 pointer position in physical pixels.
     pointer: (f32, f32),
     /// The latest TVP `TVP_SS_*` shift mask.
     shift: u32,
-    /// The events a frame did not dispatch, oldest first.
-    deferred: VecDeque<PlatformEvent>,
+    /// The pending events, oldest first. At most one of them is a pointer move.
+    pending: VecDeque<PlatformEvent>,
     /// The wall-clock time one frame may spend dispatching events.
     dispatch_budget: Duration,
 }
@@ -96,7 +98,7 @@ impl Default for EventAdapter {
         Self {
             pointer: (0.0, 0.0),
             shift: 0,
-            deferred: VecDeque::new(),
+            pending: VecDeque::new(),
             dispatch_budget: Self::DEFAULT_DISPATCH_BUDGET,
         }
     }
@@ -261,60 +263,34 @@ impl EventAdapter {
 
     /// Deliver one frame's platform events to the script handlers.
     ///
-    /// This is the batch entry point the VM host's frame body uses: every
-    /// event is applied to the L2 input state, mapped and delivered, in the
-    /// order the platform produced them. Two of the deliveries are narrowed:
+    /// This is the batch entry point the VM host's frame body uses. The batch
+    /// is folded into the pending queue first: a pointer move keeps at most
+    /// one slot, so a newer sample replaces an older one in place, while every
+    /// other event keeps its arrival order and none is dropped.
     ///
-    /// * the window's `onMouseMove` is posted discardable, so a newer move of
-    ///   the new batch replaces the pending one and the window's handler runs
-    ///   once, with the newest position;
-    /// * the layer's `onMouseMove` fires only when the pointer position changed
-    ///   since the previous move; the hit test still runs on every move.
+    /// The queue is then drained oldest first: each event is applied to the L2
+    /// input state, mapped and delivered. The layer's `onMouseMove` fires only
+    /// when the pointer position changed since the previous move; the hit test
+    /// still runs on the move that is delivered.
     ///
-    /// Deferred moves have already waited a frame and each reaches the window.
-    ///
-    /// The default adapter drains the whole batch. A caller-provided finite
-    /// budget stops the frame after an event was dispatched and keeps the
-    /// rest queued for the next call, oldest first.
+    /// The delivery takes at most the adapter's dispatch budget. The events
+    /// that do not fit stay queued, oldest first, and the next frame delivers
+    /// them before its own.
     pub fn dispatch_frame(
         &mut self,
         ctx: &mut CompatCtx,
         events: &[PlatformEvent],
     ) -> Result<(), CompatError> {
+        self.queue_events(events);
         let started = (self.dispatch_budget != Duration::MAX).then(Instant::now);
-        // The events the last frame did not dispatch come first.
-        let mut deferred = std::mem::take(&mut self.deferred);
-        let deferred_len = deferred.len();
-        // Only moves in the new batch replace one another. A move already in
-        // the deferred queue is delivered even when the budget stops the frame.
-        let last_move = events.iter().rposition(is_move_event);
-        let mut queued = 0;
-        let mut index = 0;
-        loop {
-            let event = if queued < deferred_len {
-                &deferred[queued]
-            } else if let Some(event) = events.get(index) {
-                event
-            } else {
-                break;
-            };
-            self.apply_input_event(ctx, event);
-            if let Some(mapped) = self.map(event) {
+        while let Some(event) = self.pending.pop_front() {
+            self.apply_input_event(ctx, &event);
+            if let Some(mapped) = self.map(&event) {
                 // The layer's move event fires only when the pointer position
                 // changed since the last move event.
                 let deliver_layer_move =
                     mapped.name != "onMouseMove" || pointer_moved(ctx, &mapped);
-                self.dispatch_event(
-                    ctx,
-                    &mapped,
-                    queued < deferred_len || Some(index) == last_move,
-                    deliver_layer_move,
-                )?;
-            }
-            if queued < deferred_len {
-                queued += 1;
-            } else {
-                index += 1;
+                self.dispatch_event(ctx, &mapped, deliver_layer_move)?;
             }
             // The budget is checked after the dispatch, so a frame always
             // delivers at least one event.
@@ -322,11 +298,33 @@ impl EventAdapter {
                 break;
             }
         }
-        // The events that did not fit stay queued, oldest first.
-        deferred.drain(..queued);
-        deferred.extend(events[index..].iter().cloned());
-        self.deferred = deferred;
         Ok(())
+    }
+
+    /// Fold a batch of platform events into the pending queue.
+    ///
+    /// The platform samples the pointer faster than a frame runs, and between
+    /// two consecutive moves nothing can observe the intermediate positions:
+    /// a move carries the position the pointer has when the queue is serviced.
+    /// A run of consecutive moves therefore keeps only its newest sample, in
+    /// the slot the run started at.
+    ///
+    /// Moves that are not consecutive never merge. A press or a wheel between
+    /// them was served at the position that preceded it, and a later move must
+    /// not move that position out from under it.
+    ///
+    /// Every other event is queued once, in arrival order.
+    fn queue_events(&mut self, events: &[PlatformEvent]) {
+        for event in events {
+            if is_move_event(event)
+                && let Some(last) = self.pending.back_mut()
+                && is_move_event(last)
+            {
+                *last = event.clone();
+                continue;
+            }
+            self.pending.push_back(event.clone());
+        }
     }
 
     /// Deliver a mapped event to the script handler that owns it.
@@ -352,21 +350,18 @@ impl EventAdapter {
     /// A missing handler is a no-op; a throwing handler is logged and never
     /// aborts the frame.
     pub fn dispatch(&self, ctx: &mut CompatCtx, event: &TjsEvent) -> Result<(), CompatError> {
-        self.dispatch_event(ctx, event, true, true)
+        self.dispatch_event(ctx, event, true)
     }
 
-    /// Deliver a mapped event, leaving the move events out when the frame's
-    /// batch says so.
+    /// Deliver a mapped event to its targets.
     ///
-    /// The window's move event is discardable, so a frame that collected a
-    /// burst of moves delivers one move event to the window: the newest one.
-    /// The layer's move event fires only when the pointer position changed.
-    /// A single event is delivered whole.
+    /// The layer's move event fires only when the pointer position changed;
+    /// `deliver_layer_move` carries that decision. The window receives every
+    /// event, the move included: the queue holds one move per delivered frame.
     fn dispatch_event(
         &self,
         ctx: &mut CompatCtx,
         event: &TjsEvent,
-        deliver_window_move: bool,
         deliver_layer_move: bool,
     ) -> Result<(), CompatError> {
         // A committed multi-character string is one `onKeyPress` per
@@ -381,7 +376,7 @@ impl EventAdapter {
                     name: "onKeyPress",
                     args: vec![EventValue::Str(character.to_string()), EventValue::Int(1)],
                 };
-                self.dispatch_event(ctx, &single, deliver_window_move, deliver_layer_move)?;
+                self.dispatch_event(ctx, &single, deliver_layer_move)?;
             }
             return Ok(());
         }
@@ -410,12 +405,8 @@ impl EventAdapter {
             })
             .or_else(|| top_window(ctx));
 
-        // The window receives every mapped event but its move event, which
-        // is discardable: the pending move event is dropped when a newer one
-        // arrives.
-        if let Some(id) = window
-            && (event.name != "onMouseMove" || deliver_window_move)
-        {
+        // The window receives every mapped event.
+        if let Some(id) = window {
             deliver_checked(ctx, event.name, event.window_args(), Target::Window(id));
         }
 
@@ -435,10 +426,8 @@ impl EventAdapter {
         // pointer position) is not a target.
         if log::log_enabled!(log::Level::Debug) {
             let name = event.name;
-            let window_target =
-                window.filter(|_| event.name != "onMouseMove" || deliver_window_move);
             let layer_target = layer.filter(|_| deliver_layer_move);
-            match (window_target, layer_target) {
+            match (window, layer_target) {
                 (Some(window), Some(layer)) => {
                     log::debug!("event adapter: {name} -> window {window} and layer {layer}");
                 }

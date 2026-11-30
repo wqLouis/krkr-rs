@@ -145,10 +145,59 @@ invalidate krkrInputProbe;
 invalidate krkrInputRoot;
 "#;
 
+/// Adds a full-window layer above the button probe that records the pointer
+/// deliveries the burst tests count.
+const INSTALL_BURST_PROBE: &str = r#"
+global.krkrBurst = %[
+    moves: 0, downs: 0, ups: 0, order: '',
+    x: -1, y: -1, downX: -1, downY: -1
+];
+var krkrBurstLayer = new Layer(krkrInputWindow, krkrInputRoot);
+krkrBurstLayer.setPos(0, 0);
+krkrBurstLayer.setSize(game.getScene(SCENE_TITLE).width, game.getScene(SCENE_TITLE).height);
+krkrBurstLayer.visible = true;
+krkrBurstLayer.hitThreshold = 0;
+krkrBurstLayer.onMouseMove = function(x, y, shift) {
+    krkrBurst.moves += 1;
+    krkrBurst.x = x; krkrBurst.y = y;
+    krkrBurst.order += 'M';
+};
+krkrBurstLayer.onMouseDown = function(x, y, button, shift) {
+    krkrBurst.downs += 1;
+    krkrBurst.downX = x; krkrBurst.downY = y;
+    krkrBurst.order += 'D';
+};
+krkrBurstLayer.onMouseUp = function(x, y, button, shift) {
+    krkrBurst.ups += 1;
+    krkrBurst.order += 'U';
+};
+"#;
+
+/// Clears the burst probe's counters.
+const RESET_BURST: &str = r#"
+krkrBurst.moves = 0; krkrBurst.downs = 0; krkrBurst.ups = 0;
+krkrBurst.order = '';
+krkrBurst.x = -1; krkrBurst.y = -1; krkrBurst.downX = -1; krkrBurst.downY = -1;
+"#;
+
+/// Removes the burst probe layer.
+const REMOVE_BURST: &str = r#"
+invalidate krkrBurstLayer;
+"#;
+
 /// Reads an integer the probe's script derives.
 fn eval_int(game: &GameHost, expression: &str, what: &str) -> i64 {
     match game.vm().eval(expression, "input_events") {
         Ok(TjsValue::Integer(value)) => value,
+        Ok(other) => panic!("{what}: the expression answered {other:?}"),
+        Err(error) => panic!("{what}: the expression failed: {error}"),
+    }
+}
+
+/// Reads a string the probe's script derives.
+fn eval_str(game: &GameHost, expression: &str, what: &str) -> String {
+    match game.vm().eval(expression, "input_events") {
+        Ok(TjsValue::String(value)) => value,
         Ok(other) => panic!("{what}: the expression answered {other:?}"),
         Err(error) => panic!("{what}: the expression failed: {error}"),
     }
@@ -511,6 +560,199 @@ fn the_real_title_receives_each_input_event_kind_headlessly() {
         delivered = eval_int(&game, "krkrInputCounts.windowResize", "batched resizes");
     }
     assert_eq!(delivered, 64, "every queued event is eventually delivered");
+
+    // -- the pointer's sample rate ----------------------------------------
+    //
+    // The platform samples the pointer far faster than the frame runs, so a
+    // frame can be handed a burst of motion samples. A move carries no more
+    // than the position the pointer has when the queue is serviced: the
+    // pending move is replaced by the newer sample and the handler runs once,
+    // at the newest position (`reference/cpp/core/visual/WindowIntf.cpp:361-372`
+    // posts the move discardable).
+    game.vm()
+        .exec(INSTALL_BURST_PROBE, "input_events")
+        .expect("install the burst probe");
+
+    // The VM point a device event maps back to, as the handler receives it.
+    let vm_point = |x: f32, y: f32| {
+        let (x, y) = translation.to_device_point((x, y));
+        let (x, y) = translation.to_vm_point((x, y));
+        (x.round() as i64, y.round() as i64)
+    };
+    // A move at VM point `(x, y)`, in the device pixels the host receives.
+    let moved_to = |x: f32, y: f32| {
+        let (x, y) = translation.to_device_point((x, y));
+        PlatformEvent::Input(InputEvent::PointerMoved { x, y })
+    };
+
+    // A single move with no congestion is delivered exactly once, and nothing
+    // is left queued for the next frame.
+    reset(&game);
+    game.vm()
+        .exec(RESET_BURST, "input_events")
+        .expect("reset the burst probe");
+    step(&mut game, &[moved_to(150.0, 150.0)]);
+    // reference/cpp/core/visual/LayerIntf.cpp:3438-3447 — one move, one
+    // delivery to the window and one to the hit layer.
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowMove", "single window move"),
+        1,
+        "a single move must reach the window once"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.moves", "single layer move"),
+        1,
+        "a single move must reach the hit layer once"
+    );
+    step(&mut game, &[]);
+    assert_eq!(
+        eval_int(&game, "krkrBurst.moves", "single layer move"),
+        1,
+        "a delivered move must not be delivered again"
+    );
+
+    // 64 moves and a press in one frame: the press is delivered in that same
+    // frame, sees the newest position, and the moves cost one dispatch.
+    reset(&game);
+    game.vm()
+        .exec(RESET_BURST, "input_events")
+        .expect("reset the burst probe");
+    let grid = |index: i64| {
+        (
+            20.0 + (index % 8) as f32 * 10.0,
+            20.0 + (index / 8) as f32 * 10.0,
+        )
+    };
+    let mut burst: Vec<PlatformEvent> = (0..64)
+        .map(|index| {
+            let (x, y) = grid(index);
+            moved_to(x, y)
+        })
+        .collect();
+    burst.push(left(true));
+    step(&mut game, &burst);
+    let (newest_x, newest_y) = vm_point(grid(63).0, grid(63).1);
+    // reference/cpp/core/visual/LayerManager.cpp:374-399 — the press hit-tests
+    // the current pointer position, so it lands on the layer the newest move
+    // left the pointer over.
+    assert_eq!(
+        eval_int(&game, "krkrBurst.downs", "burst layer press"),
+        1,
+        "the press of a burst frame must be delivered in that frame"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowDown", "burst window press"),
+        1,
+        "the window must receive the press of a burst frame"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.moves", "burst layer moves"),
+        1,
+        "a burst of moves must coalesce into one delivery"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowMove", "burst window moves"),
+        1,
+        "a burst of moves must reach the window once"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowX", "burst window x"),
+        newest_x,
+        "the window's move must carry the newest position"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowY", "burst window y"),
+        newest_y,
+        "the window's move must carry the newest position"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.downX", "burst press x"),
+        newest_x,
+        "the press must hit-test at the newest position"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.downY", "burst press y"),
+        newest_y,
+        "the press must hit-test at the newest position"
+    );
+    // Nothing of the burst is left for a later frame.
+    step(&mut game, &[]);
+    assert_eq!(
+        eval_int(&game, "krkrBurst.moves", "burst layer moves"),
+        1,
+        "a burst frame must not queue moves for the next frame"
+    );
+    step(&mut game, &[left(false)]);
+
+    // Only consecutive moves coalesce. A press between two moves was served at
+    // the position that preceded it, so the later move keeps its own slot:
+    // move, the press, the later move, the release — the press and the release
+    // are both delivered, in that order, and the press must not be moved to a
+    // position the pointer reached after it
+    // (`reference/cpp/core/base/EventIntf.cpp:436-460` drains the queue in
+    // arrival order).
+    reset(&game);
+    game.vm()
+        .exec(RESET_BURST, "input_events")
+        .expect("reset the burst probe");
+    step(
+        &mut game,
+        &[
+            moved_to(200.0, 200.0),
+            left(true),
+            moved_to(300.0, 300.0),
+            left(false),
+        ],
+    );
+    // The dispatch budget can split the frame's queue across frames; the order
+    // is what the queue keeps.
+    let mut frames = 0;
+    while eval_int(&game, "krkrBurst.ups", "ordered layer release") < 1 && frames < 8 {
+        step(&mut game, &[]);
+        frames += 1;
+    }
+    assert_eq!(
+        eval_str(&game, "krkrBurst.order", "burst delivery order"),
+        "MDMU",
+        "the press keeps the position it was served at, and the move after it its own"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.moves", "ordered layer moves"),
+        2,
+        "a move either side of a press must not merge into one"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.downs", "ordered layer press"),
+        1,
+        "the press must be delivered"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrBurst.ups", "ordered layer release"),
+        1,
+        "the release must be delivered"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowDown", "ordered window press"),
+        1,
+        "the window must receive the press"
+    );
+    assert_eq!(
+        eval_int(&game, "krkrInputCounts.windowUp", "ordered window release"),
+        1,
+        "the window must receive the release"
+    );
+    // Nothing of the sequence is left behind.
+    let queued_order = eval_str(&game, "krkrBurst.order", "burst delivery order");
+    step(&mut game, &[]);
+    assert_eq!(
+        eval_str(&game, "krkrBurst.order", "burst delivery order"),
+        queued_order,
+        "the sequence must not deliver another event after the release"
+    );
+
+    game.vm()
+        .exec(REMOVE_BURST, "input_events")
+        .expect("remove the burst probe");
 
     game.vm()
         .exec(REMOVE_PROBE, "input_events")

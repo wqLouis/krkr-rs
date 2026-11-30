@@ -57,14 +57,17 @@ fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
 ///
 /// The frame stops dispatching when its budget is exhausted and keeps the
 /// events that did not fit queued, so the next frame delivers them first.
-/// The moves are never merged and never dropped: every move reaches the
-/// script, in the order the platform produced it.
+/// A run of consecutive moves reaches the script once, at the newest
+/// position, and nothing is dropped from the queue.
 ///
-/// The move is an ordinary event for the script
-/// (`reference/cpp/core/visual/LayerIntf.cpp:3438-3447`), so its count and
-/// its position are observable.
+/// Between two consecutive moves the intermediate positions cannot be
+/// observed by anything, and the platform coalesces them the same way
+/// (`reference/cpp/core/visual/WindowIntf.cpp:361-372` posts the move
+/// discardable). The surviving move is an ordinary event for the script
+/// (`reference/cpp/core/visual/LayerIntf.cpp:3438-3447`), so its position is
+/// observable.
 #[test]
-fn a_burst_of_pointer_moves_is_delivered_across_frames_in_order() {
+fn a_burst_of_pointer_moves_reaches_the_script_once_at_the_newest_position() {
     let _lock = vm_lock();
     let env = Env::new();
     env.run(
@@ -85,14 +88,15 @@ fn a_burst_of_pointer_moves_is_delivered_across_frames_in_order() {
             PlatformEvent::Input(InputEvent::PointerMoved { x: 20.0, y: 20.0 }),
         ],
     );
-    // The budget is checked after the dispatch, so the frame still delivers
-    // one event: the first move.
+    // The two moves are consecutive, so the queue holds one of them: the
+    // newest. The budget is checked after the dispatch, so the frame delivers
+    // it.
     // reference/cpp/core/visual/LayerIntf.cpp:3438-3447
     assert_eq!(env.eval_int("moves"), 1);
-    assert_eq!(env.eval_int("lastX"), 10);
+    assert_eq!(env.eval_int("lastX"), 20);
 
-    // The next frame delivers the deferred move first, then the move the
-    // platform brought with it.
+    // The next frame brings a move with no move pending, so it is delivered on
+    // its own.
     env.dispatch_with(
         &mut adapter,
         &[PlatformEvent::Input(InputEvent::PointerMoved {
@@ -101,15 +105,11 @@ fn a_burst_of_pointer_moves_is_delivered_across_frames_in_order() {
         })],
     );
     assert_eq!(env.eval_int("moves"), 2);
-    assert_eq!(env.eval_int("lastX"), 20);
-
-    env.dispatch_with(&mut adapter, &[]);
-    assert_eq!(env.eval_int("moves"), 3);
     assert_eq!(env.eval_int("lastX"), 30);
 
     // The queue is empty: no event was lost and none is left over.
     env.dispatch_with(&mut adapter, &[]);
-    assert_eq!(env.eval_int("moves"), 3);
+    assert_eq!(env.eval_int("moves"), 2);
 }
 
 /// A wheel a frame deferred reaches the focused layer in the next frame.
