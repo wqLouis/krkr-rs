@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:344-411
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// An array source gives dictionary assign its names as texts, so an integer key refuses the call.
+var d = new Dictionary(); var a = new Array(); a[0] = 1; a[1] = 2;
+try { (Dictionary.assign incontextof d)(a); out = "served|" + d[1]; } catch (e) { out = e.message; }

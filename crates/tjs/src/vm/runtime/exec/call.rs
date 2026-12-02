@@ -260,6 +260,11 @@ fn call_member_value(
 ) -> Result<Variant, Unwind> {
     let none = machine.empty_name();
     if !construct && let Variant::Object(closure) = member {
+        // the member was found, but a null value is not a callable: that is a
+        // different failure from reaching a null object through its receiver
+        if closure.is_null() {
+            return Err(not_callable());
+        }
         let reached = closure.objthis().or(receiver);
         if let Some(object) = closure.object()
             && object
@@ -389,6 +394,16 @@ fn call_value<'a>(
         };
         match called {
             Ok(answer) => Ok(answer),
+            Err(error @ ObjectError::CallNotServed) if !construct && named.is_empty() => {
+                // a native method with no usable native instance refuses before
+                // it reads an argument, whether the receiver is absent or an
+                // object the class did not make
+                match is_native_function(surface) {
+                    Ok(true) => Err(call_fault(invalid_object_context(), None)),
+                    Ok(false) => Err(call_fault(error, Some(named))),
+                    Err(unwind) => Err(unwind),
+                }
+            }
             Err(error) if !construct && !named.is_empty() => {
                 Err(named_call_fault(surface, named, borrowed(receiver), error))
             }
@@ -864,6 +879,11 @@ fn is_native_method(member: &crate::vm::runtime::variant::Closure) -> Result<boo
     let Some(object) = member.object() else {
         return Ok(false);
     };
+    is_native_function(object.as_ref())
+}
+
+/// Whether an object is a native function rather than a script context.
+fn is_native_function(object: &dyn Dispatch) -> Result<bool, Unwind> {
     object
         .is_instance_of(&TjsString::from("Function"), None)
         .map_err(Unwind::from)

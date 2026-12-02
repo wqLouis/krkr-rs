@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1272-1276
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:175-185
+// The explicit receiver is converted to an object before the member runs.
+var o = <% 41 42 %>;
+try { (Dictionary.clear incontextof o)(); } catch (e) { out = e.message; }

@@ -326,6 +326,15 @@ int tjs2_add_class_name(tjs2_engine *e, tjs2_value_id obj,
 int tjs2_set_class_display(tjs2_engine *e, tjs2_value_id obj,
                            const char *name_utf8, char **out_error);
 
+/*
+ * Set the text form's type of a retained object to `type_utf8` verbatim.
+ * An empty string clears the bracket. `type_utf8` is NUL-terminated UTF-8.
+ * Returns 0 on success; on failure returns non-zero with a malloc'd UTF-8
+ * message in *out_error.
+ */
+int tjs2_set_object_type(tjs2_engine *e, tjs2_value_id obj,
+                         const char *type_utf8, char **out_error);
+
 
 /*
  * Enumerate the members of a retained object (reference
@@ -799,7 +808,9 @@ typedef void (*tjs2_native_function_release_fn)(void *host);
  * object answers a construction. The owner handle is consumed by this call:
  * the value's destructor calls `release(host)` exactly once, including when
  * this entry fails. On success `out` is a TJS2_VAL_RETAINED value whose id
- * the caller owns (release it with tjs2_release_value).
+ * the caller owns (release it with tjs2_release_value). `objthis` is a
+ * retained object id, or 0 for no receiver; the retained value carries it as
+ * the function's receiver. An invalid id fails the call.
  *
  * Returns 0 on success; non-zero on failure, with a malloc'd UTF-8 message
  * in *out_error when it is non-NULL.
@@ -807,7 +818,8 @@ typedef void (*tjs2_native_function_release_fn)(void *host);
 int tjs2_make_native_function(tjs2_engine *e, void *host,
                               tjs2_native_function_fn fn,
                               tjs2_native_function_release_fn release,
-                              tjs2_value *out, char **out_error);
+                              tjs2_value_id objthis, tjs2_value *out,
+                              char **out_error);
 
 /* Native property accessors, implemented in Rust.
  *

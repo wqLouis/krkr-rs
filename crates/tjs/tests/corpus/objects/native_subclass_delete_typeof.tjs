@@ -1,0 +1,9 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1915-1934
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2604
+// A deleted member of a script subclass reads as undefined at the very next typeof after a native call on the subclass.
+class N extends Dictionary { function N() { this.tag = "child"; } }
+var n = new N(); var a = new Array(); a[0] = "x";
+var t = "";
+try { (Array.pop incontextof n)(); t += "pop=ok;"; } catch (e) { t += "pop!" + e.message + ";"; }
+delete n.tag;
+out = t + "typeof=" + typeof n.tag + "|" + typeof n.tag;

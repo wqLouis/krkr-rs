@@ -1,0 +1,3 @@
+// A genuine native function keeps its class and member in its type text.
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:262-269
+var a = new Array(); a.erase(Math.abs); out = a.count;

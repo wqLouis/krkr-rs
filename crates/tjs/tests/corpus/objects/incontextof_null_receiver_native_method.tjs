@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-97
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:281
+// A null closure receiver is not the null value: the native method still runs and fails its instance check.
+try { out = "" + (RegExp.test incontextof null)("a"); } catch (e) { out = e.message; }

@@ -923,7 +923,10 @@ fn to_value(
 ///
 /// An object with an engine id crosses as a duplicate of that id. An object the
 /// Rust object model owns is published behind an anchor with the scope's
-/// `globals`, so the engine holds the same value a member write stores.
+/// `globals`, so the engine holds the same value a member write stores. A
+/// published callable crosses with the original's type text, and with its
+/// engine-owned receiver when it has one, so the engine quotes the value the
+/// script handed it.
 fn object_to_value(
     engine: &Tjs2Engine,
     closure: &Closure,
@@ -1272,7 +1275,7 @@ fn anchor_object(
     };
     let root = root_of(globals);
     if is_callable(engine, object)? {
-        return function_object(engine, object, receiver, globals);
+        return function_object(engine, object, receiver, globals, stack);
     }
     let key = object_key(object)?;
     if let Some(anchor) = root.cached_anchor(key) {
@@ -1425,24 +1428,47 @@ fn class_question_refused(refusal: &str) -> bool {
 /// reach the Rust object instead of the dictionary anchor that cannot be
 /// called. The function value is cached per object, like a dictionary anchor,
 /// so the native instance a construction attaches to the same object stays
-/// reachable.
+/// reachable. Its type text is the original's, and an engine-owned receiver
+/// travels with the retention, so an engine member that formats the argument
+/// names what the script handed it. A Rust-owned receiver stays named by the
+/// bridge's function cache.
 fn function_object(
     engine: &Tjs2Engine,
     object: &Rc<dyn Dispatch>,
     receiver: Option<&Rc<dyn Dispatch>>,
     globals: &SharedGlobals,
+    stack: &mut Vec<u64>,
 ) -> Result<DetachedValue, ObjectError> {
     let root = root_of(globals);
-    let receiver_key = match receiver {
+    let (receiver_key, objthis) = match receiver {
         Some(receiver) => match receiver.engine_id() {
-            Some(id) => Some(ReceiverId::Engine(canonical_id(engine, id)?)),
-            None => Some(ReceiverId::Object(dispatch_key(receiver.as_ref())?)),
+            Some(id) => {
+                let id = canonical_id(engine, id)?;
+                (Some(ReceiverId::Engine(id)), id)
+            }
+            None => {
+                let key = ReceiverId::Object(dispatch_key(receiver.as_ref())?);
+                // The receiver's anchor is the one the enclosing mirror is
+                // building: reuse its in-progress set instead of starting a
+                // second walk that mirrors the callable bound back to it. The
+                // receiver itself stays on the Rust side of the bridge, so the
+                // engine value carries no receiver of its own.
+                drop(anchor_object(engine, receiver, globals, stack, None)?);
+                (Some(key), Tjs2ValueId::null())
+            }
         },
-        None => None,
+        None => (None, Tjs2ValueId::null()),
+    };
+    let type_text = match object.text_type() {
+        Some(text) => text.to_string(),
+        None => String::new(),
     };
     let key = (object_key(object)?, receiver_key);
     if let Some(function) = root.cached_function(key) {
         let id = function.raw_id();
+        engine
+            .set_object_type(id, &type_text)
+            .map_err(|_| ObjectError::CallNotServed)?;
         child_of(globals, id).set_host(Rc::clone(object));
         if let Some(receiver) = receiver {
             root.cache_function_receiver(id, Rc::clone(receiver));
@@ -1462,9 +1488,13 @@ fn function_object(
             Box::into_raw(host) as *mut c_void,
             dispatch_host_function,
             release_host_function,
+            objthis,
         )
         .map_err(|_| ObjectError::CallNotServed)?;
     let id = function.raw_id();
+    engine
+        .set_object_type(id, &type_text)
+        .map_err(|_| ObjectError::CallNotServed)?;
     root.cache_function(key, Rc::new(function));
     child_of(globals, id).set_host(Rc::clone(object));
     if let Some(receiver) = receiver {

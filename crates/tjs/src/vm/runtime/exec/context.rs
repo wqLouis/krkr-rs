@@ -104,9 +104,12 @@ pub fn global(
 
 /// `%t`: the object a register holds, with the receiver another register names.
 pub fn change_this(frame: &mut Frame, target: Slot, receiver: Slot) -> Result<(), Unwind> {
-    let new = match frame.slot(receiver) {
+    let value = frame.slot(receiver);
+    // the explicit receiver is converted to an object before the closure is
+    // rebound: a value with no object form fails here, before any member runs
+    let new = match value {
         Variant::Object(closure) => closure.object().cloned(),
-        _ => None,
+        value => return Err(super::throw::conversion_refused("Object", value)),
     };
     let value = frame.slot(target).clone();
     match &value {
@@ -556,6 +559,12 @@ impl Dispatch for ContextObject {
         if intrinsic.is_some_and(|name| class.eq_str(name)) {
             return Ok(true);
         }
+        // A class object names its class but is not an instance of it, nor of
+        // the classes it extends. Only a name explicitly added to it joins
+        // this question.
+        if self.kind == ContextType::Class {
+            return Ok(self.added.borrow().contains(class));
+        }
         Ok(self.chain().iter().any(|name| name == class))
     }
 
@@ -814,8 +823,10 @@ mod tests {
         child.set_parent(&parent);
         let names: Vec<String> = child.class_names().iter().map(|n| n.to_string()).collect();
         assert_eq!(names, vec!["Child".to_string(), "Base".to_string()]);
-        assert_eq!(child.is_instance_of(&text("Child"), None), Ok(true));
-        assert_eq!(child.is_instance_of(&text("Base"), None), Ok(true));
+        // a class object names its class and its bases but is an instance of
+        // neither (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:2233-2247`)
+        assert_eq!(child.is_instance_of(&text("Child"), None), Ok(false));
+        assert_eq!(child.is_instance_of(&text("Base"), None), Ok(false));
         assert_eq!(child.is_instance_of(&text("Other"), None), Ok(false));
         assert_eq!(child.is_instance_of(&text("Object"), None), Ok(true));
     }

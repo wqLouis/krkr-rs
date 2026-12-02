@@ -1,0 +1,8 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-97
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-308
+// A class-object native method read into an explicit context calls that instance's native method.
+var r = new RegExp("a"); var d = new Date(0);
+var t = "";
+try { t += "regexp=" + (RegExp.test incontextof r)("a"); } catch (e) { t += "regexp!" + e.message; }
+try { t += "|date=" + (Date.getTime incontextof d)(); } catch (e) { t += "|date!" + e.message; }
+out = t;

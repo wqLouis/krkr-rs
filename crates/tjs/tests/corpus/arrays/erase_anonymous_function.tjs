@@ -1,0 +1,4 @@
+// An anonymous function handed to an engine member keeps its unknown type and no receiver.
+// reference/krkr2/cpp/core/tjs2/tjsDebug.cpp:502-506
+var f = function() { return 1; };
+var a = new Array(); a.erase(f); out = a.count;

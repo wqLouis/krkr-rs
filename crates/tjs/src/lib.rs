@@ -519,6 +519,13 @@ unsafe extern "C" {
         name: *const c_char,
         out_error: *mut *mut c_char,
     ) -> c_int;
+    /// Set a retained object's type text verbatim; empty clears the bracket.
+    fn tjs2_set_object_type(
+        e: *mut Engine,
+        obj: Tjs2ValueId,
+        type_text: *const c_char,
+        out_error: *mut *mut c_char,
+    ) -> c_int;
     /// Add a class name to a retained object.
     fn tjs2_add_class_name(
         e: *mut Engine,
@@ -585,6 +592,7 @@ unsafe extern "C" {
         host: *mut c_void,
         function: NativeFunctionFn,
         release: NativeFunctionReleaseFn,
+        objthis: Tjs2ValueId,
         out: *mut Value,
         out_error: *mut *mut c_char,
     ) -> c_int;
@@ -2581,17 +2589,21 @@ name), and none was available"
     ///
     /// `host` is an opaque owner handle the callback receives; ownership of
     /// it passes to this call, and `release` is called exactly once when the
-    /// value is destroyed (including when this call fails). The returned
-    /// [`DetachedValue`] owns the retention.
+    /// value is destroyed (including when this call fails). `objthis` is a
+    /// retained object id, or the null id for no receiver; the retained value
+    /// carries it as the function's receiver. The returned [`DetachedValue`]
+    /// owns the retention.
     ///
     /// # Errors
     ///
-    /// The VM refused to create the value or returned no retention.
+    /// The VM refused to create the value, rejected the receiver or returned
+    /// no retention.
     pub(crate) fn make_native_function(
         &self,
         host: *mut c_void,
         function: NativeFunctionFn,
         release: NativeFunctionReleaseFn,
+        objthis: Tjs2ValueId,
     ) -> Result<DetachedValue, String> {
         let mut out = Value {
             ty: VAL_VOID,
@@ -2604,9 +2616,12 @@ name), and none was available"
         };
         let mut error: *mut c_char = ptr::null_mut();
         // SAFETY: `host` is the owner handle whose contract the caller
-        // upholds; the entry consumes it. `out` is a live result slot.
+        // upholds; the entry consumes it. `objthis` is null or a live retained
+        // object id and `out` is a live result slot.
         let rc = unsafe {
-            tjs2_make_native_function(self.inner, host, function, release, &mut out, &mut error)
+            tjs2_make_native_function(
+                self.inner, host, function, release, objthis, &mut out, &mut error,
+            )
         };
         if rc != 0 {
             return Err(take_error_string(error));
@@ -3502,6 +3517,22 @@ name), and none was available"
         // SAFETY: self.inner is a live engine and obj is a live retained id;
         // name is a NUL-terminated string for the duration of the call.
         let rc = unsafe { tjs2_add_class_name(self.inner, obj, name.as_ptr(), &mut error) };
+        if rc != 0 {
+            return Err(take_error_string(error));
+        }
+        Ok(())
+    }
+
+    /// Set a retained object's type text verbatim.
+    ///
+    /// An empty text clears the bracket the object's form prints.
+    pub(crate) fn set_object_type(&self, obj: Tjs2ValueId, type_text: &str) -> Result<(), String> {
+        let type_text = std::ffi::CString::new(type_text)
+            .map_err(|_| "object type contains a NUL byte".to_string())?;
+        let mut error: *mut c_char = ptr::null_mut();
+        // SAFETY: self.inner is a live engine, obj is a live retained id and
+        // type_text is a NUL-terminated string for the duration of the call.
+        let rc = unsafe { tjs2_set_object_type(self.inner, obj, type_text.as_ptr(), &mut error) };
         if rc != 0 {
             return Err(take_error_string(error));
         }

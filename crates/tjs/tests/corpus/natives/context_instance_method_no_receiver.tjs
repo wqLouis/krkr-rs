@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-95
+// reference/krkr2/cpp/core/tjs2/tjsError.h:297
+// A native class member with no instance refuses the call even when a value was read from the class.
+var f = RegExp.test;
+try { out = "" + f("a"); } catch (e) { out = e.message; }

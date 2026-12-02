@@ -1,0 +1,4 @@
+// A script function handed to an engine member keeps its unknown type and global receiver.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:187-205
+function f() { return 1; }
+var a = new Array(); a.erase(f); out = a.count;

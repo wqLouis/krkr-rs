@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:2233-2247
+// A class object is not an instance of the class it names.
+class ScriptClass { }
+out = "" + (ScriptClass instanceof "ScriptClass");

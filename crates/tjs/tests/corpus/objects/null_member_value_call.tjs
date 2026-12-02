@@ -1,0 +1,7 @@
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1170-1197
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:269
+// A member whose value is null is found, but it is not callable.
+class S { function bump(x) { return x; } }
+var s = new S();
+s.bump = null;
+try { out = "" + s.bump(1); } catch (e) { out = e.message; }

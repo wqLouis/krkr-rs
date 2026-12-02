@@ -1,0 +1,7 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-308
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:187-192
+// A native static on a script subclass has no native instance and answers invalidation, while isvalid still holds.
+class N extends Dictionary { }
+var n = new N(); var d = new Dictionary(); d.a = 1;
+var valid = isvalid n;
+try { (Dictionary.assign incontextof n)(d); out = valid + "|answer"; } catch (e) { out = valid + "|" + e.message; }

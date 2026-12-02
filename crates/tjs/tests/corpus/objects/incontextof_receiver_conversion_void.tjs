@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1272-1276
+// The empty receiver has no object form and names no instance.
+try { (Dictionary.clear incontextof void)(); } catch (e) { out = e.message; }

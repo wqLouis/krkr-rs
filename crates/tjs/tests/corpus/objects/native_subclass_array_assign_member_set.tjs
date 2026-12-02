@@ -1,0 +1,11 @@
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:342-411
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1915-1934
+// A script subclass of Dictionary has no native instance, so its class-named constructor is not one of the members Array.assign copies.
+class N extends Dictionary { function N() { this.tag = "child"; } }
+var n = new N(); n.a = 1; var a = w(new Array()); a[0] = "x";
+var valid = isvalid n;
+try {
+    (Array.assign incontextof a)(n);
+    out = valid + "|" + a.count + "|" + a[0] + "," + a[2] + "," + a[4] + "," + a[6];
+} catch (e) { out = valid + "|" + e.message; }
+function w(x) { return x; }
