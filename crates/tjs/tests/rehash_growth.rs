@@ -1,66 +1,30 @@
-//! Integration test for the periodic TJS object rehash.
+//! The member map's growth is the rebuild an explicit rehash request asked for.
 //!
-//! The reference system control calls `TJSDoRehash()` every 1500 ms
-//! (`reference/cpp/core/environ/impl/SystemControl.cpp:181-185`); the call only
-//! bumps the rebuild magic, and each object rebuilds its member table on its
-//! next property access
-//! (`reference/cpp/core/tjs2/tjsObject.cpp:1280-1282`). `Tjs2Engine::do_rehash`
-//! is the C ABI for that request, and `Scripts.rehash` binds the same call
-//! (`reference/cpp/plugins/scriptsEx.cpp:993`).
+//! The reference's periodic rehash only bumped a rebuild magic; each object
+//! rebuilt its member table on its next property access
+//! (`reference/cpp/core/tjs2/tjsObject.cpp:1280-1282`). The map here grows
+//! when an insertion fills it and re-files every member
+//! (`reference/cpp/core/tjs2/tjsObject.cpp:493-560`).
 
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use tjs::vm::runtime::member::MemberMap;
+use tjs::vm::runtime::string::TjsString;
 
-use tjs::{Tjs2Engine, TjsValue};
-
-/// The C++ TJS2 VM is single-threaded; serialize the tests.
-static VM_LOCK: Mutex<()> = Mutex::new(());
-
-fn vm_lock() -> MutexGuard<'static, ()> {
-    VM_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
-/// A dictionary that grew past its initial bucket count keeps every member
-/// and reads it back after the lazy rebuild. The insertion also stays linear:
-/// the table grows when it fills (`reference/cpp/core/tjs2/tjsObject.cpp:493-560`),
-/// so building 100k members does not walk one long chain.
+/// Growth re-files every member, so a map that outgrew its first bucket array
+/// still finds and enumerates all of them
+/// (`reference/cpp/core/tjs2/tjsObject.cpp:493-560`).
 #[test]
-fn rehash_preserves_a_grown_dictionary() {
-    let _lock = vm_lock();
-    let engine = Tjs2Engine::new().expect("create engine");
-    let started = Instant::now();
-    engine
-        .exec_script(
-            "var grown = %[];
-             for (var i = 0; i < 100000; i++) { grown[\"k\" + i] = i; }",
-            "rehash_growth",
-        )
-        .expect("populate the dictionary");
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "building a 100k-member dictionary must not be quadratic, took {:?}",
-        started.elapsed()
-    );
+fn growth_rebuilds_the_member_map() {
+    const COUNT: usize = 100_000;
+    let mut members = MemberMap::new();
+    for index in 0..COUNT {
+        let name = TjsString::from(format!("k{index}"));
+        assert!(members.insert(name, index).is_none());
+    }
+    assert_eq!(members.len(), COUNT);
 
-    engine.do_rehash();
-    // The first read after the magic bump performs the rebuild. Walk every
-    // member so a lost or changed key anywhere in the table fails the count,
-    // rather than sampling two keys.
-    engine
-        .exec_script(
-            "var perfCount = 0;
-             for (var i = 0; i < 100000; i++) {
-                 var v = grown[\"k\" + i];
-                 if (typeof v != \"Integer\") { perfCount = -1; break; }
-                 if (v != i) { perfCount = -1; break; }
-                 perfCount = perfCount + 1;
-             }",
-            "rehash_growth",
-        )
-        .expect("walk the rebuilt dictionary");
-    assert_eq!(
-        engine.eval("perfCount", "rehash_growth").unwrap(),
-        TjsValue::Integer(100000),
-        "the dictionary still holds every member after the rebuild"
-    );
+    for index in 0..COUNT {
+        let name = TjsString::from(format!("k{index}"));
+        assert_eq!(members.get(&name), Some(&index), "member {index} is lost");
+    }
+    assert_eq!(members.iter().count(), COUNT);
 }

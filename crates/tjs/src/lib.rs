@@ -496,8 +496,6 @@ unsafe extern "C" {
     /// Run the TJS2 garbage collector (`tTJS::DoGarbageCollection`); the
     /// `clIdle` half of `System.doCompact`.
     fn tjs2_do_gc(e: *mut Engine, out_error: *mut *mut c_char) -> c_int;
-    /// Request a member-table rebuild for every live object.
-    fn tjs2_do_rehash();
     /// Class names of a retained object, as a retained TJS Array.
     fn tjs2_get_class_names(
         e: *mut Engine,
@@ -1384,6 +1382,9 @@ impl Tjs2Engine {
     /// `result` pointer when the caller discards the value (a bare method
     /// call statement), and expression-mode evaluation must then compile
     /// without requiring a result. Reads as `true` outside a native callback.
+    ///
+    /// This entry goes when the live executor fills a Rust-side call context
+    /// before dispatching a native; that one context answers the question.
     pub fn result_needed(&self) -> bool {
         // SAFETY: `self.inner` is a live engine; the ABI only reads a flag.
         unsafe { tjs2_result_needed(self.inner) != 0 }
@@ -1811,19 +1812,6 @@ impl Tjs2Engine {
             return Err(take_error(error));
         }
         Ok(())
-    }
-
-    /// Request a rebuild of every live object's member table. The rebuild
-    /// itself is lazy: the next property access sees the new magic and
-    /// rebuilds the object, so a large object that grew past its initial
-    /// bucket count gets a table proportional to its member count.
-    ///
-    /// The frame body requests this every 1500 ms. It returns no value; the
-    /// magic bump itself cannot fail.
-    pub fn do_rehash(&self) {
-        // SAFETY: the VM is linked into this binary and the call only bumps a
-        // process-wide counter; it needs no live engine state.
-        unsafe { tjs2_do_rehash() };
     }
 
     /// Run the TJS2 garbage collector. This is the `clIdle` half of
@@ -3391,6 +3379,9 @@ name), and none was available"
     /// Only valid while a native method callback is running on `self`; the
     /// call frame is pushed around the callback and popped afterwards. An
     /// `index` outside the current call's argument count is an error.
+    ///
+    /// This entry goes when the live executor fills a Rust-side call context
+    /// before dispatching a native; that one context holds the argument slots.
     pub fn set_arg(&self, index: usize, value: &TjsValue) -> Result<(), String> {
         let mut strings = Vec::new();
         let ffi = value_to_ffi(value, &mut strings)?;

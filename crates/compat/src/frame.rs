@@ -107,10 +107,8 @@ pub trait FrameBody {
 /// Returns the first error a poll reports. The remaining polls do not run
 /// after it, and the frame's remaining work is skipped.
 pub fn run_frame_body(body: &mut dyn FrameBody, ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    // Request the 1500 ms TJS object rehash before any script poll. An object
-    // that grew past its initial bucket count rebuilds its member table on
-    // the next property access, so the frame's handlers walk the rebuilt
-    // table instead of the old chain.
+    // The member map grows itself when an insertion fills it, so the poll
+    // only records the interval before any script runs.
     crate::natives::system::rehash_poll(ctx)?;
 
     // L2 advanced the timer registry before the hook ran, and the registry's
