@@ -1105,17 +1105,10 @@ impl<'a> Answer<'a> {
         }
         if let Some(rest) = text.strip_prefix("raise|") {
             let mut parts = rest.splitn(3, '|');
-            let class = match parts.next() {
-                Some(class) => class,
-                None => "",
-            };
-            let message_kind = match parts.next() {
-                Some(message_kind) => message_kind,
-                None => "",
-            };
-            let message = match parts.next() {
-                Some(message) => message,
-                None => "",
+            let (Some(class), Some(message_kind), Some(message)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Answer::Other;
             };
             return Answer::Raised(class, message_kind, message);
         }
@@ -2138,11 +2131,12 @@ fn report(
     println!();
     println!("family            findings  crashes / run");
     for (name, _family) in FAMILIES {
-        let (found, crashed, run) = match counts.families.get(name).copied() {
-            Some(counts) => counts,
-            None => (0, 0, 0),
-        };
-        println!("  {name:<16} {found:>4} {crashed:>8} / {run}");
+        match counts.families.get(name).copied() {
+            Some((found, crashed, run)) => {
+                println!("  {name:<16} {found:>4} {crashed:>8} / {run}");
+            }
+            None => println!("  {name:<16} not drawn"),
+        }
     }
     if !refused.is_empty() {
         println!();
@@ -2428,18 +2422,21 @@ fn json(
         if position > 0 {
             text.push(',');
         }
-        let (found, crashed, run) = match counts.families.get(name).copied() {
-            Some(counts) => counts,
-            None => (0, 0, 0),
-        };
-        let _ = write!(
-            text,
-            "{}:{{\"findings\":{},\"crashes\":{},\"run\":{}}}",
-            json_string(name),
-            found,
-            crashed,
-            run
-        );
+        match counts.families.get(name).copied() {
+            Some((found, crashed, run)) => {
+                let _ = write!(
+                    text,
+                    "{}:{{\"findings\":{},\"crashes\":{},\"run\":{}}}",
+                    json_string(name),
+                    found,
+                    crashed,
+                    run
+                );
+            }
+            None => {
+                let _ = write!(text, "{}=null", json_string(name));
+            }
+        }
     }
     text.push('}');
     text.push_str(",\"refused\":[");
