@@ -1,0 +1,6 @@
+// assign reads the array source's native items, not its script-visible count member
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:356-382
+var src = new Array(); src[0] = "x"; delete src.count;
+var dst = new Dictionary();
+try { (Dictionary.assign incontextof dst)(src); out = "no raise:" + dst["0"]; }
+catch (e) { out = typeof e + ":" + e.message; }

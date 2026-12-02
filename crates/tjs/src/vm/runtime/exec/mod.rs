@@ -1422,9 +1422,17 @@ fn instance_of(value: &Variant, class: &TjsString) -> Result<bool, Fault> {
         Variant::String(_) => Ok(class.eq_str("String")),
         Variant::Octet(_) => Ok(class.eq_str("Octet")),
         Variant::Object(closure) => match closure.object() {
-            Some(handle) => handle
-                .is_instance_of(class, closure.objthis().map(|handle| &**handle))
-                .map_err(Fault::from),
+            Some(handle) => {
+                // A failed instance test raises with the invalidated-object
+                // message and reaches a handler as an exception, not as an
+                // empty value.
+                if !handle.is_valid() {
+                    return Err(Fault::Raised(Raise::InvalidObject));
+                }
+                handle
+                    .is_instance_of(class, closure.objthis().map(|handle| &**handle))
+                    .map_err(Fault::from)
+            }
             None => Ok(false),
         },
     }

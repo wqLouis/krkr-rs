@@ -1,0 +1,7 @@
+// A conversion error quotes both handles of an object, including its receiver.
+// reference/krkr2/cpp/core/tjs2/tjsUtils.cpp:161-169
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:146-170
+var a = [1, 2];
+a.push(new Dictionary());
+try { (Array.sort incontextof a)(function (x, y) { return x > y; }); }
+catch (e) { out = e.message; }

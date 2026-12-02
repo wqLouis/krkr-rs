@@ -1,0 +1,6 @@
+// assign from an invalidated object clears the destination and ignores the enumeration refusal
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1063-1087
+var src = new Dictionary(); src.a = 1; invalidate src;
+var dst = new Dictionary(); dst.b = 2;
+try { (Dictionary.assign incontextof dst)(src); out = "no raise:" + dst.b; }
+catch (e) { out = typeof e + ":" + e.message; }

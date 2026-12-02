@@ -1,0 +1,5 @@
+// instanceof on an invalidated object raises the engine's invalidated-object failure with its message
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2693-2712
+var a = new Array(); invalidate a;
+try { var x = a instanceof "Array"; out = "no raise:" + x; }
+catch (e) { out = typeof e + ":" + e.message; }

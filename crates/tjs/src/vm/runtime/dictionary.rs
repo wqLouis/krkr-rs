@@ -103,7 +103,7 @@
 
 use std::rc::Rc;
 
-use super::array::ArrayObject;
+use super::array::{ArrayObject, array_elements};
 use super::natives::conversion_error;
 use super::number::Number;
 use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context};
@@ -1715,16 +1715,18 @@ pub fn assign_into(
         if clear {
             clear_object(destination).map_err(member_error)?;
         }
-        let count = array_count(&**object)?;
+        // A native assign reads the array's own items, not its `count` member.
+        // It also ignores the walk's refusal from an invalidated source: the
+        // target stays cleared.
+        let elements = match array_elements(&**object) {
+            Ok(elements) => elements,
+            Err(ObjectError::InvalidObject) => Vec::new(),
+            Err(error) => return Err(member_error(error)),
+        };
         let mut index = 0usize;
-        while index < count {
-            let name = array_pair_name(array_element(&**object, index)?)?;
-            index += 1;
-            if index >= count {
-                break;
-            }
-            let value = array_element(&**object, index)?;
-            index += 1;
+        while index + 1 < elements.len() {
+            let name = array_pair_name(elements[index].clone())?;
+            let value = elements[index + 1].clone();
             destination
                 .prop_set(
                     &name,
@@ -1733,13 +1735,17 @@ pub fn assign_into(
                     None,
                 )
                 .map_err(member_error)?;
+            index += 2;
         }
         return Ok(());
     }
     if clear {
         clear_object(destination).map_err(member_error)?;
     }
-    assign_members(destination, &**object)
+    match assign_members(destination, &**object) {
+        Ok(()) | Err(StructError::InvalidObject) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Copies `source`'s structure into `destination`, one deep copy per value.

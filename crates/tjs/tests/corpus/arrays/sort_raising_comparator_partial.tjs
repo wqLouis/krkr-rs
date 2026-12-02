@@ -1,0 +1,8 @@
+// A comparator that raises part-way leaves the partial ordering the sort reached
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:652-718
+var a = [3, 1, 2, "a", 2];
+a.sort(function(x, y) { return 1; });
+a.push(null);
+var r = "";
+try { a.sort(function(x, y) { return x < y; }); } catch (e) { r = e.message; }
+out = r + "|" + a.join(",");

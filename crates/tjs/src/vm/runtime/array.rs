@@ -38,6 +38,7 @@ use super::octet_pack::{self, PackError};
 use super::stream;
 use super::string::TjsString;
 use super::variant::{Closure, Variant, VariantError, conversion_message};
+use crate::vm::runtime::exec::op::discern_equals;
 use crate::vm::runtime::exec::throw::Unwind;
 
 /// The class name an array answers to.
@@ -528,8 +529,8 @@ impl ComparatorSort {
     /// `call` runs the comparator: it takes the comparator's value and one pair
     /// of elements, and answers what the comparator answered or the failure the
     /// code left. The elements are the index space the array publishes, read
-    /// before the sort and written back after it, so a comparator that raises
-    /// stops the sort and leaves the elements as they were.
+    /// before the sort and written back as it goes: a comparator that raises
+    /// stops the sort and leaves the partial ordering the algorithm reached.
     pub fn sort(
         &self,
         receiver: &dyn Dispatch,
@@ -537,20 +538,29 @@ impl ComparatorSort {
     ) -> Result<Variant, SortFailure> {
         let stable = truthy(&self.stable).map_err(refused)?;
         let mut values = elements_of(receiver)?;
+        let original = values.clone();
         let comparator = &self.comparator;
         let mut before = |left: &Variant, right: &Variant| -> Result<bool, SortFailure> {
             let arguments = [left.clone(), right.clone()];
             let answer = call(&Variant::Object(comparator.clone()), &arguments)?;
             truthy(&answer).map_err(refused)
         };
-        if stable {
+        let ordered = if stable {
             stable_sort_values(&mut values, &mut before, &|| {
                 refused(ArrayError::LengthOutOfRange)
-            })?;
+            })
         } else {
-            sort_values(&mut values, &mut before)?;
+            sort_values(&mut values, &mut before)
+        };
+        match ordered {
+            Ok(()) => store_elements(receiver, &values)?,
+            // A sort of the array's own items leaves the permutation it reached
+            // when a comparator raises. Write only the positions the walk changed
+            // back before the raise leaves: a write cannot replace the raise.
+            Err(failure) => match store_changed_elements(receiver, &original, &values) {
+                Ok(()) | Err(_) => return Err(failure),
+            },
         }
-        store_elements(receiver, &values)?;
         Ok(Variant::Void)
     }
 }
@@ -1579,12 +1589,33 @@ fn split_lines(text: &TjsString) -> Vec<Variant> {
     lines
 }
 
+/// The elements of an array, in index order, read from the index space.
+///
+/// The index space is read one position at a time until a position is absent,
+/// so a script can delete the `count` member and the elements are still there.
+/// A source the script has invalidated refuses the read; its caller decides
+/// what that refusal means.
+pub(crate) fn array_elements(object: &dyn Dispatch) -> Result<Vec<Variant>, ObjectError> {
+    let mut elements = Vec::new();
+    let mut index = 0i64;
+    loop {
+        match object.prop_get_by_num(index, MemberFlags::MUST_EXIST, None) {
+            Ok(value) => elements.push(value),
+            Err(ObjectError::MemberNotFound) => return Ok(elements),
+            Err(error) => return Err(error),
+        }
+        index = index.checked_add(1).ok_or(ObjectError::CallNotServed)?;
+    }
+}
+
 /// Replaces `array`'s elements with `source`'s, the way the `assign` member
 /// does.
 ///
 /// An array contributes its elements, and any other object contributes its
 /// non-hidden members as name and value pairs. The target is cleared before the
-/// source is read, so an array assigned from itself ends empty.
+/// source is read, so an array assigned from itself ends empty. The native
+/// assign ignores the member walk's refusal from an invalidated source: it has
+/// already cleared the target, and leaves it cleared.
 fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError> {
     let Variant::Object(closure) = source else {
         return Err(ObjectError::CallNotServed);
@@ -1593,29 +1624,20 @@ fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError>
         return Err(ObjectError::CallNotServed);
     };
     array.clear().map_err(object_error)?;
-    let receiver = closure
-        .objthis()
-        .map(|handle| &**handle)
-        .or(Some(&**object));
     let array_class = TjsString::from(CLASS_NAME);
     if object.class_names().iter().any(|name| name == &array_class) {
-        let count = object.prop_get(&TjsString::from("count"), MemberFlags::NONE, receiver)?;
-        let count = count
-            .to_integer()
-            .map_err(|error| object_error(conversion(error)))?;
-        if count < 0 {
-            return Err(ObjectError::CallNotServed);
-        }
-        let count = usize::try_from(count).map_err(|_| ObjectError::CallNotServed)?;
-        for index in 0..count {
-            let index = i64::try_from(index).map_err(|_| ObjectError::CallNotServed)?;
-            let value = object.prop_get_by_num(index, MemberFlags::NONE, receiver)?;
+        let elements = match array_elements(&**object) {
+            Ok(elements) => elements,
+            Err(ObjectError::InvalidObject) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        for value in elements {
             array.append(value).map_err(object_error)?;
         }
         return Ok(());
     }
     let mut failure = None;
-    object.enum_members(MemberFlags::IGNORE_PROPERTY, &mut |name, flags, value| {
+    let walked = object.enum_members(MemberFlags::IGNORE_PROPERTY, &mut |name, flags, value| {
         if flags & MemberFlags::HIDDEN.bits() != 0 {
             return true;
         }
@@ -1633,7 +1655,11 @@ fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError>
                 false
             }
         }
-    })?;
+    });
+    match walked {
+        Ok(()) | Err(ObjectError::InvalidObject) => {}
+        Err(error) => return Err(error),
+    }
     if let Some(error) = failure {
         return Err(error);
     }
@@ -2781,6 +2807,24 @@ fn elements_of(receiver: &dyn Dispatch) -> Result<Vec<Variant>, SortFailure> {
         values.push(value);
     }
     Ok(values)
+}
+
+/// Writes the positions a partial sort changed back to the array's index space.
+fn store_changed_elements(
+    receiver: &dyn Dispatch,
+    before: &[Variant],
+    after: &[Variant],
+) -> Result<(), SortFailure> {
+    for (index, (was, now)) in before.iter().zip(after).enumerate() {
+        if discern_equals(was, now) {
+            continue;
+        }
+        let position = i64::try_from(index).map_err(|_| refused(ArrayError::LengthOutOfRange))?;
+        receiver
+            .prop_set_by_num(position, MemberFlags::NONE, now, None)
+            .map_err(SortFailure::Refused)?;
+    }
+    Ok(())
 }
 
 /// Writes `values` back to the array's index space.
