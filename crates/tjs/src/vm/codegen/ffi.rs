@@ -1155,38 +1155,57 @@ impl Pool {
     }
 
     /// Adds an integer in the narrowest signed form that holds it.
+    ///
+    /// The form is chosen by range, so the conversion in each arm cannot
+    /// truncate: a value outside a form's range takes the next wider one, and
+    /// a value outside every narrow range is a long.
     fn put_integer(&mut self, number: i64) -> Result<(i16, i16), WriteError> {
-        if let Ok(narrow) = i8::try_from(number) {
-            let index = self.put_byte(narrow)?;
+        if (i64::from(i8::MIN)..=i64::from(i8::MAX)).contains(&number) {
+            let index = self.put_byte(number as i8)?;
             Ok((CONTAINER_BYTE, index))
-        } else if let Ok(narrow) = i16::try_from(number) {
-            if let Some(index) = self.shorts.iter().position(|held| *held == narrow) {
-                return Ok((CONTAINER_SHORT, index_of(index, "a short constant")?));
-            }
-            self.shorts.push(narrow);
-            Ok((
-                CONTAINER_SHORT,
-                index_of(self.shorts.len() - 1, "a short constant")?,
-            ))
-        } else if let Ok(narrow) = i32::try_from(number) {
-            if let Some(index) = self.integers.iter().position(|held| *held == narrow) {
-                return Ok((CONTAINER_INTEGER, index_of(index, "an integer constant")?));
-            }
-            self.integers.push(narrow);
-            Ok((
-                CONTAINER_INTEGER,
-                index_of(self.integers.len() - 1, "an integer constant")?,
-            ))
+        } else if (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&number) {
+            self.put_short(number as i16)
+        } else if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&number) {
+            self.put_integer32(number as i32)
         } else {
-            if let Some(index) = self.longs.iter().position(|held| *held == number) {
-                return Ok((CONTAINER_LONG, index_of(index, "a long constant")?));
-            }
-            self.longs.push(number);
-            Ok((
-                CONTAINER_LONG,
-                index_of(self.longs.len() - 1, "a long constant")?,
-            ))
+            self.put_long(number)
         }
+    }
+
+    /// Adds a short and answers its slot in the container.
+    fn put_short(&mut self, narrow: i16) -> Result<(i16, i16), WriteError> {
+        if let Some(index) = self.shorts.iter().position(|held| *held == narrow) {
+            return Ok((CONTAINER_SHORT, index_of(index, "a short constant")?));
+        }
+        self.shorts.push(narrow);
+        Ok((
+            CONTAINER_SHORT,
+            index_of(self.shorts.len() - 1, "a short constant")?,
+        ))
+    }
+
+    /// Adds a 32-bit integer and answers its slot in the container.
+    fn put_integer32(&mut self, narrow: i32) -> Result<(i16, i16), WriteError> {
+        if let Some(index) = self.integers.iter().position(|held| *held == narrow) {
+            return Ok((CONTAINER_INTEGER, index_of(index, "an integer constant")?));
+        }
+        self.integers.push(narrow);
+        Ok((
+            CONTAINER_INTEGER,
+            index_of(self.integers.len() - 1, "an integer constant")?,
+        ))
+    }
+
+    /// Adds a long and answers its slot in the container.
+    fn put_long(&mut self, number: i64) -> Result<(i16, i16), WriteError> {
+        if let Some(index) = self.longs.iter().position(|held| *held == number) {
+            return Ok((CONTAINER_LONG, index_of(index, "a long constant")?));
+        }
+        self.longs.push(number);
+        Ok((
+            CONTAINER_LONG,
+            index_of(self.longs.len() - 1, "a long constant")?,
+        ))
     }
 
     /// Adds a value of the narrowest signed byte form.
