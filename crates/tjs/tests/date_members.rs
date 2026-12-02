@@ -17,8 +17,10 @@
 //! A record that holds only the header is a failure, not a pass: the table
 //! must be recorded before the check means anything.
 
+use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Once;
 
 use tjs::vm::runtime::natives::date::{self, Date, DateError, DateMember, DateMemberError};
 use tjs::vm::runtime::string::TjsString;
@@ -185,6 +187,35 @@ const PROBES: &[&str] = &[
     "refuse_no_time",
 ];
 
+/// The recorded zone is installed once for this binary.
+static RECORD_ZONE: Once = Once::new();
+
+// libc does not bind `tzset` on the Unix targets this suite runs on.
+unsafe extern "C" {
+    fn tzset();
+}
+
+/// Puts this process in the zone the fixture was recorded at.
+///
+/// The fixture holds the ENGINE's answers at `TZ=JST-9`. Replaying them in
+/// the process's own zone would compare the engine at nine hours east with
+/// our calendar somewhere else, so the zone is part of the comparison and
+/// must be applied before the first conversion. `Once` keeps the setting in
+/// force if a second test is added to this binary.
+fn use_recorded_zone() {
+    RECORD_ZONE.call_once(|| {
+        let key = CString::new("TZ").expect("the zone variable is a C string");
+        let value = CString::new("JST-9").expect("the record's zone is a C string");
+        // SAFETY: both pointers name live, NUL-terminated C strings for these
+        // calls. `setenv` copies the value, and `tzset` applies that copy to
+        // every later local-time conversion in this process.
+        unsafe {
+            assert_eq!(libc::setenv(key.as_ptr(), value.as_ptr(), 1), 0);
+            tzset();
+        }
+    });
+}
+
 /// One recorded answer.
 struct Record {
     /// The probe's name.
@@ -197,6 +228,7 @@ struct Record {
 
 #[test]
 fn the_calendar_and_the_grammar_reproduce_the_recorded_date_answers() {
+    use_recorded_zone();
     let records = recorded_answers();
     let seen: Vec<&str> = records.iter().map(|record| record.probe.as_str()).collect();
     assert_eq!(

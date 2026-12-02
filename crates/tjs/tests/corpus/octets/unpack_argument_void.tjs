@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1024-1025
+// A void format is refused with Invalid argument; no conversion is tried.
+var v = (<% 41 %>).unpack(void); out = typeof v;

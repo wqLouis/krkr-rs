@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:77-78
+// reference/krkr2/cpp/core/base/MsgIntfInc.h:22
+// An empty storage name is refused by the storage itself.
+var v = Dictionary.loadStruct(""); out = typeof v;

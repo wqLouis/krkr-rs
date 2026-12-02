@@ -365,11 +365,18 @@ pub fn read_structure(body: &[u8]) -> Result<Variant, StructError> {
 /// # Errors
 ///
 /// [`StructError::Stream`] when the host cannot open the name or the stream
-/// fails, [`StructError::InvalidArgument`] when the stream does not start with
-/// the binary signature, and [`StructError::Read`] when the body is not one
-/// this reader accepts.
+/// fails, [`StructError::InvalidArgument`] when no host can supply a stream or
+/// the stream does not start with the binary signature, and
+/// [`StructError::Read`] when the body is not one this reader accepts.
 pub fn read_struct_stream(name: &TjsString, mode: &TjsString) -> Result<Variant, StructError> {
-    let mut stream = stream::open_binary_read(name, mode)?;
+    let mut stream = match stream::open_binary_read(name, mode) {
+        Ok(stream) => stream,
+        Err(StreamError::NotInstalled) if name.is_empty() => {
+            return Err(StreamError::CannotOpen { name: name.clone() }.into());
+        }
+        Err(StreamError::NotInstalled) => return Err(StructError::InvalidArgument),
+        Err(error) => return Err(error.into()),
+    };
     let size = stream.size()?;
     if size < BINARY_HEADER.len() as u64 {
         return Err(StructError::InvalidArgument);
@@ -1312,13 +1319,12 @@ impl DictionaryMember {
 
     /// Calls the member with `arguments`, on `receiver` when one was given.
     ///
-    /// `loadStruct` takes no receiver and reads a throw-away dictionary; every
-    /// other member needs one and refuses a receiver that is not an instance.
-    /// That refusal precedes the argument check, so a call that reaches the
-    /// class object itself is refused whatever it was handed. A name and a
-    /// mode are the texts the arguments convert to: a number becomes its
-    /// decimal text, and a byte string has no text form. A failure carries its
-    /// own message to the script instead of being collapsed into one refusal.
+    /// `loadStruct` checks its argument count first and tolerates a receiver
+    /// that is not a dictionary; every other member checks the receiver before
+    /// the count and refuses one that is not an instance. A dictionary receiver
+    /// on `loadStruct` is validated and cleared before the name and the mode
+    /// are read as texts. A failure carries its own message to the script
+    /// instead of being collapsed into one refusal.
     ///
     /// # Errors
     ///
@@ -1385,9 +1391,11 @@ impl DictionaryMember {
                 Ok(receiver.handle.clone().unwrap_or(Variant::Void))
             }
             Self::LoadStruct => {
+                prepare_struct_receiver(receiver)?;
                 let name = argument_text(arguments, 0)?;
                 let mode = optional_text(arguments.get(1))?;
-                load_struct_into(receiver, &name, &mode).map_err(StructError::into_dispatch_error)
+                load_struct_into_prepared(receiver, &name, &mode)
+                    .map_err(StructError::into_dispatch_error)
             }
         }
     }
@@ -1581,12 +1589,27 @@ pub fn load_struct_into(
     name: &TjsString,
     mode: &TjsString,
 ) -> Result<Variant, StructError> {
+    prepare_struct_receiver(receiver).map_err(member_error)?;
+    load_struct_into_prepared(receiver, name, mode)
+}
+
+/// Validates and clears a receiver before a structured load reads its name.
+fn prepare_struct_receiver(receiver: Option<&DictionaryReceiver<'_>>) -> Result<(), ObjectError> {
     if let Some(receiver) = receiver {
         if !receiver.object.is_valid() {
-            return Err(StructError::InvalidObject);
+            return Err(ObjectError::InvalidObject);
         }
-        clear_object(receiver.object).map_err(member_error)?;
+        clear_object(receiver.object)?;
     }
+    Ok(())
+}
+
+/// Reads the structured form into a receiver that has already been prepared.
+fn load_struct_into_prepared(
+    receiver: Option<&DictionaryReceiver<'_>>,
+    name: &TjsString,
+    mode: &TjsString,
+) -> Result<Variant, StructError> {
     let value = read_struct_stream(name, mode)?;
     let root = match &value {
         Variant::Object(closure) => closure

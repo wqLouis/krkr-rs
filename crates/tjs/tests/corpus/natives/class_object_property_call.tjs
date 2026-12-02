@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsError.h:266
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:269
+// A value member reached on the class object answers the same failure.
+var target = RegExp;
+out = "" + target.matches();

@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-301
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:281
+// A native class object has no native instance, whatever the arguments.
+out = "" + RegExp.compile("a");

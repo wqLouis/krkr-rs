@@ -67,7 +67,9 @@ use std::rc::Rc;
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::array::{ComparatorSort, SortFailure};
 use crate::vm::runtime::natives::string::{OctetError, OctetMember, StringError, StringMember};
-use crate::vm::runtime::object::{CallerFrame, Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::object::{
+    CallerFrame, Dispatch, MemberFlags, ObjectError, invalid_object_context,
+};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::octet_pack::PackError;
 use crate::vm::runtime::string::TjsString;
@@ -491,7 +493,9 @@ fn script_call<'a>(
 /// The answer a text gives a member call.
 ///
 /// A name the text's table does not hold is a missing member, which is the same
-/// failure a member read of that name raises.
+/// failure a member read of that name raises. A member whose rule calls a
+/// member of the value it is given reaches that member through the machine, so
+/// a script there runs with its own receiver and a raise it makes travels.
 fn string_call(
     machine: &Machine,
     text: &TjsString,
@@ -500,8 +504,68 @@ fn string_call(
 ) -> Result<Variant, Unwind> {
     let member = StringMember::lookup(name).ok_or_else(|| member_not_found(name))?;
     gather_with(machine, argv, |arguments| {
+        if member == StringMember::Replace
+            && member.arity().accepts(arguments.len())
+            && let Some(pattern) = arguments.first()
+            && matches!(pattern, Variant::Object(_))
+        {
+            // the member the call was handed to receives the text as its first
+            // argument, in the place the object it was handed to occupied
+            let mut handed = arguments.to_vec();
+            handed[0] = Variant::String(text.clone());
+            return delegated_call(machine, pattern, name, &handed, || {
+                member.call(text, arguments).map_err(string_fault)
+            });
+        }
         member.call(text, arguments).map_err(string_fault)
     })
+}
+
+/// A call a built-in member hands to a member of the value it was given.
+///
+/// The engine calls the named member on that value: a member holding code runs,
+/// and a raise out of it travels. It does not test the call's own failure, so a
+/// value with no callable member leaves the built-in member to answer; only
+/// those refusals fall back, never a failure from the member's own code.
+fn delegated_call(
+    machine: &Machine,
+    value: &Variant,
+    name: &TjsString,
+    arguments: &[Variant],
+    fallback: impl FnOnce() -> Result<Variant, Unwind>,
+) -> Result<Variant, Unwind> {
+    let mut writes = Vec::new();
+    let mut caller = Caller {
+        argv: Argv::values(arguments),
+        result_needed: true,
+        writes: &mut writes,
+    };
+    match call_value(
+        machine,
+        value,
+        name,
+        Argv::values(arguments),
+        None,
+        false,
+        &mut caller,
+    ) {
+        Ok(answer) => Ok(answer),
+        Err(fault) if member_refused(&fault.fault()) => fallback(),
+        Err(fault) => Err(fault),
+    }
+}
+
+/// The failures a delegated call's caller does not test.
+fn member_refused(fault: &Fault) -> bool {
+    matches!(
+        fault,
+        Fault::Raised(
+            Raise::MemberNotFound
+                | Raise::NotCallable
+                | Raise::InvalidObject
+                | Raise::Convert { to: "Object" }
+        )
+    )
 }
 
 /// The raise a text member's failure becomes.
@@ -528,24 +592,18 @@ fn octet_call(
 ) -> Result<Variant, Unwind> {
     let member = OctetMember::lookup(name).ok_or_else(|| member_not_found(name))?;
     gather_with(machine, argv, |arguments| {
-        member
-            .call(octet, arguments)
-            .map_err(|error| octet_fault(error, arguments))
+        member.call(octet, arguments).map_err(octet_fault)
     })
 }
 
 /// The raise a byte-string member's failure becomes.
 ///
-/// The format is read as a text, so a parameter of another kind is a conversion
-/// failure, and a template the pack rule cannot read names its own message: the
-/// engine's template failures are one message per kind of character it did not
-/// read.
-fn octet_fault(error: OctetError, arguments: &[Variant]) -> Unwind {
+/// A parameter the member does not accept is the engine's invalid argument,
+/// and a template the pack rule cannot read names its own message: the engine's
+/// template failures are one message per kind of character it did not read.
+fn octet_fault(error: OctetError) -> Unwind {
     match error {
-        OctetError::InvalidParameter { parameter } => {
-            let value = arguments.get(parameter).cloned().unwrap_or(Variant::Void);
-            throw::conversion_refused("String", &value)
-        }
+        OctetError::InvalidParameter { .. } => Raise::InvalidParameter.into(),
         OctetError::ParameterCount { .. } => Raise::ParameterCount.into(),
         OctetError::Pack(PackError::UnknownTemplate) => Raise::UnknownPackTemplate.into(),
         OctetError::Pack(PackError::BitString) => Raise::UnknownBitString.into(),
@@ -692,10 +750,11 @@ fn borrowed(receiver: Option<&Rc<dyn Dispatch>>) -> Option<&dyn Dispatch> {
 
 /// The raise a named call's failure becomes.
 ///
-/// A call surface that refuses a name may be looking at a name the object does
-/// not hold or at a member whose value cannot be invoked. The member lookup
-/// tells the two apart: an absent name is the member failure, and a present
-/// member is the call's own not-callable failure.
+/// A call surface that refuses a name answers one of three failures. A name
+/// the object does not hold is the member failure. A name the object holds as
+/// a value that is not a method is the not-implemented failure. A method whose
+/// object has no native instance refuses the call before it reads an argument,
+/// which is the invalid-context failure.
 fn named_call_fault(
     holder: &dyn Dispatch,
     name: &TjsString,
@@ -705,19 +764,51 @@ fn named_call_fault(
     if !matches!(error, ObjectError::CallNotServed) {
         return call_fault(error, Some(name));
     }
-    let absent = matches!(
-        holder.prop_get(
-            name,
-            MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
-            receiver,
-        ),
-        Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist)
-    );
-    if absent {
-        member_not_found(name)
-    } else {
-        not_callable()
+    match holder.prop_get(
+        name,
+        MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
+        receiver,
+    ) {
+        Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {
+            match declares(holder, name) {
+                Ok(true) => not_implemented(),
+                Ok(false) => member_not_found(name),
+                Err(error) => call_fault(error, Some(name)),
+            }
+        }
+        Ok(value) => match is_class_object(holder) {
+            Ok(true) if matches!(value, Variant::Object(_)) => {
+                call_fault(invalid_object_context(), Some(name))
+            }
+            Ok(_) => not_implemented(),
+            Err(unwind) => unwind,
+        },
+        // a class object's value member has no instance to read it from, and
+        // the call still answers the failure of calling that value
+        Err(error) if error == invalid_object_context() => not_implemented(),
+        Err(error) => call_fault(error, Some(name)),
     }
+}
+
+/// Whether the surface declares a name whose read answers nothing.
+///
+/// A native instance's value member is declared in the surface's own member
+/// walk even when no value has been written to it. The walk answers names, not
+/// values, so nothing runs to ask it.
+fn declares(holder: &dyn Dispatch, name: &TjsString) -> Result<bool, ObjectError> {
+    let mut found = false;
+    holder.enum_members(MemberFlags::ENUM_NO_VALUE, &mut |candidate, _, _| {
+        found = candidate == name;
+        !found
+    })?;
+    Ok(found)
+}
+
+/// Whether the surface is a class object whose native methods need an instance.
+fn is_class_object(holder: &dyn Dispatch) -> Result<bool, Unwind> {
+    holder
+        .is_instance_of(&TjsString::from("Class"), None)
+        .map_err(Unwind::from)
 }
 
 /// The raise a failed call becomes.
@@ -729,9 +820,7 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>) -> Unwind {
     match error {
         ObjectError::CallNotServed => Raise::NotCallable.into(),
         ObjectError::ParameterCount => Raise::ParameterCount.into(),
-        ObjectError::NotImplemented => {
-            Unwind::raised(Raise::ScriptError).with_text(TjsString::from(NOT_IMPLEMENTED))
-        }
+        ObjectError::NotImplemented => not_implemented(),
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => match name {
             Some(name) => member_not_found(name),
             None => Unwind::from(error),
@@ -757,6 +846,11 @@ fn not_callable() -> Unwind {
     Raise::NotCallable.into()
 }
 
+/// The raise for a member whose value cannot be called.
+fn not_implemented() -> Unwind {
+    Unwind::raised(Raise::ScriptError).with_text(TjsString::from(NOT_IMPLEMENTED))
+}
+
 /// The raise a name a call reaches answers when a member surface's probe fails.
 ///
 /// A surface that refused the name is the call's own failure, and a raise out
@@ -778,9 +872,7 @@ fn lookup_fault(error: ObjectError, name: &TjsString) -> Unwind {
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => member_not_found(name),
         // a name the object declares as a property has no call implementation,
         // which the engine raises rather than failing the machine
-        ObjectError::NotImplemented => {
-            Unwind::raised(Raise::ScriptError).with_text(TjsString::from(NOT_IMPLEMENTED))
-        }
+        ObjectError::NotImplemented => not_implemented(),
         other => Unwind::from(other),
     }
 }

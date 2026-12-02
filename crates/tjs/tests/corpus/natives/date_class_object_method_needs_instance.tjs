@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-301
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:281
+// A class-object call on another native class answers the same invalid context.
+out = "" + Date.setTime(0);

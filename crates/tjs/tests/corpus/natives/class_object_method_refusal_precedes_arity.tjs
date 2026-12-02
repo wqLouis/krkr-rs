@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-97
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:281
+// The native-instance check runs before the method counts its arguments.
+out = "" + RegExp.exec(1, 2, 3);

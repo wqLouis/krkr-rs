@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:52-56
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:77-78
+// loadStruct tolerates a class-object receiver, then refuses a name that is
+// not a binary structure with Invalid argument.
+var v = Dictionary.loadStruct("Cargo.toml"); out = typeof v;

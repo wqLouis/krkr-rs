@@ -1,0 +1,7 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:58-72
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862-948
+// A dictionary receiver is cleared before its name is converted, so a refused
+// conversion still leaves the receiver empty.
+var d = new Dictionary(); d.keep = 7;
+try { (Dictionary.loadStruct incontextof d)(<% 01 %>); } catch (e) { }
+out = typeof d.keep;

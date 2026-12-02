@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1023-1025
+// Extra arguments do not change the format check: the first one is still
+// refused with Invalid argument when it is not a text.
+var v = (<% 41 %>).unpack(1, 2, 3); out = typeof v;

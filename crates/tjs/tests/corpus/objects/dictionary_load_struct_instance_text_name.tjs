@@ -1,0 +1,6 @@
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:52-68
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:77-78
+// A dictionary receiver is used, and a name that is not a binary structure is
+// refused with Invalid argument.
+var d = new Dictionary(); d.keep = 7;
+var v = (Dictionary.loadStruct incontextof d)("Cargo.toml"); out = typeof v;
