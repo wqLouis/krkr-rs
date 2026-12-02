@@ -2011,7 +2011,31 @@ it was implemented:
 says the title screen draws correctly, and no window was opened. A real run on
 a real device with the log captured is still owed before any release claim
 (D36), and the two `script_diff`-only green rows stay green because they
-always were.## 13. GPU memory
+always were.### 12.5 A fuzzer for C5, which is not the same instrument as C4's
+
+The executor's fuzzer works because a program is a tree of expressions: a generator can build one, compare two
+answers, and shrink. The object model is not a tree. Its bugs live in *state* -- a member written and read back, a
+property whose getter has a side effect, an object invalidated while a reference to it is still held, a class
+patched after an instance was made, a subclass whose base is initialised through a native constructor. The
+instrument that finds those is a random *sequence* of operations over a small set of live objects, not a random
+expression.
+
+Shape: a pool of receivers (a class object, an instance of each native class, a script class instance, a script
+subclass of a native class, a dictionary, an array, an octet, a text, a function, null) and a pool of operations
+(call a member with argument shapes, read, write, delete, enumerate, invalidate, `instanceof`/`typeof`/`in`,
+assign, clone, pass into a native, build a subclass). Each case is a bounded sequence over that pool, with the
+script text printed on a divergence. Compare value, kind, raised class and raised text, exactly as the executor's
+fuzzer does.
+
+Determinism is a harder constraint here than there, because script-visible state can depend on the clock, the
+zone, the filesystem and the engine's own idle rehash. The rules: no clock read (epoch-explicit dates only), no
+`Math.random` value comparison, no storage, and a sequence that would depend on member enumeration order is
+either excluded or recorded as the enumeration-order item -- it must not become a flaky finding.
+
+The same three harness rules apply, and for the same reasons: a generator digest in every report, the program
+text inside each finding, and crash classification that never files an engine death as a divergence. A C5
+campaign whose evidence cannot be replayed is worth nothing.
+## 13. GPU memory
 
 Open: the config-cycle growth is explained; the fixed descriptor pool is not.
 Symptom (windowed Vulkan, real title, after a while of play): `failed to upload
