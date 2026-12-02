@@ -397,6 +397,10 @@ pub struct CHandle {
     /// It is declared before the engine so that it drops first: the retention
     /// releases through the engine, and the engine has to be alive then.
     retained: Rc<DetachedValue>,
+    /// The canonical retained id of the object, resolved when this handle was
+    /// built. Crossings and scope keys use this id; engine calls on the
+    /// retention use [`Self::id`].
+    canonical: Tjs2ValueId,
     /// The engine the object belongs to.
     engine: Rc<Tjs2Engine>,
     /// The class names the interface answered for the object.
@@ -431,6 +435,7 @@ impl std::fmt::Debug for CHandle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CHandle")
+            .field("retained_id", &self.retained.raw_id())
             .field("valid", &self.valid.get())
             .finish()
     }
@@ -520,16 +525,21 @@ impl CHandle {
         let valid = engine
             .is_valid(id)
             .map_err(|_| ObjectError::InvalidObject)?;
+        let log = globals.log().or_else(|| root.log());
+        let canonical = canonical_handle_id(
+            &engine,
+            id,
+            &class_names,
+            anchor,
+            globals.host().is_some(),
+            log.as_ref(),
+        )?;
         let mut host = globals.host();
         // A native function is a fresh retained id on every read but the same
         // engine object the scope published, so its host is found through the
         // id the scope already holds. Every other object is found by its store
         // or by the token an anchor carries.
-        if host.is_none()
-            && class_names.is_empty()
-            && let Some(canonical) = engine.find_retained_id(id)
-            && canonical != id
-        {
+        if host.is_none() && class_names.is_empty() && canonical != id {
             host = store_for(root, canonical).and_then(|store| store.host());
         }
         // A retained id names one value, and the same engine object can be
@@ -555,12 +565,10 @@ impl CHandle {
         // object does not hold is looked for on the anchor, whose dictionary
         // members are only the copy the object published.
         let mirror = token.is_some();
-        let receiver = engine
-            .find_retained_id(id)
-            .and_then(|canonical| root.function_receiver(canonical));
-        let log = globals.log().or_else(|| root.log());
+        let receiver = root.function_receiver(canonical);
         Ok(Self {
             retained: Rc::new(value),
+            canonical,
             engine,
             class_names: Rc::new(RefCell::new(class_names)),
             valid: Rc::new(Cell::new(valid)),
@@ -659,7 +667,7 @@ impl CHandle {
         &self.engine
     }
 
-    /// The retained id.
+    /// The retained id the engine calls use.
     pub fn id(&self) -> Tjs2ValueId {
         self.retained.raw_id()
     }
@@ -1181,6 +1189,38 @@ fn canonical_id(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Tjs2ValueId, Obj
     engine
         .find_retained_id(id)
         .ok_or(ObjectError::NoCanonicalId)
+}
+
+/// The canonical id a new handle keeps, with the refusal's context.
+///
+/// The only answer to a missing id is the typed refusal. The raw id is never
+/// used in its place: it names one retention, not the value the handle stands
+/// for. The diagnostic names the crossing, the value, its classes and the two
+/// store facts that decide where the handle was built.
+fn canonical_handle_id(
+    engine: &Tjs2Engine,
+    id: Tjs2ValueId,
+    class_names: &[TjsString],
+    anchor: bool,
+    hosted: bool,
+    log: Option<&LogSink>,
+) -> Result<Tjs2ValueId, ObjectError> {
+    if let Some(canonical) = engine.find_retained_id(id) {
+        return Ok(canonical);
+    }
+    let names = class_names
+        .iter()
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = format!(
+        "no canonical retained id at CHandle::with_store: raw id {id:?}, class names [{names}], anchor request {anchor}, store host {hosted}"
+    );
+    if let Some(sink) = log {
+        sink(&message);
+    }
+    eprintln!("vm.tjs: {message}");
+    Err(ObjectError::NoCanonicalId)
 }
 
 /// The anchor a borrowed Rust receiver already has, or a fresh one it can be
@@ -1934,9 +1974,8 @@ impl Dispatch for CHandle {
                 &mut Vec::new(),
                 receiver.as_ref(),
             )?;
-            let canonical = canonical_id(&self.engine, self.id())?;
             let generation = host.mirror_generation().unwrap_or(0);
-            root.set_mirrored_generation(canonical, generation);
+            root.set_mirrored_generation(self.canonical, generation);
             return Ok(());
         }
         self.enter()?;
@@ -2034,10 +2073,9 @@ impl Dispatch for CHandle {
                 Err(error) if crate::is_missing_member(&error) => {}
                 Err(_) => return Err(ObjectError::CallNotServed),
             }
-            let canonical = canonical_id(&self.engine, self.id())?;
             let generation = host.mirror_generation().unwrap_or(0);
             let root = self.root()?;
-            root.set_mirrored_generation(canonical, generation);
+            root.set_mirrored_generation(self.canonical, generation);
             return answer;
         }
         self.enter()?;
@@ -2127,7 +2165,7 @@ impl Dispatch for CHandle {
     }
 
     fn engine_id(&self) -> Option<Tjs2ValueId> {
-        Some(self.id())
+        Some(self.canonical)
     }
 
     fn is_host_proxy(&self) -> bool {
