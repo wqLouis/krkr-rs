@@ -1,0 +1,24 @@
+// A test completes the same match as exec and leaves the same nine properties behind.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:330-349
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:681-724
+var names = ["matches", "start", "index", "lastIndex", "input", "lastMatch", "lastParen", "leftContext", "rightContext"];
+function describe(r, names, tag) {
+    var s = tag + ":";
+    for (var i = 0; i < names.length; i++) {
+        var v = r[names[i]];
+        s = s + names[i] + "=" + typeof (v) + ":" + ("" + v) + ";";
+    }
+    return s;
+}
+function class_describe(names, tag) {
+    var s = tag + ":";
+    for (var i = 0; i < names.length; i++) {
+        var v;
+        try { v = RegExp[names[i]]; s = s + names[i] + "=" + typeof (v) + ":" + ("" + v) + ";"; }
+        catch (e) { s = s + names[i] + "=raise:" + e.message + ";"; }
+    }
+    return s;
+}
+var r = new RegExp("(a)(b)");
+r.test("xxabyy");
+out = describe(r, names, "instance") + "|" + class_describe(names, "class");

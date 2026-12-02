@@ -15,8 +15,9 @@
 //! ```sh
 //! cargo build -p tjs --examples
 //! ./target/debug/examples/diff_fuzz --seed 1 --cases 3000
-//! ./target/debug/examples/diff_fuzz --seed 1 --cases 3000 --json
-//! ./target/debug/examples/diff_fuzz --replay 1:97
+//! ./target/debug/examples/diff_fuzz --seed 1 --cases 3000 --json campaign.json
+//! ./target/debug/examples/diff_fuzz --seed 1 --cases 3000 --show-script
+//! ./target/debug/examples/diff_fuzz --replay 1:97:<generator-digest>
 //! ./target/debug/examples/diff_fuzz --verbatim < program.tjs
 //! ```
 //!
@@ -42,10 +43,21 @@
 //!
 //! # Determinism
 //!
-//! A case is a pure function of `(seed, index, max-depth)`. The generator's
-//! stream is derived from the seed and the index alone — not from a sequential
-//! state — so `--replay seed:index` rebuilds byte-identical program text, and
+//! A case is a pure function of `(seed, index, max-depth, generator)`. The
+//! generator's stream is derived from the seed and the index alone — not from
+//! a sequential state — so a replay rebuilds byte-identical program text, and
 //! running a subset yields the same programs as running the whole campaign.
+//! A digest of the generator's version marker, family list and value tables is
+//! printed in the report and in the campaign summary line. `--replay` takes
+//! that digest as its third field and refuses a finding recorded with a
+//! different one; `--force-replay` is the explicit override. Every finding in
+//! a JSON report also carries its exact program text, so a report is evidence
+//! without a replay.
+//!
+//! `--json <path>` writes the report to that file; bare `--json` writes it to
+//! standard output. `--show-script` prints each generated program with both
+//! answers. `--summary-file <path>` appends one campaign summary line with a
+//! single append write, so parallel campaigns cannot interleave their lines.
 //! The only value in the harness that is not derived from the seed is the
 //! temporary directory's name, which carries the process id; nothing a case
 //! observes depends on it. There is no clock, no platform randomness, no
@@ -53,15 +65,20 @@
 //!
 //! # The grammar
 //!
-//! Programs are drawn from sixteen families, one per seam the corpus cannot
+//! Programs are drawn from thirty families, one per seam the corpus cannot
 //! reach by hand: mixed-type arithmetic, comparison in value and in branch
 //! position, compound assignment to a member and to an index, dictionary and
 //! array operations, an accessor pair, class inheritance with `super`, throw
 //! and catch, the text members, the conversions, `incontextof` calls,
-//! closures, an indirectly called method and index reads with odd keys.
-//! Expression operands are drawn from a pool that mixes integers, reals, text,
-//! byte strings, `void`, `null`, booleans and objects, so a family's operator
-//! meets whatever kinds the pool hands it.
+//! closures, an indirectly called method and index reads with odd keys. The
+//! extension adds bounded control flow, switches, properties on a class and
+//! on the plain object, deletion, the type operators, member chains, closures
+//! across frames, native members called with wrong arity or type, dates built
+//! from an explicit epoch, sort comparators of every answer kind and a catch
+//! that reads `message` and `trace`. Expression operands are drawn from a
+//! pool that mixes integers, reals, text, byte strings, `void`, `null`,
+//! booleans and objects, so a family's operator meets whatever kinds the pool
+//! hands it. `--show-script` prints the generated programs.
 //!
 //! Every scalar leaf is written as `w(<literal>)` with `function w(x) {
 //! return x; }` at the top of the program: a literal is otherwise folded at
@@ -91,13 +108,13 @@ fn main() -> ExitCode {
     let options = match Options::parse() {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("diff_fuzz: {message}");
+            report_error(&message);
             return ExitCode::FAILURE;
         }
     };
-    match options.mode {
+    match &options.mode {
         Mode::Campaign => campaign(&options),
-        Mode::Replay(seed, index) => replay(&options, seed, index),
+        Mode::Replay(seed, index, digest) => replay(&options, *seed, *index, digest.clone()),
         Mode::Verbatim => verbatim(&options),
     }
 }
@@ -108,8 +125,9 @@ fn main() -> ExitCode {
 enum Mode {
     /// Generate and compare a campaign.
     Campaign,
-    /// One case, generated from the seed and the index, printed and compared.
-    Replay(u64, u64),
+    /// One case, generated from the seed, the index and a recorded generator
+    /// digest, printed and compared.
+    Replay(u64, u64, Option<String>),
     /// Read a program from standard input and compare it.
     Verbatim,
 }
@@ -126,8 +144,16 @@ struct Options {
     max_depth: usize,
     /// How long one case may take before it is a hang.
     timeout: Duration,
-    /// Print the campaign as JSON.
+    /// Write the campaign report as JSON; the empty path means standard output.
     json: bool,
+    /// Where a JSON report goes when `--json` names a path.
+    json_path: Option<PathBuf>,
+    /// Print each generated script with its answers.
+    show_script: bool,
+    /// Append one atomic summary line to this file after a campaign.
+    summary_file: Option<PathBuf>,
+    /// Run a replay even without a matching generator digest.
+    force_replay: bool,
     /// Print at most this many groups; zero prints all of them.
     limit: usize,
     /// Print this many extra samples per group.
@@ -153,13 +179,30 @@ impl Options {
             max_depth: 3,
             timeout: Duration::from_millis(Self::DEFAULT_TIMEOUT_MS),
             json: false,
+            json_path: None,
+            show_script: false,
+            summary_file: None,
+            force_replay: false,
             limit: 0,
             show: 2,
             shrink: true,
             hang_budget: 3,
             matrix: matrix_binary()?,
         };
-        let mut arguments = std::env::args().skip(1);
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        let mut normalized: Vec<String> = Vec::with_capacity(raw.len());
+        let mut at = 0;
+        while at < raw.len() {
+            if raw[at] == "--json" && at + 1 < raw.len() && !raw[at + 1].starts_with('-') {
+                normalized.push(String::from("--json-path"));
+                normalized.push(raw[at + 1].clone());
+                at += 2;
+            } else {
+                normalized.push(raw[at].clone());
+                at += 1;
+            }
+        }
+        let mut arguments = normalized.into_iter();
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
                 "--seed" => options.seed = number(&mut arguments, "--seed")?,
@@ -204,19 +247,34 @@ impl Options {
                 }
                 "--replay" => match arguments.next() {
                     Some(value) => {
-                        let (seed, index) = seed_index(&value)?;
-                        options.mode = Mode::Replay(seed, index);
+                        let (seed, index, digest) = replay_spec(&value)?;
+                        options.mode = Mode::Replay(seed, index, digest);
                     }
-                    None => return Err(String::from("--replay needs <seed>:<index>")),
+                    None => {
+                        return Err(String::from(
+                            "--replay needs <seed>:<index>:<generator-digest>",
+                        ));
+                    }
                 },
                 "--verbatim" => options.mode = Mode::Verbatim,
                 "--no-shrink" => options.shrink = false,
                 "--json" => options.json = true,
+                "--json-path" => {
+                    options.json = true;
+                    options.json_path = Some(path_argument(&mut arguments, "--json")?);
+                }
+                "--show-script" => options.show_script = true,
+                "--summary-file" => {
+                    options.summary_file = Some(path_argument(&mut arguments, "--summary-file")?);
+                }
+                "--force-replay" => options.force_replay = true,
                 "--help" | "-h" => {
                     println!(
                         "diff_fuzz [--seed N] [--cases N] [--max-depth N] [--timeout-ms N] \
-                         [--hang-budget N] [--limit N] [--show N] [--no-shrink] [--json] \
-                         [--replay <seed>:<index>] [--verbatim]"
+                         [--hang-budget N] [--limit N] [--show N] [--no-shrink] \
+                         [--json [<path>]] [--show-script] [--summary-file <path>] \
+                         [--replay <seed>:<index>:<generator-digest>] [--force-replay] \
+                         [--verbatim]"
                     );
                     std::process::exit(0);
                 }
@@ -238,18 +296,41 @@ fn number(arguments: &mut impl Iterator<Item = String>, flag: &str) -> Result<u6
         .map_err(|error| format!("{flag} {value:?} is not a number: {error}"))
 }
 
-/// Reads `<seed>:<index>`.
-fn seed_index(value: &str) -> Result<(u64, u64), String> {
-    let Some((seed, index)) = value.split_once(':') else {
-        return Err(format!("--replay takes <seed>:<index>, not {value:?}"));
+/// Reads one path argument.
+fn path_argument(
+    arguments: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<PathBuf, String> {
+    match arguments.next() {
+        Some(value) => Ok(PathBuf::from(value)),
+        None => Err(format!("{flag} needs a path")),
+    }
+}
+
+/// Reads `<seed>:<index>:<generator-digest>`.
+fn replay_spec(value: &str) -> Result<(u64, u64, Option<String>), String> {
+    let mut parts = value.split(':');
+    let seed = match parts.next() {
+        Some(seed) => seed
+            .parse::<u64>()
+            .map_err(|error| format!("--replay seed {seed:?}: {error}"))?,
+        None => return Err(String::from("--replay needs a seed")),
     };
-    let seed = seed
-        .parse::<u64>()
-        .map_err(|error| format!("--replay seed {seed:?}: {error}"))?;
-    let index = index
-        .parse::<u64>()
-        .map_err(|error| format!("--replay index {index:?}: {error}"))?;
-    Ok((seed, index))
+    let index = match parts.next() {
+        Some(index) => index
+            .parse::<u64>()
+            .map_err(|error| format!("--replay index {index:?}: {error}"))?,
+        None => return Err(String::from("--replay needs an index")),
+    };
+    let digest = match parts.next() {
+        Some(digest) if !digest.is_empty() => Some(digest.to_owned()),
+        Some(_) => return Err(String::from("--replay needs a non-empty generator digest")),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return Err(format!("--replay {value:?} has too many fields"));
+    }
+    Ok((seed, index, digest))
 }
 
 /// The matrix example, which sits beside this binary.
@@ -496,12 +577,18 @@ fn signal_of(status: &std::process::ExitStatus) -> String {
 
 /// The first non-empty line of some diagnostics.
 fn first_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    truncate(line, 160)
+    match text.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => truncate(line, 160),
+        None => String::new(),
+    }
+}
+
+/// Writes a startup or teardown diagnostic to the standard error stream.
+fn report_error(message: &str) {
+    use std::io::Write as _;
+    if let Err(error) = writeln!(std::io::stderr().lock(), "diff_fuzz: {message}") {
+        println!("diff_fuzz: {message} (stderr: {error})");
+    }
 }
 
 /// `text` cut to `limit` characters.
@@ -1106,8 +1193,12 @@ impl<'a> Answer<'a> {
         }
         if let Some(rest) = text.strip_prefix("raise|") {
             let mut parts = rest.splitn(3, '|');
-            let class = parts.next().unwrap_or("");
-            let message_kind = parts.next().unwrap_or("");
+            let Some(class) = parts.next() else {
+                return Answer::Other;
+            };
+            let Some(message_kind) = parts.next() else {
+                return Answer::Other;
+            };
             return Answer::Raised(Raised {
                 class,
                 message_kind,
@@ -1211,7 +1302,7 @@ fn campaign(options: &Options) -> ExitCode {
     let corpus = match Corpus::new() {
         Ok(corpus) => corpus,
         Err(message) => {
-            eprintln!("diff_fuzz: {message}");
+            report_error(&message);
             return ExitCode::FAILURE;
         }
     };
@@ -1219,10 +1310,24 @@ fn campaign(options: &Options) -> ExitCode {
     let mut findings: Vec<Finding> = Vec::new();
     let mut defects: Vec<Finding> = Vec::new();
     let mut refused: Vec<(u64, String)> = Vec::new();
+    let mut scripts: Vec<(u64, &'static str, String)> = Vec::new();
     let mut halted_at: Option<u64> = None;
     for index in 0..options.cases {
         let program = generate(options.seed, index, options.max_depth);
         let body = program.text();
+        if options.show_script {
+            if options.json {
+                scripts.push((index, program.family, body.clone()));
+            }
+            println!(
+                "// script seed:index = {}:{} family={}, generator {}",
+                options.seed,
+                index,
+                program.family,
+                generator_digest()
+            );
+            println!("{body}");
+        }
         let run = CaseRun::of(
             &corpus,
             &options.matrix,
@@ -1231,6 +1336,11 @@ fn campaign(options: &Options) -> ExitCode {
             index,
             options,
         );
+        if options.show_script {
+            println!("// verdict: {}", verdict_word(run.verdict));
+            println!("// rust: {}", visible(&run.rust));
+            println!("// engine: {}", visible(&run.engine));
+        }
         let refused_here = run.rust.starts_with("noanswer|!failed:Syntax error")
             || run.engine.starts_with("noanswer|!failed:Syntax error");
         if refused_here && refused.len() < 8 {
@@ -1265,15 +1375,36 @@ fn campaign(options: &Options) -> ExitCode {
         }
     }
     if let Err(error) = corpus.clear() {
-        eprintln!("diff_fuzz: {error}");
+        report_error(&error);
     }
     if options.json {
-        print!(
-            "{}",
-            json(options, &counts, &findings, &defects, halted_at, &refused)
+        let report = json(
+            options, &counts, &findings, &defects, halted_at, &refused, &scripts,
         );
+        match &options.json_path {
+            Some(path) => {
+                if let Err(error) = std::fs::write(path, &report) {
+                    report_error(&format!(
+                        "cannot write the JSON report to {}: {error}",
+                        path.display()
+                    ));
+                    return ExitCode::FAILURE;
+                }
+            }
+            None => print!("{report}"),
+        }
     } else {
         report(options, &counts, &findings, &defects, halted_at, &refused);
+    }
+    if let Some(path) = &options.summary_file {
+        let line = summary_line(options, &counts, group(&findings).len());
+        if let Err(error) = append_summary(path, &line) {
+            report_error(&format!(
+                "cannot append the campaign summary to {}: {error}",
+                path.display()
+            ));
+            return ExitCode::FAILURE;
+        }
     }
     if counts.findings() == 0 && counts.harness == 0 {
         ExitCode::SUCCESS
@@ -1293,12 +1424,13 @@ fn report(
 ) {
     let groups = group(findings);
     println!(
-        "diff_fuzz: seed {}, {} case(s) run, max-depth {}, {} ms per case, {} group(s)",
+        "diff_fuzz: seed {}, {} case(s) run, max-depth {}, {} ms per case, {} group(s), generator {}",
         options.seed,
         counts.cases,
         options.max_depth,
         options.timeout.as_millis(),
-        groups.len()
+        groups.len(),
+        generator_digest()
     );
     println!("load average: {}", load_average());
     if let Some(index) = halted_at {
@@ -1559,6 +1691,49 @@ fn load_average() -> String {
     }
 }
 
+/// One campaign summary line, with the digest that identifies the generator.
+fn summary_line(options: &Options, counts: &Counts, groups: usize) -> String {
+    format!(
+        "seed {}: cases={} same={} diverge={} rust-crash={} engine-crash={} \
+         hang={} unanswered={} refused={} harness={} groups={} generator={} loadavg={}\n",
+        options.seed,
+        counts.cases,
+        counts.same,
+        counts.diverge,
+        counts.rust_crash,
+        counts.engine_crash,
+        counts.hang,
+        counts.unanswered,
+        counts.refused,
+        counts.harness,
+        groups,
+        generator_digest(),
+        load_average()
+    )
+}
+
+/// Appends one line with a single write to a file opened for appending.
+///
+/// A line is never built from several writes, so two campaigns that share the
+/// file cannot interleave their records.
+fn append_summary(path: &Path, line: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("{} does not open: {error}", path.display()))?;
+    let written = std::io::Write::write(&mut file, line.as_bytes())
+        .map_err(|error| format!("{} does not take a line: {error}", path.display()))?;
+    if written != line.len() {
+        return Err(format!(
+            "{} took {written} of {} bytes",
+            path.display(),
+            line.len()
+        ));
+    }
+    Ok(())
+}
+
 /// The campaign as JSON.
 fn json(
     options: &Options,
@@ -1567,16 +1742,18 @@ fn json(
     defects: &[Finding],
     halted_at: Option<u64>,
     refused: &[(u64, String)],
+    scripts: &[(u64, &'static str, String)],
 ) -> String {
     let groups = group(findings);
     let mut text = String::new();
     let _ = write!(
         text,
-        "{{\"seed\":{},\"cases\":{},\"max_depth\":{},\"timeout_ms\":{},\"load_average\":{}",
+        "{{\"seed\":{},\"cases\":{},\"max_depth\":{},\"timeout_ms\":{},\"generator\":{},\"load_average\":{}",
         options.seed,
         counts.cases,
         options.max_depth,
         options.timeout.as_millis(),
+        json_string(&generator_digest()),
         json_string(&load_average())
     );
     let _ = write!(
@@ -1662,7 +1839,7 @@ fn json(
         }
         let _ = write!(
             text,
-            "{{\"seed\":{},\"index\":{},\"family\":{},\"label\":{},\"rust\":{},\"engine\":{},\"detail\":{},\"minimal\":{}}}",
+            "{{\"seed\":{},\"index\":{},\"family\":{},\"label\":{},\"rust\":{},\"engine\":{},\"detail\":{},\"minimal\":{},\"program\":{}}}",
             defect.seed,
             defect.index,
             json_string(defect.family),
@@ -1670,10 +1847,27 @@ fn json(
             json_string(&defect.run.rust),
             json_string(&defect.run.engine),
             json_string(&defect.run.detail),
-            json_string(&defect.minimal)
+            json_string(&defect.minimal),
+            json_string(&defect.program)
         );
     }
-    text.push_str("]}\n");
+    text.push(']');
+    if options.show_script {
+        text.push_str(",\"scripts\":[");
+        for (position, (index, family, program)) in scripts.iter().enumerate() {
+            if position > 0 {
+                text.push(',');
+            }
+            let _ = write!(
+                text,
+                "{{\"index\":{index},\"family\":{},\"program\":{}}}",
+                json_string(family),
+                json_string(program)
+            );
+        }
+        text.push(']');
+    }
+    text.push_str("}\n");
     text
 }
 
@@ -1732,19 +1926,41 @@ fn visible(text: &str) -> String {
 // -------------------------------------------------------------- replay modes
 
 /// Prints one generated program and compares it.
-fn replay(options: &Options, seed: u64, index: u64) -> ExitCode {
+fn replay(options: &Options, seed: u64, index: u64, recorded: Option<String>) -> ExitCode {
+    let current = generator_digest();
+    match recorded.as_deref() {
+        Some(digest) if digest != current => {
+            report_error(&format!(
+                "the finding was recorded with generator {digest}, this is {current}"
+            ));
+            if !options.force_replay {
+                return ExitCode::FAILURE;
+            }
+        }
+        None if !options.force_replay => {
+            report_error(&format!(
+                "replay has no generator digest; this is {current}; pass \
+                 --replay <seed>:<index>:<digest> or use --force-replay"
+            ));
+            return ExitCode::FAILURE;
+        }
+        _ => {}
+    }
     let program = generate(seed, index, options.max_depth);
     let body = program.text();
     println!("// family: {}", program.family);
     println!(
-        "// replay: seed:index = {seed}:{index}, max-depth {}",
+        "// replay: seed:index = {seed}:{index}, max-depth {}, generator {current}",
         options.max_depth
     );
+    if let Some(digest) = recorded.as_deref() {
+        println!("// recorded generator: {digest}");
+    }
     println!("{body}");
     let corpus = match Corpus::new() {
         Ok(corpus) => corpus,
         Err(message) => {
-            eprintln!("diff_fuzz: {message}");
+            report_error(&message);
             return ExitCode::FAILURE;
         }
     };
@@ -1757,7 +1973,7 @@ fn replay(options: &Options, seed: u64, index: u64) -> ExitCode {
         options,
     );
     if let Err(error) = corpus.clear() {
-        eprintln!("diff_fuzz: {error}");
+        report_error(&error);
     }
     println!();
     println!("verdict: {}", verdict_word(run.verdict));
@@ -1777,19 +1993,19 @@ fn replay(options: &Options, seed: u64, index: u64) -> ExitCode {
 fn verbatim(options: &Options) -> ExitCode {
     let mut body = String::new();
     if let Err(error) = std::io::stdin().read_to_string(&mut body) {
-        eprintln!("diff_fuzz: cannot read the program: {error}");
+        report_error(&format!("cannot read the program: {error}"));
         return ExitCode::FAILURE;
     }
     let corpus = match Corpus::new() {
         Ok(corpus) => corpus,
         Err(message) => {
-            eprintln!("diff_fuzz: {message}");
+            report_error(&message);
             return ExitCode::FAILURE;
         }
     };
     let run = CaseRun::of(&corpus, &options.matrix, &body, "stdin", 0, options);
     if let Err(error) = corpus.clear() {
-        eprintln!("diff_fuzz: {error}");
+        report_error(&error);
     }
     println!("verdict: {}", verdict_word(run.verdict));
     println!("rust  : {}", visible(&run.rust));
@@ -2169,7 +2385,76 @@ const FAMILIES: &[(&str, Family)] = &[
     ("closure", family_closure),
     ("indirect", family_indirect),
     ("index", family_index),
+    ("if-chain", family_if_chain),
+    ("loop", family_loop),
+    ("switch", family_switch),
+    ("property", family_property),
+    ("delete", family_delete),
+    ("typeops", family_typeops),
+    ("chain", family_chain),
+    ("closure-frame", family_closure_frame),
+    ("math-arity", family_math_arity),
+    ("container-arity", family_container_arity),
+    ("string-arity", family_string_arity),
+    ("date", family_date),
+    ("sort-compare", family_sort_compare),
+    ("throw-inspect", family_throw_inspect),
 ];
+
+/// Bumped whenever a family, a table or the way they are combined changes.
+const GENERATOR_VERSION: &str = "2";
+
+/// A stable fingerprint of everything that decides what a generated program
+/// is: the version marker, the family names and the scalar and member tables.
+/// A report carries it, and a replay refuses a different one.
+fn generator_digest() -> String {
+    fn feed(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        *hash ^= 0xff;
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+
+    fn feed_table(hash: &mut u64, table: &[&str]) {
+        for item in table {
+            feed(hash, item.as_bytes());
+        }
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    feed(&mut hash, GENERATOR_VERSION.as_bytes());
+    for (name, _family) in FAMILIES {
+        feed(&mut hash, name.as_bytes());
+    }
+    feed(&mut hash, HELPER.as_bytes());
+    for table in [
+        INTS,
+        REALS,
+        TEXTS,
+        OCTETS,
+        BARE,
+        OBJECTS,
+        KEYS,
+        ARITH,
+        BITS,
+        COMPARE,
+        COMPOUND,
+        CONDITIONS,
+        VALUE_KINDS,
+        SWITCH_LABELS,
+        MATH_CALLS,
+        CONTAINER_CALLS,
+        STRING_CALLS,
+        DATE_EPOCHS,
+        DATE_MEMBERS,
+        THROWNS,
+    ] {
+        feed_table(&mut hash, table);
+    }
+    format!("{hash:016x}")
+}
 
 /// One generated program: the family's lines, the helper first and the answer
 /// last.
@@ -2604,4 +2889,447 @@ fn family_index(builder: &mut Builder) -> Vec<String> {
         "out = typeof {container}[{key}] + \":\" + (\"\" + {container}[{key}]) + \":\" + {container}.count;"
     ));
     lines
+}
+
+// ------------------------------------------------------- the extended grammar
+
+/// Conditions drawn from every value kind, not only booleans.
+const CONDITIONS: &[&str] = &[
+    "w(0)",
+    "w(1)",
+    "w(-3)",
+    "w(1.5)",
+    "w(\"\")",
+    "w(\"x\")",
+    "w(<%01%>)",
+    "w(new Dictionary())",
+    "w(new Array())",
+    "w(new Exception(\"m\"))",
+    "void",
+    "w(null)",
+    "w(true)",
+    "w(false)",
+];
+
+/// One value of each kind the membership and class tests meet.
+const VALUE_KINDS: &[&str] = &[
+    "w(7)",
+    "w(1.5)",
+    "w(\"s\")",
+    "w(<%01%>)",
+    "void",
+    "w(null)",
+    "w(true)",
+    "w(new Dictionary())",
+    "w(new Array())",
+    "w(new Exception(\"m\"))",
+    "w(function (x0) { return x0; })",
+    "w(new Date(946684800000))",
+];
+
+/// Constant case labels: integers, reals and text, all behind the wrapper.
+const SWITCH_LABELS: &[&str] = &["w(1)", "w(2)", "w(\"a\")", "w(\"b\")", "w(1.5)"];
+
+/// Native math calls with a missing argument or an argument of the wrong kind.
+const MATH_CALLS: &[&str] = &[
+    "Math.abs()",
+    "Math.floor(w(\"x\"), w(2))",
+    "Math.pow(w(2))",
+    "Math.max(w(<%01%>))",
+    "Math.min()",
+    "Math.round(w(\"a\"), w(1))",
+    "Math.sqrt(w(-1), w(3))",
+    "Math.log()",
+];
+
+/// Container calls whose receiver or arguments are of the wrong kind.
+const CONTAINER_CALLS: &[&str] = &[
+    "a0.add()",
+    "(Array.insert incontextof a0)(w(\"x\"), w(9), w(1))",
+    "a0.sort(w(3))",
+    "a0.join(w(new Dictionary()))",
+    "d0.clear(w(1))",
+    "(Dictionary.assign incontextof d0)(w(3))",
+    "d0.assign(w(1), w(2))",
+];
+
+/// Text calls at negative, absent and past-the-end positions, with wrong kinds.
+const STRING_CALLS: &[&str] = &[
+    "s0.substr(w(-2), w(99))",
+    "s0.substr(w(9), w(1))",
+    "s0.indexOf(w(\"\"), w(-1))",
+    "s0.indexOf(w(\"a\"), w(99))",
+    "s0.replace(w(2), w(\"x\"))",
+    "s0.split(w(<%01%>)).count",
+    "s0.charAt(w(-1))",
+    "s0.charAt(w(99))",
+    "s0.substr(w(1))",
+    "s0.indexOf()",
+];
+
+/// Explicit epochs only: a date never reads the machine's clock here.
+const DATE_EPOCHS: &[&str] = &[
+    "w(0)",
+    "w(-1000)",
+    "w(86400000)",
+    "w(946684800000)",
+    "w(1234567890000)",
+];
+
+/// The date parts that take no arguments.
+const DATE_MEMBERS: &[&str] = &[
+    "getTime()",
+    "getYear()",
+    "getMonth()",
+    "getDate()",
+    "getHours()",
+    "getMinutes()",
+    "getSeconds()",
+    "getTimezoneOffset()",
+];
+
+/// A thrown integer, real, text, octet, object and void, in that order.
+const THROWNS: &[&str] = &[
+    "w(7)",
+    "w(1.5)",
+    "w(\"s\")",
+    "w(<%01%>)",
+    "w(new Dictionary())",
+    "void",
+];
+
+/// A condition from the pool of non-boolean value kinds.
+fn condition(builder: &mut Builder) -> String {
+    (*builder.rng.pick(CONDITIONS)).to_owned()
+}
+
+/// One guarded native call, appended as a line that reports its kind and text.
+fn guarded_call(lines: &mut Vec<String>, number: usize, call: &str) {
+    lines.push(format!(
+        "try {{ var v{number} = {call}; r0 += \"|\" + typeof v{number} + \":\" + v{number}; }} catch (e{number}) {{ r0 += \"|!\" + e{number}.message; }}"
+    ));
+}
+
+/// Nested `if`/`else` chains whose conditions are values of every kind.
+fn family_if_chain(builder: &mut Builder) -> Vec<String> {
+    let first = condition(builder);
+    let second = condition(builder);
+    let third = condition(builder);
+    vec![
+        String::from("var r0 = \"\";"),
+        format!(
+            "if ({first}) {{ if ({second}) {{ r0 += \"a\"; }} else {{ r0 += \"b\"; }} }} else if ({third}) {{ r0 += \"c\"; }} else {{ r0 += \"d\"; }}"
+        ),
+        format!("out = r0 + \":\" + typeof ({third});"),
+    ]
+}
+
+/// Bounded loops: `while`, `do...while`, `for(;;)`, a break inside a switch in a
+/// loop, a loop that never runs and one that runs exactly once.
+fn family_loop(builder: &mut Builder) -> Vec<String> {
+    match builder.rng.below(4) {
+        0 => vec![
+            String::from("var n0 = w(0); var r0 = \"\";"),
+            String::from(
+                "while (n0 < w(3)) { n0++; if (n0 == w(1)) { continue; } r0 += n0; if (n0 == w(2)) { break; } }",
+            ),
+            String::from("out = r0 + \":\" + n0;"),
+        ],
+        1 => vec![
+            String::from("var n0 = w(0); var r0 = \"\";"),
+            String::from(
+                "do { n0++; if (n0 < w(2)) { continue; } r0 += \"d\"; } while (n0 < w(3));",
+            ),
+            String::from("out = r0 + \":\" + n0;"),
+        ],
+        2 => vec![
+            String::from("var n0 = w(0); var r0 = \"\";"),
+            String::from(
+                "for (;;) { n0++; if (n0 == w(2)) { continue; } switch (n0) { case w(1): break; default: r0 += n0; } r0 += \".\"; if (n0 >= w(3)) { break; } }",
+            ),
+            String::from("out = r0 + \":\" + n0;"),
+        ],
+        _ => vec![
+            String::from("var n0 = w(0); while (w(0)) { n0++; }"),
+            String::from("do { n0++; } while (w(0));"),
+            String::from("for (var i0 = w(0); i0 < w(1); i0++) { n0++; }"),
+            String::from("out = n0 + \":\" + i0;"),
+        ],
+    }
+}
+
+/// A switch with duplicate labels, a fallthrough arm, a default and a string
+/// subject. The labels are constant expressions behind the wrapper.
+fn family_switch(builder: &mut Builder) -> Vec<String> {
+    let start = builder.rng.below(SWITCH_LABELS.len());
+    let subject = if builder.rng.chance(50) {
+        (*builder.rng.pick(SWITCH_LABELS)).to_owned()
+    } else {
+        String::from("w(\"b\")")
+    };
+    let label =
+        |offset: usize| -> &'static str { SWITCH_LABELS[(start + offset) % SWITCH_LABELS.len()] };
+    vec![
+        String::from("var r0 = \"\";"),
+        format!(
+            "switch ({subject}) {{ case {}: r0 += \"a\"; break; case {}: r0 += \"b\"; case {}: r0 += \"c\"; break; default: r0 += \"d\"; }}",
+            label(0),
+            label(0),
+            label(1)
+        ),
+        format!("out = r0 + \":\" + typeof ({subject});"),
+    ]
+}
+
+/// Properties on a class and on the plain object, with side effects in both
+/// bodies, a named call through a getter and a getter that raises.
+fn family_property(builder: &mut Builder) -> Vec<String> {
+    match builder.rng.below(3) {
+        0 => vec![
+            format!(
+                "class C0 {{ var v0; var log0; function C0() {{ this.v0 = {}; this.log0 = \"\"; }} property p0 {{ getter {{ this.log0 += \"G\"; return this.v0; }} setter(x0) {{ this.log0 += \"S\" + typeof x0; this.v0 = x0; }} }} }}",
+                builder.atom()
+            ),
+            String::from("var c0 = new C0();"),
+            format!("c0.p0 = {};", builder.atom()),
+            String::from("out = (\"\" + c0.p0) + \":\" + c0.log0 + \":\" + (c0.p0 === void);"),
+        ],
+        1 => vec![
+            String::from("global.log0 = \"\"; global.k0 = w(2);"),
+            String::from(
+                "property p0 { getter() { global.log0 += \"G\"; return function(x0) { return x0 + global.k0; }; } setter(x0) { global.log0 += \"S\" + typeof x0; } }",
+            ),
+            format!("p0 = {};", builder.atom()),
+            String::from("out = (\"\" + p0(w(4))) + \":\" + global.log0 + \":\" + typeof p0;"),
+        ],
+        _ => vec![
+            String::from("global.log0 = \"\";"),
+            String::from(
+                "property p0 { getter { global.log0 += \"G\"; throw new Exception(\"boom\"); } setter(x0) { global.log0 += \"S\" + typeof x0; } }",
+            ),
+            String::from("var r0 = \"\";"),
+            String::from(
+                "try { var z0 = p0; } catch (e0) { r0 = typeof e0 + \":\" + e0.message + \":\" + typeof e0.trace; }",
+            ),
+            String::from("out = r0 + \":\" + global.log0;"),
+        ],
+    }
+}
+
+/// A dictionary key, an array element and an absent key, each deleted.
+fn family_delete(builder: &mut Builder) -> Vec<String> {
+    vec![
+        format!("var d0 = new Dictionary(); d0.k = {};", builder.atom()),
+        String::from("var x0 = delete d0.k;"),
+        String::from("var a0 = [w(1), w(2), w(3)]; var y0 = delete a0[w(1)];"),
+        String::from("var z0 = delete d0[w(\"absent\")];"),
+        String::from(
+            "out = typeof d0.k + \":\" + d0.count + \":\" + typeof a0[w(1)] + \":\" + a0.count + \":\" + typeof x0 + \":\" + typeof y0 + \":\" + typeof z0;",
+        ),
+    ]
+}
+
+/// `typeof`, `in` and `instanceof` over three value kinds per program, plus a
+/// dictionary that really has the key the membership test asks for.
+fn family_typeops(builder: &mut Builder) -> Vec<String> {
+    let start = builder.rng.below(VALUE_KINDS.len());
+    let mut lines = vec![
+        String::from(
+            "function probe0(v0) { var r0 = typeof v0; try { r0 += \"|in:\" + (\"k\" in v0); } catch (e0) { r0 += \"|in!:\" + typeof e0; } try { r0 += \"|of:\" + (v0 instanceof \"Dictionary\"); } catch (e1) { r0 += \"|of!:\" + typeof e1; } return r0; }",
+        ),
+        String::from("var r0 = \"\";"),
+    ];
+    for offset in 0..3 {
+        let value = VALUE_KINDS[(start + offset) % VALUE_KINDS.len()];
+        lines.push(format!("var v{offset} = {value};"));
+        lines.push(format!("r0 += \"|\" + probe0(v{offset});"));
+    }
+    lines.push(String::from("var d0 = new Dictionary(); d0.k = w(1);"));
+    lines.push(String::from(
+        "out = r0 + \":\" + (\"k\" in d0) + \":\" + (\"z\" in d0);",
+    ));
+    lines
+}
+
+/// Reads and writes through member chains, a nested index, an indexed call
+/// result, a method on a literal and a write into a chain.
+fn family_chain(builder: &mut Builder) -> Vec<String> {
+    let literal_call = if builder.rng.chance(50) {
+        "w(\"abc\").charAt(w(1))"
+    } else {
+        "w([w(1), w(2)]).join(w(\",\"))"
+    };
+    vec![
+        format!(
+            "var o0 = new Dictionary(); o0.b = new Dictionary(); o0.b.c = {};",
+            builder.atom()
+        ),
+        String::from("var a0 = [w(1), w(2)]; a0[w(0)] = [w(3), w(4)];"),
+        String::from("function f0() { return [w(5), w(6)]; }"),
+        String::from("a0[w(1)] = new Dictionary(); a0[w(1)].c = w(9);"),
+        format!(
+            "out = (\"\" + o0.b.c) + \":\" + a0[w(0)][w(1)] + \":\" + (f0())[w(1)] + \":\" + {literal_call} + \":\" + a0[w(1)].c;"
+        ),
+    ]
+}
+
+/// A function value called later, two functions over one shared variable, a
+/// bound method that outlives its frame and a member called through
+/// `incontextof`.
+fn family_closure_frame(builder: &mut Builder) -> Vec<String> {
+    match builder.rng.below(4) {
+        0 => vec![
+            String::from(
+                "global.k0 = w(2); var f0 = function(x0) { return x0 + global.k0; }; var g0 = f0;",
+            ),
+            format!(
+                "out = (\"\" + f0({})) + \":\" + (\"\" + g0({})) + \":\" + typeof f0;",
+                builder.atom(),
+                builder.atom()
+            ),
+        ],
+        1 => vec![
+            String::from("global.k0 = w(2);"),
+            String::from("var f0 = function(x0) { global.k0 += x0; return global.k0; };"),
+            String::from("var g0 = function(x0) { global.k0 *= x0; return global.k0; };"),
+            String::from("out = f0(w(1)) + \":\" + g0(w(2)) + \":\" + global.k0;"),
+        ],
+        2 => vec![
+            String::from(
+                "class C0 { var k; function C0(v0) { this.k = v0; } function f(z0) { return this.k + z0; } }",
+            ),
+            String::from("function make0(x0) { var c0 = new C0(x0); return c0.f; }"),
+            String::from("var f0 = make0(w(3));"),
+            String::from("out = (\"\" + f0(w(5))) + \":\" + typeof f0;"),
+        ],
+        _ => vec![
+            format!(
+                "var d0 = new Dictionary(); d0.k = {}; d0.f = function(x0) {{ return this.k + x0; }};",
+                builder.atom()
+            ),
+            String::from("out = (\"\" + (d0.f incontextof d0)(w(6))) + \":\" + typeof d0.f;"),
+        ],
+    }
+}
+
+/// Math members called with too few arguments or an argument of the wrong kind.
+fn family_math_arity(builder: &mut Builder) -> Vec<String> {
+    let start = builder.rng.below(MATH_CALLS.len());
+    let mut lines = vec![String::from("var r0 = \"\";")];
+    for offset in 0..4 {
+        guarded_call(
+            &mut lines,
+            offset,
+            MATH_CALLS[(start + offset) % MATH_CALLS.len()],
+        );
+    }
+    lines.push(String::from("out = r0;"));
+    lines
+}
+
+/// Array and dictionary members called with the wrong receiver or arguments.
+fn family_container_arity(builder: &mut Builder) -> Vec<String> {
+    let start = builder.rng.below(CONTAINER_CALLS.len());
+    let mut lines = vec![
+        String::from("var a0 = [w(1), w(2)]; var d0 = new Dictionary(); d0.k = w(3);"),
+        String::from("var r0 = \"\";"),
+    ];
+    for offset in 0..4 {
+        guarded_call(
+            &mut lines,
+            offset,
+            CONTAINER_CALLS[(start + offset) % CONTAINER_CALLS.len()],
+        );
+    }
+    lines.push(String::from(
+        "out = r0 + \":\" + a0.count + \":\" + d0.count;",
+    ));
+    lines
+}
+
+/// Text members at negative, out-of-range and wrongly typed positions.
+fn family_string_arity(builder: &mut Builder) -> Vec<String> {
+    let start = builder.rng.below(STRING_CALLS.len());
+    let mut lines = vec![String::from("var s0 = w(\"abc\"); var r0 = \"\";")];
+    for offset in 0..4 {
+        guarded_call(
+            &mut lines,
+            offset,
+            STRING_CALLS[(start + offset) % STRING_CALLS.len()],
+        );
+    }
+    lines.push(String::from("out = r0 + \":\" + s0.length;"));
+    lines
+}
+
+/// A date built from an explicit epoch, with two of its parts read back.
+fn family_date(builder: &mut Builder) -> Vec<String> {
+    let epoch = builder.rng.pick(DATE_EPOCHS);
+    let first = builder.rng.pick(DATE_MEMBERS);
+    let second = builder.rng.pick(DATE_MEMBERS);
+    vec![
+        format!("var d0 = new Date({epoch});"),
+        String::from("var r0 = typeof d0;"),
+        format!("try {{ r0 += \"|\" + d0.{first}; }} catch (e0) {{ r0 += \"!\" + e0.message; }}"),
+        format!("try {{ r0 += \"|\" + d0.{second}; }} catch (e1) {{ r0 += \"!\" + e1.message; }}"),
+        String::from("out = r0;"),
+    ]
+}
+
+/// A sort comparator whose answer is a boolean, void, text, a number or an
+/// object.
+fn family_sort_compare(builder: &mut Builder) -> Vec<String> {
+    let answer = match builder.rng.below(5) {
+        0 => "return x0 < y0;",
+        1 => "return;",
+        2 => "return x0 < y0 ? w(\"yes\") : w(\"\");",
+        3 => "return x0 - y0;",
+        _ => "return new Dictionary();",
+    };
+    vec![
+        String::from("var a0 = [w(3), w(1), w(2)];"),
+        format!("a0.sort(function (x0, y0) {{ {answer} }});"),
+        String::from("out = a0.join(\",\") + \":\" + typeof a0[0];"),
+    ]
+}
+
+/// A throw of each value kind, with a guarded read of `message` and `trace`,
+/// and a nested try inside a loop inside a function.
+fn family_throw_inspect(builder: &mut Builder) -> Vec<String> {
+    let thrown = *builder.rng.pick(THROWNS);
+    if builder.rng.chance(60) {
+        return vec![
+            String::from("var r0 = \"\";"),
+            format!("try {{ throw {thrown}; }} catch (e0) {{"),
+            String::from("  r0 = typeof e0;"),
+            String::from(
+                "  try { r0 += \":\" + e0.message; } catch (m0) { r0 += \":!message:\" + typeof m0; }",
+            ),
+            String::from(
+                "  try { var t0 = e0.trace; r0 += \":\" + typeof t0 + \":\" + (t0.length > 0); } catch (t1) { r0 += \":!trace:\" + typeof t1; }",
+            ),
+            String::from("}"),
+            String::from("out = r0;"),
+        ];
+    }
+    vec![
+        String::from("function f0() {"),
+        String::from("  var r0 = \"\";"),
+        String::from("  for (var i0 = w(0); i0 < w(3); i0++) {"),
+        String::from("    try {"),
+        format!("      if (i0 == w(1)) {{ throw {thrown}; }}"),
+        String::from("      try { throw w(\"inner\"); } catch (e1) { r0 += \"i\"; }"),
+        String::from("      r0 += i0;"),
+        String::from("    } catch (e0) {"),
+        String::from("      r0 += \"T\" + typeof e0;"),
+        String::from("      try { r0 += \":\" + e0.message; } catch (m0) { r0 += \":!message\"; }"),
+        String::from(
+            "      try { var t0 = e0.trace; r0 += \":\" + typeof t0; } catch (t1) { r0 += \":!trace\"; }",
+        ),
+        String::from("    }"),
+        String::from("  }"),
+        String::from("  return r0;"),
+        String::from("}"),
+        String::from("out = f0();"),
+    ]
 }

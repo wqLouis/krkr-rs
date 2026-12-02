@@ -1,0 +1,13 @@
+// A write to a read-only native property raises the access denial a handler can catch; start remains writable.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:501-521
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:440-447
+var r = new RegExp("a");
+var names = ["matches", "index", "lastIndex", "input", "lastMatch", "lastParen", "leftContext", "rightContext"];
+var s = "";
+for (var i = 0; i < names.length; i++) {
+    try { r[names[i]] = 12345; s = s + names[i] + "=set;"; }
+    catch (e) { s = s + names[i] + "=raise:" + e.message + ";"; }
+}
+try { r.start = 3; s = s + "start=" + r.start + ";"; }
+catch (e2) { s = s + "start=raise:" + e2.message + ";"; }
+out = s;

@@ -28,7 +28,8 @@ use super::exception::{CLASS_NAME as EXCEPTION, Exception, ExceptionMember};
 use super::math::{MathMember, object_error as math_error};
 use super::random::{RandomGenerator, RandomGeneratorMember, Seed, Xorshift};
 use super::regexp::{
-    CLASS_NAME as REGEXP, RegExpMember, RegExpObject, object_error as regexp_error,
+    CLASS_NAME as REGEXP, RegExpMember, RegExpObject, access_denied as regexp_access_denied,
+    object_error as regexp_error,
 };
 use crate::vm::runtime::array::{ArrayMember, ArrayObject, CLASS_NAME as ARRAY};
 use crate::vm::runtime::bridge::CHandle;
@@ -39,6 +40,7 @@ use crate::vm::runtime::hash::HashTable;
 use crate::vm::runtime::member::MemberMap;
 use crate::vm::runtime::object::{
     CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context, next_object_id,
+    property_object,
 };
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -234,6 +236,17 @@ trait Class {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError>;
 
+    /// Whether a member is an instance value a read on the class object cannot
+    /// reach.
+    fn needs_instance(&self, _member: Self::Member) -> bool {
+        false
+    }
+
+    /// The failure a write to an instance value on the class object gives.
+    fn instance_only_write(&self, _member: Self::Member) -> ObjectError {
+        invalid_object_context()
+    }
+
     /// Constructs an instance.
     fn construct(&self, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
         Err(ObjectError::CallNotServed)
@@ -336,12 +349,43 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
             return Ok(refused_method());
         }
         if let Some(member) = self.names.get(name) {
-            return self.class.get(*member).ok_or(ObjectError::MemberNotFound);
+            return match self.class.get(*member) {
+                Some(value) => Ok(value),
+                None if self.class.needs_instance(*member) => Err(invalid_object_context()),
+                None => Err(ObjectError::MemberNotFound),
+            };
         }
         match self.engine_class()? {
             Some(engine) => engine.prop_get(name, flags, objthis),
             None => Err(ObjectError::MemberNotFound),
         }
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        if let Some(member) = self.names.get(name)
+            && self.class.needs_instance(*member)
+            && !self.holds(name)
+        {
+            return Err(self.class.instance_only_write(*member));
+        }
+        if !flags.contains(MemberFlags::IGNORE_PROPERTY) {
+            match self.prop_get(name, MemberFlags::IGNORE_PROPERTY, objthis) {
+                Ok(held) => {
+                    if let Some(property) = property_object(&held) {
+                        return Ok(Some(property.clone()));
+                    }
+                }
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.prop_set(name, flags, value, objthis).map(|()| None)
     }
 
     fn prop_set(
@@ -636,7 +680,20 @@ impl Class for RandomGeneratorClass {
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
         let generator = RandomGenerator::new(arguments, fresh_seed())
             .map_err(|_| ObjectError::CallNotServed)?;
-        Ok(random_generator_value(generator))
+        let object = Rc::new(RandomGeneratorObject {
+            state: Rc::new(RefCell::new(generator)),
+            members: CustomObject::new([TjsString::from(RANDOM_GENERATOR)]),
+        });
+        let weak = Rc::downgrade(&object);
+        let receiver: Rc<dyn Dispatch> = object.clone();
+        class_named_member(RANDOM_GENERATOR, &receiver, move |arguments, _objthis| {
+            let generator = RandomGenerator::new(arguments, fresh_seed())
+                .map_err(|_| ObjectError::CallNotServed)?;
+            let object = weak.upgrade().ok_or(ObjectError::InvalidObject)?;
+            *object.state.borrow_mut() = generator;
+            Ok(Variant::Void)
+        })?;
+        Ok(object_value(receiver))
     }
 }
 
@@ -678,7 +735,145 @@ impl Class for ExceptionClass {
     }
 
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
-        Exception::new(arguments).object()
+        let value = Exception::new(arguments).object()?;
+        let Variant::Object(closure) = value else {
+            return Err(ObjectError::InvalidType);
+        };
+        let inner = closure.object().ok_or(ObjectError::CallNotServed)?.clone();
+        let weak = Rc::downgrade(&inner);
+        let named = class_named_value(EXCEPTION, &inner, move |arguments, _objthis| {
+            let exception = Exception::new(arguments);
+            let object = weak.upgrade().ok_or(ObjectError::InvalidObject)?;
+            let receiver: &dyn Dispatch = object.as_ref();
+            for (member, value) in [
+                (ExceptionMember::Message, exception.message.clone()),
+                (ExceptionMember::Trace, exception.trace.clone()),
+            ] {
+                object.prop_set(
+                    &TjsString::from(member.name()),
+                    MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+                    &value,
+                    Some(receiver),
+                )?;
+            }
+            Ok(Variant::Void)
+        });
+        let object: Rc<dyn Dispatch> = Rc::new(ExceptionInstance {
+            name: TjsString::from(EXCEPTION),
+            inner,
+            named,
+        });
+        Ok(object_value(object))
+    }
+}
+
+/// An exception instance with the constructor member its class gives it.
+///
+/// The member is answered beside the instance's own store, so adding it does
+/// not change where the store enumerates its existing members.
+struct ExceptionInstance {
+    /// The class name the constructor member answers.
+    name: TjsString,
+    /// The exception's own members.
+    inner: Rc<dyn Dispatch>,
+    /// The constructor member carried by this instance.
+    named: Variant,
+}
+
+impl Dispatch for ExceptionInstance {
+    fn object_id(&self) -> Option<u64> {
+        self.inner.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.inner.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(u64, Vec<(TjsString, Variant)>)>, ObjectError> {
+        self.inner.mirror_changes(generation)
+    }
+
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        if name == &self.name {
+            return Ok(self.named.clone());
+        }
+        self.inner.prop_get(name, flags, objthis)
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.prop_set(name, flags, value, objthis)
+    }
+
+    fn delete_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.delete_member(name, flags, objthis)
+    }
+
+    fn enum_members(
+        &self,
+        flags: MemberFlags,
+        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        self.inner.enum_members(flags, callback)
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.inner.is_instance_of(class, objthis)
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        self.inner.class_names()
+    }
+
+    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.inner.add_class_name(name)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.inner.is_valid()
+    }
+
+    fn invalidate(&self) -> bool {
+        self.inner.invalidate()
+    }
+
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.inner.func_member(name, objthis)
+    }
+
+    fn func_call(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.func_call(name, argv, objthis)
     }
 }
 
@@ -727,8 +922,32 @@ impl Class for RegExpClass {
         Err(ObjectError::CallNotServed)
     }
 
+    fn needs_instance(&self, member: Self::Member) -> bool {
+        member.is_instance_property()
+    }
+
+    fn instance_only_write(&self, member: Self::Member) -> ObjectError {
+        if member.is_writable() {
+            invalid_object_context()
+        } else {
+            regexp_access_denied()
+        }
+    }
+
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
-        tracked_regexp(arguments, Rc::downgrade(&self.last))
+        let object = TrackedRegExp::new(arguments, Rc::downgrade(&self.last))?;
+        let weak = Rc::downgrade(&object);
+        let receiver: Rc<dyn Dispatch> = object.clone();
+        class_named_member(REGEXP, &receiver, move |arguments, _objthis| {
+            let object = weak.upgrade().ok_or(ObjectError::InvalidObject)?;
+            object
+                .inner
+                .state_mut()
+                .compile(arguments)
+                .map(|()| Variant::Void)
+                .map_err(regexp_error)
+        })?;
+        Ok(object_value(receiver))
     }
 }
 
@@ -797,7 +1016,18 @@ impl Class for DateClass {
 
     fn construct(&self, arguments: &[Variant]) -> Result<Variant, ObjectError> {
         let date = Date::new(arguments, self.offset()?).map_err(date_error)?;
-        Ok(date_value(date))
+        let object = Rc::new(DateObject::new(date));
+        let weak = Rc::downgrade(&object);
+        let zone = self.zone.clone();
+        let receiver: Rc<dyn Dispatch> = object.clone();
+        class_named_member(date::CLASS_NAME, &receiver, move |arguments, _objthis| {
+            let zone = zone.clone().map_err(|_| ObjectError::CallNotServed)?;
+            let date = Date::new(arguments, zone).map_err(date_error)?;
+            let object = weak.upgrade().ok_or(ObjectError::InvalidObject)?;
+            *object.state.borrow_mut() = date;
+            Ok(Variant::Void)
+        })?;
+        Ok(object_value(receiver))
     }
 }
 
@@ -1217,6 +1447,9 @@ impl Dispatch for RandomGeneratorObject {
         let mut stopped = false;
         self.members
             .enum_members(flags, &mut |name, member_flags, value| {
+                if name.eq_str(RANDOM_GENERATOR) {
+                    return true;
+                }
                 seen.push(name.clone());
                 let keep = callback(name, member_flags, value);
                 stopped = !keep;
@@ -1383,6 +1616,9 @@ impl Dispatch for DateObject {
         let mut stopped = false;
         self.members
             .enum_members(flags, &mut |name, member_flags, value| {
+                if name.eq_str(date::CLASS_NAME) {
+                    return true;
+                }
                 seen.push(name.clone());
                 let keep = callback(name, member_flags, value);
                 stopped = !keep;
@@ -1468,6 +1704,8 @@ struct NativeMethod {
     call: Box<MethodCall>,
     /// The id that names this method in its runtime.
     id: u64,
+    /// The type a native constructor answers in an object's text form.
+    kind: Option<TjsString>,
 }
 
 impl Dispatch for NativeMethod {
@@ -1523,6 +1761,10 @@ impl Dispatch for NativeMethod {
         Vec::new()
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        self.kind.clone()
+    }
+
     fn add_class_name(&self, _name: &TjsString) -> Result<(), ObjectError> {
         Err(ObjectError::CallNotServed)
     }
@@ -1555,8 +1797,57 @@ fn method(
     let object: Rc<dyn Dispatch> = Rc::new(NativeMethod {
         call: Box::new(call),
         id: next_object_id(),
+        kind: None,
     });
     object_value(object)
+}
+
+/// The constructor member a native instance carries under its class's name.
+///
+/// A class registers its constructor under its own name, and every instance
+/// copies that constructor with itself as the receiver. Calling the member
+/// runs the constructor on the instance that holds it.
+///
+/// # Errors
+///
+/// The instance's refusal to hold the member.
+fn class_named_member(
+    class: &'static str,
+    instance: &Rc<dyn Dispatch>,
+    call: impl Fn(&[Variant], Option<&dyn Dispatch>) -> Result<Variant, ObjectError> + 'static,
+) -> Result<(), ObjectError> {
+    let value = class_named_value(class, instance, call);
+    store_class_named_member(class, instance, &value)
+}
+
+/// The constructor member an instance carries, with the instance as receiver.
+fn class_named_value(
+    class: &'static str,
+    receiver: &Rc<dyn Dispatch>,
+    call: impl Fn(&[Variant], Option<&dyn Dispatch>) -> Result<Variant, ObjectError> + 'static,
+) -> Variant {
+    let method: Rc<dyn Dispatch> = Rc::new(NativeMethod {
+        call: Box::new(call),
+        id: next_object_id(),
+        kind: Some(TjsString::from(format!(
+            "(native function) {class}.{class}"
+        ))),
+    });
+    Variant::Object(Closure::with(Some(method), Some(Rc::clone(receiver))))
+}
+
+/// Stores a constructor member on an instance.
+fn store_class_named_member(
+    class: &'static str,
+    instance: &Rc<dyn Dispatch>,
+    value: &Variant,
+) -> Result<(), ObjectError> {
+    instance.prop_set(
+        &TjsString::from(class),
+        MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+        value,
+        Some(instance.as_ref()),
+    )
 }
 
 /// The empty finalizer a class object publishes.
@@ -1582,27 +1873,6 @@ fn object_value(object: Rc<dyn Dispatch>) -> Variant {
 /// The value a class object becomes: the class itself, with no receiver.
 fn class_value(object: Rc<dyn Dispatch>) -> Variant {
     Variant::Object(Closure::new(object))
-}
-
-/// The instance value a construction makes.
-fn tracked_regexp(arguments: &[Variant], last: Weak<LastRegExp>) -> Result<Variant, ObjectError> {
-    let object = TrackedRegExp::new(arguments, last)?;
-    Ok(object_value(object))
-}
-
-/// The instance value a generator construction makes.
-fn random_generator_value(generator: RandomGenerator) -> Variant {
-    let object: Rc<dyn Dispatch> = Rc::new(RandomGeneratorObject {
-        state: Rc::new(RefCell::new(generator)),
-        members: CustomObject::new([TjsString::from(RANDOM_GENERATOR)]),
-    });
-    object_value(object)
-}
-
-/// The instance value a date construction makes.
-fn date_value(date: Date) -> Variant {
-    let object: Rc<dyn Dispatch> = Rc::new(DateObject::new(date));
-    object_value(object)
 }
 
 /// Records the instance a `test` or `exec` call ran on.

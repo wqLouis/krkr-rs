@@ -1,0 +1,9 @@
+// A far-past field set is placed at the zone's first (local-mean-time) type,
+// not at its present standard offset. The epoch this prints depends on the
+// machine's zone: a UTC zone has no difference, while Asia/Hong_Kong shifts
+// the standard answer by 23m18s. This case compares the two executors in the
+// run's own zone and pins no number. A fixed-offset zone sends both sides
+// through that one offset and cannot distinguish the rules.
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:75,94,315
+function w(x) { return x; }
+out = (new Date(w(-1000))).getTime();

@@ -1,0 +1,11 @@
+// A match made by replace or split does not update the last-match state; only exec and test do.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:433-440
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:447-454
+var r = new RegExp("(a)(b)");
+r.exec("xxabyy");
+var before = "" + r.input + ":" + r.index + ":" + r.lastIndex + ":" + r.lastMatch + ":" + r.lastParen + ":" + r.leftContext + ":" + r.rightContext;
+r.replace("pqrs", "Q");
+var afterReplace = "" + r.input + ":" + r.index + ":" + r.lastIndex + ":" + r.lastMatch + ":" + r.lastParen + ":" + r.leftContext + ":" + r.rightContext;
+r.split("mnop");
+var afterSplit = "" + r.input + ":" + r.index + ":" + r.lastIndex + ":" + r.lastMatch + ":" + r.lastParen + ":" + r.leftContext + ":" + r.rightContext;
+out = before + "|" + afterReplace + "|" + afterSplit;

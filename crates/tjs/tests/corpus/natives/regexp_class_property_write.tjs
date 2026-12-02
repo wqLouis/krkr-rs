@@ -1,0 +1,9 @@
+// A write on the class object reaches the class's native instance: a read-only property denies it, a writable one has no instance.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:501-521
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:320-331
+var s = "";
+try { RegExp.index = 1; s = s + "index=set;"; }
+catch (e) { s = s + "index=raise:" + e.message + ";"; }
+try { RegExp.start = 1; s = s + "start=set;"; }
+catch (e2) { s = s + "start=raise:" + e2.message + ";"; }
+out = s;

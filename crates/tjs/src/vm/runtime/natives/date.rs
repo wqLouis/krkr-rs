@@ -8,11 +8,11 @@
 //! and [`local_fields`] and [`local_seconds`] are the same pair at a zone's
 //! offset.
 //!
-//! The offset an instant is read at and the offset its fields are written at
-//! are separate arguments: a zone whose offset changes over the year names one
-//! offset per instant, and the caller selects it. Field writing uses the
-//! offset it is given, so a field set is placed at that offset and nowhere
-//! else.
+//! The system zone is the platform's, not the calendar's. A field read from
+//! an instant uses the offset in force at that instant, while a field set is
+//! placed at the zone's standard offset. The two directions are separate
+//! platform operations and the calendar only turns their answers into fields
+//! and seconds.
 //!
 //! # Field normalisation
 //!
@@ -46,6 +46,7 @@
 //! own rule: no argument is the clock, one text is the grammar, and the rest
 //! are the fields, where a void argument is absent.
 
+use crate::vm::runtime::local_time::{self, LocalFields};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::date_parse;
@@ -117,6 +118,43 @@ pub fn utc_fields(seconds: i64) -> Result<Fields, DateError> {
         second: of_day % SECONDS_PER_MINUTE,
         weekday: (days + EPOCH_WEEKDAY).rem_euclid(7),
     })
+}
+
+/// The fields of an instant on the local clock.
+///
+/// # Errors
+///
+/// [`DateError::InvalidTimestamp`] when the platform cannot read the zone or
+/// the shifted instant does not fit the epoch's 64 bits.
+fn fields_at(seconds: i64) -> Result<Fields, DateError> {
+    let offset = local_time::offset_at(seconds).map_err(|_| DateError::InvalidTimestamp)?;
+    let shifted = seconds
+        .checked_add(offset)
+        .ok_or(DateError::InvalidTimestamp)?;
+    utc_fields(shifted)
+}
+
+/// The instant a local field set names at the zone's standard offset.
+///
+/// # Errors
+///
+/// [`DateError::InvalidTimestamp`] when the platform refuses the fields or
+/// when they name exactly -1 seconds.
+fn seconds_at(fields: &Fields) -> Result<i64, DateError> {
+    let local = LocalFields {
+        year: field32(fields.year),
+        month: field32(fields.month),
+        day: field32(fields.day),
+        hour: field32(fields.hour),
+        minute: field32(fields.minute),
+        second: field32(fields.second),
+    };
+    let seconds = local_time::standard_epoch(&local).map_err(|_| DateError::InvalidTimestamp)?;
+    if seconds == -1 {
+        Err(DateError::InvalidTimestamp)
+    } else {
+        Ok(seconds)
+    }
 }
 
 /// The fields of an instant at a zone `offset_seconds` east of UTC.
@@ -406,7 +444,8 @@ impl DateMember {
     /// Calls the member on `date`.
     ///
     /// A setter reads the local fields, replaces the one field it owns and
-    /// places the result back at the same offset. The grammar's refusal and
+    /// places the result at the zone's standard offset. The grammar's refusal
+    /// and
     /// the calendar's invalid instant are the date's own failures; a parameter
     /// that has no integer or no text is a conversion failure.
     ///
@@ -462,20 +501,20 @@ impl DateMember {
     }
 }
 
-/// A date: one instant and the zone its fields are read and written at.
+/// A date: one instant and the zone offset its grammar and offset member use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Date {
     /// The instant, in seconds from 1970-01-01 00:00:00 UTC.
     pub seconds: i64,
-    /// The zone's offset, in seconds east of UTC.
+    /// The zone's standard offset, in seconds east of UTC.
     pub offset: i64,
 }
 
 impl Date {
-    /// The date a construction's arguments name, at `offset` seconds east of
-    /// UTC.
+    /// The date a construction's arguments name.
     ///
-    /// No argument is the clock. One text is read by the grammar at the zone
+    /// `offset` is the zone's standard offset for the text grammar. No
+    /// argument is the clock. One text is read by the grammar at the zone
     /// the text names, or at `offset` when it names none. Any other first
     /// argument is the year, and the arguments after it are the month, the
     /// day, the hour, the minute and the second; a field that is absent or
@@ -518,7 +557,7 @@ impl Date {
                             .map_err(|error| DateMemberError::Convert { error })?;
                     }
                 }
-                local_seconds(&fields, offset)?
+                seconds_at(&fields)?
             }
         };
         Ok(Self { seconds, offset })
@@ -546,15 +585,15 @@ fn set_field(
     let value = parameters[0]
         .to_integer()
         .map_err(|error| DateMemberError::Convert { error })?;
-    let mut fields = local_fields(date.seconds, date.offset)?;
+    let mut fields = fields_at(date.seconds)?;
     *select(&mut fields) = value;
-    date.seconds = local_seconds(&fields, date.offset)?;
+    date.seconds = seconds_at(&fields)?;
     Ok(Variant::Void)
 }
 
 /// One local field, as the accessor answers it.
 fn get_field(date: &Date, select: fn(&Fields) -> i64) -> Result<Variant, DateMemberError> {
-    let fields = local_fields(date.seconds, date.offset)?;
+    let fields = fields_at(date.seconds)?;
     Ok(Variant::Integer(select(&fields)))
 }
 
@@ -599,8 +638,8 @@ pub(crate) fn object_error(error: DateMemberError) -> ObjectError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Date, DateError, DateMember, DateMemberError, Fields, local_fields, local_seconds,
-        milliseconds, utc_fields, utc_seconds,
+        Date, DateError, DateMember, DateMemberError, Fields, fields_at, local_fields,
+        local_seconds, milliseconds, utc_fields, utc_seconds,
     };
     use super::{seconds_from_milliseconds, timezone_minutes};
     use crate::vm::runtime::string::TjsString;
@@ -800,7 +839,7 @@ mod tests {
             32_400,
         )
         .expect("the fields name an instant");
-        let fields = local_fields(date.seconds, date.offset).expect("the instant has fields");
+        let fields = fields_at(date.seconds).expect("the instant has fields");
         assert_eq!(
             (
                 fields.year,
@@ -824,7 +863,7 @@ mod tests {
         )
         .expect("the year is a date");
         assert_eq!(one.seconds, void.seconds);
-        let fields = local_fields(void.seconds, void.offset).expect("the instant has fields");
+        let fields = fields_at(void.seconds).expect("the instant has fields");
         assert_eq!((fields.year, fields.month, fields.day), (2020, 0, 1));
         let six = Date::new(
             &[

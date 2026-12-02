@@ -1,0 +1,5 @@
+// An instance carries the class constructor under the class's name, with the instance as its receiver.
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:497-498
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:426-431
+var r = new RegExp("a");
+out = typeof (r.RegExp) + ":" + ("" + r.RegExp);

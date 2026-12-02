@@ -1,0 +1,11 @@
+// Epoch-to-field conversion reads localtime, so the July hour uses the
+// daylight-saving offset while the January hour uses the standard offset.
+// The expected hour depends on the machine's zone: in Europe/Berlin the
+// first Sunday of July 2020 at 12:00 UTC reads 14, in Asia/Hong_Kong it reads
+// 20. In a DST-free or fixed-offset zone both sides use the one offset in
+// force and this case cannot distinguish the rules, but it still compares the
+// executors and pins no number.
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:258-269
+var d = new Date(0);
+d.setTime(1593604800000);
+out = d.getHours() + ":" + d.getDay() + ":" + d.getMonth();

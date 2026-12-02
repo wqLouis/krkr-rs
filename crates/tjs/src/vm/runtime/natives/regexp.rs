@@ -38,6 +38,7 @@ use crate::vm::regexp_engine;
 use crate::vm::runtime::array::{
     ArrayError, ArrayObject, SPLIT_INTERFACE, object_error as array_error,
 };
+use crate::vm::runtime::message::{self, TJS_ACCESS_DENIED};
 use crate::vm::runtime::natives::string::Arity;
 use crate::vm::runtime::object::{
     CustomObject, Dispatch, MemberFlags, ObjectError, next_object_id,
@@ -181,6 +182,24 @@ impl RegExpMember {
     /// Whether the member belongs to the class object rather than an instance.
     pub fn is_static(self) -> bool {
         matches!(self, Self::Last)
+    }
+
+    /// Whether the member is an instance property the class object also lists.
+    ///
+    /// Reading one on the class object has no instance to read it from.
+    pub fn is_instance_property(self) -> bool {
+        matches!(
+            self,
+            Self::Matches
+                | Self::Start
+                | Self::Index
+                | Self::LastIndex
+                | Self::Input
+                | Self::LastMatch
+                | Self::LastParen
+                | Self::LeftContext
+                | Self::RightContext
+        )
     }
 
     /// Whether a write to the member is a write to its value.
@@ -526,13 +545,33 @@ impl RegExp {
             });
         };
         let target = text_of(target)?;
-        let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
-        let region = self.search(expression, &target, self.start)?;
+        let region = {
+            let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
+            self.search(expression, &target, self.start)?
+        };
         let array = result_array(&target, self.start, region.as_ref())?;
         let matched = region.is_some();
+        self.record_match(&target, region.as_ref(), &array)?;
+        Ok((matched, array))
+    }
+
+    /// Records everything a completed search leaves behind.
+    ///
+    /// Only `test` and `exec` reach this: `match`, `replace` and `split` search
+    /// without changing the state.
+    ///
+    /// # Errors
+    ///
+    /// [`RegExpError::Range`] when a position or a text does not fit.
+    fn record_match(
+        &mut self,
+        target: &TjsString,
+        region: Option<&regexp_engine::Region>,
+        array: &Variant,
+    ) -> Result<(), RegExpError> {
         self.matches = array.clone();
         self.input = target.clone();
-        if let Some(region) = region.as_ref().filter(|region| region.len() > 0) {
+        if let Some(region) = region.filter(|region| region.len() > 0) {
             let begin = region.beg(0);
             let end = region.end(0);
             let begin_units = unit_offset(begin)?;
@@ -549,12 +588,12 @@ impl RegExp {
             let begin = u32::try_from(begin).map_err(|_| RegExpError::Range)?;
             self.index = self.start.wrapping_add(begin);
             self.last_index = last_index;
-            self.last_match = slice_units(&target, 0, begin_units, end_units)?;
-            self.last_paren = slice_units(&target, 0, last_begin, last_end)?;
+            self.last_match = slice_units(target, 0, begin_units, end_units)?;
+            self.last_paren = slice_units(target, 0, last_begin, last_end)?;
             let begin_units = u32::try_from(begin_units).map_err(|_| RegExpError::Range)?;
             let left_end = self.start.wrapping_add(begin_units);
-            self.left_context = prefix_units(&target, left_end)?;
-            self.right_context = suffix_units(&target, last_index)?;
+            self.left_context = prefix_units(target, left_end)?;
+            self.right_context = suffix_units(target, last_index)?;
             if self.flags & GLOBAL_SEARCH != 0 {
                 self.start = last_index;
             }
@@ -563,9 +602,9 @@ impl RegExp {
             self.last_index = self.start;
             self.last_match = TjsString::new();
             self.last_paren = TjsString::new();
-            self.left_context = prefix_units(&target, self.start)?;
+            self.left_context = prefix_units(target, self.start)?;
         }
-        Ok((matched, array))
+        Ok(())
     }
 
     /// Replaces the matches in a text.
@@ -887,12 +926,9 @@ impl Dispatch for RegExpObject {
             if member.is_static() {
                 return Err(ObjectError::MemberNotFound);
             }
-            if member.is_writable() {
+            if member.arity().is_none() {
                 let mut state = self.state.borrow_mut();
                 return member.set(&mut state, value).map_err(object_error);
-            }
-            if member.arity().is_none() {
-                return Err(ObjectError::CallNotServed);
             }
         }
         self.members.prop_set(name, flags, value, objthis)
@@ -1187,13 +1223,22 @@ pub(crate) fn object_error(error: RegExpError) -> ObjectError {
         RegExpError::Convert { error } => super::conversion_error(error),
         RegExpError::Compile { message } => ObjectError::Engine(message),
         RegExpError::Array(error) => array_error(error),
+        RegExpError::ReadOnly { .. } => access_denied(),
         RegExpError::InvalidFormat
         | RegExpError::NotCompiled
         | RegExpError::NotReadable { .. }
         | RegExpError::NotCallable { .. }
         | RegExpError::Static { .. }
-        | RegExpError::ReadOnly { .. }
         | RegExpError::Range => ObjectError::CallNotServed,
+    }
+}
+
+/// The engine's failure for a write to a read-only property, as a value a
+/// script handler can catch.
+pub(crate) fn access_denied() -> ObjectError {
+    match message::text(TJS_ACCESS_DENIED) {
+        Some(text) => ObjectError::Engine(TjsString::from(text)),
+        None => ObjectError::CallNotServed,
     }
 }
 

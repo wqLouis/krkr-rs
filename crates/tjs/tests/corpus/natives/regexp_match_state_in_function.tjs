@@ -1,0 +1,16 @@
+// A script reads the same last-match state through an instance and through the class, from inside a function.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:681-724
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:320-331
+var names = ["index", "lastIndex", "input", "lastMatch", "lastParen", "leftContext", "rightContext"];
+function read(r, names) {
+    var s = "";
+    for (var i = 0; i < names.length; i++) {
+        var v;
+        try { v = r[names[i]]; s = s + names[i] + "=" + v + ";"; }
+        catch (e) { s = s + names[i] + "=raise:" + e.message + ";"; }
+    }
+    return s;
+}
+var r = new RegExp("(a)(b)");
+r.exec("xxabyy");
+out = "instance=" + read(r, names) + "|class=" + read(RegExp, names);

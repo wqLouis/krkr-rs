@@ -1,0 +1,7 @@
+// The standard-time control for the summer field-to-epoch case. The answer
+// depends on the machine's zone and is not pinned; the case only compares the
+// two executors in whichever zone the run has. A fixed-offset zone uses its
+// one offset in both directions and cannot distinguish the rules.
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:75,94
+function w(x) { return x; }
+out = (new Date(w(2020), w(0), w(1), w(12), w(0), w(0))).getTime();

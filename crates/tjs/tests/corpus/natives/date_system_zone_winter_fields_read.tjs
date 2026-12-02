@@ -1,0 +1,8 @@
+// The standard-time control for the epoch-to-field case. The hour and day
+// depend on the machine's zone and are not pinned; the case compares the two
+// executors in whichever zone the run has. A fixed-offset zone uses its one
+// offset in both directions and cannot distinguish the rules.
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:258-269
+var d = new Date(0);
+d.setTime(1577880000000);
+out = d.getHours() + ":" + d.getDay() + ":" + d.getMonth();

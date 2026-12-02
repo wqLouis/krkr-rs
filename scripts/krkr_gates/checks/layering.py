@@ -68,6 +68,10 @@ FFI_UNSAFE_LOCATIONS = (
         "crates/tjs/src/vm/runtime/exec/frame.rs",
         "the interpreter's register access: the decoder proved every slot against the frame window, so the per-access bounds check only repeats that proof",
     ),
+    (
+        "crates/tjs/src/vm/runtime/local_time.rs",
+        "the local-time conversion: `localtime_r`/`mktime` are the platform calls the reference makes, and the two blocks own the only `tm` they pass",
+    ),
 )
 
 # Code vocabulary.  Each entry is a stable label (the allowlist anchor reads

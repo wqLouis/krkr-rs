@@ -1,0 +1,14 @@
+// The last capture slot, not the outermost group, supplies lastParen; the left and right contexts surround the whole match.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:706-715
+var names = ["lastMatch", "lastParen", "leftContext", "rightContext", "index", "lastIndex", "input"];
+var r = new RegExp("(a(b))c");
+r.exec("xabcy");
+var s = "";
+for (var i = 0; i < names.length; i++) {
+    s = s + names[i] + "=" + ("" + r[names[i]]) + ";";
+}
+for (var i = 0; i < names.length; i++) {
+    try { s = s + "class." + names[i] + "=" + ("" + RegExp[names[i]]) + ";"; }
+    catch (e) { s = s + "class." + names[i] + "=raise:" + e.message + ";"; }
+}
+out = s;

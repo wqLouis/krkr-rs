@@ -1,0 +1,11 @@
+// Field-to-epoch conversion in a daylight-saving zone. The engine's mktime
+// receives tm_isdst = 0, so a July noon is placed at the zone's standard
+// offset, the same as a January noon; this case expects no hour difference.
+// The epoch depends on the machine's zone: in a DST-free zone the case is
+// vacuous, and in Asia/Hong_Kong it answers a different number than in
+// Europe/Berlin. It compares the two executors and pins no number. A fixed
+// offset zone uses its one offset in both directions and cannot distinguish
+// the rules.
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:75,94
+function w(x) { return x; }
+out = (new Date(w(2020), w(6), w(1), w(12), w(0), w(0))).getTime();

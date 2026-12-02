@@ -2943,6 +2943,7 @@ name = "tjs"
 version = "1.0.0"
 dependencies = [
  "fancy-regex",
+ "libc",
  "thiserror 2.0.21",
 ]
 
