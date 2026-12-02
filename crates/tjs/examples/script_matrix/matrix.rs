@@ -662,7 +662,7 @@ fn decode_child_reply(text: &str) -> Result<(String, Outcome, Outcome), String> 
     Ok((name, rust, engine))
 }
 
-/// Reads the JSON string a child used to escape one field.
+/// Reads the JSON string a child escapes one field with.
 fn decode_quoted(field: &str) -> Result<String, String> {
     let mut characters = field.chars();
     if characters.next() != Some('"') {
