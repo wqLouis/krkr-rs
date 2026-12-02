@@ -2011,7 +2011,23 @@ it was implemented:
 says the title screen draws correctly, and no window was opened. A real run on
 a real device with the log captured is still owed before any release claim
 (D36), and the two `script_diff`-only green rows stay green because they
-always were.### 12.5 A fuzzer for C5, which is not the same instrument as C4's
+always were.**A Rust-owned callable crosses to the engine as a wrapper, and the engine formats the wrapper.** The engine
+prints `(object a[t]:b[t])` from the type records it holds (`tjsVariant.cpp:189-205`, `tjsDebug.cpp:502-506`), so
+a script function's form is `[unknown type]:...[the global object]` -- it has no registered type and carries the
+global as its objthis. Our publication seam builds the stand-in with `inherited(TJS_W("(native function)"))`
+(`crates/tjs/cpp/tjs2_abi.cpp:800-804`), so every Rust callable crosses as `(native function) (native function)`
+with no objthis, and an engine-served member that formats it -- `a.erase(callable)` is the reproduction -- quotes
+the wrapper where the engine quotes the original. `set_class_display` cannot express it: it always writes
+`instance of class <name>`.
+
+The change, when this seam is worth fixing rather than deleting: an ABI entry setting the object type verbatim
+(`TJSObjectHashSetType`, empty string clears the bracket), a `Tjs2Engine` wrapper for it, `function_object`
+setting the stand-in's type from the original's `text_type()`, `object_to_value` crossing a callable as
+`VAL_OBJECT` with the original objthis, and a rule giving `NativeMethod` its own `(native function) <Class>.<member>`
+identity (`natives/registry.rs`) so a GENUINE native function still prints as one. Proving it needs both
+directions: a script function must print as the engine prints its own, and `Math.abs` must still print as a native
+function. One sweep row (`Array_instance.erase`) and one corpus case depend on it.
+### 12.5 A fuzzer for C5, which is not the same instrument as C4's
 
 The executor's fuzzer works because a program is a tree of expressions: a generator can build one, compare two
 answers, and shrink. The object model is not a tree. Its bugs live in *state* -- a member written and read back, a
