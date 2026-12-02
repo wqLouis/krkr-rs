@@ -1853,6 +1853,40 @@ tree's differ in a way no script and no native in this tree can observe today,
 recorded with the evidence that makes that true — never because a difference is
 inconvenient.
 
+**Member enumeration order is the hash walk, not a language rule -- and it is
+observable.** The reference walks its member table by bucket index, then the
+bucket's collision chain head-to-tail, then the primary slot
+(`tjsObject.cpp:1108-1128`), filing names by Bob Jenkins' one-at-a-time hash
+over UTF-16 (`tjsHashSearch.h:30-52`, `:83-104`) into a table that starts at 8
+buckets (`tjsObject.h:241`, `:372`; `tjsObject.cpp:328-338`), prepends a
+colliding name to its chain (`tjsObject.cpp:516-531`), rebuilds to
+`2^(floor(log2(count))+2)` buckets on a rehash trigger
+(`tjsObject.cpp:654-673`, `:301-303`; `SystemControl.cpp:181-185`;
+`scriptsEx.cpp:993`), and moves a chain entry that a lookup finds deep
+(`tjsObject.cpp:1000-1008`, `:1037-1050`). So the order changes with a read,
+with `Scripts.rehash()` and with table growth: it is a property of one C++
+implementation, and the 55 position differences a surface survey measured are
+same-bucket collisions at 8 buckets (`cos`/`LN10` share `hash & 7 == 1`).
+
+It is nevertheless script-observable, and must not be called unobservable:
+`Dictionary.assign` then `saveStruct`/`toStructString`
+(`tjsDictionary.cpp:344-386`, `:417-492`; `plugins/saveStruct.cpp:85-137`),
+`Array.assign` then `saveStruct`/`join` (`tjsArray.cpp:1063-1111`, `:1114-1155`),
+`Scripts.foreach` (`plugins/scriptsEx.cpp:408-431`, `:681-749`) which hands the
+script the walk order directly, `Scripts.clone` on a Dictionary
+(`plugins/scriptsEx.cpp:840-852`), and the instance copies those orders feed
+(`tjsNative.cpp:334-375`; `tjsInterCodeExec.cpp:2708-2752`).
+`Scripts.getObjectKeys` sorts before returning (`plugins/scriptsEx.cpp:438-451`)
+and `Scripts.getClassNames` reads the class-name chain
+(`ScriptMgnIntf.cpp:1496-1531`), so neither exposes the order.
+
+The item is therefore ONE thing, not 55 member-level bugs: either reproduce the
+walk (bucket count at the moment, insertion sequence, prepend rule,
+lookup-driven moves and the rehash schedule -- which means cloning the table,
+not sorting our registration) or record one approximation naming these routes
+and the observed position gap. Instrument:
+`crates/tjs/examples/object_surface.rs`.
+
 **A bridged object's class list still begins with the container.** The form an
 object prints is now named by the class its Rust side carries, but the anchor is
 made as a dictionary, so the engine's copy of a Rust object answers a class
