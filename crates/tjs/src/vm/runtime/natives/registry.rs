@@ -85,7 +85,7 @@ impl NativeRegistry {
     /// stays reachable when the Rust class answers the name first.
     pub fn over(fallback: Option<Rc<CHandle>>) -> Self {
         let engine_backed = fallback.is_some();
-        let last = LAST_REGEXP.with(Rc::clone);
+        let last = Rc::new(LastRegExp::default());
         let random_generator: Rc<dyn Dispatch> =
             class_object(RandomGeneratorClass, fallback.clone());
         let math = class_object(
@@ -1309,11 +1309,6 @@ fn array_receiver(
         }
         Some(array)
     })
-}
-
-thread_local! {
-    /// The last match's instance, shared by every registry in one engine process.
-    static LAST_REGEXP: Rc<LastRegExp> = Rc::new(LastRegExp::default());
 }
 
 /// The value the last `test` or `exec` recorded for the class object.

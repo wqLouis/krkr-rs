@@ -1,3 +1,5 @@
+// isolated: process-global state
+// The static is process-global, so this read must not inherit another case's match.
 // The class static holds no instance until a test or exec completes.
 // reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:606-616
 out = typeof RegExp.last;

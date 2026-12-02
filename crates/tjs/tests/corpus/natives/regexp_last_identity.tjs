@@ -1,3 +1,5 @@
+// isolated: process-global state
+// The static is process-global, so this case must not inherit another case's match.
 // The class static is the instance that matched, not a second handle to it.
 // reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:341-345
 var before = typeof RegExp.last;

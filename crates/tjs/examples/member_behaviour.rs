@@ -46,6 +46,11 @@ const REPORT: &str = "/tmp/c5-member-behaviour.md";
 /// folder, so the instruction under test actually runs.
 const PRELUDE: &str = "function w(x) { return x; }\nfunction cb7() { return 7; }\n";
 
+/// The isolation declaration for the one class-static read whose answer
+/// depends on whether an earlier case matched.
+const ISOLATED_READ: &str = "// isolated: process-global state\n\
+// The static is process-global, so this read must not inherit another case's match.\n";
+
 /// How many parameters a member takes, for the purpose of choosing shapes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arity {
@@ -582,13 +587,19 @@ fn sweep(matrix: &Path, corpus: &Path) -> Result<Vec<Record>, String> {
             for shape in shapes(member.arity, surface) {
                 let index = cases.len();
                 let file = format!("{}_{:05}", member.name, index);
+                let mut source = script(surface, member, shape);
+                if surface.name == "RegExp_class" && member.name == "last" && shape.name == "read" {
+                    let mut marked = String::from(ISOLATED_READ);
+                    marked.push_str(&source);
+                    source = marked;
+                }
                 let case = Case {
                     name: format!("{}/{}", surface.name, file),
                     file,
                     surface: surface.name,
                     member: member.name,
                     shape: shape.name,
-                    source: script(surface, member, shape),
+                    source,
                 };
                 put(corpus, &case)?;
                 cases.push(case);

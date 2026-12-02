@@ -39,18 +39,30 @@
 //! * it leaves the global scope alone otherwise: names starting with `_mx` are
 //!   the reporter's, and a case runs on an engine of its own so it cannot
 //!   leak a name into another case;
-//! * its comment names the rule it pins, with the engine source it cites.
+//! * its comment names the rule it pins, with the engine source it cites;
+//! * a case that reads state that outlives one engine declares it in its
+//!   leading comment with `// isolated: process-global state`.
 //!
 //! # The two executors are serialised by construction
 //!
 //! The binding between a harness and the VM is process-global and single, so
 //! each side runs on a fresh engine that is dropped before the other side
-//! starts. That also gives every case fresh globals.
+//! starts. That gives every case fresh globals, but not a fresh process: a
+//! static outside the engine keeps its value across cases. A marked case runs
+//! alone in a child process, so its answer is the one a fresh process gives.
+//! Every other case stays in the parent, and only marked cases pay for a
+//! spawn. The parent re-invokes the matrix binary with `--only <case>` and an
+//! environment variable naming the exact case; the child runs that one case
+//! locally and writes its two answers to diagnostics. The count of isolated
+//! cases is reported there too, so the JSON and record modes stay machine
+//! readable. A marker that is not exactly the form above, or a child that
+//! cannot be read, is a harness fault.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use tjs::{Tjs2Engine, TjsValue};
 
@@ -99,14 +111,44 @@ function _mxDescribe(raised) {
 }
 "#;
 
+/// The declaration a case writes in its leading comment.
+const ISOLATION_DECLARATION: &str = "isolated: process-global state";
+
+/// The marker as it appears in the case file.
+const ISOLATION_MARKER: &str = "// isolated: process-global state";
+
+/// The environment variable that makes a re-invoked matrix its child.
+///
+/// The child is the same example binary, and the corpus runner has no option
+/// for this internal protocol. The variable carries the exact case name, so a
+/// child never runs the rest of the corpus and never spawns a child of its
+/// own.
+const ISOLATION_CHILD_ENV: &str = "KRKR_SCRIPT_MATRIX_ISOLATED_CASE";
+
+/// The prefix of the child's answer line on its diagnostics stream.
+const REPLY_PREFIX: &str = "@isolated-reply\t";
+
+/// The lifespan a case needs to answer truthfully.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// Fresh engines in the shared process are enough.
+    SharedProcess,
+    /// The case must run alone in a child process.
+    ProcessGlobal,
+}
+
 /// One case of the corpus.
 pub struct Case {
     /// The case's name: its path under the corpus root, without the extension.
     pub name: String,
     /// The corpus directory the case lives in; empty for a case at the root.
     pub area: String,
+    /// The corpus root, which a child process is pointed back at.
+    pub root: PathBuf,
     /// The case's text.
     pub source: String,
+    /// What the case declares about its lifespan.
+    pub isolation: Isolation,
 }
 
 /// What one executor answered for one case.
@@ -236,8 +278,9 @@ impl Tally {
 /// The cases are the `.tjs` files under the root, in name order, so two runs
 /// of the matrix run the same cases in the same order. The name is the file's
 /// path under the root without the extension, and the area is its first
-/// directory. A missing root, an unreadable file and an empty corpus are
-/// errors: a matrix that ran no case is not a green matrix.
+/// directory. A leading isolation declaration is parsed with the case; an
+/// unrecognised one is an error. A missing root, an unreadable file and an
+/// empty corpus are errors: a matrix that ran no case is not a green matrix.
 pub fn load_corpus(root: &Path) -> Result<Vec<Case>, String> {
     if !root.is_dir() {
         return Err(format!(
@@ -256,7 +299,14 @@ pub fn load_corpus(root: &Path) -> Result<Vec<Case>, String> {
             Some((area, _rest)) => area.to_owned(),
             None => String::new(),
         };
-        cases.push(Case { name, area, source });
+        let isolation = isolation_for(&source, &name)?;
+        cases.push(Case {
+            name,
+            area,
+            root: root.to_owned(),
+            source,
+            isolation,
+        });
     }
     if cases.is_empty() {
         return Err(format!(
@@ -265,6 +315,50 @@ pub fn load_corpus(root: &Path) -> Result<Vec<Case>, String> {
         ));
     }
     Ok(cases)
+}
+
+/// Reads a case's leading comment for an isolation declaration.
+///
+/// The marker is an exact line in the leading comment block. A comment that
+/// starts with the word `isolated` but is not the exact declaration, or a
+/// declaration after the first statement, is a harness fault: the matrix
+/// cannot honour a request it has not recognised. Prose that mentions the
+/// word in passing is unaffected, because the comment must begin with it.
+fn isolation_for(source: &str, name: &str) -> Result<Isolation, String> {
+    let mut leading = true;
+    let mut isolation = Isolation::SharedProcess;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let comment = match trimmed.strip_prefix("//") {
+            Some(comment) => comment.trim_start(),
+            None => {
+                if !trimmed.is_empty() {
+                    leading = false;
+                }
+                continue;
+            }
+        };
+        let first = comment.split_whitespace().next();
+        if !first.is_some_and(|word| word.starts_with("isolat")) {
+            continue;
+        }
+        if !leading {
+            return Err(format!(
+                "the case {name} declares isolation after its first statement"
+            ));
+        }
+        if comment != ISOLATION_DECLARATION {
+            return Err(format!(
+                "the case {name} has an unknown isolation declaration {comment:?}; \
+                 expected {ISOLATION_MARKER:?}"
+            ));
+        }
+        if isolation == Isolation::ProcessGlobal {
+            return Err(format!("the case {name} declares isolation twice"));
+        }
+        isolation = Isolation::ProcessGlobal;
+    }
+    Ok(isolation)
 }
 
 /// Appends every `.tjs` file under `directory`, as (name, path).
@@ -331,12 +425,81 @@ pub enum Sides {
     Compiled,
 }
 
+impl Sides {
+    /// The word the command line names this selection by.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Rust => "rust",
+            Self::Compiled => "engine",
+        }
+    }
+}
+
 /// Runs every case on the sides the caller asks for.
 ///
-/// A run of one side alone exists to tell a crash or a divergence apart when a
-/// case takes the process down: the crash leaves no report, so the side that
+/// A marked case is handed to a child process, which runs that case alone.
+/// Every other case stays in this process with the rest of the corpus. A run
+/// of one side alone exists to tell a crash or a divergence apart when a case
+/// takes the process down: the crash leaves no report, so the side that
 /// survives is the side that did not crash.
 pub fn run_all(cases: &[Case], sides: Sides) -> Vec<Run> {
+    if let Ok(name) = std::env::var(ISOLATION_CHILD_ENV) {
+        return run_isolation_child(cases, sides, &name);
+    }
+    let isolated = cases
+        .iter()
+        .filter(|case| case.isolation == Isolation::ProcessGlobal)
+        .count();
+    let mut runs = Vec::with_capacity(cases.len());
+    for case in cases {
+        match case.isolation {
+            Isolation::SharedProcess => runs.extend(run_local(std::slice::from_ref(case), sides)),
+            Isolation::ProcessGlobal => runs.push(run_isolated(case, sides)),
+        }
+    }
+    eprintln!("script_matrix: {isolated} case(s) isolated (one fresh child process each)");
+    runs
+}
+
+/// The child's whole job: run one named case locally and answer the parent.
+///
+/// The parent also passes `--only <name>` when it starts this process, so the
+/// corpus runner selects that case; the exact name here is authoritative. The
+/// answer goes to diagnostics because the runner owns standard output for its
+/// usual report. A name that does not select exactly one case is a fault, not
+/// a case run silently in the parent.
+fn run_isolation_child(cases: &[Case], sides: Sides, name: &str) -> Vec<Run> {
+    let mut matching = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.name == name);
+    let Some((index, _)) = matching.next() else {
+        eprintln!(
+            "{REPLY_PREFIX}{}\t\t",
+            json_string(&format!("!fault:the child has no case named {name:?}"))
+        );
+        return Vec::new();
+    };
+    if matching.next().is_some() {
+        eprintln!(
+            "{REPLY_PREFIX}{}\t\t",
+            json_string(&format!(
+                "!fault:the child has more than one case named {name:?}"
+            ))
+        );
+        return Vec::new();
+    }
+    let runs = run_local(std::slice::from_ref(&cases[index]), sides);
+    eprintln!("{REPLY_PREFIX}{}", reply_line(&runs[0]));
+    runs
+}
+
+/// Runs cases here, without spending a process on any of them.
+///
+/// The isolation child calls this after selecting one marked case, so a child
+/// never spawns a child of its own.
+pub fn run_local(cases: &[Case], sides: Sides) -> Vec<Run> {
     let mut runs = Vec::with_capacity(cases.len());
     for case in cases {
         let script = script_for(case);
@@ -370,6 +533,183 @@ pub fn run_all(cases: &[Case], sides: Sides) -> Vec<Run> {
         });
     }
     runs
+}
+
+/// Runs one marked case in a child and reads its two outcomes back.
+///
+/// A child that cannot be started, or that does not answer for exactly this
+/// case, is a harness fault: it is reported as an unanswered run rather than
+/// being replaced with a local answer.
+fn run_isolated(case: &Case, sides: Sides) -> Run {
+    let (rust, engine) = match isolated_reply(case, sides) {
+        Ok(outcomes) => outcomes,
+        Err(fault) => {
+            let outcome = Outcome::Unanswered {
+                reason: format!("!isolation:{fault}"),
+            };
+            (outcome.clone(), outcome)
+        }
+    };
+    let status = classify_status(&rust, &engine);
+    Run {
+        name: case.name.clone(),
+        area: case.area.clone(),
+        rust,
+        engine,
+        status,
+    }
+}
+
+/// Asks the child for the case's two outcomes.
+fn isolated_reply(case: &Case, sides: Sides) -> Result<(Outcome, Outcome), String> {
+    let binary = matrix_binary()?;
+    let output = Command::new(&binary)
+        .arg("--corpus")
+        .arg(&case.root)
+        .arg("--only")
+        .arg(&case.name)
+        .arg("--side")
+        .arg(sides.word())
+        .env(ISOLATION_CHILD_ENV, &case.name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("{} does not start: {error}", binary.display()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut replies = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix(REPLY_PREFIX));
+    let reply = replies.next().ok_or_else(|| {
+        match stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+            Some(line) => format!("the child sent no reply; it said: {line}"),
+            None => String::from("the child sent no reply"),
+        }
+    })?;
+    if replies.next().is_some() {
+        return Err(String::from("the child sent more than one reply"));
+    }
+    let (name, rust, engine) = decode_child_reply(reply)?;
+    if let Some(fault) = name.strip_prefix("!fault:") {
+        return Err(format!("the child reported a fault: {fault}"));
+    }
+    if name != case.name {
+        return Err(format!(
+            "the child answered {name:?}, not the isolated case {:?}",
+            case.name
+        ));
+    }
+    Ok((rust, engine))
+}
+
+/// The matrix example the parent re-invokes.
+///
+/// The parent is normally that example itself. The corpus check includes this
+/// module in a test binary under `target/debug/deps`, so the example is looked
+/// up beside it and then in the neighbouring `examples` directory. A missing
+/// binary is an error, never a local answer.
+fn matrix_binary() -> Result<PathBuf, String> {
+    let current =
+        std::env::current_exe().map_err(|error| format!("this binary has no path: {error}"))?;
+    let directory = current
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", current.display()))?;
+    let beside = directory.join("script_matrix");
+    if beside.is_file() {
+        return Ok(beside);
+    }
+    let in_examples = directory
+        .parent()
+        .map(|parent| parent.join("examples").join("script_matrix"));
+    if let Some(path) = in_examples.filter(|path| path.is_file()) {
+        return Ok(path);
+    }
+    Err(format!(
+        "the matrix example is missing beside {}; build both with \
+         `cargo build -p tjs --examples`",
+        current.display()
+    ))
+}
+
+/// The child's reply: one escaped line naming the case and its two outcomes.
+fn reply_line(run: &Run) -> String {
+    format!(
+        "{}\t{}\t{}",
+        json_string(&run.name),
+        json_string(&run.rust.text()),
+        json_string(&run.engine.text())
+    )
+}
+
+/// Reads one line of a child's reply.
+fn decode_child_reply(text: &str) -> Result<(String, Outcome, Outcome), String> {
+    let mut lines = text.lines().filter(|line| !line.is_empty());
+    let line = lines.next().ok_or("the child sent no reply")?;
+    if lines.next().is_some() {
+        return Err("the child sent more than one reply".to_owned());
+    }
+    let mut fields = line.split('\t');
+    let name = decode_quoted(fields.next().ok_or("the reply has no case name")?)?;
+    let rust = decode_outcome(&decode_quoted(
+        fields.next().ok_or("the reply has no rust outcome")?,
+    )?)?;
+    let engine = decode_outcome(&decode_quoted(
+        fields.next().ok_or("the reply has no engine outcome")?,
+    )?)?;
+    if fields.next().is_some() {
+        return Err("the reply has too many fields".to_owned());
+    }
+    Ok((name, rust, engine))
+}
+
+/// Reads the JSON string a child used to escape one field.
+fn decode_quoted(field: &str) -> Result<String, String> {
+    let mut characters = field.chars();
+    if characters.next() != Some('"') {
+        return Err(format!("a reply field {field:?} is not a string"));
+    }
+    let mut text = String::new();
+    loop {
+        match characters.next() {
+            Some('"') => return Ok(text),
+            Some('\\') => match characters.next() {
+                Some('n') => text.push('\n'),
+                Some('r') => text.push('\r'),
+                Some('t') => text.push('\t'),
+                Some('"') => text.push('"'),
+                Some('\\') => text.push('\\'),
+                Some('u') => {
+                    let mut value = 0u32;
+                    for _ in 0..4 {
+                        let digit = characters
+                            .next()
+                            .and_then(|character| character.to_digit(16))
+                            .ok_or("a reply field has a bad unicode escape")?;
+                        value = value * 16 + digit;
+                    }
+                    let character = char::from_u32(value)
+                        .ok_or("a reply field has a bad unicode code point")?;
+                    text.push(character);
+                }
+                Some(other) => {
+                    return Err(format!("a reply field has a bad escape \\{other}"));
+                }
+                None => return Err("a reply field ends in an escape".to_owned()),
+            },
+            Some(character) => text.push(character),
+            None => return Err("a reply field is unterminated".to_owned()),
+        }
+    }
+}
+
+/// Reads one escaped outcome as the shape the reporter produces.
+fn decode_outcome(text: &str) -> Result<Outcome, String> {
+    match text.strip_prefix("noanswer|") {
+        Some(reason) => Ok(Outcome::Unanswered {
+            reason: reason.to_owned(),
+        }),
+        None => Ok(classify(text)),
+    }
 }
 
 /// Which executor a run goes through.
