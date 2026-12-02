@@ -22,7 +22,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::vm::codegen::Generator;
 use crate::vm::codegen::context::ContextType;
+use crate::vm::codegen::opcode::{VARIANT_SIZE, vm_code_from_addr, vm_reg_from_addr};
 use crate::vm::codegen::value::Value;
+use crate::vm::runtime::exec::bytecode::TAG;
+use crate::vm::runtime::exec::decode::{self, ArgKind, TailKind};
 
 /// The image's number for the top-level context.
 pub const TJS2_CG_CONTEXT_TOP_LEVEL: c_int = 0;
@@ -685,4 +688,837 @@ fn context_kind(kind: ContextType) -> c_int {
         ContextType::Class => TJS2_CG_CONTEXT_CLASS,
         ContextType::SuperClassGetter => TJS2_CG_CONTEXT_SUPER_CLASS_GETTER,
     }
+}
+
+/// The container's constant-data section's tag.
+const DATA_TAG: &[u8; 4] = b"DATA";
+/// The container's object section's tag.
+const OBJECTS_TAG: &[u8; 4] = b"OBJS";
+/// One context's record tag.
+const CONTEXT_TAG: &[u8; 4] = b"TJS2";
+/// The container's source section's tag.
+const SOURCE_TAG: &[u8; 4] = b"SRCS";
+
+/// The container's kind of a byte constant.
+const CONTAINER_BYTE: i16 = 6;
+/// The container's kind of a short constant.
+const CONTAINER_SHORT: i16 = 7;
+/// The container's kind of a 32-bit integer constant.
+const CONTAINER_INTEGER: i16 = 8;
+/// The container's kind of a 64-bit integer constant.
+const CONTAINER_LONG: i16 = 9;
+/// The container's kind of a real constant.
+const CONTAINER_REAL: i16 = 5;
+/// The container's kind of a string constant.
+const CONTAINER_STRING: i16 = 3;
+/// The container's kind of a byte-string constant.
+const CONTAINER_OCTET: i16 = 4;
+/// The container's kind of an object constant.
+const CONTAINER_OBJECT: i16 = 1;
+/// The container's kind of a context's object.
+const CONTAINER_CONTEXT: i16 = 2;
+/// The container's kind of the empty value.
+const CONTAINER_VOID: i16 = 0;
+
+/// The options a write is made with.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteOptions<'source> {
+    /// The text the block was compiled from.
+    ///
+    /// The container carries this text in its source section; an image alone
+    /// holds only the line table, not the characters.
+    pub source: &'source str,
+    /// Whether the contexts carry their source positions, and the source
+    /// section carries only the text.
+    pub outputdebug: bool,
+}
+
+impl<'source> WriteOptions<'source> {
+    /// Writes a container without source positions in the contexts.
+    pub fn new(source: &'source str) -> Self {
+        Self {
+            source,
+            outputdebug: false,
+        }
+    }
+
+    /// Writes a container with the source positions in the contexts.
+    pub fn with_debug(source: &'source str) -> Self {
+        Self {
+            source,
+            outputdebug: true,
+        }
+    }
+}
+
+/// The reason an image could not become a container.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteError {
+    /// The image holds no block.
+    #[error("the script block has no image")]
+    NoImage,
+    /// The image's block and its contexts disagree about their count.
+    #[error("the block names {named} contexts and the image holds {actual}")]
+    ContextCount {
+        /// The count the block names.
+        named: usize,
+        /// The count the image holds.
+        actual: usize,
+    },
+    /// The image's block and the image disagree about their line table.
+    #[error("the block names {named} lines and the image holds {actual}")]
+    LineCount {
+        /// The count the block names.
+        named: usize,
+        /// The count the image holds.
+        actual: usize,
+    },
+    /// A count a pointer claims cannot be a length.
+    #[error("{0} is negative")]
+    Negative(&'static str),
+    /// A pointer the image needs is absent.
+    #[error("{0} is null")]
+    Null(&'static str),
+    /// A value cannot be named in the field the container gives it.
+    #[error("{0} is outside the field that names it")]
+    TooLarge(&'static str),
+    /// A context relation names no context of the block.
+    #[error("{what} names context {index} of {count}")]
+    ContextIndex {
+        /// The relation that was read.
+        what: &'static str,
+        /// The index it holds.
+        index: i32,
+        /// The number of contexts the block holds.
+        count: usize,
+    },
+    /// An instruction ends past the code stream.
+    #[error("a code stream ends inside an instruction")]
+    Truncated,
+    /// An instruction has no encoding in the layout.
+    #[error("the opcode {0} at word {1} has no encoding")]
+    InvalidOpcode(i32, usize),
+    /// A register address does not name a whole register.
+    #[error("the register address {0} is misaligned")]
+    MisalignedRegister(i32),
+    /// A code address does not name a whole word.
+    #[error("the code address {0} is misaligned")]
+    MisalignedCode(i32),
+    /// An argument list the image holds cannot be written.
+    #[error("a code stream holds {0}")]
+    Broken(&'static str),
+    /// A value's kind is not one the image defines.
+    #[error("a constant of kind {0} has no container form")]
+    ConstantKind(c_int),
+    /// A live object has no slot in the constant pool.
+    #[error("a live object constant has no container form")]
+    LiveObject,
+}
+
+/// Writes an image as the compiled-script container.
+///
+/// The instruction operands are turned from VM addresses back into the indices
+/// the container holds with the decoder's own layout: the writer does not keep
+/// a second table of operand widths. The source section carries the text the
+/// image's line table came from, and the positions live either in that section
+/// or in the contexts, as the options say.
+///
+/// # Errors
+///
+/// [`WriteError`] names any field of the image that cannot be represented in
+/// the container. No unrepresentable value is truncated or replaced.
+pub fn write_image(image: &Image, options: WriteOptions<'_>) -> Result<Vec<u8>, WriteError> {
+    let block = image.block.as_ref().ok_or(WriteError::NoImage)?;
+    let count = count_of(block.context_count, "the block's context count")?;
+    if count != image.contexts.len() {
+        return Err(WriteError::ContextCount {
+            named: count,
+            actual: image.contexts.len(),
+        });
+    }
+    let lines = count_of(block.line_count, "the block's line count")?;
+    if lines != image.lines.len() {
+        return Err(WriteError::LineCount {
+            named: lines,
+            actual: image.lines.len(),
+        });
+    }
+    let top = count_of(block.top_level, "the top-level context")?;
+    if top >= count {
+        return Err(WriteError::ContextIndex {
+            what: "the top-level context",
+            index: i32::try_from(top).map_err(|_| WriteError::TooLarge("the top-level context"))?,
+            count,
+        });
+    }
+
+    let registrations = member_registrations(image, count)?;
+    let mut pool = Pool::default();
+    let mut bodies = Vec::with_capacity(count);
+    let mut objects_size = 16usize;
+    for (index, context) in image.contexts.iter().enumerate() {
+        let body = write_context(
+            context,
+            count,
+            image.objects.len(),
+            &registrations[index],
+            &mut pool,
+            options.outputdebug,
+        )?;
+        objects_size = objects_size
+            .checked_add(
+                body.len()
+                    .checked_add(8)
+                    .ok_or(WriteError::TooLarge("a context's record"))?,
+            )
+            .ok_or(WriteError::TooLarge("the object section"))?;
+        bodies.push((index, body));
+    }
+    let data = pool.export()?;
+    let data_size = data
+        .len()
+        .checked_add(8)
+        .ok_or(WriteError::TooLarge("the constant pool"))?;
+    let source = write_source(options.source, options.outputdebug, &image.contexts)?;
+    let source_size = source
+        .len()
+        .checked_add(8)
+        .ok_or(WriteError::TooLarge("the source section"))?;
+    let file_size = data_size
+        .checked_add(objects_size)
+        .and_then(|size| size.checked_add(source_size))
+        .and_then(|size| size.checked_add(12))
+        .ok_or(WriteError::TooLarge("the compiled script"))?;
+
+    let mut out = Output::default();
+    out.bytes(TAG);
+    out.u32(as_u32(file_size, "the compiled script's size")?);
+    out.bytes(DATA_TAG);
+    out.u32(as_u32(data_size, "the constant pool's size")?);
+    out.bytes(&data);
+    out.bytes(OBJECTS_TAG);
+    out.u32(as_u32(objects_size, "the object section's size")?);
+    out.i32(as_i32(top, "the top-level context")?);
+    out.u32(as_u32(count, "the object count")?);
+    for (_index, body) in &bodies {
+        out.bytes(CONTEXT_TAG);
+        out.u32(as_u32(body.len(), "a context's size")?);
+        out.bytes(body);
+    }
+    out.bytes(SOURCE_TAG);
+    out.u32(as_u32(source.len(), "the source section's size")?);
+    out.bytes(&source);
+    Ok(out.0)
+}
+
+/// Writes one context's record, filling the constant pool in the order the
+/// fields are written.
+fn write_context(
+    context: &tjs2_codegen_context,
+    count: usize,
+    objects: usize,
+    registrations: &[MemberRegistration],
+    pool: &mut Pool,
+    outputdebug: bool,
+) -> Result<Vec<u8>, WriteError> {
+    let mut out = Output::default();
+    out.i32(relation(context.parent, count, "a context's parent")?);
+    let name = if context.name.is_null() {
+        -1
+    } else {
+        let units = units(context.name, context.name_length, "a context's name")?;
+        pool.put_string(&units)?
+    };
+    out.i32(i32::from(name));
+    out.i32(context.kind);
+    out.i32(context.variable_count);
+    out.i32(context.variable_reserve_count);
+    out.i32(context.max_frame_count);
+    out.i32(context.func_arg_count);
+    out.i32(context.func_unnamed_arg_base);
+    out.i32(context.func_collapse_base);
+    out.i32(relation(
+        context.prop_setter,
+        count,
+        "a context's property setter",
+    )?);
+    out.i32(relation(
+        context.prop_getter,
+        count,
+        "a context's property getter",
+    )?);
+    out.i32(relation(
+        context.super_class_getter,
+        count,
+        "a context's super-class getter",
+    )?);
+
+    let labels = view(
+        context.labels,
+        context.label_count,
+        "a context's source positions",
+    )?;
+    if outputdebug {
+        out.u32(as_u32(labels.len(), "a context's source-position count")?);
+        for label in labels {
+            out.i32(label.code_pos);
+        }
+        for label in labels {
+            out.i32(label.source_pos);
+        }
+    } else {
+        out.u32(0);
+    }
+
+    let code = view(context.code, context.code_size, "a context's code")?;
+    let words = to_indices(code)?;
+    out.u32(as_u32(words.len(), "a context's code size")?);
+    for word in &words {
+        out.i16(as_i16(i64::from(*word), "a code word")?);
+    }
+    if words.len() % 2 == 1 {
+        out.u16(0);
+    }
+
+    let constants = view(
+        context.constants,
+        context.constant_count,
+        "a context's constants",
+    )?;
+    out.u32(as_u32(constants.len(), "a context's constant count")?);
+    for value in constants {
+        let (kind, index) = pool.put_value(value, count, objects)?;
+        out.i16(kind);
+        out.i16(index);
+    }
+
+    let places = view(
+        context.super_class_getter_pointer,
+        context.super_class_getter_pointer_count,
+        "a context's super-class places",
+    )?;
+    out.u32(as_u32(places.len(), "a context's super-class-place count")?);
+    for place in places {
+        out.i32(*place);
+    }
+
+    out.u32(as_u32(registrations.len(), "a context's member count")?);
+    for property in registrations {
+        out.i32(i32::from(pool.put_string(&property.name)?));
+        out.i32(property.member);
+    }
+    Ok(out.0)
+}
+
+/// One member registration, written on the member's own context.
+struct MemberRegistration {
+    /// The name the member is registered under.
+    name: Vec<u16>,
+    /// The index of the member's context.
+    member: i32,
+}
+
+/// Turns the parent-side registrations of the image into the child-side
+/// registrations the container writes.
+///
+/// A function or a class contributes its members to the parent object, and the
+/// container records that contribution on each member's own context. A
+/// registration made by any other kind of parent has no record in the object
+/// section.
+fn member_registrations(
+    image: &Image,
+    count: usize,
+) -> Result<Vec<Vec<MemberRegistration>>, WriteError> {
+    let mut registrations: Vec<Vec<MemberRegistration>> = (0..count).map(|_| Vec::new()).collect();
+    for parent in &image.contexts {
+        let properties = view(
+            parent.properties,
+            parent.property_count,
+            "a context's members",
+        )?;
+        for property in properties {
+            let name = units(
+                property.name,
+                property.name_length,
+                "a member registration's name",
+            )?;
+            let member = relation(property.member, count, "a member's context")?;
+            let index =
+                usize::try_from(member).map_err(|_| WriteError::TooLarge("a member's context"))?;
+            let member_context = image
+                .contexts
+                .get(index)
+                .ok_or(WriteError::TooLarge("a member's context"))?;
+            let member_name = if member_context.name.is_null() {
+                Vec::new()
+            } else {
+                units(
+                    member_context.name,
+                    member_context.name_length,
+                    "a member's name",
+                )?
+            };
+            if name != member_name {
+                return Err(WriteError::Broken(
+                    "a member registration names a context differently",
+                ));
+            }
+            if parent.kind == TJS2_CG_CONTEXT_FUNCTION || parent.kind == TJS2_CG_CONTEXT_CLASS {
+                registrations[index].push(MemberRegistration { name, member });
+            }
+        }
+    }
+    Ok(registrations)
+}
+
+/// Writes the source section: the text, and the source positions when the
+/// contexts do not hold them.
+fn write_source(
+    source: &str,
+    outputdebug: bool,
+    contexts: &[tjs2_codegen_context],
+) -> Result<Vec<u8>, WriteError> {
+    let mut out = Output::default();
+    out.i32(if outputdebug { 0 } else { 1 });
+    let units: Vec<u16> = source.encode_utf16().collect();
+    out.u32(as_u32(units.len(), "the source's length")?);
+    for unit in &units {
+        out.u16(*unit);
+    }
+    if outputdebug {
+        return Ok(out.0);
+    }
+    out.u32(as_u32(
+        contexts.len(),
+        "the source section's context count",
+    )?);
+    for context in contexts {
+        let labels = view(
+            context.labels,
+            context.label_count,
+            "a context's source positions",
+        )?;
+        out.u32(as_u32(labels.len(), "a context's source-position count")?);
+        for label in labels {
+            out.i32(label.code_pos);
+        }
+        for label in labels {
+            out.i32(label.source_pos);
+        }
+    }
+    Ok(out.0)
+}
+
+/// The container's seven arrays, in the order the reader takes them.
+#[derive(Default)]
+struct Pool {
+    bytes: Vec<i8>,
+    shorts: Vec<i16>,
+    integers: Vec<i32>,
+    longs: Vec<i64>,
+    doubles: Vec<u64>,
+    strings: Vec<Vec<u16>>,
+    octets: Vec<Vec<u8>>,
+}
+
+impl Pool {
+    /// Adds a string and returns the index the constant slots hold.
+    fn put_string(&mut self, text: &[u16]) -> Result<i16, WriteError> {
+        if let Some(index) = self.strings.iter().position(|held| held == text) {
+            return index_of(index, "a string constant");
+        }
+        self.strings.push(text.to_vec());
+        index_of(self.strings.len() - 1, "a string constant")
+    }
+
+    /// Adds a byte string and returns the index the constant slots hold.
+    fn put_octet(&mut self, bytes: &[u8]) -> Result<i16, WriteError> {
+        if let Some(index) = self.octets.iter().position(|held| held == bytes) {
+            return index_of(index, "a byte-string constant");
+        }
+        self.octets.push(bytes.to_vec());
+        index_of(self.octets.len() - 1, "a byte-string constant")
+    }
+
+    /// Adds a double, with the one zero spelling the container needs.
+    fn put_double(&mut self, number: f64) -> Result<i16, WriteError> {
+        let mut bits = number.to_bits();
+        if bits == (1u64 << 63) {
+            bits = 0;
+        }
+        if let Some(index) = self.doubles.iter().position(|held| *held == bits) {
+            return index_of(index, "a real constant");
+        }
+        self.doubles.push(bits);
+        index_of(self.doubles.len() - 1, "a real constant")
+    }
+
+    /// Adds an integer in the narrowest signed form that holds it.
+    fn put_integer(&mut self, number: i64) -> Result<(i16, i16), WriteError> {
+        if let Ok(narrow) = i8::try_from(number) {
+            let index = self.put_byte(narrow)?;
+            Ok((CONTAINER_BYTE, index))
+        } else if let Ok(narrow) = i16::try_from(number) {
+            if let Some(index) = self.shorts.iter().position(|held| *held == narrow) {
+                return Ok((CONTAINER_SHORT, index_of(index, "a short constant")?));
+            }
+            self.shorts.push(narrow);
+            Ok((
+                CONTAINER_SHORT,
+                index_of(self.shorts.len() - 1, "a short constant")?,
+            ))
+        } else if let Ok(narrow) = i32::try_from(number) {
+            if let Some(index) = self.integers.iter().position(|held| *held == narrow) {
+                return Ok((CONTAINER_INTEGER, index_of(index, "an integer constant")?));
+            }
+            self.integers.push(narrow);
+            Ok((
+                CONTAINER_INTEGER,
+                index_of(self.integers.len() - 1, "an integer constant")?,
+            ))
+        } else {
+            if let Some(index) = self.longs.iter().position(|held| *held == number) {
+                return Ok((CONTAINER_LONG, index_of(index, "a long constant")?));
+            }
+            self.longs.push(number);
+            Ok((
+                CONTAINER_LONG,
+                index_of(self.longs.len() - 1, "a long constant")?,
+            ))
+        }
+    }
+
+    /// Adds a value of the narrowest signed byte form.
+    fn put_byte(&mut self, number: i8) -> Result<i16, WriteError> {
+        if let Some(index) = self.bytes.iter().position(|held| *held == number) {
+            return index_of(index, "a byte constant");
+        }
+        self.bytes.push(number);
+        index_of(self.bytes.len() - 1, "a byte constant")
+    }
+
+    /// The kind and pool index of one image value.
+    fn put_value(
+        &mut self,
+        value: &tjs2_codegen_value,
+        count: usize,
+        objects: usize,
+    ) -> Result<(i16, i16), WriteError> {
+        match value.kind {
+            TJS2_CG_VALUE_VOID => Ok((CONTAINER_VOID, 0)),
+            TJS2_CG_VALUE_INTEGER => self.put_integer(value.integer),
+            TJS2_CG_VALUE_REAL => Ok((CONTAINER_REAL, self.put_double(value.real)?)),
+            TJS2_CG_VALUE_STRING => {
+                let text = units(value.string, value.string_length, "a string constant")?;
+                Ok((CONTAINER_STRING, self.put_string(&text)?))
+            }
+            TJS2_CG_VALUE_OCTET => {
+                let bytes = bytes(value.octet, value.octet_length, "a byte-string constant")?;
+                Ok((CONTAINER_OCTET, self.put_octet(&bytes)?))
+            }
+            TJS2_CG_VALUE_NULL => Ok((CONTAINER_OBJECT, 0)),
+            TJS2_CG_VALUE_OBJECT => {
+                if value.object == 0 {
+                    Ok((CONTAINER_OBJECT, 0))
+                } else {
+                    Err(WriteError::LiveObject)
+                }
+            }
+            TJS2_CG_VALUE_CONTEXT => {
+                let index = relation_u64(value.object, count, "a context constant")?;
+                Ok((
+                    CONTAINER_CONTEXT,
+                    as_i16(i64::from(index), "a context constant")?,
+                ))
+            }
+            TJS2_CG_VALUE_ARRAY | TJS2_CG_VALUE_DICTIONARY => {
+                let index = usize::try_from(value.object)
+                    .map_err(|_| WriteError::TooLarge("a constant object's index"))?;
+                if index >= objects {
+                    return Err(WriteError::TooLarge("a constant object's index"));
+                }
+                Ok((CONTAINER_OBJECT, -1))
+            }
+            kind => Err(WriteError::ConstantKind(kind)),
+        }
+    }
+
+    /// The constant pool's bytes, with every array padded as the reader walks
+    /// it.
+    fn export(&self) -> Result<Vec<u8>, WriteError> {
+        let mut out = Output::default();
+        out.u32(as_u32(self.bytes.len(), "the byte-constant count")?);
+        for number in &self.bytes {
+            out.u8(number.cast_unsigned());
+        }
+        out.zeros(padding(self.bytes.len()));
+
+        out.u32(as_u32(self.shorts.len(), "the short-constant count")?);
+        for number in &self.shorts {
+            out.i16(*number);
+        }
+        if self.shorts.len() % 2 == 1 {
+            out.zeros(2);
+        }
+
+        out.u32(as_u32(self.integers.len(), "the integer-constant count")?);
+        for number in &self.integers {
+            out.i32(*number);
+        }
+
+        out.u32(as_u32(self.longs.len(), "the long-constant count")?);
+        for number in &self.longs {
+            out.i64(*number);
+        }
+
+        out.u32(as_u32(self.doubles.len(), "the real-constant count")?);
+        for bits in &self.doubles {
+            out.i64(bits.cast_signed());
+        }
+
+        out.u32(as_u32(self.strings.len(), "the string-constant count")?);
+        for text in &self.strings {
+            out.u32(as_u32(text.len(), "a string's length")?);
+            for unit in text {
+                out.u16(*unit);
+            }
+            if text.len() % 2 == 1 {
+                out.u16(0);
+            }
+        }
+
+        out.u32(as_u32(self.octets.len(), "the byte-string count")?);
+        for octet in &self.octets {
+            out.u32(as_u32(octet.len(), "a byte string's length")?);
+            out.bytes(octet);
+            out.zeros(padding(octet.len()));
+        }
+        Ok(out.0)
+    }
+}
+
+/// The padding after `count` one-byte elements.
+fn padding(count: usize) -> usize {
+    count.next_multiple_of(4) - count
+}
+
+/// A byte buffer that writes every field in the little-endian order the reader
+/// takes.
+#[derive(Default)]
+struct Output(Vec<u8>);
+
+impl Output {
+    /// Appends raw bytes.
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    /// Appends zero bytes.
+    fn zeros(&mut self, count: usize) {
+        for _ in 0..count {
+            self.u8(0);
+        }
+    }
+
+    /// Appends one unsigned byte.
+    fn u8(&mut self, value: u8) {
+        self.0.push(value);
+    }
+
+    /// Appends one signed sixteen-bit value.
+    fn i16(&mut self, value: i16) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends one unsigned sixteen-bit value.
+    fn u16(&mut self, value: u16) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends one signed thirty-two-bit value.
+    fn i32(&mut self, value: i32) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends one unsigned thirty-two-bit value.
+    fn u32(&mut self, value: u32) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends one signed sixty-four-bit value.
+    fn i64(&mut self, value: i64) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Turns the image's VM addresses into the indices the container holds, using
+/// the operand layout the reader uses.
+fn to_indices(code: &[i32]) -> Result<Vec<i32>, WriteError> {
+    let mut indices = code.to_vec();
+    let mut at = 0usize;
+    while at < code.len() {
+        let opcode = *code.get(at).ok_or(WriteError::Truncated)?;
+        let layout = decode::layout_of(opcode).ok_or(WriteError::InvalidOpcode(opcode, at))?;
+        let length = decode::length(code, at).map_err(|_| WriteError::Truncated)?;
+        let mut slot = at.checked_add(1).ok_or(WriteError::Truncated)?;
+        for kind in layout.fixed.iter().take(layout.fixed_count) {
+            let word = indices.get_mut(slot).ok_or(WriteError::Truncated)?;
+            to_index(word, *kind)?;
+            slot = slot.checked_add(1).ok_or(WriteError::Truncated)?;
+        }
+        if layout.tail == TailKind::RegList {
+            let count = *code.get(slot).ok_or(WriteError::Truncated)?;
+            slot = slot.checked_add(1).ok_or(WriteError::Truncated)?;
+            if count == -1 {
+                // the caller's own arguments, unchanged
+            } else if count == -2 {
+                let pairs = *code.get(slot).ok_or(WriteError::Truncated)?;
+                slot = slot.checked_add(1).ok_or(WriteError::Truncated)?;
+                let pairs = count_of(pairs, "an expanded argument list")?;
+                for _ in 0..pairs {
+                    let flag = *code.get(slot).ok_or(WriteError::Truncated)?;
+                    if flag != 0 && flag != 1 {
+                        return Err(WriteError::Broken(
+                            "an expanded argument names an unknown flag",
+                        ));
+                    }
+                    let register = slot.checked_add(1).ok_or(WriteError::Truncated)?;
+                    let word = indices.get_mut(register).ok_or(WriteError::Truncated)?;
+                    to_index(word, ArgKind::Reg)?;
+                    slot = register.checked_add(1).ok_or(WriteError::Truncated)?;
+                }
+            } else if count < 0 {
+                return Err(WriteError::Broken(
+                    "an argument count is neither a list nor a marker",
+                ));
+            } else {
+                let count = count_of(count, "an argument list")?;
+                for _ in 0..count {
+                    let word = indices.get_mut(slot).ok_or(WriteError::Truncated)?;
+                    to_index(word, ArgKind::Reg)?;
+                    slot = slot.checked_add(1).ok_or(WriteError::Truncated)?;
+                }
+            }
+        }
+        if slot != at.checked_add(length).ok_or(WriteError::Truncated)? {
+            return Err(WriteError::Broken(
+                "the operands do not span the instruction the layout measures",
+            ));
+        }
+        at += length;
+    }
+    Ok(indices)
+}
+
+/// Turns one operand from an address into an index.
+fn to_index(word: &mut i32, kind: ArgKind) -> Result<(), WriteError> {
+    match kind {
+        ArgKind::Plain => Ok(()),
+        ArgKind::Reg => {
+            if word.checked_rem(VARIANT_SIZE) != Some(0) {
+                return Err(WriteError::MisalignedRegister(*word));
+            }
+            *word = vm_reg_from_addr(*word);
+            let narrowed = as_i16(i64::from(*word), "a register index")?;
+            *word = i32::from(narrowed);
+            Ok(())
+        }
+        ArgKind::Code => {
+            if word.checked_rem(4) != Some(0) {
+                return Err(WriteError::MisalignedCode(*word));
+            }
+            *word = vm_code_from_addr(*word);
+            let narrowed = as_i16(i64::from(*word), "a code index")?;
+            *word = i32::from(narrowed);
+            Ok(())
+        }
+    }
+}
+
+/// A count or a nonnegative field as a length.
+fn count_of(value: i32, what: &'static str) -> Result<usize, WriteError> {
+    usize::try_from(value).map_err(|_| WriteError::Negative(what))
+}
+
+/// A non-negative index into the block's contexts.
+fn relation(value: i32, count: usize, what: &'static str) -> Result<i32, WriteError> {
+    if value == -1 {
+        return Ok(value);
+    }
+    let index = count_of(value, what)?;
+    if index >= count {
+        return Err(WriteError::ContextIndex {
+            what,
+            index: value,
+            count,
+        });
+    }
+    Ok(value)
+}
+
+/// A non-negative index held as an unsigned value.
+fn relation_u64(value: u64, count: usize, what: &'static str) -> Result<i32, WriteError> {
+    let index = usize::try_from(value).map_err(|_| WriteError::TooLarge(what))?;
+    if index >= count {
+        return Err(WriteError::ContextIndex {
+            what,
+            index: as_i32(index, what)?,
+            count,
+        });
+    }
+    as_i32(index, what)
+}
+
+/// A length as an index the pool's slots can hold.
+fn index_of(index: usize, what: &'static str) -> Result<i16, WriteError> {
+    let index = i32::try_from(index).map_err(|_| WriteError::TooLarge(what))?;
+    as_i16(i64::from(index), what)
+}
+
+/// A number as the container's signed sixteen-bit field.
+fn as_i16(value: i64, what: &'static str) -> Result<i16, WriteError> {
+    i16::try_from(value).map_err(|_| WriteError::TooLarge(what))
+}
+
+/// A length as the container's signed thirty-two-bit field.
+fn as_i32(value: usize, what: &'static str) -> Result<i32, WriteError> {
+    i32::try_from(value).map_err(|_| WriteError::TooLarge(what))
+}
+
+/// A length as the container's unsigned thirty-two-bit field.
+fn as_u32(value: usize, what: &'static str) -> Result<u32, WriteError> {
+    u32::try_from(value).map_err(|_| WriteError::TooLarge(what))
+}
+
+/// The characters a pointer names, copied so the caller does not hold the
+/// image's pointer.
+fn units(pointer: *const u16, length: i32, what: &'static str) -> Result<Vec<u16>, WriteError> {
+    Ok(view(pointer, length, what)?.to_vec())
+}
+
+/// The bytes a pointer names, copied so the caller does not hold the image's
+/// pointer.
+fn bytes(pointer: *const u8, length: i32, what: &'static str) -> Result<Vec<u8>, WriteError> {
+    Ok(view(pointer, length, what)?.to_vec())
+}
+
+/// A slice of an area the image owns.
+///
+/// The image holds every area it points at until it is dropped, so a slice
+/// made here is valid for as long as the image is borrowed.
+fn view<'a, T>(pointer: *const T, count: i32, what: &'static str) -> Result<&'a [T], WriteError> {
+    if count < 0 {
+        return Err(WriteError::Negative(what));
+    }
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if pointer.is_null() {
+        return Err(WriteError::Null(what));
+    }
+    let length = usize::try_from(count).map_err(|_| WriteError::TooLarge(what))?;
+    // SAFETY: the image owns this area and keeps it alive while it is borrowed;
+    // `length` is the count the image records for it.
+    Ok(unsafe { std::slice::from_raw_parts(pointer, length) })
 }

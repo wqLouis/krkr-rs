@@ -20,8 +20,10 @@
 use std::fs;
 use std::path::PathBuf;
 
+use tjs::vm::codegen::ffi::{WriteOptions, write_image};
 use tjs::vm::codegen::opcode::{vm_code_addr, vm_reg_addr};
 use tjs::vm::compile;
+use tjs::vm::runtime::exec::bytecode;
 use tjs::vm::runtime::exec::decode::{self, ArgKind, TailKind};
 
 /// The container's file tag: `TJS2100` and a NUL.
@@ -503,6 +505,63 @@ fn the_compound_and_increment_forms_are_the_references() {
     assert!(
         container.contexts.len() > 1,
         "a class's methods are contexts of their own"
+    );
+}
+
+#[test]
+fn the_writer_reproduces_the_recorded_containers() {
+    // reference/krkr2/cpp/core/tjs2/tjsScriptBlock.cpp:922-1023: the file's
+    // tag, sections, context records and source section are the writer's
+    // contract, and a record that differs from it is a format divergence.
+    for row in record() {
+        // The recorded block names its top-level context `global`; the
+        // record's `name` field is the diagnostic label, not that name.
+        let image = match compile(&row.source, "global") {
+            Ok(image) => image,
+            Err(error) => panic!("{}: the front end refused the script: {error}", row.id),
+        };
+        let options = if row.outputdebug {
+            WriteOptions::with_debug(&row.source)
+        } else {
+            WriteOptions::new(&row.source)
+        };
+        let bytes = match write_image(&image, options) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("{}: the writer refused: {error}", row.id),
+        };
+        assert_eq!(bytes, row.bytes, "{}: the container differs", row.id);
+    }
+}
+
+#[test]
+fn a_perturbed_container_is_refused() {
+    // reference/krkr2/cpp/core/tjs2/tjsByteCodeLoader.cpp:29-64: a file whose
+    // tag, size or code count disagrees with its contents is not a container.
+    let row = row(&record(), "x_add_eq");
+    let mut tag = row.bytes.clone();
+    tag[0] = b'X';
+    assert!(bytecode::load(&tag).is_err(), "a changed tag is refused");
+
+    let mut size = row.bytes.clone();
+    size[8] ^= 1;
+    assert!(
+        bytecode::load(&size).is_err(),
+        "a changed file size is refused"
+    );
+
+    let data_size =
+        u32::from_le_bytes([row.bytes[16], row.bytes[17], row.bytes[18], row.bytes[19]]);
+    let objects = match usize::try_from(data_size) {
+        Ok(size) => size + 12,
+        Err(error) => panic!("the recorded pool size is not a length: {error}"),
+    };
+    assert_eq!(&row.bytes[objects..objects + 4], b"OBJS");
+    let mut count = row.bytes.clone();
+    let at = objects + 76;
+    count[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(
+        bytecode::load(&count).is_err(),
+        "a changed instruction count is refused"
     );
 }
 
