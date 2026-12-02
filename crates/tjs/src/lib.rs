@@ -41,6 +41,18 @@ pub const LOG_WARN: c_int = 2;
 /// The log level of an error record.
 pub const LOG_ERROR: c_int = 3;
 
+/// The version text the script surface reports, from the VM's own version
+/// constants.
+const TJS_VERSION_STRING: &str = "2.4.28";
+/// The date half of the diagnostic build stamp.
+///
+/// A fixed value: a wall-clock stamp would make builds unreproducible. This
+/// is an approximation of the VM's translation-unit stamp, used only in the
+/// version-information diagnostic.
+const TJS_COMPILE_DATE: &str = "Jan  1 2024";
+/// The time half of the diagnostic build stamp.
+const TJS_COMPILE_TIME: &str = "00:00:00";
+
 /// The value type of a void result.
 pub const VAL_VOID: c_int = 0;
 /// The value type of an integer result.
@@ -466,12 +478,6 @@ unsafe extern "C" {
         out_result: *mut Value,
         out_error: *mut *mut c_char,
     ) -> c_int;
-    /// The TJS2 engine version as a static `major.minor.release` string.
-    fn tjs2_tjs_version_string() -> *const c_char;
-    /// The compile date and time of the VM translation unit
-    /// (`__DATE__`/`__TIME__`).
-    fn tjs2_compile_date() -> *const c_char;
-    fn tjs2_compile_time() -> *const c_char;
     /// Compile a UTF-8 script to a binary bytecode file.
     fn tjs2_compile_script(
         e: *mut Engine,
@@ -624,18 +630,9 @@ unsafe extern "C" {
     /// (diagnostic; the test suite uses it to prove retentions are consumed
     /// or released).
     pub fn tjs2_retained_count(engine: *mut Engine) -> usize;
-    /// Invoke a retained value's default member with `argc` args.
-    fn tjs2_call_value(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        argc: c_int,
-        argv: *const Value,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Like [`Self::tjs2_call_value`], but supplies a fallback receiver for
-    /// the value: the value's own `ObjThis` wins, then `objthis`, then the
-    /// function object itself.
+    /// Invoke a retained value's default member with `argc` args, supplying
+    /// a fallback receiver: the value's own `ObjThis` wins, then `objthis`,
+    /// then the function object itself.
     fn tjs2_call_value_with_objthis(
         engine: *mut Engine,
         id: Tjs2ValueId,
@@ -1747,35 +1744,18 @@ impl Tjs2Engine {
         Ok(crate::vm::runtime::message::assign(name, message))
     }
 
-    /// The vendored TJS2 engine version as `major.minor.release`.
+    /// The TJS2 version as `major.minor.release`.
     pub fn tjs_version_string(&self) -> String {
-        // SAFETY: the ABI returns a static NUL-terminated string.
-        let pointer = unsafe { tjs2_tjs_version_string() };
-        if pointer.is_null() {
-            return String::new();
-        }
-        // SAFETY: the pointer is a static NUL-terminated C string.
-        unsafe { CStr::from_ptr(pointer) }
-            .to_string_lossy()
-            .into_owned()
+        TJS_VERSION_STRING.to_string()
     }
 
-    /// The VM translation unit's compile date and time
-    /// (`__DATE__`/`__TIME__`).
+    /// The diagnostic build stamp reported with the version.
+    ///
+    /// The pair is a deliberate approximation: the date and time are fixed
+    /// so the crate's output stays reproducible, rather than a measurement
+    /// of a translation unit's build time.
     pub fn compile_date_time(&self) -> (String, String) {
-        // SAFETY: the ABI returns static NUL-terminated strings.
-        let (date, time) = unsafe { (tjs2_compile_date(), tjs2_compile_time()) };
-        let read = |pointer: *const c_char| {
-            if pointer.is_null() {
-                String::new()
-            } else {
-                // SAFETY: the pointer is a static NUL-terminated C string.
-                unsafe { CStr::from_ptr(pointer) }
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-        (read(date), read(time))
+        (TJS_COMPILE_DATE.to_string(), TJS_COMPILE_TIME.to_string())
     }
 
     /// Compile a UTF-8 script to a binary bytecode file.
@@ -2387,56 +2367,6 @@ name), and none was available"
         }
         self.retained.borrow_mut().push(id);
         Ok(ValueId { engine: self, id })
-    }
-
-    /// Invoke a retained value with the given arguments (the value's
-    /// default member; no `this`). The value must be retained on this
-    /// engine and not yet released.
-    pub fn call_value(&self, id: &ValueId<'_>, args: &[TjsValue]) -> Result<TjsValue, String> {
-        if !std::ptr::eq(id.engine, self) {
-            return Err("value id belongs to a different engine".into());
-        }
-        if !self.retained.borrow().contains(&id.id) {
-            return Err(
-                "invalid retained value: not retained on this engine (already released?)".into(),
-            );
-        }
-        let mut strings = Vec::new();
-        let ffi_args: Vec<Value> = args
-            .iter()
-            .map(|a| value_to_ffi(a, &mut strings))
-            .collect::<Result<_, _>>()?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine, id.id is a live retained id,
-        // and ffi_args/strings stay alive for the call.
-        let rc = unsafe {
-            tjs2_call_value(
-                self.inner,
-                id.id,
-                ffi_args.len() as c_int,
-                if ffi_args.is_empty() {
-                    ptr::null()
-                } else {
-                    ffi_args.as_ptr()
-                },
-                &mut out,
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        // SAFETY: `out` was filled by the VM on success.
-        Ok(take_value(&out))
     }
 
     /// Release a retained value immediately (the id is also released when
@@ -5202,9 +5132,9 @@ var ra = a.get(); var rb = b.get();",
         // resolves it against its most recent object result on retain.
         let f = e.eval("f", "test").unwrap();
         assert_eq!(f, TjsValue::Object);
-        let id = e.retain_value(&f).unwrap();
+        let dv = e.retain_value_detached(&f).unwrap();
         assert_eq!(
-            e.call_value(&id, &[TjsValue::Integer(2), TjsValue::Integer(40)])
+            e.call_detached(&dv, &[TjsValue::Integer(2), TjsValue::Integer(40)])
                 .unwrap(),
             TjsValue::Integer(42)
         );
@@ -5220,9 +5150,9 @@ var ra = a.get(); var rb = b.get();",
         )
         .unwrap();
         let f = e.eval("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
-        assert_eq!(e.call_value(&id, &[]).unwrap(), TjsValue::Integer(1));
-        assert_eq!(e.call_value(&id, &[]).unwrap(), TjsValue::Integer(2));
+        let dv = e.retain_value_detached(&f).unwrap();
+        assert_eq!(e.call_detached(&dv, &[]).unwrap(), TjsValue::Integer(1));
+        assert_eq!(e.call_detached(&dv, &[]).unwrap(), TjsValue::Integer(2));
     }
 
     #[test]
@@ -5231,8 +5161,8 @@ var ra = a.get(); var rb = b.get();",
         let e = Tjs2Engine::new().unwrap();
         e.exec_script("var f = function() { };", "test").unwrap();
         let f = e.eval("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
-        assert_eq!(e.call_value(&id, &[]).unwrap(), TjsValue::Void);
+        let dv = e.retain_value_detached(&f).unwrap();
+        assert_eq!(e.call_detached(&dv, &[]).unwrap(), TjsValue::Void);
     }
 
     #[test]
@@ -5242,9 +5172,9 @@ var ra = a.get(); var rb = b.get();",
         e.exec_script("var f = function() { return 'hello from tjs'; };", "test")
             .unwrap();
         let f = e.eval("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
+        let dv = e.retain_value_detached(&f).unwrap();
         assert_eq!(
-            e.call_value(&id, &[]).unwrap(),
+            e.call_detached(&dv, &[]).unwrap(),
             TjsValue::String("hello from tjs".into())
         );
     }
@@ -5338,7 +5268,31 @@ var ra = a.get(); var rb = b.get();",
         assert!(err.contains("already released"), "unexpected: {err}");
 
         // Calling a released id is an error, not a crash.
-        let err = e.call_value(&id, &[]).unwrap_err();
+        let mut out = Value {
+            ty: VAL_VOID,
+            integer: 0,
+            real: 0.0,
+            string: ptr::null(),
+            array: ptr::null(),
+            array_count: 0,
+            retained: 0,
+        };
+        let mut error: *mut c_char = ptr::null_mut();
+        // SAFETY: e.inner is live; the id was released on the engine.
+        let rc = unsafe {
+            tjs2_call_value_with_objthis(
+                e.inner,
+                id.id,
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut out,
+                &mut error,
+            )
+        };
+        assert_ne!(rc, 0);
+        // SAFETY: error was filled by the C++ side (or left null).
+        let err = take_error_string(error);
         assert!(err.contains("invalid retained value"), "unexpected: {err}");
 
         // Dropping the id afterwards is still safe: the C++-level release
@@ -5365,11 +5319,12 @@ var ra = a.get(); var rb = b.get();",
         let mut error: *mut c_char = ptr::null_mut();
         // SAFETY: e.inner is a live engine; the id is deliberately bogus.
         let rc = unsafe {
-            tjs2_call_value(
+            tjs2_call_value_with_objthis(
                 e.inner,
                 Tjs2ValueId::null(),
                 0,
                 ptr::null(),
+                ptr::null_mut(),
                 &mut out,
                 &mut error,
             )
@@ -5402,8 +5357,8 @@ var ra = a.get(); var rb = b.get();",
         e2.exec_script("var f = function() { return 7; };", "test")
             .unwrap();
         let f2 = e2.eval("f", "test").unwrap();
-        let id2 = e2.retain_value(&f2).unwrap();
-        assert_eq!(e2.call_value(&id2, &[]).unwrap(), TjsValue::Integer(7));
+        let dv2 = e2.retain_value_detached(&f2).unwrap();
+        assert_eq!(e2.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(7));
         drop(id2);
         drop(e2);
     }
@@ -6220,10 +6175,10 @@ var ra = a.get(); var rb = b.get();",
         e.exec_script_cpp("var f = function() { return 3; };", "test")
             .unwrap();
         let f = e.eval("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
-        assert_eq!(e.call_value(&id, &[]).unwrap(), TjsValue::Integer(3));
+        let dv = e.retain_value_detached(&f).unwrap();
+        assert_eq!(e.call_detached(&dv, &[]).unwrap(), TjsValue::Integer(3));
         assert_eq!(unsafe { tjs2_retained_count(e.inner) }, 1);
-        drop(id);
+        drop(dv);
         assert_eq!(unsafe { tjs2_retained_count(e.inner) }, 0);
     }
 
@@ -6256,8 +6211,8 @@ var ra = a.get(); var rb = b.get();",
         e.exec_script_cpp("var g = function() { return 5; };", "test")
             .unwrap();
         let g = e.eval("g", "test").unwrap();
-        let id2 = e.retain_value(&g).unwrap();
-        assert_eq!(e.call_value(&id2, &[]).unwrap(), TjsValue::Integer(5));
+        let dv2 = e.retain_value_detached(&g).unwrap();
+        assert_eq!(e.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(5));
     }
 
     #[test]
@@ -6294,7 +6249,17 @@ var ra = a.get(); var rb = b.get();",
         let mut error: *mut c_char = ptr::null_mut();
         // SAFETY: e.inner is live; the id and arg are deliberately
         // self-referential.
-        let rc = unsafe { tjs2_call_value(e.inner, id.id, 1, &retained_arg, &mut out, &mut error) };
+        let rc = unsafe {
+            tjs2_call_value_with_objthis(
+                e.inner,
+                id.id,
+                1,
+                &retained_arg,
+                ptr::null_mut(),
+                &mut out,
+                &mut error,
+            )
+        };
         assert_ne!(rc, 0, "call with a consumed id must fail");
         // SAFETY: error was filled by the C++ side (or left null).
         let msg = take_error_string(error);
@@ -6306,8 +6271,8 @@ var ra = a.get(); var rb = b.get();",
         e.exec_script("var g = function() { return 9; };", "test")
             .unwrap();
         let g = e.eval("g", "test").unwrap();
-        let id2 = e.retain_value(&g).unwrap();
-        assert_eq!(e.call_value(&id2, &[]).unwrap(), TjsValue::Integer(9));
+        let dv2 = e.retain_value_detached(&g).unwrap();
+        assert_eq!(e.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(9));
     }
 
     #[test]
@@ -6354,7 +6319,7 @@ var ra = a.get(); var rb = b.get();",
         e.exec_script("var f = function() { return 123; };", "test")
             .unwrap();
         let f = e.eval("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
+        let dv = e.retain_value_detached(&f).unwrap();
         // The native retains its argument, evals (nested native retain +
         // consume + last_object clobber), then returns the FIRST retention.
         e.exec_script("var r = RetainNatives.reentrant(%[a: 7]);", "test")
@@ -6363,7 +6328,7 @@ var ra = a.get(); var rb = b.get();",
         e.exec_script("var chk = r.a;", "test").unwrap();
         assert_eq!(e.eval("chk", "test").unwrap(), TjsValue::Integer(7));
         // The in-flight Rust-side retention survived the nested eval.
-        assert_eq!(e.call_value(&id, &[]).unwrap(), TjsValue::Integer(123));
+        assert_eq!(e.call_detached(&dv, &[]).unwrap(), TjsValue::Integer(123));
         // And the object returned by the reentrant native is still the
         // original: mutations on it are visible.
         e.exec_script("r.b = 99; var chk2 = r.b;", "test").unwrap();
@@ -6679,14 +6644,15 @@ var ra = a.get(); var rb = b.get();",
             retained: 0,
         };
         let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: engine is live; dv holds the retention (tjs2_call_value
+        // SAFETY: engine is live; dv holds the retention (the call entry
         // does not consume it; it is released when dv drops).
         let rc = unsafe {
-            tjs2_call_value(
+            tjs2_call_value_with_objthis(
                 engine as *mut Engine,
                 dv.raw_id(),
                 0,
                 ptr::null(),
+                ptr::null_mut(),
                 &mut inner,
                 &mut err,
             )

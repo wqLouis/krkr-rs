@@ -1371,15 +1371,15 @@ extern "C" fn scripts_rehash(
     out: *mut Value,
     out_error: *mut *mut c_char,
 ) -> c_int {
+    // The member map grows itself when an insertion fills it, so there is
+    // no rebuild request to make. The member still answers void, as it does
+    // for every call.
     dispatch(
         engine,
         out,
         out_error,
         "Scripts.rehash",
-        |engine, _services| {
-            engine.do_rehash();
-            Ok(Owned::Void)
-        },
+        |_engine, _services| Ok(Owned::Void),
     )
 }
 

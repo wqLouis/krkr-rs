@@ -276,13 +276,11 @@ fn rehash_due(state: &mut SystemState, tick: u64) -> bool {
     true
 }
 
-/// Request a TJS object rehash when the periodic interval has elapsed.
+/// Record the periodic rehash interval on the frame clock.
 ///
-/// The frame body calls this before its script polls, so a dictionary that
-/// grew past its initial bucket count is rehashed before the next script body
-/// can run against it. The call is cheap; the actual rebuild is deferred to
-/// the next property access on each object. Returns whether the rehash was
-/// requested this frame.
+/// The member map grows itself when an insertion fills it, so the poll has
+/// no rebuild to request: it only reports whether the interval elapsed.
+/// Returns whether the interval elapsed this frame.
 ///
 /// # Errors
 ///
@@ -291,17 +289,12 @@ fn rehash_due(state: &mut SystemState, tick: u64) -> bool {
 /// clock would fire at no defined rate.
 pub fn rehash_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let engine = unsafe { ctx.engine() };
-    // SAFETY: see above.
     let services = unsafe { ctx.services() };
     let tick = frame_clock_ms(services)?;
     let due = {
         let mut state = services.state::<SystemState>();
         rehash_due(&mut state, tick)
     };
-    if due {
-        engine.do_rehash();
-    }
     Ok(due)
 }
 
@@ -2085,6 +2078,9 @@ extern "C" fn prop_version_information(
     // the default `TVPVersionInformation` template (`base/MsgIntfInc.h:5-9`):
     // `%1` is the KiriKiri version, `%2` the TJS2 version, and `%DATE%`/
     // `%TIME%` the build macros (`base/MsgIntf.cpp:136-137`, `166-168`).
+    // The version text names the VM's own version; the build stamp is a
+    // deliberate approximation, fixed by the crate so its output stays
+    // reproducible instead of recording a translation unit's build time.
     let (date, time) = resolved.engine().compile_date_time();
     let tjs_version = resolved.engine().tjs_version_string();
     let version = kirikiri_version_string();
