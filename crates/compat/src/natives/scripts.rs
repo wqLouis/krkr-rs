@@ -43,8 +43,12 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
+
+use api::fs::FsPath;
+use fs::write as write_file;
 
 use crate::engine_api::Storage;
 use tjs::vm::runtime::bridge::SharedGlobals;
@@ -1174,27 +1178,127 @@ extern "C" fn native_compile_storage(
         return report_error(out_error, "Scripts.compileStorage: no storage attached");
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let text = match load_storage_text(unsafe { &*storage }, &name, "", encoding.as_deref()) {
+    let storage = unsafe { &*storage };
+    let text = match load_storage_text(storage, &name, "", encoding.as_deref()) {
         Ok(text) => text,
         Err(error) => return report_error(out_error, &error),
     };
-    match resolved.engine().compile_script(
-        &text,
-        &output,
-        tjs::CompileOptions {
-            isresult,
-            outputdebug,
-            isexpression,
-            name: &name,
-            lineofs: 0,
-        },
-    ) {
+    let destination = match compile_output_path(storage, &output) {
+        Ok(destination) => destination,
+        Err(error) => return report_error(out_error, &format!("Scripts.compileStorage: {error}")),
+    };
+    // The Rust front end compiles a statement block and the engine entry keeps
+    // the result-needed and expression modes. Both write the same container,
+    // so the mode selects which compile entry produces the image.
+    let outcome = if isresult || isexpression {
+        let Some(path) = destination.to_str() else {
+            return report_error(
+                out_error,
+                &format!(
+                    "Scripts.compileStorage: Cannot open storage {output}: the path is not UTF-8"
+                ),
+            );
+        };
+        resolved
+            .engine()
+            .compile_script(
+                &text,
+                path,
+                tjs::CompileOptions {
+                    isresult,
+                    outputdebug,
+                    isexpression,
+                    name: &name,
+                    lineofs: 0,
+                },
+            )
+            .map_err(|error| error.to_string())
+    } else {
+        compile_with_writer(storage, &destination, &output, &text, &name, outputdebug)
+    };
+    match outcome {
         Ok(()) => {
             set_void(out);
             0
         }
         Err(error) => report_error(out_error, &format!("Scripts.compileStorage: {error}")),
     }
+}
+
+/// Resolves a compiled-script destination as a storage name.
+///
+/// A bare name lands below the project directory, an absolute name is used as
+/// named, and an archive or another storage media cannot be written.
+fn compile_output_path(storage: &Storage, name: &str) -> Result<PathBuf, String> {
+    // The `file://.` form names the application directory, so the leading
+    // separator is a domain separator and not a path root.
+    let application_relative = name.starts_with("file://.");
+    let bare = strip_file_media(name);
+    let bare = if application_relative {
+        match bare.strip_prefix('/') {
+            Some(rest) => rest,
+            None => bare,
+        }
+    } else {
+        bare
+    };
+    if bare.is_empty() {
+        return Err(format!("Cannot open storage \"{name}\""));
+    }
+    if bare.contains('>') {
+        return Err("Cannot write to archive".to_string());
+    }
+    if is_drive_path(bare) {
+        return Ok(PathBuf::from(bare));
+    }
+    let prefix = bare
+        .as_bytes()
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if prefix > 0 && bare.as_bytes().get(prefix) == Some(&b':') {
+        return Err(format!("Cannot open storage {name}"));
+    }
+    match storage.local_name(bare) {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => {
+            let path = Path::new(bare);
+            if path.is_absolute() {
+                Ok(path.to_path_buf())
+            } else {
+                Ok(storage.app_dir().join(path))
+            }
+        }
+        Err(error) => Err(format!("Invalid path name {name}: {error}")),
+    }
+}
+
+/// Whether a name is a drive-letter path, which is absolute even where the
+/// host's path rules do not treat it as one.
+fn is_drive_path(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Compiles `text` and writes its container to `destination`.
+fn compile_with_writer(
+    storage: &Storage,
+    destination: &Path,
+    output: &str,
+    text: &str,
+    name: &str,
+    outputdebug: bool,
+) -> Result<(), String> {
+    let image = tjs::vm::compile(text, name).map_err(|error| error.to_string())?;
+    let options = if outputdebug {
+        tjs::vm::codegen::ffi::WriteOptions::with_debug(text)
+    } else {
+        tjs::vm::codegen::ffi::WriteOptions::new(text)
+    };
+    let bytes =
+        tjs::vm::codegen::ffi::write_image(&image, options).map_err(|error| error.to_string())?;
+    write_file(storage.file_system(), &FsPath::host(destination), &bytes)
+        .map_err(|error| format!("Cannot open storage {output}: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,15 +1548,46 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use fs::FileSystem;
     use tjs::Tjs2Engine;
 
-    use super::{describe_failure, error_source_line, script_failure_message};
+    use super::{compile_output_path, describe_failure, error_source_line, script_failure_message};
 
     use crate::CompatHost;
+    use crate::engine_api::Storage;
     use crate::native_util::test_vm_lock;
     use crate::natives::NativeTiming;
+
+    /// A compiled output name resolves below the project directory, which is
+    /// the current storage directory of a script that calls `compileStorage`
+    /// (`reference/krkr2/cpp/core/base/StorageIntf.cpp:165-166`, `:347-367`,
+    /// `:1130-1154`).
+    #[test]
+    fn compiled_output_resolves_below_the_project_directory() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before the epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("krkr-compile-output-{nanos}"));
+        std::fs::create_dir_all(&root).expect("create project directory");
+        let storage =
+            Storage::mount_archives(FileSystem::host(&root), &root, std::iter::empty::<&str>())
+                .expect("mount storage");
+        assert_eq!(
+            compile_output_path(&storage, "out.tjsb").expect("bare output"),
+            root.join("out.tjsb")
+        );
+        assert_eq!(
+            compile_output_path(&storage, "file://./app.tjsb").expect("application output"),
+            root.join("app.tjsb")
+        );
+        let error = compile_output_path(&storage, "data.xp3>out.tjsb")
+            .expect_err("an archive cannot receive a compiled output");
+        assert!(error.contains("Cannot write to archive"), "{error}");
+        std::fs::remove_dir_all(&root).expect("remove project directory");
+    }
 
     /// A bound VM with the compat surface installed, for the timing tests.
     struct Env {
