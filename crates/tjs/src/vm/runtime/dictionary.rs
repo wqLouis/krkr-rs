@@ -1672,6 +1672,24 @@ fn assign_members(destination: &dyn Dispatch, source: &dyn Dispatch) -> Result<(
     }
 }
 
+/// The name an array pair contributes to a dictionary copy.
+///
+/// The pair's name is taken as a text: a text is copied as it is and the empty
+/// value names nothing. Every other kind of pair name is a conversion failure,
+/// with the pair's own value quoted in the message.
+fn array_pair_name(value: Variant) -> Result<TjsString, StructError> {
+    match value {
+        Variant::String(text) => Ok(text),
+        Variant::Void => Ok(TjsString::new()),
+        other => Err(StructError::Members(conversion_error(
+            VariantError::Convert {
+                to: Target::Text.name(),
+                value: other.readable(),
+            },
+        ))),
+    }
+}
+
 /// Copies `source`'s members into `destination`, one shallow copy per value.
 ///
 /// An array source is read as (name, value) pairs; any other object is walked
@@ -1700,10 +1718,7 @@ pub fn assign_into(
         let count = array_count(&**object)?;
         let mut index = 0usize;
         while index < count {
-            let name = array_element(&**object, index)?;
-            let name = name
-                .to_string()
-                .map_err(|error| StructError::Members(conversion_error(error)))?;
+            let name = array_pair_name(array_element(&**object, index)?)?;
             index += 1;
             if index >= count {
                 break;

@@ -409,7 +409,7 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
         if let Some(member) = self.names.get(name) {
             let identity = native_identity(&self.name, name);
             return match self.class.get(*member, &identity) {
-                Some(value) => Ok(named_native_value(name.clone(), value)),
+                Some(value) => Ok(named_native_value(self.name.clone(), name.clone(), value)),
                 None if self.class.needs_instance(*member) => Err(invalid_object_context()),
                 None => Err(ObjectError::MemberNotFound),
             };
@@ -504,7 +504,7 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
             } else {
                 let identity = native_identity(&self.name, name);
                 let value = self.class.get(*member, &identity).unwrap_or(Variant::Void);
-                named_native_value(name.clone(), value)
+                named_native_value(self.name.clone(), name.clone(), value)
             };
             if !callback(name, 0, &value) {
                 return Ok(());
@@ -607,7 +607,19 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
         caller: &mut dyn CallerFrame,
     ) -> Option<Result<Variant, ObjectError>> {
         match (name.is_empty(), caller.receiver()) {
-            (true, Some(receiver)) => Some(self.initialize_base(receiver, argv)),
+            (true, Some(receiver)) => {
+                if self.name.eq_str(DICTIONARY) {
+                    // A script subclass of this class carries the class name
+                    // but gets no native dictionary instance and no
+                    // class-named constructor on the new object.
+                    if !receiver.class_names().contains(&self.name) {
+                        return Some(receiver.add_class_name(&self.name).map(|()| Variant::Void));
+                    }
+                    Some(Ok(Variant::Void))
+                } else {
+                    Some(self.initialize_base(receiver, argv))
+                }
+            }
             (true, None) => Some(self.func_call(name, argv, objthis)),
             (false, _) => None,
         }
@@ -1051,7 +1063,7 @@ impl Class for DateClass {
             return Some(empty_method(identity.clone()));
         }
         if member != DateMember::GetTimezoneOffset {
-            return Some(invalid_context_method(identity.clone()));
+            return Some(refused_method(identity.clone()));
         }
         let zone = self.zone.clone();
         let identity = identity.clone();
@@ -1162,7 +1174,10 @@ fn dictionary_member_call(
     instances: &RefCell<Vec<Weak<Dictionary>>>,
 ) -> Result<Variant, ObjectError> {
     match dictionary_receiver(instances, objthis) {
-        Some(receiver) => member.call(arguments, receiver.as_ref()),
+        Some(receiver) => member.call(arguments, Some(&receiver)),
+        // A failed instance lookup is one of this member's own argument
+        // rules: it runs its name and mode validation without a receiver.
+        None if member == DictionaryMember::LoadStruct => member.call(arguments, None),
         None => Err(dictionary_instance_failure(objthis)),
     }
 }
@@ -1909,6 +1924,8 @@ impl Dispatch for NativeMethod {
 /// call is for, so a refusal is retried as that instance's named member. A
 /// static answers on the first call and never reaches the retry.
 struct NativeMemberView {
+    /// The name of the class the member was read from.
+    owner: TjsString,
     /// The member name a call retry asks the receiver for.
     name: TjsString,
     /// The value the class object published.
@@ -1982,8 +1999,24 @@ impl Dispatch for NativeMemberView {
         self.inner.add_class_name(name)
     }
 
+    fn engine_id(&self) -> Option<crate::Tjs2ValueId> {
+        self.inner.engine_id()
+    }
+
     fn object_id(&self) -> Option<u64> {
         self.inner.object_id()
+    }
+
+    fn is_host_proxy(&self) -> bool {
+        self.inner.is_host_proxy()
+    }
+
+    fn fallback(&self) -> Option<Rc<dyn Dispatch>> {
+        self.inner.fallback()
+    }
+
+    fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
+        self.inner.set_fallback(fallback)
     }
 
     fn mirror_generation(&self) -> Option<u64> {
@@ -1995,6 +2028,15 @@ impl Dispatch for NativeMemberView {
         generation: u64,
     ) -> Result<Option<crate::vm::runtime::object::MirrorChanges>, ObjectError> {
         self.inner.mirror_changes(generation)
+    }
+
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.define_member(name, value, objthis)
     }
 
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
@@ -2027,7 +2069,11 @@ impl Dispatch for NativeMemberView {
         match answer {
             Err(ObjectError::CallNotServed)
                 if name.is_empty()
-                    && let Some(receiver) = objthis =>
+                    && let Some(receiver) = objthis
+                    && receiver
+                        .class_names()
+                        .iter()
+                        .any(|class| class == &self.owner) =>
             {
                 receiver.func_call(&self.name, argv, Some(receiver))
             }
@@ -2049,15 +2095,63 @@ impl Dispatch for NativeMemberView {
     fn context(&self) -> Option<&crate::vm::runtime::exec::ContextObject> {
         self.inner.context()
     }
+
+    fn create_new(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.create_new(name, argv, objthis)
+    }
+
+    fn create_new_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn crate::vm::runtime::object::CallerFrame,
+    ) -> Result<Variant, ObjectError> {
+        self.inner
+            .create_new_with_caller(name, argv, objthis, caller)
+    }
+
+    fn operation(
+        &self,
+        op: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.inner.operation(op, value, objthis)
+    }
+
+    fn prop_get_by_num(
+        &self,
+        index: i64,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.inner.prop_get_by_num(index, flags, objthis)
+    }
+
+    fn prop_set_by_num(
+        &self,
+        index: i64,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.inner.prop_set_by_num(index, flags, value, objthis)
+    }
 }
 
 /// The callable value a class object published, named by the member read.
-fn named_native_value(name: TjsString, value: Variant) -> Variant {
+fn named_native_value(owner: TjsString, name: TjsString, value: Variant) -> Variant {
     match value {
         Variant::Object(closure) => match closure.object() {
             Some(inner) => {
                 let inner = Rc::clone(inner);
-                let view: Rc<dyn Dispatch> = Rc::new(NativeMemberView { name, inner });
+                let view: Rc<dyn Dispatch> = Rc::new(NativeMemberView { owner, name, inner });
                 Variant::Object(Closure::with(Some(view), closure.objthis().cloned()))
             }
             None => Variant::Object(closure),
@@ -2150,13 +2244,6 @@ fn empty_method(identity: TjsString) -> Variant {
 fn refused_method(identity: TjsString) -> Variant {
     method(identity, |_arguments, _objthis| {
         Err(ObjectError::CallNotServed)
-    })
-}
-
-/// A method that refuses an instance member reached on its class object.
-fn invalid_context_method(identity: TjsString) -> Variant {
-    method(identity, |_arguments, _objthis| {
-        Err(invalid_object_context())
     })
 }
 
