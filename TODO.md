@@ -1713,12 +1713,11 @@ page.
 ### 12.1 The runtime half in Rust: what is left, and the order
 
 The front end is Rust (`crates/tjs/src/vm/{lexer,parser,codegen}`) and the
-vendored analyser, grammar and generator are gone. Everything behind the one
-compile seam is still the vendored tree — 30 979 lines across 66 files, plus
-the C ABI shim (`cpp/tjs2_abi.cpp`, 3 917 lines) and
-`cpp/streams.cpp`. The runtime is built bottom up in
-`crates/tjs/src/vm/runtime/`, one part per change, and the part a change
-replaces is deleted from the vendored tree in that same change:
+vendored analyser, grammar and generator are gone. Behind the compile seam,
+the vendored tree holds 30 227 lines across 64 files, plus the C ABI shim
+(`cpp/tjs2_abi.cpp`, 4 488 lines; `cpp/tjs2_abi.h`, 1 047) and
+`cpp/streams.cpp` (1 556). The runtime is in `crates/tjs/src/vm/runtime/`;
+the C++ bodies that the C ABI still needs stay until that crossing goes.
 
 The columns are the ones `docs/arch/l4.md` §8 defines, and this table says
 where each stands. A column is landed when its Rust side is in the tree and
@@ -1731,18 +1730,18 @@ marshals their types by value and pointer (see the note below).
 | C1 the lexer — **landed, body deleted** | `vm/lexer/` | — |
 | C2 the parser — **landed, body deleted** | `vm/parser/` | — |
 | C3 the code generator — **landed, body deleted** | `vm/codegen/` | — |
-| C4 the executor — **128 of 128 instructions, and the Rust executor is the one a script reaches** | `runtime/exec/` (7 600): the frame and its window, the layout table, the arithmetic, the member surface with its two diversions, calls, the context objects, the exception machinery, and `build.rs` — a compiled image becomes a `Block` of code records and context objects, with a constant that names a context resolving to that context's object | `EVAL`/`EEXP` (the compile entry, now ~20 lines on top of the seam), the thirteen string methods a call reaches, and a declared function that can be *called* (a context object answers `CallNotServed`, and the parent link is consumed at build time). **The column is not done until the handle's own entries run it**: what a script reaches is already this executor, and what still runs C++ is the handle's execution entries, the class objects and the retained ids — the order that removes them, and the point after which nothing enters the C++ engine, is `docs/code/tjs/engine.md` §4–§5. **Retiring this column retires the inter-code bridge**, which is what deletes `tjs2_abi`, `tjs2_codegen.h`, the bytecode loader and the rest of the bridge's C++ |
-| C5 the object model and the variant system — **landed in Rust** | `runtime/{string,number,hash,member,variant,octet,octet_pack,object,array,dictionary}.rs` (~8 500), with 9 recorded oracles behind them (2 206 answers) | the pack's `unpack` member through the octet diversion (the module is `runtime/octet_pack.rs` and its 294 recorded answers are committed; the replay is ignored until the diversion lands), the `String` class (825), and the class objects a script constructs (`new Array()` is still the engine's class, and the Rust `Array` serves one call of the 24 names it publishes) — `tjsUtils` owes no rule at all (see below); the order that makes these Rust is `docs/code/tjs/engine.md` §4 |
-| C6 the native dispatch — **started** | `runtime/natives/{math,date,date_parse}.rs` (1 683) with 298 recorded answers, `natives/{random,config}.rs` with 91 more (`Math.RandomGenerator` is the class; `Config` is **not** a native class — the engine answers `undefined` for it and the vendored tree has no `TJS_BEGIN_NATIVE_MEMBERS(Config)` at all, so `tjsConfig.cpp`'s 694 lines are helpers whose `TJS_strtod` is already `runtime/number.rs`, and a game's `Config` is a script dictionary), and `natives/regexp.rs` over the linked regular-expression engine | the `RegExp` class object's registration (its members are in Rust; the class object is still the vendored one), and the move of `compat`'s 74 classes and their instance payloads into the Rust registry — `docs/code/tjs/engine.md` §4, Step 4; `Math`, `Date`, `Exception` and `RandomGenerator` landed, and `Date`'s C++ rule is already cut over, which is what let bison and python3 leave the build |
+| C4 the executor — **128 of 128 instructions, and the Rust executor is the one a script reaches** | `runtime/exec/` (17 835): the frame and its window, the layout table, the arithmetic, the member surface with its two diversions, the string and octet call members, calls, the context objects, the exception machinery, and `build.rs` — a compiled image becomes a `Block` of code records and context objects | what still runs C++ is the handle's execution entries, the class objects and the retained ids — the order that removes them is `docs/code/tjs/engine.md` §4–§5. **Retiring this column retires the inter-code bridge**, which is what deletes `tjs2_abi`, `tjs2_codegen.h`, the bytecode loader and the rest of the bridge's C++ |
+| C5 the object model and the variant system — **landed in Rust** | `runtime/{string,number,hash,member,variant,octet,octet_pack,object,array,dictionary}.rs`, with the recorded oracles behind them | `octet_pack.rs` and the byte string's `unpack` member are served through the call diversion; the engine publishes no `String` class, and `new Array()` is still the engine's class. The Rust registry publishes `Array` and `Dictionary` class objects only on a global with no engine behind it (`runtime/natives/registry.rs:86-163`) — `tjsUtils` owes no rule at all (see below); the order that makes these Rust is `docs/code/tjs/engine.md` §4 |
+| C6 the native dispatch — **landed in Rust, the class objects still in C++** | `runtime/natives/` (`math`, `date`, `date_parse`, `random`, `config`, `regexp`, `exception`, `string`) and the registry's six class objects (`registry.rs:86-163`) | `compat`'s 74 classes and their instance payloads still register through the C++ ABI (`docs/code/tjs/engine.md` §4, Step 4); `Config` is **not** a native class — the engine answers `undefined` for it and the vendored tree has no `TJS_BEGIN_NATIVE_MEMBERS(Config)` at all, so `tjsConfig.cpp` is helpers whose `TJS_strtod` is `runtime/number.rs`, and a game's `Config` is a script dictionary |
 
-A column lands in **changes**, and the change list for the executor is
+A column lands in **changes**, and the modules of the executor are listed in
 `docs/code/tjs/interpreter.md` §6 (frame, decoder, member surface, calls,
-contexts, exceptions, and the two that remain). Those changes are the unit a
-review sees; the column is the unit the design names.
+contexts and exceptions). Those changes are the unit a review sees; the column
+is the unit the design names.
 
 **The safe value surface has no octet kind, and that is a scheduled change.** `TjsValue` carries `Void`/`Integer`/`Real`/`String`/`Object`/`Retained`; an octet answers the typed error at `lib.rs:1052`/`:1062` instead of crossing. The C surface already carries the bytes (`Value::octet_bytes`, `VAL_OCTET`), so the gap is only in the enum — but the enum is matched exhaustively in `crates/vm/src/host.rs`, `crates/vm/tests/host.rs`, `crates/compat/src/event.rs`, `crates/compat/src/natives/async_trigger.rs` and `crates/compat/examples/psb_corpus.rs`, so the kind lands as one change over the whole workspace, not inside a single-crate packet. Until then a bridge path that meets an octet names it and refuses.
 
-**`Date` is a Rust class now, with two approximations recorded rather than hidden.** Its calendar and grammar were ported long ago; the *member table* that makes a script reach it landed with the native registry, so `new Date(...)`, the 17 getters/setters, `parse` and the class-callable `getTimezoneOffset` are Rust. Two gaps are approximations, not unobservable facts: (1) **zone fields are read and written at the zone's standard offset**, where the reference converts per instant through `localtime`/`mktime`, so a DST zone and a pre-first-transition date (LMT) differ - the fixture is pinned to DST-free `JST-9` and cannot see it, so a DST-zone fixture is owed; (2) the **zone offset is read from the host** (`TZ`, `/usr/share/zoneinfo/<name>`, `/etc/localtime`) inside `registry.rs`, which belongs to a host service: Android may have neither path, and then the constructor raises until the composition root supplies the offset.
+**`Date` is a Rust class now, with two approximations recorded rather than hidden.** Its calendar and grammar are Rust; the native registry publishes the class object, so `new Date(...)`, the 17 getters/setters, `parse` and the class-callable `getTimezoneOffset` are Rust. Two gaps are approximations, not unobservable facts: (1) **zone fields are read and written at the zone's standard offset**, where the reference converts per instant through `localtime`/`mktime`, so a DST zone and a pre-first-transition date (LMT) differ - the fixture is pinned to DST-free `JST-9` and cannot see it, so a DST-zone fixture is owed; (2) the **zone offset is read from the host** (`TZ`, `/usr/share/zoneinfo/<name>`, `/etc/localtime`) inside `registry.rs`, which belongs to a host service: Android may have neither path, and then the constructor raises until the composition root supplies the offset.
 
 **`tjsUtils` owes no rule.** Every helper in it that a script can observe already has a Rust home: text comparison and `escape_c` are `runtime/string.rs`, text-to-number and number-to-text are `runtime/number.rs` (with the 1 047-row fixture behind the parse), the octet list form is `octet.rs`'s `Display`, an object's text form and the coercions are `variant.rs`, the save text is `dictionary.rs`, and `sprintf` is `natives/string.rs`. The rest — two lock types, three holders, a vector list, an aligned allocator, the FP-class bits and a debug trace target — has no script surface at all, and dies with the vendored executor.
 
@@ -1762,31 +1761,28 @@ pointer, so it cannot yet be handed a Rust object. Those bodies are deleted with
 R7, in the change that stops the interface existing. A **rule** is the
 exception: the text-to-number rule is a pure function over a text and a length,
 so the vendored parser calls it across the interface, and its 694 lines went at
-the change that proved it.
+the change that proved it; C++ now calls `tjs2_number_parse`.
 
 **Every line of C and C++ in the tree, and what deletes it.** The tracked
-native code is `crates/tjs/cpp/` and nothing else: 39 400 lines. The
+native code is `crates/tjs/cpp/` and nothing else: 38 148 lines. The
 `scripts/fixtures/**/*.cpp` files are inputs to the gate's own self-tests —
 they are never compiled and they stay.
 
 | artifact | lines | gone with |
 |---|---|---|
-| `cpp/tjs2/` — the vendored VM | 32 632 | R2–R6, file by file, each deleted in the change that takes its part |
-| `cpp/tjs2_abi.cpp` + `tjs2_abi.h` | 4 837 | R7: `crates/vm` drives the Rust engine directly and the C surface stops existing |
+| `cpp/tjs2/` — the vendored VM | 30 227 | R7, when the C ABI stops needing the executor's context and builtin classes |
+| `cpp/tjs2_abi.cpp` + `tjs2_abi.h` | 5 535 | R7: `crates/vm` drives the Rust engine directly and the C surface stops existing |
 | `cpp/tjs2_codegen.h` | 331 | R7: the script block image stops crossing a C ABI |
-| `cpp/streams.cpp` | 1 617 | R7: it carries the stream the host hands to `Array.save`/`load`, so it dies with the interface that creates it - there is no script-visible stream class to port |
+| `cpp/streams.cpp` | 1 556 | R7: it carries the compiled VM's stream factories; the Rust host already writes the container |
 | `cpp/hash_order_test.cpp` | 120 | R7: it diagnoses a defect in the C++ member table, and the table it guards only dies with the seam |
 | `cpp/value_bench.cpp` | 379 | the last primitive it shims: a bench shim whose other side is Rust has nothing left to compare |
-| `cpp/tjs2/tjsNumberParse.cpp` | 511 | **landed** |
-| `cpp/tjs2/tjsConfig.cpp`'s `TJS_strtod` | 183 | **landed** |
 
 and the build chain that exists only to compile them: **zig** (the C++
 compiler, and the package manager that fetches fmt, spdlog, boost and
-oniguruma), **libc++** and **libonig**. **bison** and **python3** are gone:
-their only inputs were the date grammar and its word map, and the date rule is
-this repository's own code now, proved by re-recording the calendar's answers
-through the cut-over engine and getting the committed bytes back. Two of those needs have to be replaced rather than
-deleted, and each needs its own oracle first:
+oniguruma), **libc++** and **libonig**. bison and python3 are not build
+inputs: the date grammar and its word map are Rust, proved by the recorded
+calendar answers. One of those needs has a Rust replacement already proved:
+
 
 * **the regular expression engine** (`tjsRegExp.cpp`, 763 lines of C++, over
   Oniguruma) — **the Rust side is landed on a pure-Rust engine, and proved.**
@@ -1806,16 +1802,11 @@ deleted, and each needs its own oracle first:
   C++ until then. The two Oniguruma clones stay rejected on the usage bar —
   `ferroni` 60 000 downloads and `rusty_expressions` 1 300, both first
   published this year.
-* **the date grammar and its word map** (`bison/tjsdate.y` and
-  `script/create_world_map.py`). The whole unit is 800 lines plus a 99-line
-  generator; a ported parser retires bison, a Rust build step retires python3,
-  and calendar arithmetic comes from `jiff` (1.0, pure Rust) or std.
 
 **The scope, decided.** The target is **zero C and C++ sources in this
 repository**: `crates/tjs/cpp/` deleted, `build.rs` and `links = "tjs2"` with
 it, and **zig gone** — the C++ compiler, and the package manager that fetches
-fmt, spdlog, boost and oniguruma, exists only to build those files. Bison and
-python3 go the same way, with the date grammar they serve. **C libraries stay**:
+fmt, spdlog, boost and oniguruma, exists only to build those files. **C libraries stay**:
 FFmpeg, libopus and ALSA are dependencies of the binary, accepted as such
 (`docs/arch/l1.md` §4 for the media backend), and the point of the order is
 that the C++ and its zig chain leave the build before anything else does.
@@ -1823,8 +1814,7 @@ Oniguruma is the one that is already gone from the Rust side and outlives this
 paragraph only as `tjsRegExp.cpp`'s link dependency.
 
 When the last file goes, the toolchain list in `AGENTS.md` §1.2 shrinks to Rust
-plus a C compiler for those libraries — no C++ compiler, no zig, no bison, no
-python3.
+plus a C compiler for those libraries — no C++ compiler and no zig.
 
 **The member map is not the keyed table.** `tTJSCustomObject` does not store
 its members in `tTJSHashTable`: it keeps a power-of-two symbol array with its
@@ -2411,6 +2401,34 @@ an allowlist exemption.
 
 Checked and found *correct* (or correctly inert); changing any of these needs
 new evidence.
+
+* **Engine-side defects: our side is correct, do not "fix" it to match.** Three
+  divergences the differential fuzzers find are defects of the original
+  implementation, recorded here so no worker changes the Rust side to reproduce
+  them by accident.
+
+  *A class object's call answer.* `tTJSNativeClass::FuncCall` never writes the
+  result register (`tjsNative.cpp:305-378`; the tree's copy at
+  `crates/tjs/cpp/tjs2/tjsNative.cpp:390-414`), so what a script reads back is
+  whatever a previous call left there -- probes show `12345`, `-3`, an object
+  from an earlier expression, depending on history. Our executor answers
+  `void`, which is the only defensible answer, and nine native-fuzz findings
+  (`native_fuzz` digest `6d669ddb2b0f49f3`, replays `1:104`, `1:27`, `1:0`,
+  `2:66`, `2:27`, `2:82`, `2:131`, `2:37`, `2:135`) are exactly this and are
+  closed as engine-side.
+
+  *Octet to text.* Converting an octet to text in the original walks a bogus
+  `Release` and dies (`tjsVariant.cpp`, `tjsVariantString.cpp`); every
+  compiled-engine SIGSEGV the executor and object fuzzers report is this one
+  cause, in two unwind contexts. The Rust side raises the conversion refusal the
+  original's own message describes.
+
+  *A `Date` field setter's `-1` sentinel.* The original commits the sentinel
+  into the object's fields before it raises (`tjsDate.cpp:190-213`), so a
+  script that catches the error can observe a half-updated date. Our side
+  reproduces that observable state exactly, because a compatibility emulator
+  shows a script what the original shows it -- the raise included; the
+  arithmetic is already identical.
 
 * **R6** `Font.getTextWidth`/`getTextHeight` are not rotated; only `getEsc*`
   apply the angle. **R7** `System.stayOnTop` is not a reference member. **M4**

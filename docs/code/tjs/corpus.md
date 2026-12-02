@@ -4,19 +4,15 @@ Source: `crates/tjs/examples/corpus_digest.rs`, `crates/tjs/tools/extract_corpus
 `crates/tjs/tests/fixtures/corpus_digest.txt`,
 `crates/compat/examples/psb_corpus.rs` · module `tjs::vm` · L4
 
-Two proof instruments measured the Rust script columns against the C++ ones:
-the **corpus comparison** (the code and the constant images of every script
-of the corpus) and the **adapter's proof** (the two script blocks, field by
-field). Both ran the C++ analyser, grammar and generator beside the Rust
-ones, and both stopped working the moment those were removed: the net went
-with the code it measured.
+The **corpus comparison** checks the code and constant images of every script
+of the corpus, and the **adapter's proof** checks the two script blocks field
+by field. Both records are committed: a check needs no second front end to
+run.
 
-This page is the net that does not. The **fixture** is the digest every
-script of the corpus produced, recorded while the C++ front end was still
-there; the **check** compiles the corpus with the Rust front end and
-compares the digests. The C++ front end is not needed to run the check, and
-the check does not need the C++ front end to be meaningful: it compares the
-Rust front end's output with a recorded result, not with a live one.
+This page is the permanent one. The **fixture** holds the digest every script
+of the corpus produced, and the **check** compiles the corpus with the Rust
+front end and compares the digests. It compares the front end's output with a
+recorded result, not with a live one.
 
 ## 1. The corpus
 
@@ -114,15 +110,12 @@ script the vendored path cannot compile is listed as `skip` — three of the
 279 are: the vendored path raises on them where the Rust front end recovers
 and counts the failure, so the two blocks differ.
 
-The digests were recorded **from the tree's own analyser, grammar and
-generator**, never from the Rust front end. A digest recorded from the front
-end under test would prove nothing: it would only say that the front end
-still does what it did when the fixture was written.
+The digests are a fixed record of the canonical form, not an output of the
+front end under test. A digest recorded from that front end would prove
+nothing: it would only say the front end reproduces itself.
 
-The shipped scripts' digests were recorded through the compile step while the
-tree's own analyser, grammar and generator took it. The generated scripts'
-digests were recorded through the compiler's own path — the same analyser,
-grammar and generator, which the tree carried when the fixture was written
+The shipped scripts' digests come from the compile step; the generated
+scripts' digests come from the compiler's own path
 and which the VM's compile step does not take. The recorder writes the
 canonical form of the block that path compiles, and the digest is the hash of
 that text.

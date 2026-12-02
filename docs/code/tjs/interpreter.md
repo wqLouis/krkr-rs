@@ -726,46 +726,37 @@ and object modules do the work. Everything it needs already exists except where
 | an immutable text, its member hash and its comparison | `runtime/string.rs` (`TjsString`) | landed |
 | the number conversion | `runtime/number.rs` | landed |
 | the byte string | `runtime/octet.rs` | landed |
-| the containers — array, dictionary | — | R4, before this one |
+| the containers — array, dictionary | `runtime/array.rs`, `runtime/dictionary.rs` | landed |
+| the native call members | `runtime/natives/string.rs`, `runtime/natives/regexp.rs` | landed |
 | the debugger hook, the profiler hook | — | not planned here |
-| the disassembler | — | not planned here (`tjsDisassemble.cpp`, 660 lines, is a diagnostic and stays until R7) |
+| the disassembler | — | not planned here (`tjsDisassemble.cpp` is a diagnostic served by the compiled VM) |
 
-### 5.2 The gaps, named
+### 5.2 The gap at the boundary
 
-Six. Each is a decision the interpreter cannot make for itself.
+The object surface the executor needs is on `Dispatch`: `func_call`,
+`create_new`, `operation`, by-number access and the caller-frame forms. Each
+has the base object's refusal — `CallNotServed` for a value that cannot be
+invoked, the not-served answer for an operator — and the executor turns the
+refusal into the script's own error. Closures carry the object identity,
+`invalidate` and validity, and `object_id` supplies the key for a per-site cache.
 
-| # | gap | why it blocks the interpreter | where |
-|---|---|---|---|
-| **G1** | `Dispatch` has no **`func_call`** and no **`create_new`** | a script function *is* a dispatch object, and `CALL`/`CALLD`/`CALLI`/`NEW` are four of the 128 opcodes; without these two entries a function value cannot be invoked, and the interpreter cannot be its own dispatch | `runtime/object.rs`, the trait (8 methods, all member access) |
-| **G2** | `Dispatch` has no **`operation`** entry | `OPPD`/`OPPI`/`OPP` and `INCPD`/`INCPI`/`INCP`/`DECPD`/`DECPI`/`DECP` — 48 of the 128 opcodes — hand a compound assignment to the object; without it they either become a read-modify-write (which changes what a property and a container observe) or cannot be executed | `runtime/object.rs` |
-| **G3** | no **by-number** member entry | an integer subscript goes to `PropGetByNum`/`PropSetByNum`, whose default is the decimal text but which a container overrides (`tjsObject.cpp:144-168`); the port needs the entry so a container can answer an index without building the text | `runtime/object.rs` |
-| **G4** | no **object identity** for a cache site | a per-site cache has to name *which* object it cached, and a `dyn Dispatch` has no id. One monotonically-assigned `u32` per object, carried on `CustomObject`, gives the interpreter the site key. The reference needs no such id only because its cache is a per-name hash hint that any object may be tried against (`tjsVariantString.h:193`) | `runtime/object.rs` |
-| **G5** | `Closure`'s doc says it carries "the object's identity" but the trait is an empty marker | the equality rule compares two objects by pointer (`tjsVariant.cpp:665`), and `INV`/`CHKINV` need `invalidate`/`is_valid` through the closure; the marker has to become the real surface before the interpreter can be written against it | `runtime/variant.rs:35` |
-| **G6** | there is **no throw value on the native boundary** | §4.3: a script throw crossing a native call loses its value and its trace. The interpreter can keep its own throws as values, but the crossing needs one out-parameter on the failure path | `crates/tjs/cpp/tjs2_abi.cpp` |
-
-G1, G2 and G3 are additions to one trait and belong in **one** change that lands
-before the first interpreter packet, because every later packet is written
-against that trait. Each arrives with the base class's own answer for an object
-that does not serve it — `CallNotServed` for a value that cannot be invoked, and
-the not-served answer for an operator — because that *is* the rule: the engine's
-base object serves neither, the executor turns the refusal into the script's own
-error, and an entry that raised something of its own would report a different
-failure than the engine reports. G4 lands with the inline cache (§7.3). G5 is a
-documentation-versus-code mismatch in a landed module and is fixed in the packet
-that first needs it. G6 is the only one that touches the seam, and it is the
-last packet before the C++ executor is deleted.
+One gap remains at the C ABI: a script throw crossing a native call still loses
+its value and its trace. The Rust executor keeps its own throws as values; the
+crossing carries an error code and a message, so the object a script threw is
+not what the far side's `catch` receives. The condition for closing it is a
+call-context crossing that carries the thrown value as a value.
 
 ---
 
-## 6. The packet plan
+## 6. The packets that built the executor
 
-Eight packets, in order, each one provable **without the interpreter being
-complete**. Every packet lands a module, its reference-cited tests, and the
-deletion of the C++ it takes over — or, where the C++ cannot go yet, the
-narrowest possible note in `TODO.md` §12.1 naming what still runs it.
+Eight packets, in order, make up `runtime/exec/`. Each contributes a module and
+its reference-cited tests. The C++ executor is still compiled because the C ABI
+marshals values and retains ids by pointer; `TODO.md` §12.1 records what still
+runs it.
 
-The order is forced by two dependencies: the trait of §5.2 G1–G3 gate
-everything, and the frame gates every opcode.
+The order is forced by two dependencies: the dispatch surface gates everything,
+and the frame gates every opcode.
 
 | # | packet | files | size | what it proves |
 |---|---|---|---|---|
@@ -778,10 +769,10 @@ everything, and the frame gates every opcode.
 | **P5** | **the context objects** — `GLOBAL`, `CHGTHIS`, `ADDCI`, `REGMEMBER`, the class and super-class chain | `runtime/exec/context.rs` | ~450 lines | a top-level function is a method of the object it was declared on; `incontextof` rebinds; `new C()` registers the class's functions on the instance; a class object's member surface falls through its base-class proxies, last base first, and a raise out of a base is a raise rather than a miss |
 | **P6** | **the exception machinery** — `ENTRY`/`EXTRY`/`THROW`, the throw value, the `Exception` object, the trace | `runtime/exec/throw.rs` | ~400 lines | a `try` catches a throw from a nested call, an error from a native and a throw from three frames down; the trace names the chain in unwind order; `eTJSSilent`-shaped failures pass through; the catch's register is an ordinary local |
 
-**Total: about 4 450 lines** of implementation plus tests. The C++ this packet
-set deletes is `tjsInterCodeExec.cpp` (3 117 lines), `tjsInterCodeContext.cpp`
-and `.h` (827), the executing half of `tjs.cpp`, and — at P0b — nothing, because
-P0b *adds* to the seam.
+**Total: about 4 450 lines** of implementation plus tests. The C++ counterparts
+in `crates/tjs/cpp/tjs2/` — `tjsInterCodeExec.cpp`, `tjsInterCodeContext.cpp`
+and `.h`, and the executing half of `tjs.cpp` — are still compiled: the C ABI
+that hands a native a call still runs on them.
 
 ### 6.1 The oracle each packet needs
 
@@ -803,20 +794,19 @@ established. What each record shares is that it outlives the code it was taken
 from: when P6 deletes `tjsInterCodeExec.cpp`, replaying
 `interpreter_throw.txt` still proves the behaviour with no C++ in the loop.
 
-### 6.2 The C++ the packets retire
+### 6.2 What the packets leave in C++
 
-| packet | deletes from `crates/tjs/cpp/tjs2/` |
+| packet | counterpart in `crates/tjs/cpp/tjs2/` |
 |---|---|
-| P0 | nothing (the object model's C++ is already gone) |
-| P1, P2, P3, P4, P5 | nothing on its own — the C++ executor is one file, and a part of it cannot be deleted while the rest runs |
-| P6 | `tjsInterCodeExec.cpp`, `tjsInterCodeContext.cpp`, `tjsInterCodeContext.h`, and the executing half of `tjs.cpp` |
-| P7 (R7, outside this plan) | the C ABI and the C++ tree |
+| P0 | the object model's C++ is still compiled for the C ABI's values and dispatch |
+| P1, P2, P3, P4, P5 | `tjsInterCodeExec.cpp` still executes the image the C ABI hands it |
+| P6 | `tjsInterCodeContext.cpp`, `tjsInterCodeContext.h` and the executing half of `tjs.cpp` remain in the build |
+| P7 (R7, outside this plan) | the C ABI and the C++ tree go together |
 
-That is the honest shape of the deletion: **the executor is one file, so six
-packets of work retire it in one commit.** What each earlier packet retires is a
-*proof*: it lands the fixture that the deletion is checked against. The packets
-are ordered so that by P6 the record set covers every opcode, every access shape
-and every throw path, and the deletion costs the proofs nothing.
+The executor is one compiled file, so its deletion is one change: the record set
+covers every opcode, every access shape and every throw path, and deleting the
+file costs the proofs nothing. What holds the deletion is the C ABI's retained
+ids and native call crossing, not the interpreter.
 
 ---
 
@@ -957,80 +947,62 @@ Two deliberate limits:
 ## 8. The A/B measurement
 
 The bar is the same one the value layer had to clear (`docs/perf.md` §6.5): the
-port must be **faster**, on the same work, at the same optimisation level, with
-the numbers recorded. Interpreter behaviour is coarse-grained enough that a
-single script exercises everything, so the measurement is one run of one script
-on two engines, with **two checksums that must agree**.
+Rust executor must be **faster**, on the same work, at the same optimisation
+level, with the numbers recorded. The harness runs a corpus of short scripts on
+both executors and compares each row's answer across the two sides.
 
-### 8.1 The fixture
+### 8.1 The corpus
 
-One script, in the tree, run against both engines:
-`crates/tjs/tests/fixtures/interpreter_probe.tjs` — **not** in this repository's
-corpus, and not a game's script. It is written for this measurement and holds one
-named function per rule, called once each in a fixed order:
+The scripts live in `crates/tjs/examples/bench.rs`; `--list` names them. Each
+declares a function called `vmTarget` whose body is a loop, so a measured pass
+is the executor and the call frame rather than the clock and the setup. The
+corpus covers the operators, comparison and the flag rules, text, array and
+dictionary access, calls and properties, a `try`/`catch` around a throw,
+globals, index scans and number conversion. `--script` adds a file with the
+same shape to a run.
 
-| group | what it covers |
-|---|---|
-| `arith` | every arithmetic and bitwise operator, on integer / real / string operands, including the division-by-zero and the coercion paths |
-| `cmp` | every comparison, on both sides of the string/number boundary, plus `typeof` of each result |
-| `member` | the six access shapes of §3.4 on a plain object, a dictionary, a string, an octet and a property |
-| `call` | recursion, a method call, `new`, `...` pass-through, the collapse parameter, and `fatExpand` |
-| `scope` | a top-level function's receiver, `incontextof`, `super`, a class's member registration |
-| `throw` | a nested `try`, a caught error, a caught value, a rethrow, and a throw from three frames down |
-| `loop` | one hot loop over a dictionary, one over an array, one over local integers — the shapes §7.3's cache is for |
+Each row's answer is one number from `vmTarget`. The JSON record keeps the two
+sides' timings and every pass beside the answer, so a row can be re-derived
+without trusting the printed ratio.
 
-The script's output is **canonical and total**: one line per observation,
-`id<TAB>kind<TAB>text`, no ordering that depends on a pointer, no timing.
+### 8.2 The answer check
 
-### 8.2 The two checksums
-
-| checksum | what it is | what a disagreement means |
-|---|---|---|
-| the **answers** | the transcript above, hashed line by line, with the first differing line reported | a behavioural divergence, and the line names the rule |
-| the **trace** | a digest of the executed instruction stream: per instruction, the opcode, the *relative* ip step, and the register operands' kinds — never a pointer and never a value | a divergence in *control flow* that the answers do not show: a missed jump, a reordered argument list, a `try` that unwound one block too many |
-
-The trace checksum is the sharper one and it is only possible because the two
-engines run the **same code stream**: the Rust generator produces the block, and
-both engines execute that same image. So the ip sequence is a well-defined
-number and the two must agree instruction for instruction.
-
-Both engines are driven over the same image through the same entry, so the only
-difference measured is the executor:
+Both sides compile the same script with the Rust front end and run `vmTarget`
+through the same engine entry; the only difference measured is the executor. A
+row whose two sides answer different numbers is printed as `DIFFER` and fails
+the run, even when the timing record was written.
 
 ```sh
-# answers + trace, vendored executor, into a record
-cargo run -p tjs --release --example interpreter_ab -- --engine vendored \
-    > /tmp/ab_vendored.txt
-# answers + trace, Rust interpreter
-cargo run -p tjs --release --example interpreter_ab -- --engine rust \
-    > /tmp/ab_rust.txt
-cmp /tmp/ab_vendored.txt /tmp/ab_rust.txt
+cargo build --release -p tjs --example bench
+target/release/examples/bench --pin 6 --json /tmp/bench.json
 ```
+
+`--warmup` passes are discarded and `--runs` passes are timed alternately —
+Rust side first, compiled VM second — in each repetition. The profile is part
+of the measurement: the vendored tree follows it, and `TJS2_OPT` overrides it.
 
 ### 8.3 The acceptance bar
 
-Five conditions, all of which must hold. **The checksums agreeing is the
+Four conditions, all of which must hold. **The answers agreeing is the
 correctness gate; the time is the shipping gate; neither substitutes for the
 other.**
 
-1. **The answers and the trace are identical** on the probe script. Not
-   "equivalent": byte-identical, including the first differing line when they
-   are not.
+1. **Every row's answer agrees** between the two executors. The harness fails a
+   `DIFFER` row before its timing can be read as a result.
 2. **The corpus agrees.** The game's own scripts run headless for a fixed frame
    count on both engines, and the frame body's observable output is hashed: the
    log lines, the values the script reads back, and the render command stream the
    compatibility surface produces. The corpus is the set
    `crates/tjs/tools/extract_corpus.py` writes, and the check is the corpus
-   digest's shape (`docs/code/tjs/corpus.md`). A game title's startup is the
-   real bar, because that is where the opcode mix stops being the probe's.
-3. **The interpreter is faster** on the probe script and on the startup:
-   whole-run wall clock, and per-opcode nanoseconds from the interpreter's own
-   counter, both reported. The method and the fairness caveats are
-   `docs/perf.md` §6.5 — same build level on both sides, warm-up discarded,
-   best of three, and the load average reported with the numbers. A ratio within
-   a few percent of 1.0 is a wash, not a win.
-4. **The C++ executor is deleted** in the same change, and the records of §6.1
-   still replay with no C++ in the loop.
+   digest's shape (`docs/code/tjs/corpus.md`).
+3. **The interpreter is faster** on the corpus and on the startup: whole-run
+   wall clock, with the minimum or median of the measured passes recorded beside
+   every pass. The method and the fairness caveats are `docs/perf.md` §6.5 —
+   same build level on both sides, warm-up discarded, and the load average
+   reported with the numbers. A ratio within a few percent of 1.0 is a wash,
+   not a win.
+4. **The C++ executor is deleted** when the C ABI no longer needs it, and the
+   records of §6.1 still replay with no C++ in the loop.
 
 A further condition is the one that costs the most if it is skipped: **the
 memory and the frame budget do not regress**. The vendored executor enters a
@@ -1056,10 +1028,9 @@ has changed.
   writer's, not the interpreter's, and it is inherited — the port must decide
   whether to reproduce it or to record it as an approximation with its
   reference gap.
-* **A stack of handler records instead of one host frame per `try`.** §4.2
-  argues it is the faster shape; whether it is observationally identical is the
-  one design question the exception packet has to answer with a measurement, not
-  an argument.
+* **A stack of handler records instead of one host frame per `try`.** The Rust
+  executor keeps one interpreter frame per script frame (`runtime/exec/throw.rs`);
+  §4.2 names the measured recursion depth that keeps the language's limit.
 
 ---
 

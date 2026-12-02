@@ -7,17 +7,17 @@ objects that hold its members, and the contexts that execute its code. The
 front end beside it — the lexer, the parser and the code generator — turns
 script text into intermediate code; this module is the machine that runs it.
 
-The runtime is built **bottom up, one part per change**, and each part is
-deleted from the vendored tree in the change that takes it over. What is here
-today is the **value layer**; the variant, the object model, the interpreter
-and the builtin natives follow, in the order `TODO.md` §12.1 records.
+The runtime is here in full: the value and object model, the containers, the
+executor, the builtin natives and the script entry. The Rust executor is the
+one a script reaches through `crates/vm` and through `compat`'s `ScriptScope`;
+`Tjs2Engine::exec_script` still dispatches to the compiled VM, and the class
+objects, retained ids and native instance payloads still live in the C++ engine
+(`docs/code/tjs/engine.md` §3).
 
-The text-to-number rule has already been taken over: `tjsNumberParse.cpp` and
-the `TJS_strtod` it exported are deleted, and the five place the C++ side
-converted text reads this module through one C entry. Everything else of the
-vendored runtime still runs, met at the one compile seam
-(`docs/code/tjs/seam.md`); a part lands here proven first, and only then is the
-code it replaces removed.
+The text-to-number rule is taken over: the C++ calls this module through
+`tjs2_number_parse`. The front end and the runtime meet at one compile seam
+(`docs/code/tjs/seam.md`), and the compiled VM executes the image that seam
+produces.
 
 ---
 
@@ -33,10 +33,10 @@ code it replaces removed.
 | the octet | `runtime/octet.rs` | the byte-sequence value |
 | the object | `runtime/object.rs` | the custom object, its member records and the dispatch a member access goes through |
 | the containers | `runtime/{array,dictionary}.rs` | the array's index space of its own, the dictionary's must-exist policy, and the struct text a dictionary writes |
-| the interpreter | `runtime/exec/` | the frame and its register window, the instruction layout table, the arithmetic and member instructions, and the operators |
+| the interpreter | `runtime/exec/` | the frame and its register window, the instruction layout table, the arithmetic and member instructions, the calls, the context objects and the exception machinery |
 | the engine adapter | `runtime/bridge/` | an object the engine owns, seen as a dispatch object, and the values that cross between the two object models |
 | the script entry | `runtime/engine.rs` | text in, the top-level context out: compile, build, run, and the value an answer crosses as |
-| the built-in classes | `runtime/natives/` | `Math`'s functions and constants, `Date`'s calendar and text grammar, and `RegExp`'s members over the linked regular-expression engine |
+| the built-in classes | `runtime/natives/` | `Math`, `Date`, `Exception`, `RandomGenerator`, `RegExp`, the text and octet member tables, and the configuration helpers; the registry publishes six class objects |
 | the measurement | `runtime/bench.rs` | the A/B harness against the vendored primitives; `#[cfg(test)]`, `#[ignore]`d |
 
 The module denies `unsafe`: a value owns its storage and is borrowed or
@@ -155,8 +155,10 @@ the conversion error is a typed error here too. The same is true of the
 default-value protocol the vendored header declares — nothing in the engine
 calls it, so nothing here implements it.
 
-The octet is the byte-sequence member of the variant. The octet *object* — its
-index space and its streams — belongs to the containers, and is not here yet.
+The octet is the byte-sequence member of the variant. Its `unpack` member is
+served by the call diversion in `runtime/natives/string.rs`, and `Array.pack`
+reads `runtime/octet_pack.rs`; the engine publishes no `Octet` class object, so
+there is no class surface to port.
 
 ### 2.6 The object
 
@@ -177,10 +179,12 @@ answers an error instead of creating, ignore-property skips the getter and the
 setter, hidden and static are reported by the enumeration, and enum-no-value
 retrieves nothing and calls no getter.
 
-What is deliberately absent: the call mechanics. A call is the interpreter's,
-not an object method, and a trait method nothing implements is dead API. A
-property whose call is not served falls back to the member's value, which is
-the engine's rule for a getter that exists but does not answer.
+The call mechanics are on the dispatch trait: `func_call`, `create_new`,
+`operation`, by-number access and the caller-frame forms are implemented by
+closures, contexts and containers. A value whose call is code is run by the
+machine, which asks the object for its context first. A property whose call is
+not served falls back to the member's value, which is the engine's rule for a
+getter that exists but does not answer.
 
 ## 3. The two proofs
 
@@ -236,21 +240,22 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
 
 ## 4. What the layer does not do yet
 
-The interpreter, and the builtin natives. A `Dictionary`'s members are not on
-an instance at all: asked of an instance, `saveStruct`, `clear`, `assign` and the
-rest are `undefined`, and asked of the class they are functions — so those statics
-belong to the packet that gives a native class its static members. The octet object and
-the stream class that a first plan put under the containers do not exist in the
-engine — asked directly, it answers `Member "Octet" does not exist` for both
-`typeof Octet` and `new Octet()`, and the same for `Stream` — so there is no such
-surface to port, and the octet value is all there is. The order, and what each part
-deletes, is `TODO.md` §12.1.
+The Rust side owns values, objects, containers, execution and the builtin
+native rules. What it does not own is the crossing: the class objects a script
+constructs, the retained ids and native instance payloads compat holds, and the
+handle's own execution entries still belong to the compiled VM (`docs/code/tjs/engine.md`
+§3–§5). The bytecode writer and the disassembler have no Rust implementation,
+and the member map grows its buckets on insertion instead of a rehash magic
+(`runtime/member.rs`, `tests/rehash_growth.rs`). The engine publishes no `Octet`
+or `Stream` class, so there is no class surface to port for either; the octet
+value and the `StreamHost` members are all there is. The order, and what each
+part deletes, is `TODO.md` §12.1.
 
 The vendored bodies of the variant and the object **are still in the tree** and
 die with the seam, not with the Rust half: their types cross the C interface by
 value — a variant as a C struct, an object as a pointer — so the vendored side
 cannot call the Rust one until that interface itself is replaced. The one rule
 cut over the other way is the text-to-number rule, because it is a pure
-function; its 694 lines are already gone. The remaining count and the file list
-live in `TODO.md` §12.1 rather than here, so that a deletion has one place to
-be recorded.
+function; its C++ body is gone and the C++ calls `tjs2_number_parse`. The
+remaining count and the file list live in `TODO.md` §12.1 rather than here, so
+that a deletion has one place to be recorded.

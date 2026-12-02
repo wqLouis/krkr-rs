@@ -3,7 +3,7 @@
 Source: `crates/tjs/src/lib.rs`, `crates/tjs/cpp/` · crate `tjs` · the L4 anchor
 
 `crates/tjs/cpp/` is the last non-Rust code in the workspace, and the only
-thing that needs a C++ compiler. It is **38 190 lines**:
+thing that needs a C++ compiler. It is **38 148 lines**:
 
 | part | files | lines |
 |---|---|---|
@@ -43,7 +43,7 @@ production entry the header describes but `lib.rs` does not declare (§2.7).
 | production entries reaching C++ | **54** (53 + `tjs2_register_native_builtin_static_members`) |
 | `tjs2_*` definitions in the four shim `.cpp` files | 88 |
 | … defined and declared by nothing in Rust | 18 (all C++-internal, §2.7) |
-| call sites, the five heaviest wrappers | 428 (`set_member` 133, `member` 104, `retain_object_arg` 101, `duplicate_retained` 45, `call_member` 45) |
+| call sites, the five heaviest wrappers | 403 (`set_member` 132, `member` 101, `retain_object_arg` 80, `duplicate_retained` 45, `call_member` 45) |
 
 The brief that opened this page said "67 entry points"; the tree said 71 in
 `lib.rs` and 75 in the workspace when the census was taken, and the table above
@@ -128,24 +128,20 @@ is named; `rt` counts call sites inside the Rust runtime
 
 | entry | C++ | wrapper | callers | what it does |
 |---|---|---|---|---|
-| `tjs2_eval` | `:2235` (`eval_decoded` `:2193`) | `eval_with_context_result` | **7** production sites left after step 2: `eval_retained` 6 + `eval_retained_with_context` 1 (4 blocked, 3 conditional); the other 21 expression sites call the Rust entry; plus 17 examples | `tTJS::EvalExpression` → the C++ script cache → the C++ executor, which runs the image the Rust front end built |
-| `tjs2_exec_script` | `:2164` (`exec_script_decoded` `:2109`) | `exec_script_cpp_with_context` (reached by both `exec_script` and `exec_script_cpp`), `exec_script_discard_cpp`, `exec_script_retained_cpp_with_context` | **8** in `src` (the natives that run text through the handle, e.g. `dirlist`, `json`, `save_struct`), plus 37 test/oracle files on the `_cpp` names | The compiled VM's script entry |
+| `tjs2_eval` | `:2235` (`eval_decoded` `:2193`) | `eval_with_context_result` | **8** production sites: `eval_retained` 7 + `eval_retained_with_context` 1 (5 blocked, 3 conditional); the other expression sites call the Rust entry; plus test/example callers | `tTJS::EvalExpression` → the C++ script cache → the C++ executor, which runs the image the Rust front end built |
+| `tjs2_exec_script` | `:2164` (`exec_script_decoded` `:2109`) | `exec_script_cpp_with_context` (reached by `exec_script`, `exec_script_cpp` and `exec_script_retained_cpp_with_context`), `exec_script_discard_cpp` | **8** handling scripts plus 1 discard site in `src` (the natives that run text through the handle, e.g. `dirlist`, `json`, `save_struct`), plus test/oracle files on the `_cpp` names | The compiled VM's script entry |
 | `tjs2_compile_script` | `:2290` | `compile_script` | 1 (`Scripts.compileStorage`, `natives/scripts.rs`) | `tTJS::CompileScript` → `tTJSScriptBlock::Compile` + `ExportByteCode`, writing a `TJS2100` container to a storage |
 | `tjs2_dump` | `:2352` | `dump` | 1 (`Scripts.dump`) | `tTJS::Dump` → `tjsDisassemble.cpp` prints every live script block |
 | `tjs2_do_gc` | `:2392` | `do_gc` | 2 (`System.doCompact` at level ≥ 5, and the idle `compact_poll`) | `tTJS::DoGarbageCollection` (variant-stack compact + string-heap compact) plus an ABI-side stack compact |
-| `tjs2_do_rehash` | `:2386` | `do_rehash` | 2 (`Scripts.rehash`, and `rehash_poll`'s per-frame housekeeping) | Sets the "rebuild" magic every object checks on its next member access |
-| `tjs2_tjs_version_string` | `:2277` | `tjs_version_string` | 1 (`System.getAboutString`) | The `TJS_VERSION` macro of the translation unit |
-| `tjs2_compile_date` | `:2286` | `compile_date_time` | 1 (`System.getAboutString`) | `__DATE__` of the translation unit |
-| `tjs2_compile_time` | `:2288` | `compile_date_time` | 1 (`System.getAboutString`) | `__TIME__` of the translation unit |
+| `tjs2_tjs_version_string` | `:2277` | no Rust declaration | 0 | The C++ export is unreached; `Tjs2Engine::tjs_version_string` (`lib.rs:1749`) answers the crate's version text |
+| `tjs2_compile_date` | `:2286` | no Rust declaration | 0 | The C++ export is unreached; `Tjs2Engine::compile_date_time` (`lib.rs:1758`) answers a fixed stamp |
+| `tjs2_compile_time` | `:2288` | no Rust declaration | 0 | The C++ export is unreached; the stamp is in `lib.rs:41-56` |
 
 Both executor entries are on the compiled VM in this base: `exec_script` and
-the seven remaining `eval_retained` sites run a C++ block; the 21
-expression sites moved in step 2 run the Rust executor. The Rust executor is
-reachable as `exec_script_rust`,
-`exec_script_discard_rust`, `exec_script_retained_rust_with_context` and
-through `Scripts.execStorage`; the differential tools and the oracle recorders
-drive the `_cpp` names, which are aliases of the same entries. §4 step 2 is the
-move back.
+the eight remaining eval sites run a C++ block. `Tjs2Engine::exec_script_rust`,
+`exec_script_discard_rust` and `exec_script_retained_rust_with_context` reach
+the Rust executor, as do `ScriptScope::evaluate` and `Scripts.execStorage`; the
+differential tools and the oracle recorders drive the `_cpp` names.
 
 Both `tTJS::ExecScript` and `tTJS::EvalExpression` route through
 `tTJSScriptCache` (`tjsScriptCache.cpp:37`, `:75`), so **the C++ script cache
@@ -171,19 +167,19 @@ Reference anchors: `tTJSCustomObject::CreateNew`
 
 | entry | C++ | wrapper | callers | what it does |
 |---|---|---|---|---|
-| `tjs2_register_native_class_ex` | `:2790` | `register_native_class` | 1 (`ctx.rs`) | Builds the class object: a `tjs2_native_method_dispatch` per method and `tjs2_native_property_dispatch` per property (`:440`–`:1033`), set on the global's class member |
-| `tjs2_register_native_class_instance` | `:2883` | `register_native_class_instance` | 1 (`ctx.rs`) | A `tTJSNativeInstance` subclass carrying a `tjs2_native_instance` payload, plus an auto `finalize` and the class id in `native_instance_class_ids` (`:74`) |
-| `tjs2_register_native_static_members` | `:2993` | `register_native_static_members` | 1 (`ctx.rs`) | Attaches class-level members to an already-registered class |
-| `tjs2_register_native_instance_members` | `:3045` | `register_native_instance_members` | 1 (`ctx.rs`) | objthis-only members on an existing class, including a builtin such as `Array`/`Dictionary` (the `save_struct` plugin's `toStructString` path) |
-| `tjs2_register_native_builtin_static_members` | `:3146` | *(declared in `crates/compat/src/native_util.rs:341`)* | 1 (`native_util.rs`) | `TJS_STATICMEMBER` objthis members on a builtin class object — the only production entry declared outside `lib.rs` |
+| `tjs2_register_native_class_ex` | `:2884` | `register_native_class` | 1 (`ctx.rs`) | Builds the class object: a `tjs2_native_method_dispatch` per method and `tjs2_native_property_dispatch` per property (`:440`–`:1033`), set on the global's class member |
+| `tjs2_register_native_class_instance` | `:2977` | `register_native_class_instance` | 1 (`ctx.rs`) | A `tTJSNativeInstance` subclass carrying a `tjs2_native_instance` payload, plus an auto `finalize` and the class id in `native_instance_class_ids` (`:74`) |
+| `tjs2_register_native_static_members` | `:3087` | `register_native_static_members` | 1 (`ctx.rs`) | Attaches class-level members to an already-registered class |
+| `tjs2_register_native_instance_members` | `:3139` | `register_native_instance_members` | 1 (`ctx.rs`) | objthis-only members on an existing class, including a builtin such as `Array`/`Dictionary` (the `save_struct` plugin's `toStructString` path) |
+| `tjs2_register_native_builtin_static_members` | `:3240` | *(declared in `crates/compat/src/native_util.rs:341`)* | 1 (`native_util.rs`) | `TJS_STATICMEMBER` objthis members on a builtin class object — the only production entry declared outside `lib.rs` |
 | `tjs2_get_native_instance` | `:2440` | `native_instance_payload` | **21** | `NativeInstanceSupport(TJS_NIS_GETINSTANCE)` then `GetNativePtrForLookup()` — the invalidated-but-alive lookup the `native-instance-lookup` gate guards |
 | `tjs2_make_native_function` | `:2798` | `make_native_function` | 0 `compat`, **1 rt** (`bridge/mod.rs`) | Publishes a Rust callable as a TJS function object whose destructor runs `release(host)` exactly once; a retained `objthis` id gives the value its receiver |
 | `tjs2_get_class_names` | `:2472` | `class_names` | 5 | A retained TJS `Array` of the object's class names |
 | `tjs2_add_class_name` | `:2544` | `add_class_name` (private) | 0 `compat`, **2 rt** (`bridge/mod.rs`: an anchor's names, and a class added to a value) | Appends one class name to a TJS object |
 | `tjs2_set_class_display` | `:2590` | `set_class_display` (private) | 0 `compat`, **1 rt** (`bridge/mod.rs`: an anchor's class display) | Names the class the object's text form carries, as an instance creation names the class of the object it built |
 | `tjs2_set_object_type` | `:2633` | `set_object_type` (private) | 0 `compat`, **1 rt** (`bridge/mod.rs`: a published callable's type) | Sets the object's type text verbatim; an empty text clears the bracket |
-| `tjs2_enum_members` | `:2590` | `enum_members` | 4 (`kag/mod.rs`), 1 rt (`bridge/mod.rs`, an ordered walk over a handle) | A retained TJS `Array` of the object's member names, read with the `TJS_IGNOREPROP` and `TJS_ENUM_NO_VALUE` flags |
-| `tjs2_set_call_missing` | `:2660` | `set_call_missing` | 1 (`Scripts.setCallMissing`) | `ClassInstanceInfo(TJS_CII_SET_MISSING, "missing")` |
+| `tjs2_enum_members` | `:2676` | `enum_members` | 4 (`kag/mod.rs`), 1 rt (`bridge/mod.rs`, an ordered walk over a handle) | A retained TJS `Array` of the object's member names, read with the `TJS_IGNOREPROP` and `TJS_ENUM_NO_VALUE` flags |
+| `tjs2_set_call_missing` | `:2746` | `set_call_missing` | 1 (`Scripts.setCallMissing`) | `ClassInstanceInfo(TJS_CII_SET_MISSING, "missing")` |
 
 ### 2.4 The retained-value entries — 24 entries, and the wall
 
@@ -195,38 +191,44 @@ one.
 
 | entry | C++ | wrapper | callers | what it does |
 |---|---|---|---|---|
-| `tjs2_retain_value` | `:3218` (via `retain_variant` `:1909`) | `retain_value`, `retain_value_detached`, `retain_null`, `retain_object_arg_raw` | **101** (`retain_object_arg` 80, `retain_value_detached` 19, `retain_null` 2) | Resolves a `tjs2_value` — an OBJECT against its per-argument handle or `last_object` — and stores a copy under a new id |
-| `tjs2_retain_object` | `:3316` | `retain_object_detached` | 34 | The same for a raw `iTJSDispatch2*` |
-| `tjs2_get_global` | `:3337` | `global_object` | 6 | `tTJS::GetGlobal` as a retained id |
-| `tjs2_retain_retained_id` | `:3355` | `duplicate_retained` | **45** | A second id for a value already held, so a consuming call does not consume the caller's |
-| `tjs2_canonical_retained_id` | `:3271` | `find_retained_id` (private) | 0 `compat`, 1 rt | The id the map already holds for the same value (identity by value, `tjs2_same_value` `:3242`) |
-| `tjs2_release_value` | `:3381` | `release_value`, `release_retained` | 0 direct — every release goes through it (each `DetachedValue`/`ValueId` drop, engine teardown) | Erases the id; idempotent; a release can run a script `finalize` that re-enters |
-| `tjs2_invalidate_retained` | `:3397` | `invalidate_retained` | 6 (`menu_item`, `sound` ×2, `visual/window` ×3) | Runs the script `finalize` and marks the object invalid, keeping the class id |
-| `tjs2_invalidate_error_message` | `:3438` | `invalidate_retained` | 6 (same sites) | The finalizer's own message |
-| `tjs2_retained_count` | `:3372` | `retained_count` | 0 prod; 3 unit-test fns + `tests/prop_default.rs` | The map's size — a leak diagnostic |
-| `tjs2_call_value` | `:3542` (`_impl` `:3452`) | `call_value` | **0 anywhere** | Calls a retained value's default member |
-| `tjs2_call_value_with_objthis` | `:3549` | `call_detached_with_objthis` | 13 (`call_detached` 12 + 1) | The same with a fallback receiver |
-| `tjs2_call_value_with_objthis_retained` | `:3556` | `call_value_answer` (private) | 0 `compat`, 1 rt | The same, retaining an object answer |
-| `tjs2_prop_get` | `:3788` | `member`, `member_ignore_prop`, `member_read` (`member_raw`) | **104** (`member` 98, `member_ignore_prop` 1, `member_read` 5) | `PropGet` through the class chain with a TJS flag set |
-| `tjs2_prop_set` | `:3853` | `set_member`, `set_member_with_flags`, `set_member_octet` | **133** (`set_member` 132 + 1) | `PropSet` with a flag set (`TJS_MEMBERENSURE` and friends) |
-| `tjs2_prop_delete` | `:4068` | `delete_member` | 7 | `DeleteMember`; an absent member is `TJS_E_MEMBERNOTFOUND` |
-| `tjs2_is_instance_of` | `:4122` | `is_instance_of` | 0 `compat`, **2 rt** (`bridge/mod.rs` — the `"Property"` test and a handle's class question) | `IsInstanceOf` |
-| `tjs2_is_valid` | `:4173` | `is_valid` | 1 (`native_util.rs`), 2 rt (`bridge/mod.rs`) | `IsValid`: whether an invalidated object is still usable |
-| `tjs2_set_arg` | `:4216` | `set_arg` | 1 (`visual/window.rs`) | Writes the caller's own out-parameter slot through `param_stack` (`:100`) |
-| `tjs2_call_member` | `:3659` (`_impl` `:3574`) | `call_member` | **45** | Member lookup through the class chain, then `FuncCall` |
-| `tjs2_call_member_retained` | `:3666` | `call_member_answer` (private) | 0 `compat`, 1 rt | The same, retaining an object answer |
-| `tjs2_create_new_named` | `:3770` | `create_new_answer` (private) | 0 `compat`, 1 rt | `CreateNew` through a named member with a retained receiver |
-| `tjs2_new_array` | `:3917` | `new_array` | 5 | A fresh TJS `Array`, retained |
-| `tjs2_new_dictionary` | `:3956` | `new_dictionary` | 1 (`natives/construct.rs`) | A fresh TJS `Dictionary`, retained |
-| `tjs2_array_add` | `:3997` | `array_add`, `array_add_octet` | 9 | `Array.add` |
+| `tjs2_retain_value` | `:3312` (via `retain_variant` `:1909`) | `retain_value`, `retain_value_detached`, `retain_null`, `retain_object_arg_raw` | **101** (`retain_object_arg` 80, `retain_value_detached` 19, `retain_null` 2) | Resolves a `tjs2_value` — an OBJECT against its per-argument handle or `last_object` — and stores a copy under a new id |
+| `tjs2_retain_object` | `:3410` | `retain_object_detached` | 34 | The same for a raw `iTJSDispatch2*` |
+| `tjs2_get_global` | `:3431` | `global_object` | 6 | `tTJS::GetGlobal` as a retained id |
+| `tjs2_retain_retained_id` | `:3449` | `duplicate_retained` | **45** | A second id for a value already held, so a consuming call does not consume the caller's |
+| `tjs2_canonical_retained_id` | `:3365` | `find_retained_id` (private) | 0 `compat`, 1 rt | The id the map already holds for the same value (identity by value, `tjs2_same_value` `:3242`) |
+| `tjs2_release_value` | `:3475` | `release_value`, `release_retained` | 0 direct — every release goes through it (each `DetachedValue`/`ValueId` drop, engine teardown) | Erases the id; idempotent; a release can run a script `finalize` that re-enters |
+| `tjs2_invalidate_retained` | `:3491` | `invalidate_retained` | 6 (`menu_item`, `sound` ×2, `visual/window` ×3) | Runs the script `finalize` and marks the object invalid, keeping the class id |
+| `tjs2_invalidate_error_message` | `:3532` | `invalidate_retained` | 6 (same sites) | The finalizer's own message |
+| `tjs2_retained_count` | `:3466` | `retained_count` | 0 prod; unit-test fns only | The map's size — a leak diagnostic |
+| `tjs2_call_value` | `:3642` | no Rust declaration | **0** | Calls a retained value's default member |
+| `tjs2_call_value_with_objthis` | `:3649` | `call_detached_with_objthis` | 13 (`call_detached` 12 + 1) | The same with a fallback receiver |
+| `tjs2_call_value_with_objthis_retained` | `:3656` | `call_value_answer` (private) | 0 `compat`, 1 rt | The same, retaining an object answer |
+| `tjs2_prop_get` | `:3898` | `member`, `member_ignore_prop`, `member_read` (`member_raw`) | **101** (`member` 95, `member_ignore_prop` 1, `member_read` 5) | `PropGet` through the class chain with a TJS flag set |
+| `tjs2_prop_set` | `:3963` | `set_member`, `set_member_with_flags`, `set_member_octet` | **133** (`set_member` 132 + 1) | `PropSet` with a flag set (`TJS_MEMBERENSURE` and friends) |
+| `tjs2_prop_delete` | `:4291` | `delete_member` | 7 | `DeleteMember`; an absent member is `TJS_E_MEMBERNOTFOUND` |
+| `tjs2_is_instance_of` | `:4345` | `is_instance_of` | 0 `compat`, **2 rt** (`bridge/mod.rs` — the `"Property"` test and a handle's class question) | `IsInstanceOf` |
+| `tjs2_is_valid` | `:4396` | `is_valid` | 1 (`native_util.rs`), 2 rt (`bridge/mod.rs`) | `IsValid`: whether an invalidated object is still usable |
+| `tjs2_set_arg` | `:4439` | `set_arg` | 1 (`visual/window.rs`) | Writes the caller's own out-parameter slot through `param_stack` (`:100`) |
+| `tjs2_call_member` | `:3763` (`_impl` `:3675`) | `call_member` | **45** | Member lookup through the class chain, then `FuncCall` |
+| `tjs2_call_member_retained` | `:3770` | `call_member_answer` (private) | 0 `compat`, 1 rt | The same, retaining an object answer |
+| `tjs2_create_new_named` | `:3879` | `create_new_answer` (private) | 0 `compat`, 1 rt | `CreateNew` through a named member with a retained receiver |
+| `tjs2_new_array` | `:4140` | `new_array` | 5 | A fresh TJS `Array`, retained |
+| `tjs2_new_dictionary` | `:4179` | `new_dictionary` | 1 (`natives/construct.rs`) | A fresh TJS `Dictionary`, retained |
+| `tjs2_array_add` | `:4220` | `array_add`, `array_add_octet` | 9 | `Array.add` |
+
+`tjs2_result_needed` and `tjs2_set_arg` stay on the C ABI: the live executor
+dispatches a native through the compiled VM's frame, whose result flag and
+out-parameter slots it reads. Both entries can go when that executor fills a
+script-side call context with the flag and the argument slots before it
+dispatches a native.
 
 ### 2.5 The string and octet helpers — 3 entries
 
 | entry | C++ | wrapper | callers | what it does |
 |---|---|---|---|---|
-| `tjs2_free_string` | `:2705` | `take_error_string`, plus `tjs::tjs2_free_string` | every error path, 1 explicit (`scripts.rs`) | `free()` on a string the ABI allocated |
-| `tjs2_malloc` | `:2708` | `alloc_error_string`, plus `tjs::tjs2_malloc` | 4 (`binding.rs`, for the storage read/decode buffers) | `malloc`, for strings and payloads the ABI frees |
-| `tjs2_get_stack_trace_string` | `:3301` | *(raw symbol)* | 1 (`Scripts.getTraceString`) + 1 example | The C++ script block's call stack, formatted |
+| `tjs2_free_string` | `:2791` | `take_error_string`, plus `tjs::tjs2_free_string` | every error path, 1 explicit (`scripts.rs`) | `free()` on a string the ABI allocated |
+| `tjs2_malloc` | `:2794` | `alloc_error_string`, plus `tjs::tjs2_malloc` | 4 (`binding.rs`, for the storage read/decode buffers) | `malloc`, for strings and payloads the ABI frees |
+| `tjs2_get_stack_trace_string` | `:3395` | *(raw symbol)* | 1 (`Scripts.getTraceString`) + 1 example | The C++ script block's call stack, formatted |
 
 The **octet** payload is not an entry of its own: it rides `tjs2_value`'s
 `string`/`array_count` pair, produced by `array_add_octet` and
@@ -254,21 +256,21 @@ with their tests, not with the ABI.
 
 ### 2.7 What the shims define and Rust never declares — 22
 
-`tjs2_abi.cpp` defines 69 `tjs2_*` functions, `streams.cpp` 10,
-`value_bench.cpp` 9, `hash_order_test.cpp` 1. All 18 that Rust never declares
-are C++-internal — helpers, and two entries one shim function calls — and
-correct as they are:
+`tjs2_abi.cpp` defines 73 `tjs2_*` functions, `streams.cpp` 5,
+`value_bench.cpp` 9, `hash_order_test.cpp` 1. The 22 Rust never declares are
+C++-internal helpers, two entries one shim function calls, and the entries the
+Rust engine replaces from the crate:
 
 | group | names | why no declaration |
 |---|---|---|
 | the native dispatch trampolines | `tjs2_dispatch_native_{method,function,property_get,property_set}`, `tjs2_dispatch_objthis_{method,property_get,property_set}`, `tjs2_dispatch_native_instance_{method,property_get,property_set}` | installed in the C++ vtables; Rust passes the fn tables, never the trampolines |
 | shared helpers | `tjs2_call_value_impl`, `tjs2_call_member_impl`, `tjs2_create_new_impl`, `tjs2_same_value`, `tjs2_level_for`, `tjs2_noop_instance_method` | `static`, file-local |
 | called from C++ only | `tjs2_set_data_dir` (by `tjs2_set_data_dir_checked`), `tjs2_wire_stream_factories` (by `tjs2_create`) | one caller each, inside the shim |
+| replaced from Rust | `tjs2_call_value`, `tjs2_tjs_version_string`, `tjs2_compile_date`, `tjs2_compile_time` | the C++ definitions are unreached; `lib.rs` answers the version and the stamp from crate constants, and calls use the retained-value entries that remain declared |
 
-Two header declarations have no definition at all: `tjs2_number_parse`
-(`tjs2_abi.h:262`) and `tjs2_date_parse` (`:278`) — both are **Rust** entries
-(`crates/tjs/src/vm/mod.rs`) that the C++ no longer calls; the declarations are
-leftovers.
+`tjs2_number_parse` (`tjs2_abi.h:237`) and `tjs2_date_parse` (`:253`) have no
+C++ definition because they are Rust entries (`crates/tjs/src/vm/mod.rs`) that
+the C++ calls through `tjsNumberParse.h:40` and `tjsDate.cpp:30`.
 
 ---
 
@@ -280,21 +282,21 @@ leftovers.
 | object model | `vm/runtime/object.rs::Dispatch`, `CustomObject` | `tests/object_members.rs`, `tests/engine_core.rs` | nothing script-side; the identity is still the C id |
 | retained ids | `vm/runtime/retained.rs::{RetainedTable, RetainedId}` — slot + generation, `RetainError::Stale` on reuse | `tests/engine_core.rs` drives `EngineCore`'s full retained API | **not on the production path**: `runtime/engine.rs` runs through `bridge::CHandle`, whose identity is a C++ anchor; `EngineCore`'s only callers are the `tjs` tests and two benches |
 | compile | `vm::compile`, `vm::compile_expression_result` (`vm/mod.rs`) | `tests/vm_pipeline.rs`, `fixtures/corpus_digest.txt` (297 rows) | — |
-| execute | `vm/runtime/engine.rs::{run, run_with_members_options, eval_with_members_options}` over `runtime/exec::build::Block` and `Machine` | `tests/rust_engine.rs`, `tests/interpreter_answers.rs`; production through `Scripts.execStorage` and `Tjs2Engine::exec_script_rust` | the handle's `exec_script`/`eval` take the C++ entries (8 + 28 sites) |
+| execute | `vm/runtime/engine.rs::{run, run_with_members_options, eval_with_members_options}` over `runtime/exec::build::Block` and `Machine` | `tests/rust_engine.rs`, `tests/interpreter_answers.rs`; production through `Scripts.execStorage`, `ScriptScope::evaluate` and `Tjs2Engine::exec_script_rust` | the handle's `exec_script` and eight eval sites take the C++ entries |
 | bytecode **writer** | — | `tests/bytecode.rs` reads and checks the container; nothing writes it | the writer `Scripts.compileStorage` needs (§4 step 3) |
 | disassembler | — | `dump` prints the C++ blocks | a Rust walk over the image (`exec/decode.rs` has the layout table) |
 | cycle collector | — | — | `RetainedTable` is reference-counted only |
-| rehash | `MemberMap` rebuilds on growth | `tests/rehash_growth.rs` | nothing to bump; the entry is a no-op to remove |
+| rehash | `runtime/member.rs::MemberMap` refiles its members when it grows (`member.rs:486`) | `tests/rehash_growth.rs::growth_rebuilds_the_member_map` | `tjs2_do_rehash` and its wrapper are deleted; `Scripts.rehash` and `rehash_poll` no longer call the engine |
 | class registry | `vm/runtime/natives/registry.rs::NativeRegistry` — a fixed table, private `Class` trait | `tests/native_classes.rs` | no registration entry by name with a fn table, and no payload slot on an instance |
 | native instance payload | — | — | a Rust object slot the class dispatch reads |
-| streams | `vm/runtime/stream.rs` (member rules over a `StreamHost`), `runtime/dictionary.rs::save_struct_text` | `tests/stream_members.rs` (37 rows), `tests/save_struct_stream.rs` | the file, the `FE FE` container and the zlib payload are `streams.cpp` |
+| streams | `vm/runtime/stream.rs` (member rules over a `StreamHost`), `crates/compat/src/streams.rs` (the installed host), `runtime/dictionary.rs::save_struct_text` | `tests/stream_members.rs` (37 rows), `tests/save_struct_stream.rs` | the Rust host writes files and the `FE FE <mode>` container with a `flate2`/`zlib-rs` payload; `cpp/streams.cpp` still serves the compiled VM's factories |
 | message table | `vm/runtime/message.rs`, `exec/throw.rs` | `tests/message_table.rs`, `fixtures/raise_messages.txt`; `krkr-gate l4-parity` | — |
 
 ---
 
 ## 4. The order
 
-One step is landed and seven remain. Each ends with the tree building, `krkr-gate gate` green and
+The steps below are numbered in order. Each ends with the tree building, `krkr-gate gate` green and
 `krkr-gate test` green — those two commands are the integrator's (§0.4 of
 `AGENTS.md`); a worker ends its turn with the diff and the exact commands.
 Each step's own check is what proves the step did what it claims, and each is
@@ -331,7 +333,6 @@ What was removed, and the caller that was not there:
 
 | removed | had a caller? |
 |---|---|
-| `tjs2_prop_set_default`, `set_default_member`, `crates/tjs/tests/prop_default.rs` | no — the test was the only caller |
 | `tjs2_create_new`, `create_new` | no — the runtime constructs through `tjs2_create_new_named` (`create_new_answer`) |
 | `tjs2_operation`, `operation`, the 16 `TJS_OP_*` codes | no — `CHandle::operation` answers `Ok(false)` and the executor does the read-modify-write |
 | `tjs2_exec_script_wide`, `exec_script_wide_cpp_with_context`, `exec_script_retained_wide_cpp_with_context` | no — and no C++ caller either: the engine's own script path is `exec_script_decoded`, shared with the UTF-8 entry |
@@ -339,17 +340,15 @@ What was removed, and the caller that was not there:
 | `tjs2_assign_message`, `tjs2_assign_message_checked` | no — `System.assignMessage` goes to `vm::runtime::message::assign`; `_checked`'s only caller was `tjs2_assign_message`, deleted with it |
 | `tjs2_find_retained_id` | no — superseded by `tjs2_canonical_retained_id` |
 | `tjs2_register_native_class` | no — `_ex` is the only form the builders call |
-
-`set_default_member`'s test was the only behavioural loss: the ABI path for a
-native `missing` handler that writes a default member has no in-tree native
-using it, so what went is surface, not behaviour.
+| `tjs2_do_rehash`, `Tjs2Engine::do_rehash` | no — `MemberMap::grow` (`runtime/member.rs:486`) refiles its members, and `growth_rebuilds_the_member_map` pins the order; `Scripts.rehash` and `rehash_poll` no longer call the engine |
+| `tjs2_call_value`, `Tjs2Engine::call_value` | no production caller — the retained calls use `call_detached`; the C++ definition is unreached |
 
 **Check** — the numbers §0 now carries:
 
 ```sh
 grep -c 'fn tjs2_' crates/tjs/src/lib.rs                 # 66
-grep -rnE 'tjs2_prop_set_default|tjs2_operation\b|tjs2_assign_message|tjs2_find_retained_id' \
-    crates --include='*.rs' --include='*.cpp' --include='*.h' | wc -l   # 0
+grep -rnE 'tjs2_operation\b|tjs2_assign_message|tjs2_find_retained_id|tjs2_do_rehash' \
+    crates --include='*.rs' --include='*.cpp' --include='*.h' | wc -l   # 1 (the C++ definition)
 cargo build && cargo test -p tjs --lib && cargo test -p compat --lib
 uv run --project scripts krkr-gate gate
 ```
@@ -363,16 +362,15 @@ writes only an eval result made (`:2196`, `:1267`).
 **First.** Both Rust entries exist and are reachable from the handle:
 `runtime::engine::run_with_members_options` (behind
 `exec_script_rust_with_context`) and `eval_with_members_options` (behind
-`ScriptScope::evaluate`, `crates/compat/src/script.rs`). The step is
-`exec_script_with_context` and `eval_with_context_result` calling them: the 8
-script sites move in one place, and the 28 expression sites are the table below
-(21 moved, 3 conditional, 4 blocked until step 6).
+`ScriptScope::evaluate`, `crates/compat/src/script.rs`). The 8 script sites and
+the 28 expression sites in the table below are what still take the C++ entries:
+20 sites have moved, 3 are conditional, and 5 are blocked by the value they
+keep.
 
-**The 28 expression sites, by result use.** `eval_wide` has no call site left
-(the wide entries went in step 1), and `eval_retained_cached` has no production
-caller. A site is safe only when the result is a scalar or an engine object the
-retained bridge can duplicate; a Rust-owned object or function the caller keeps
-is blocked until step 6.
+**The 28 expression sites, by result use.** `eval_wide` has no call site left,
+and `eval_retained_cached` has no production caller. A site is safe only when
+the result is a scalar or an engine object the retained bridge can duplicate;
+a Rust-owned object or function the caller keeps stays on the compiled VM.
 
 | site | snippet | result and use | verdict |
 |---|---|---|---|
@@ -398,36 +396,35 @@ is blocked until step 6.
 | `crates/compat/src/natives/plugins/motion_player/mod.rs:363` | `Motion` | Engine `Motion` class object; registration handle, dropped. | **DONE** — `ScriptScope::evaluate`; `Motion` resolves `SAME` on both entries. |
 | `crates/compat/src/natives/plugins/save_struct/mod.rs:547` | `NAMESPACE_NAME` | Engine dictionary from the C++ `exec_script` install; cached in `SaveStructState.namespace`. Safe only while `exec_script` stays C++. | **CONDITIONAL** (C++-owned) — not migrated while `exec_script` stays C++. |
 | `crates/compat/src/natives/plugins/save_struct/scripts_member.rs:882` | `NAMESPACE_NAME` | Engine dictionary from the C++ `exec_script` install; cached in `ScriptsState.namespace`. Safe only while `exec_script` stays C++. | **CONDITIONAL** (C++-owned) — not migrated while `exec_script` stays C++. |
-| `crates/compat/src/natives/plugins/scripts_ex/mod.rs:1486` | `Scripts` | Engine `Scripts` class object; constants written, dropped. | **DONE** — `ScriptScope::evaluate`; `Scripts` resolves `SAME` on both entries. |
+| `crates/compat/src/natives/plugins/scripts_ex/mod.rs:1487` | `Scripts` | Engine `Scripts` class object; the `pf*` constants are written onto it with `set_member` after the lookup. | **BLOCKED** — the class object is resolved and written through `tjs2_eval`. |
 | `crates/compat/src/natives/tree_owner.rs:230` | `new Bitmap(0, 0)` (generic helper) | Engine `Bitmap`; cached in `TreeOwnerInst.bitmap`. | **DONE** — `ScriptScope::evaluate`; `new Bitmap(0, 0)` reports class `Bitmap` on both entries. |
 | `crates/compat/src/natives/plugins/win32_dialog/mod.rs:190` | `System` | Engine `System` class object; `call_member("inform")`. | **DONE** — `ScriptScope::evaluate`; `System` resolves `SAME` on both entries. |
 | `crates/compat/src/natives/plugins/window_ex/system.rs:75` | `System.metrics` | Engine dictionary/member; read and written in place. | **DONE** — `ScriptScope::evaluate`; the absent member raises on both entries and the present dictionary is read in place. |
 | `crates/compat/src/natives/plugins/window_ex/system.rs:82` | `System` | Engine `System` class object; `metrics` dictionary attached. | **DONE** — `ScriptScope::evaluate`; `System` resolves `SAME` on both entries. |
 | `crates/compat/src/natives/plugins/window_ex/window.rs:865` | `Window` | Engine `Window` class object; `_Notifications` attached. | **DONE** — `ScriptScope::evaluate`; `Window` resolves `SAME` on both entries. |
 
-**Landed.** The 21 migrated sites are: `kag` 2, `visual/draw_device`
-1, `layer_ex` 4, `motion_player` 5, `scripts_ex` 1, `tree_owner` 1,
-`win32_dialog` 1, `window_ex` 3, `visual/font` 1 and `visual/layer` 2. The
-three conditional helpers and the four blocked sites stay on the C++ entry.
-Nothing else moved.
+**On the Rust entry.** The 20 migrated sites are: `kag` 2, `visual/draw_device`
+1, `layer_ex` 4, `motion_player` 5, `tree_owner` 1, `win32_dialog` 1,
+`window_ex` 3, `visual/font` 1 and `visual/layer` 2. The three conditional
+helpers and the five blocked sites stay on the C++ entry.
 
 The `json` and `save_struct` rows are safe only while `exec_script` stays on
 the compiled VM; a change that flips both executor entries adds those stored
-helpers to the blocked set with the four above.
+helpers to the blocked set with the five above.
 
 `crates/tjs/src/vm/runtime/member.rs:789` is inside `#[cfg(test)]`; the
 `.eval(` calls in `fstat`, `sound`, `layer_ex/movie`, `text_render` and
 `motion_player/player` are test code, and `eval_retained_cached` has only
 `tests/cached_expression.rs`. None is a production site.
 
-**Conclusion.** Step 2 moved **21** of the 24 sites the census called safe.
-Each calls `ScriptScope::evaluate`, which is
+**Conclusion.** Step 2 moved **20** of the 28 sites in the table. Each calls
+`ScriptScope::evaluate`, which is
 `runtime::engine::eval_with_members_options` plus
 `runtime::engine::retained_value_with_members` for the answer. The three that
 did not move are the **conditional** C++-owned helpers (`json`,
-`save_struct` ×2). The four **blocked** sites still need step 6 or an explicit
-C++ eval entry. The seven production sites still on `tjs2_eval` are therefore
-6 `eval_retained` (3 blocked + 3 conditional) and 1
+`save_struct` ×2). The five **blocked** sites stay on the compiled VM until the
+value they keep has a Rust identity. The eight production sites still on
+`tjs2_eval` are therefore 7 `eval_retained` (4 blocked + 3 conditional) and 1
 `eval_retained_with_context` (blocked).
 
 Two consequences to decide in the same change:
@@ -436,17 +433,15 @@ Two consequences to decide in the same change:
   the C++ script cache by name. With `tjs2_eval` gone, `tests/cached_expression.rs`
   is deleted; the cache's block reuse is a C++ property, and the Rust
   `EngineCore` keeps its own blocks.
-* The 17 `*_oracle.rs` examples record their fixtures through `.eval(`. After
-  this step they record from **the Rust executor**, so a re-recording is no
-  longer an independent reference measurement. Either freeze the fixtures and
-  say so in the example headers, or keep a `_cpp` eval for the recorders —
-  that choice must be made here, not discovered later.
+* The 16 `*_oracle.rs` examples record their fixtures through `.eval(`. They
+  record from the compiled VM while the handle's eval entry stays on it, so a
+  re-recording now is still an independent reference measurement.
 
 **Check.**
 
 ```sh
 grep -c 'tjs2_eval\b' crates/tjs/src/lib.rs        # 1 (the extern declaration) — 0 only after step 6
-grep -rn 'eval_retained(' crates/compat/src | wc -l # 6, all on the C++ entry (3 blocked + 3 conditional)
+grep -rn 'eval_retained(' crates/compat/src | wc -l # 7, all on the C++ entry (4 blocked + 3 conditional)
 grep -rn 'eval_retained_with_context(' crates/compat/src | wc -l # 1, blocked
 nm --defined-only "$NM" | grep ' T tjs2_eval$'      # no output only after step 6
 uv run --project scripts krkr-gate gate
@@ -456,15 +451,15 @@ cargo run -p compat --example script_diff -- --base-dir "$KRKR_TEST_GAME"   # 55
 
 ### Step 3 — the services
 
-Seven entries in five independent sub-steps; they share a step because none of
+Six entries in four independent sub-steps; they share a step because none of
 them blocks another.
 
-**A. `dump`** (`:2418`, `Scripts.dump`). **First:** a Rust disassembler over the
+**A. `dump`** (`:2352`, `Scripts.dump`). **First:** a Rust disassembler over the
 image the front end produced — `tests/bytecode.rs` already walks every
 instruction with `exec/decode.rs`'s layout table, so the walk exists in a test
 and has to move into the library. **Dies:** `tjsDisassemble.cpp`.
 
-**B. `compile_script`** (`:2356`, `Scripts.compileStorage`). **First:** a
+**B. `compile_script`** (`:2290`, `Scripts.compileStorage`). **First:** a
 bytecode **writer**. There is none: `tests/bytecode.rs` parses the container and
 `fixtures/bytecode.txt` is the only specification this tree owns, with the
 reference's loader (`reference/krkr2/cpp/core/tjs2/tjsByteCodeLoader.cpp:387`)
@@ -474,22 +469,20 @@ become a silent no-op. **Dies:** `tjsScriptBlock::Compile`/`ExportByteCode`
 (`tjsScriptBlock.cpp:594`, `:537`), `tjsBinarySerializer.cpp` if the export
 shares it.
 
-**C. `do_gc`** (`:2458`). **First:** a decision. `RetainedTable` is refcounted
+**C. `do_gc`** (`:2392`). **First:** a decision. `RetainedTable` is refcounted
 and has no cycle collector; `System.doCompact`'s idle half is a call that must
 not fail. Either a Rust collector lands or the call becomes a documented no-op
 that answers the same value. **Dies:** `DoGarbageCollection`
 (`reference/krkr2/cpp/core/tjs2/tjs.cpp:495`) and the ABI-side stack compact.
 
-**D. `do_rehash`** (`:2452`). **First:** nothing — `MemberMap` rebuilds on
-growth, so there is no magic to bump. Delete the wrapper and the two callers
-(`Scripts.rehash`, `rehash_poll`), keeping the script-visible member that
-answers.
+**D. `tjs_version_string`, `compile_date`, `compile_time`** (`:2277`–`:2288`,
+`System.getAboutString`). The Rust engine answers a fixed version and stamp
+(`lib.rs:41-56`); the C++ exports have no Rust declaration and go with the ABI.
 
-**E. `tjs_version_string`, `compile_date`, `compile_time`** (`:2343`–`:2354`,
-`System.getAboutString`). **First:** a defined value in Rust. `TJS_VERSION` is a
-constant; the date and time of a translation unit that is being deleted are
-not reproducible facts, so the deliberate change is "the value the crate was
-built at, or the version alone", stated as an approximation.
+The member map needs no rehash entry: `MemberMap::grow` (`runtime/member.rs:486`)
+refiles its members on insertion, and `growth_rebuilds_the_member_map`
+(`crates/tjs/tests/rehash_growth.rs:16`) pins the enumeration order across it.
+`Scripts.rehash` and `rehash_poll` answer without calling the engine.
 
 **Check.** Per sub-step: the entry's grep count is 0, the named `.cpp` is
 gone from `build.rs`'s `TJS_SOURCES`, `System.getAboutString` / `Scripts.dump` /
@@ -504,13 +497,13 @@ read/decode hooks. Plus the three stream entries of §2.1
 (`set_data_dir_checked` and the two callbacks), and the five stream entries of
 §2.6 (three in `lib.rs`, two declared only by the integration tests).
 
-**First.** A Rust stream host with a **write** seam symmetric to the read
-callback (`compat/src/streams.rs` and `runtime/stream.rs` hold the member
-rules today), and the `FE FE 02` container over `flate2`/`zlib-rs` — already a
-workspace dependency, so no C zlib stays. The save path is script-driven
-(`save_struct` installs a serializer through a script entry and keeps its
-namespace retained on the global), so this step is also the one that proves the
-serializer still works after the container moves.
+**On the Rust side.** `runtime/stream.rs` holds the member rules and
+`compat/src/streams.rs` is the installed host: it resolves names through the
+attached storage, writes files through the file system, and emits the
+`FE FE 02` container over `flate2`/`zlib-rs` — already a workspace dependency,
+so no C zlib stays. The save path is script-driven (`save_struct` installs a
+serializer through a script entry and keeps its namespace retained on the
+global), so deleting the C++ factories has to keep that serializer working.
 
 **Check.**
 
@@ -705,22 +698,21 @@ cargo run -p compat --example script_diff -- --base-dir "$KRKR_TEST_GAME"   # th
 | **the native instance payload** (`tjs2_get_native_instance`, 21 sites) | a class instance's payload lives in a C++ `tjs2_native_instance`; `NativeRegistry` has no payload slot | a Rust instance object with a payload, and the `GetNativePtr`/`GetNativePtrForLookup` split ported into the dispatch |
 | **`tjs2_make_native_function`** | a Rust callable is published as a C++ fn object; its destructor is the release path for the host pointer | a Rust callable value the object model can hold, with the same exactly-once release |
 | **`tjs2_set_arg`** | the caller's out-parameter slots exist only in the C++ `param_stack` | a Rust call frame that exposes the argument slots to the native |
-| **the streams** | the file, the `FE FE` container and the zlib payload are `streams.cpp`; the Rust side has the member rules, not the IO | a Rust write seam + the container over `flate2`/`zlib-rs` |
+| **the C++ stream factories** | `cpp/streams.cpp` still supplies the read factories and the data directory the compiled VM calls; the Rust host and container already exist in `compat/src/streams.rs` | the read and decode hooks move to the Rust host, which then carries both paths' names and modes |
 
-`tjs2_eval` is **not blocked wholesale**: its replacement exists and is already
-the production entry for `ScriptScope::evaluate`. Step 2 can move 24 of its 28
-expression sites now; the four in its table (the Rust `Date`, the two kept
-helper functions, and `safeEvalStorage`'s object answer) need step 6 or a
-per-site C++ escape.
+`tjs2_eval` is **not blocked wholesale**: `ScriptScope::evaluate` is the
+production entry for 20 of the 28 expression sites. Three are conditional on
+C++-owned helpers, and five (the Rust `Date`, the three kept helper functions
+and `safeEvalStorage`'s object answer) keep values whose Rust identity the
+caller holds across calls.
 
 ---
 
 ## 6. What could not be attributed
 
 *Nothing in §2 is unattributed*: every production entry has a named caller or
-an explicit "0". The entries that cannot be attributed to **any** caller are
-the two dead header declarations of §2.7 — they are listed there rather than in
-a group, because a "caller" column would be a lie.
+an explicit "0". The C++-only helpers of §2.7 are called inside the shim, so
+they are listed by caller there rather than in the inventory.
 
 Two entries are worth a sentence because their count is misleading rather than
 missing:
@@ -730,7 +722,7 @@ missing:
   `release_retained` helper. A grep for it undercounts it by the whole
   retention traffic of the tree.
 * `tjs2_exec_script` is the exception the other way: it has 8 production call
-  sites and 37 test/oracle files on its `_cpp` aliases, so it is the *last*
+  sites and 42 test/oracle files on its `_cpp` aliases, so it is the *last*
   entry to go, not a step-1 candidate.
 
 ---

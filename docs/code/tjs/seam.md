@@ -212,7 +212,7 @@ The entry is `crates/tjs/src/vm/mod.rs`.
 
 ## 2. The image, field by field
 
-The full table is [`FIELD_TABLE.md`](FIELD_TABLE.md). This section states the
+The full table is [`seam-fields.md`](seam-fields.md). This section states the
 rules the table's rows obey.
 
 ### 2.1 The block
@@ -945,36 +945,31 @@ image does not carry it.
     (`reference/…/tjsInterCodeGen.cpp:4006-4110`) consume the contexts the
     adapter built; they must keep working unchanged.
 
-### 7.2 Every place in the vendored tree that has to change
+### 7.2 The files that carry the seam
 
-| the vendored file | the change |
+| file | what it carries |
 |---|---|
-| `crates/tjs/cpp/tjs2/tjsScriptBlock.cpp` | `Parse` (`:437`) becomes the call to the Rust entry plus the adapter (§1.2, §4.4). `SetText` (`:236`) keeps its line table and its top-level execution; it stops building the line table only if the image's table is adopted instead (it must not be). `Compile` (`:664`) is unchanged apart from riding on the new `Parse`. |
-| `crates/tjs/cpp/tjs2/tjsScriptBlock.h` | `Parse`'s signature is unchanged (`reference/…/tjsScriptBlock.h:94`); a private `BuildFromRustImage` is added; the `tjsLex.h` include goes when the analyser's header goes (§7.3). |
-| `crates/tjs/cpp/tjs2/tjsInterCodeContext.cpp`, `.h` (they replace `tjsInterCodeGen.cpp`, `.h`) | the **generator half** is deleted: `PutCode` (`:584`), `PutData` (`:638`), `FixCode` (`:702`), `RegisterFunction` (`:881`), `Commit` (`:952`), the whole `GenNodeCode` / `_GenNodeCode` pair (`:1110`, `:2724`), the nest / jump / fix bookkeeping (`EnterWhileCode` … `AddFunctionDeclArgCollapse`), the `MakeNP*` node builders (`:3800` …), and the `tTJSExprNode` class (`tjsInterCodeGen.h:181-234`). The **executor half** moves into the new files: the class keeps the code area, the constant area, the source positions, the counts, the relations and the `tSourcePos` record. `tTJSExprNode` goes; `tSubParam` goes; the compile-time fields go; the VM codes stay in `crates/tjs/cpp/tjs2/tjsVMCodes.h` (the vendored tree already moved them out of that header). |
-| `crates/tjs/cpp/tjs2/tjsNumberParse.cpp`, `.h` (new) | `TJSParseNumber` and `TJSHexNum` move out of the analyser: the variant's own conversions (`tjsVariant.cpp`, `tjsVariantString.cpp`) and the random generator's state reader (`tjsRandomGenerator.cpp`) need them. The number parsing itself is unchanged. |
-| `crates/tjs/cpp/tjs2/tjsLex.cpp`, `tjsLex.h` | the analyser goes. `tjsLex.h` also declares `tTJSLexicalAnalyzer`, which `tjsScriptBlock.h` includes — that include goes with it. The date literal parser (`tjsDateParser.cpp`, `bison/tjsdate.y`) stays. The preprocessor's expression parser (`bison/tjspp.y`, `tjsCompileControl.cpp`) is reachable only through the analyser, so it goes with it; the conditional compilation is the Rust front end's (`crates/tjs/src/vm/lexer/preprocess.rs`). |
-| `crates/tjs/cpp/tjs2/bison/tjs.y` | the script grammar goes. `bison/tjspp.y` goes with it — the analyser was its only entry. `bison/tjsdate.y` stays. |
-| `crates/tjs/cpp/tjs2_codegen.h` | the shipped seam's header: the compile entry, the extended image records (`parent`, `prop_setter`, `prop_getter`, `super_class_getter`, `super_class_getter_pointer`, `properties`, `top_level`) and the `TJS2_CG_VALUE_CONTEXT` / `TJS2_CG_VALUE_NULL` constant kinds. |
-| `crates/tjs/src/vm/mod.rs` | the Rust side of the same seam: `tjs2_script_compile` and its accessors. |
-| `crates/tjs/src/vm/codegen/ffi.rs` | the image records the same seam carries. |
-| `crates/tjs/src/vm/parser/` | the parser column (it does not exist yet; see `docs/code/tjs/columns.md` §1). |
-| `crates/tjs/build.rs` | the bison step drops `tjs.y` and `tjspp.y` (`:96`, `:470-478`, `:553`); the source list drops `tjsLex.cpp`, `tjsInterCodeGen.cpp`, `tjsCompileControl.cpp` and `tjsNamespace.cpp` (`:62`) and adds `tjsInterCodeContext.cpp` and `tjsNumberParse.cpp`; the Rust codegen object is linked. |
-| `crates/tjs/cpp/tjs2_abi.cpp`, `tjs2_abi.h` | unchanged — `tjs2_exec_script` and `tjs2_compile_script` reach the same `SetText` / `Compile` and inherit the new behaviour. |
+| `crates/tjs/cpp/tjs2/tjsScriptBlock.cpp`, `.h` | `Parse` calls the Rust compile entry and adapts the image; `SetText` builds the block's own line table; `Compile` still exports bytecode. |
+| `crates/tjs/cpp/tjs2/tjsInterCodeContext.cpp`, `.h` | the executor's code area, constant area, source positions, counts, relations and `tSourcePos` record. The analyser and generator halves are gone from the tree. |
+| `crates/tjs/cpp/tjs2_codegen.h` | the seam's image records: `parent`, `prop_setter`, `prop_getter`, `super_class_getter`, `super_class_getter_pointer`, `properties`, `top_level`, and the `TJS2_CG_VALUE_CONTEXT` / `TJS2_CG_VALUE_NULL` constant kinds. |
+| `crates/tjs/src/vm/mod.rs` | the Rust side of the seam: `tjs2_script_compile` and its accessors. |
+| `crates/tjs/src/vm/codegen/ffi.rs` | the image records the seam carries. |
+| `crates/tjs/src/vm/parser/`, `crates/tjs/src/vm/lexer/` | the front-end columns the compile entry drives. |
+| `crates/tjs/build.rs` | compiles the remaining vendored sources and stages the C++ dependencies. |
+| `crates/tjs/cpp/tjs2_abi.cpp`, `tjs2_abi.h` | `tjs2_exec_script` and `tjs2_compile_script` reach `SetText` / `Compile` and inherit the seam's behaviour. |
 | `scripts/krkr_gates/checks/layering.py` | the reviewed FFI location list names the seam file: `crates/tjs/src/vm/mod.rs`. |
 
 ### 7.3 The vendored tree and the reference differ
 
-The differences that bear on this design (the reference wins):
+The remaining differences that bear on this design (the reference wins):
 
 | the difference | where | the effect on this design |
 |---|---|---|
-| the VM opcodes moved out of `tjsInterCodeGen.h` into a new `tjsVMCodes.h` | `crates/tjs/cpp/tjs2/tjsVMCodes.h` (new file) | none — the opcode numbering is the same |
-| `parser::error` now raises instead of only logging | `crates/tjs/cpp/tjs2/tjsInterCodeGen.cpp:46-56` | the vendored tree aborts the parse on a grammar error; the reference recovers and counts the errors (§5.1, P-list / §1.3's `tjs2_script_error_count`). The Rust entry must reproduce the **reference's** behaviour, and the vendored patch's behaviour is a divergence to reconcile. |
-| the block grew `SetSourceText` and the bytecode format grew a `SRCS` section | `crates/tjs/cpp/tjs2/tjsScriptBlock.h:96`, `crates/tjs/cpp/tjs2/tjsScriptBlock.cpp:201-233`, `:551-553` | the vendored bytecode format is **not** the reference's. It does not change the live path's shape, but the adapter must not assume the reference's file format. |
-| the context grew `GetSourcePosArray`, `GetSourcePosArraySize` and `SetSourcePosArray` | `crates/tjs/cpp/tjs2/tjsInterCodeGen.h:762-779` | these exist for the vendored bytecode writer; the adapter does not need them (it writes the table straight into the constructor). |
-| the null-safe string-length helper | `crates/tjs/cpp/tjs2/tjsInterCodeExec.cpp:55-70` | an unrelated hardening; no effect. |
-| `TJSVariantStringChars` instead of `*str` at the property calls | `crates/tjs/cpp/tjs2/tjsInterCodeExec.cpp:1517`, `:1577`, `:1653` | unrelated; no effect. |
+| the VM opcodes live in `tjsVMCodes.h` | `crates/tjs/cpp/tjs2/tjsVMCodes.h` | the opcode numbering is the same as the reference's |
+| the block grew `SetSourceText` and the bytecode format grew a `SRCS` section | `crates/tjs/cpp/tjs2/tjsScriptBlock.h:89`, `crates/tjs/cpp/tjs2/tjsScriptBlock.cpp` | the vendored bytecode format is **not** the reference's; the adapter does not assume the reference's file format |
+| the context grew `GetSourcePosArray` and `GetSourcePosArraySize` | `crates/tjs/cpp/tjs2/tjsInterCodeContext.h:378`, `:383` | these serve the vendored bytecode writer; the adapter writes the table straight into the constructor |
+| the null-safe string-length helper | `crates/tjs/cpp/tjs2/tjsInterCodeExec.cpp:55-70` | an unrelated hardening; no effect |
+| `TJSVariantStringChars` instead of `*str` at the property calls | `crates/tjs/cpp/tjs2/tjsInterCodeExec.cpp:1521`, `:1581`, `:1657` | unrelated; no effect |
 
 ---
 
@@ -1046,13 +1041,11 @@ reference's field for field, the constant inline objects match in contents,
 ordering, values and identity, the conditional-compilation values round-trip
 between compiles, and the end-to-end suite is green.
 
-The proof instrument that measured this is **gone with the front end it
-proved**: it compared the two front ends, and there is only one now. The
-**permanent** net is the corpus digest
+The permanent check is the corpus digest
 (`crates/tjs/tests/fixtures/corpus_digest.txt`), which records the digest of
-every script's canonical form as the vendored front end produced it, and
-fails when the front end's output moves. The corpus grew to 279 scripts: the
-game's own 175 and the 104 the scenario containers render as TJS source.
+every script's canonical form and fails when the front end's output moves. The
+corpus holds 279 scripts: the game's own 175 and the 104 the scenario
+containers render as TJS source.
 
 ### 10.2 The differential fuzzer
 
