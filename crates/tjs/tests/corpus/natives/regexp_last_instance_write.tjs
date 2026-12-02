@@ -1,0 +1,6 @@
+// A script can write the class's last name on an instance and read its own value back.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:606-616
+function w(x) { return x; }
+var r = new RegExp("a");
+r.last = 12345;
+out = typeof r.last + ":" + r.last + ":" + r.test("a");

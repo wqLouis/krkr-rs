@@ -1,0 +1,7 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2456-2468
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-301
+// The engine discards a native method's failed return from a delegated replace.
+function w(x) { return x; }
+var p = %[];
+p.replace = Date.setTime;
+out = typeof w("abc").replace(p, "x");

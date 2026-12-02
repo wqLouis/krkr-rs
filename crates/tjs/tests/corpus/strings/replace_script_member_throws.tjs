@@ -1,0 +1,5 @@
+// A raise out of the member a string's replace called travels to the script.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2456-2468
+function w(x) { return x; }
+class P { function replace(s, r) { throw new Exception("boom"); } }
+out = w("abc").replace(new P(), "x");

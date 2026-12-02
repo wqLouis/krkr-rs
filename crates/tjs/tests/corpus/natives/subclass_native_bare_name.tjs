@@ -1,0 +1,8 @@
+// A bare native class name in a subclass body resolves to the constructor member on the new instance.
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:497-498
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeGen.cpp:3604-3627
+class S extends Date {
+    var held = Date;
+}
+var s = new S(0);
+out = typeof (s.held) + ":" + ("" + s.held);

@@ -1,0 +1,5 @@
+// A string's indexOf answers from the text; an object needle's member is not called.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2335-2340
+function w(x) { return x; }
+class P { function indexOf(s) { return 99; } }
+out = w("abc").indexOf(new P());

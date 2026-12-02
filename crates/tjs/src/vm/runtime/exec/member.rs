@@ -62,11 +62,6 @@ use super::super_class::MemberFault;
 use super::throw::{self, Unwind};
 use super::{Fault, Raise};
 
-/// The text a value with no text answers when a member instruction names it
-/// with one: nothing, so the lookup then answers "no such member" for the empty
-/// name.
-const NO_NAME: &str = "";
-
 /// The member a text and a byte string answer their count with.
 const LENGTH: &str = "length";
 
@@ -848,12 +843,19 @@ fn index_of(name: MemberName<'_>) -> Result<Option<i64>, Unwind> {
     }
 }
 
-/// The name a diversion reads, or the "no such member" failure a value with no
-/// text answers.
+/// The name a diversion reads.
+///
+/// A text or a number names a member of a text's or a byte string's own surface.
+/// Every other kind refuses the conversion, and that failure travels: it is not
+/// evidence that the name is absent. An object has a readable form, but a
+/// diversion asks the name for its text, which an object refuses.
 fn diversion_name(name: MemberName<'_>) -> Result<Cow<'_, TjsString>, Unwind> {
-    name.text()
-        // a name with no text names no member of a diversion's own surface
-        .map_err(|_| member_not_found(&TjsString::from(NO_NAME)))
+    match name {
+        MemberName::Empty(text) => Ok(Cow::Borrowed(text)),
+        MemberName::Value(Variant::String(text)) => Ok(Cow::Borrowed(text)),
+        MemberName::Value(value @ (Variant::Integer(_) | Variant::Real(_))) => text_of(value),
+        MemberName::Value(value) => Err(throw::conversion_refused("string", value)),
+    }
 }
 
 /// The name a member instruction reaches for.

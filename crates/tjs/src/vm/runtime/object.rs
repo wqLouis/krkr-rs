@@ -194,6 +194,11 @@ pub trait CallerFrame {
     /// Whether the caller keeps the call's answer.
     fn result_needed(&self) -> bool;
 
+    /// The receiver the call handed over, when it handed one.
+    fn receiver(&self) -> Option<&Rc<dyn Dispatch>> {
+        None
+    }
+
     /// Writes `value` into the caller's argument slot `index`.
     ///
     /// # Errors

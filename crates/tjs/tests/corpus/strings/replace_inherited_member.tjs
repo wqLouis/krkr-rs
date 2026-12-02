@@ -1,0 +1,6 @@
+// The member a string's replace calls is reached through the object's bases.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1209-1229
+function w(x) { return x; }
+class Base { function replace(s, r) { return "base:" + s; } }
+class P extends Base { }
+out = w("abc").replace(new P(), "x");

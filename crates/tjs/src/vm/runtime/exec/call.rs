@@ -226,6 +226,7 @@ fn dispatch(
     let mut caller = Caller {
         argv,
         result_needed: call.result != Slot::DISCARD,
+        receiver,
         writes,
     };
     match diverted {
@@ -289,6 +290,8 @@ struct Caller<'a, 'w> {
     argv: Argv<'a>,
     /// Whether the caller keeps the call's answer.
     result_needed: bool,
+    /// The receiver the call handed over, when it handed one.
+    receiver: Option<&'a Rc<dyn Dispatch>>,
     /// The writes the callee made, in the order it made them.
     writes: &'w mut Vec<(Slot, Variant)>,
 }
@@ -296,6 +299,10 @@ struct Caller<'a, 'w> {
 impl CallerFrame for Caller<'_, '_> {
     fn result_needed(&self) -> bool {
         self.result_needed
+    }
+
+    fn receiver(&self) -> Option<&Rc<dyn Dispatch>> {
+        self.receiver
     }
 
     fn set_arg(&mut self, index: usize, value: &Variant) -> Result<(), ObjectError> {
@@ -435,6 +442,7 @@ fn call_scripted(
     let mut caller = Caller {
         argv: Argv::values(arguments),
         result_needed: true,
+        receiver: None,
         writes: &mut writes,
     };
     call_value(
@@ -538,6 +546,7 @@ fn delegated_call(
     let mut caller = Caller {
         argv: Argv::values(arguments),
         result_needed: true,
+        receiver: None,
         writes: &mut writes,
     };
     match call_value(
@@ -550,22 +559,32 @@ fn delegated_call(
         &mut caller,
     ) {
         Ok(answer) => Ok(answer),
-        Err(fault) if member_refused(&fault.fault()) => fallback(),
+        Err(fault) if member_refused(&fault) => fallback(),
         Err(fault) => Err(fault),
     }
 }
 
 /// The failures a delegated call's caller does not test.
-fn member_refused(fault: &Fault) -> bool {
-    matches!(
-        fault,
-        Fault::Raised(
-            Raise::MemberNotFound
-                | Raise::NotCallable
-                | Raise::InvalidObject
-                | Raise::Convert { to: "Object" }
+///
+/// A native method that returns a failure rather than throwing is one of them:
+/// the engine discards its return code and leaves the destination as it was.
+/// The native-instance refusal reaches here as the engine's own message, so it
+/// is matched by its text rather than by a generic script-error arm.
+fn member_refused(unwind: &Unwind) -> bool {
+    let native_refusal = match invalid_object_context() {
+        ObjectError::Engine(text) => unwind.text() == Some(&text),
+        _ => false,
+    };
+    native_refusal
+        || matches!(
+            unwind.fault(),
+            Fault::Raised(
+                Raise::MemberNotFound
+                    | Raise::NotCallable
+                    | Raise::InvalidObject
+                    | Raise::Convert { to: "Object" }
+            )
         )
-    )
 }
 
 /// The raise a text member's failure becomes.
@@ -592,24 +611,52 @@ fn octet_call(
 ) -> Result<Variant, Unwind> {
     let member = OctetMember::lookup(name).ok_or_else(|| member_not_found(name))?;
     gather_with(machine, argv, |arguments| {
-        member.call(octet, arguments).map_err(octet_fault)
+        member
+            .call(octet, arguments)
+            .map_err(|error| octet_fault(error, arguments))
     })
 }
 
 /// The raise a byte-string member's failure becomes.
 ///
-/// A parameter the member does not accept is the engine's invalid argument,
-/// and a template the pack rule cannot read names its own message: the engine's
-/// template failures are one message per kind of character it did not read.
-fn octet_fault(error: OctetError) -> Unwind {
+/// A parameter the member does not accept is the engine's invalid argument, and
+/// a template the pack rule cannot read names its own message: the engine has
+/// one message per kind of character it did not read or cannot serve.
+fn octet_fault(error: OctetError, arguments: &[Variant]) -> Unwind {
     match error {
         OctetError::InvalidParameter { .. } => Raise::InvalidParameter.into(),
         OctetError::ParameterCount { .. } => Raise::ParameterCount.into(),
         OctetError::Pack(PackError::UnknownTemplate) => Raise::UnknownPackTemplate.into(),
         OctetError::Pack(PackError::BitString) => Raise::UnknownBitString.into(),
         OctetError::Pack(PackError::HexString) => Raise::UnknownHexString.into(),
+        OctetError::Pack(PackError::Unsupported) => unsupported_pack_template(arguments),
         OctetError::Pack(_) | OctetError::Array(_) => Raise::NotCallable.into(),
     }
+}
+
+/// The refusal the engine answers for a template field it does not serve.
+///
+/// The first unsupported field decides the message, which is why the template
+/// is read in the order it was written.
+fn unsupported_pack_template(arguments: &[Variant]) -> Unwind {
+    let Some(value) = arguments.first() else {
+        return Raise::ParameterCount.into();
+    };
+    let text = match text_of(value) {
+        Ok(text) => text,
+        Err(fault) => return fault,
+    };
+    for unit in text.as_utf16() {
+        let message = match char::from_u32(u32::from(*unit)) {
+            Some('u') => "Not supported uuencode",
+            Some('w') => "Not supported BER",
+            Some('p') => "Not supported unpack 'lp'",
+            Some('P') => "Not supported unpack 'p'",
+            _ => continue,
+        };
+        return Unwind::raised(Raise::ScriptError).with_text(TjsString::from(message));
+    }
+    Raise::NotCallable.into()
 }
 
 /// The arguments a list that splices hands over, in the order the instruction
@@ -776,13 +823,12 @@ fn named_call_fault(
                 Err(error) => call_fault(error, Some(name)),
             }
         }
-        Ok(value) => match is_class_object(holder) {
-            Ok(true) if matches!(value, Variant::Object(_)) => {
-                call_fault(invalid_object_context(), Some(name))
-            }
-            Ok(_) => not_implemented(),
-            Err(unwind) => unwind,
+        Ok(Variant::Object(member)) => match (is_class_object(holder), is_native_method(&member)) {
+            (Ok(true), Ok(true)) => call_fault(invalid_object_context(), Some(name)),
+            (Ok(_), Ok(_)) => not_implemented(),
+            (Err(unwind), _) | (_, Err(unwind)) => unwind,
         },
+        Ok(_) => not_implemented(),
         // a class object's value member has no instance to read it from, and
         // the call still answers the failure of calling that value
         Err(error) if error == invalid_object_context() => not_implemented(),
@@ -808,6 +854,18 @@ fn declares(holder: &dyn Dispatch, name: &TjsString) -> Result<bool, ObjectError
 fn is_class_object(holder: &dyn Dispatch) -> Result<bool, Unwind> {
     holder
         .is_instance_of(&TjsString::from("Class"), None)
+        .map_err(Unwind::from)
+}
+
+/// Whether the value a class object published is a native method rather than
+/// an instance the class static holds. A static that answers a live instance is
+/// still a value member of that instance, which the engine calls as such.
+fn is_native_method(member: &crate::vm::runtime::variant::Closure) -> Result<bool, Unwind> {
+    let Some(object) = member.object() else {
+        return Ok(false);
+    };
+    object
+        .is_instance_of(&TjsString::from("Function"), None)
         .map_err(Unwind::from)
 }
 

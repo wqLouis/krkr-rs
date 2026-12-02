@@ -786,14 +786,15 @@ impl RegExp {
 
     /// Replaces the expression, leaving the old one freed first.
     fn replace_expression(&mut self, pattern: &TjsString, flags: u32) -> Result<(), RegExpError> {
+        let units = pattern.as_utf16();
+        validate_surrogates(units)?;
         self.expression = None;
-        let expression = regexp_engine::Expression::compile(
-            pattern.as_utf16(),
-            flags & regexp_engine::OPTION_MASK,
-        )
-        .map_err(|message| RegExpError::Compile {
-            message: TjsString::from(message),
-        })?;
+        let expression =
+            regexp_engine::Expression::compile(units, flags & regexp_engine::OPTION_MASK).map_err(
+                |message| RegExpError::Compile {
+                    message: TjsString::from(pattern_message(&message)),
+                },
+            )?;
         self.expression = Some(expression);
         self.flags = flags;
         Ok(())
@@ -892,7 +893,7 @@ impl Dispatch for RegExpObject {
     ) -> Result<Variant, ObjectError> {
         match self.members.prop_get(name, flags, objthis) {
             Ok(value) => return Ok(value),
-            Err(ObjectError::MemberNotFound) => {}
+            Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
             Err(error) => return Err(error),
         }
         let Some(member) = RegExpMember::lookup(name) else {
@@ -922,14 +923,12 @@ impl Dispatch for RegExpObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
-        if let Some(member) = RegExpMember::lookup(name) {
-            if member.is_static() {
-                return Err(ObjectError::MemberNotFound);
-            }
-            if member.arity().is_none() {
-                let mut state = self.state.borrow_mut();
-                return member.set(&mut state, value).map_err(object_error);
-            }
+        if let Some(member) = RegExpMember::lookup(name)
+            && !member.is_static()
+            && member.arity().is_none()
+        {
+            let mut state = self.state.borrow_mut();
+            return member.set(&mut state, value).map_err(object_error);
         }
         self.members.prop_set(name, flags, value, objthis)
     }
@@ -1224,8 +1223,8 @@ pub(crate) fn object_error(error: RegExpError) -> ObjectError {
         RegExpError::Compile { message } => ObjectError::Engine(message),
         RegExpError::Array(error) => array_error(error),
         RegExpError::ReadOnly { .. } => access_denied(),
-        RegExpError::InvalidFormat
-        | RegExpError::NotCompiled
+        RegExpError::InvalidFormat => unknown_failure(),
+        RegExpError::NotCompiled
         | RegExpError::NotReadable { .. }
         | RegExpError::NotCallable { .. }
         | RegExpError::Static { .. }
@@ -1240,6 +1239,42 @@ pub(crate) fn access_denied() -> ObjectError {
         Some(text) => ObjectError::Engine(TjsString::from(text)),
         None => ObjectError::CallNotServed,
     }
+}
+
+/// The engine's failure for an internal call it cannot serve.
+fn unknown_failure() -> ObjectError {
+    match message::text("TJSUnknownFailure") {
+        Some(text) => ObjectError::Engine(TjsString::from(text.replace("%08X", "FFFFFFFF"))),
+        None => ObjectError::CallNotServed,
+    }
+}
+
+/// The wording a refused pattern gives a script.
+fn pattern_message(message: &str) -> String {
+    match message {
+        "Parsing error at position 0: Target of repeat operator is invalid" => {
+            String::from("target of repeat operator is not specified")
+        }
+        other => other.to_owned(),
+    }
+}
+
+/// Refuses an unpaired surrogate in a pattern.
+fn validate_surrogates(pattern: &[u16]) -> Result<(), RegExpError> {
+    let mut units = pattern.iter().copied();
+    while let Some(unit) = units.next() {
+        if (0xd800..=0xdbff).contains(&unit) && !matches!(units.next(), Some(0xdc00..=0xdfff)) {
+            return Err(RegExpError::Compile {
+                message: TjsString::from("invalid code point value"),
+            });
+        }
+        if (0xdc00..=0xdfff).contains(&unit) {
+            return Err(RegExpError::Compile {
+                message: TjsString::from("invalid code point value"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The text the parameter at `index` is read as.
@@ -1277,10 +1312,13 @@ fn unit_offset(bytes: i32) -> Result<usize, RegExpError> {
     Ok(bytes / 2)
 }
 
-/// The first `length` code units of `text`.
+/// The first `length` code units of `text`, or all of it when `length` runs
+/// past the end.
 fn prefix_units(text: &TjsString, length: u32) -> Result<TjsString, RegExpError> {
     let length = usize::try_from(length).map_err(|_| RegExpError::Range)?;
-    let units = text.as_utf16().get(..length).ok_or(RegExpError::Range)?;
+    let units = text.as_utf16();
+    let end = length.min(units.len());
+    let units = units.get(..end).ok_or(RegExpError::Range)?;
     Ok(TjsString::from(units))
 }
 

@@ -1,0 +1,5 @@
+// A string's split hands the call to an array, not to a member of its pattern.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:498-530
+function w(x) { return x; }
+class P { function split(s) { return "custom"; } }
+out = w("abc").split(new P()).count;

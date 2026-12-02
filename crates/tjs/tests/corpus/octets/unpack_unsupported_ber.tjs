@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:484-486
+// reference/krkr2/cpp/core/tjs2/tjsError.h:345
+out = (<% 41 FF %>).unpack("w");

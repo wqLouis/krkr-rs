@@ -1,0 +1,6 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:47-70
+// The write form reads the same member name and travels the same refusal.
+function w(x) { return x; }
+var s = w("abc");
+s[<% 41 %>] = 1;
+out = s;

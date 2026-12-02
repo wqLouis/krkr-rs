@@ -1,0 +1,5 @@
+// A string's replace calls a same-named member of the object it is given.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2456-2468
+function w(x) { return x; }
+class P { function replace(s, r) { return "called:" + s + ":" + r; } }
+out = w("abc").replace(new P(), "x");

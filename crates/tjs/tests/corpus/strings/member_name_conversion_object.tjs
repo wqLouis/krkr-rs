@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:47-70
+// A diversion refuses an object name rather than answering a missing member.
+function w(x) { return x; }
+var name = %[];
+out = typeof w("abc")[name];

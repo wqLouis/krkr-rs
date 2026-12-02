@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:47-70
+// A diversion's member name is read as text; an octet has no text form.
+function w(x) { return x; }
+out = typeof w("abc")[<% 41 %>];

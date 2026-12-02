@@ -1,0 +1,6 @@
+// A pattern that starts with a repeat operator raises the engine's parse wording.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:247-263
+function w(x) { return x; }
+var r = new RegExp("a");
+try { out = "answered:" + r.compile(w(0.0)); }
+catch (e) { out = "raise:" + e.message; }

@@ -1,0 +1,6 @@
+// A lone surrogate in a pattern is refused with the engine's code-point message.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:247-263
+function w(x) { return x; }
+var r = new RegExp("a");
+try { out = "answered:" + r.compile(w("😀").charAt(1)); }
+catch (e) { out = "raise:" + e.message; }

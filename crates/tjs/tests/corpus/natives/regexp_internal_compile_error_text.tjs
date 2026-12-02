@@ -1,0 +1,6 @@
+// _compile reports the engine's failure for a text that is not //flags/expression.
+// reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:266-294
+function w(x) { return x; }
+var r = new RegExp("a");
+try { out = "answered:" + r._compile(w(0)); }
+catch (e) { out = "raise:" + e.message; }

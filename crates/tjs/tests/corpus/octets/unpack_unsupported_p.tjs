@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:896-899
+// reference/krkr2/cpp/core/tjs2/tjsError.h:347
+out = (<% 41 FF %>).unpack("P");

@@ -1,0 +1,6 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-97
+// reference/krkr2/cpp/core/tjs2/tjsError.cpp:269
+// Calling the value a class static holds is a call on that instance, not on the class object.
+var r = new RegExp("a");
+r.test("a");
+out = "" + RegExp.last();

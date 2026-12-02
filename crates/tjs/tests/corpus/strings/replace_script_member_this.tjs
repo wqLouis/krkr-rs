@@ -1,0 +1,6 @@
+// The object given to a string's replace is the receiver of the member it calls.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:219-224
+function w(x) { return x; }
+class P { function replace(s, r) { return this.tag + ":" + s; } }
+var p = new P(); p.tag = "T";
+out = w("abc").replace(p, "x");

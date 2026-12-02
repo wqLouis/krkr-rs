@@ -39,8 +39,8 @@ use crate::vm::runtime::dictionary::{
 use crate::vm::runtime::hash::HashTable;
 use crate::vm::runtime::member::MemberMap;
 use crate::vm::runtime::object::{
-    CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context, next_object_id,
-    property_object,
+    CallerFrame, CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context,
+    next_object_id, property_object,
 };
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
@@ -85,7 +85,7 @@ impl NativeRegistry {
     /// stays reachable when the Rust class answers the name first.
     pub fn over(fallback: Option<Rc<CHandle>>) -> Self {
         let engine_backed = fallback.is_some();
-        let last = Rc::new(LastRegExp::default());
+        let last = LAST_REGEXP.with(Rc::clone);
         let random_generator: Rc<dyn Dispatch> =
             class_object(RandomGeneratorClass, fallback.clone());
         let math = class_object(
@@ -271,6 +271,62 @@ fn class_object<T: Class + 'static>(class: T, fallback: Option<Rc<CHandle>>) -> 
 }
 
 impl<C: Class + 'static> ClassObject<C> {
+    /// Calls the engine's native base initialization, adding the class name to
+    /// the receiver it was handed.
+    fn base_call(
+        &self,
+        receiver: Option<&dyn Dispatch>,
+        argv: Option<&[Variant]>,
+    ) -> Result<Variant, ObjectError> {
+        let engine = self.engine_class()?.ok_or(ObjectError::CallNotServed)?;
+        let answer = engine.func_call(&TjsString::new(), argv, receiver)?;
+        if let Some(receiver) = receiver
+            && !receiver.class_names().contains(&self.name)
+        {
+            receiver.add_class_name(&self.name)?;
+        }
+        Ok(answer)
+    }
+
+    /// Initializes a native base class on a receiver that carries the engine's
+    /// native instance, and installs the class-named constructor bound to that
+    /// receiver so a base's class name in a subclass body reaches it.
+    fn initialize_base(
+        &self,
+        receiver: &Rc<dyn Dispatch>,
+        argv: Option<&[Variant]>,
+    ) -> Result<Variant, ObjectError> {
+        let answer = self.base_call(Some(receiver.as_ref()), argv)?;
+        let engine = self.engine_class()?.ok_or(ObjectError::CallNotServed)?;
+        let class = self.name.clone();
+        let weak = Rc::downgrade(receiver);
+        let call = move |arguments: &[Variant], objthis: Option<&dyn Dispatch>| {
+            let receiver = weak.upgrade().ok_or(ObjectError::InvalidObject)?;
+            let constructor = engine.prop_get(
+                &class,
+                MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
+                objthis.or(Some(receiver.as_ref())),
+            )?;
+            let Variant::Object(closure) = constructor else {
+                return Err(ObjectError::CallNotServed);
+            };
+            let object = closure.object().ok_or(ObjectError::InvalidObject)?;
+            let reached = closure
+                .objthis()
+                .map(|handle| &**handle)
+                .or(Some(receiver.as_ref()));
+            object.func_call(&TjsString::new(), Some(arguments), reached)
+        };
+        let value = class_named_value_named(self.name.clone(), receiver, call);
+        receiver.prop_set(
+            &self.name,
+            MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            &value,
+            Some(receiver.as_ref()),
+        )?;
+        Ok(answer)
+    }
+
     /// The engine's class object of this name, once it is needed.
     ///
     /// The engine's global object is the one source of the class: a global
@@ -515,16 +571,7 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
     ) -> Result<Variant, ObjectError> {
         if name.is_empty() {
             // A class body calls its base with the new instance as receiver.
-            let Some(engine) = self.engine_class()? else {
-                return Err(ObjectError::CallNotServed);
-            };
-            let answer = engine.func_call(name, argv, objthis)?;
-            if let Some(receiver) = objthis
-                && !receiver.class_names().contains(&self.name)
-            {
-                receiver.add_class_name(&self.name)?;
-            }
-            return Ok(answer);
+            return self.base_call(objthis, argv);
         }
         if name == &self.name {
             return Err(ObjectError::CallNotServed);
@@ -545,6 +592,20 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
         };
         let receiver = objthis.or(Some(engine.as_ref()));
         engine.func_call(name, argv, receiver)
+    }
+
+    fn func_call_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn CallerFrame,
+    ) -> Option<Result<Variant, ObjectError>> {
+        match (name.is_empty(), caller.receiver()) {
+            (true, Some(receiver)) => Some(self.initialize_base(receiver, argv)),
+            (true, None) => Some(self.func_call(name, argv, objthis)),
+            (false, _) => None,
+        }
     }
 
     fn create_new(
@@ -1197,6 +1258,11 @@ fn array_receiver(
     })
 }
 
+thread_local! {
+    /// The last match's instance, shared by every registry in one engine process.
+    static LAST_REGEXP: Rc<LastRegExp> = Rc::new(LastRegExp::default());
+}
+
 /// The value the last `test` or `exec` recorded for the class object.
 #[derive(Default)]
 struct LastRegExp {
@@ -1207,7 +1273,10 @@ struct LastRegExp {
 impl LastRegExp {
     /// The value a read of `RegExp.last` answers.
     fn read(&self) -> Variant {
-        self.value.borrow().clone().unwrap_or(Variant::Void)
+        match self.value.borrow().clone() {
+            Some(value) => value,
+            None => Variant::Void,
+        }
     }
 
     /// Records the instance a call ran on.
@@ -1823,6 +1892,15 @@ fn class_named_member(
 /// The constructor member an instance carries, with the instance as receiver.
 fn class_named_value(
     class: &'static str,
+    receiver: &Rc<dyn Dispatch>,
+    call: impl Fn(&[Variant], Option<&dyn Dispatch>) -> Result<Variant, ObjectError> + 'static,
+) -> Variant {
+    class_named_value_named(TjsString::from(class), receiver, call)
+}
+
+/// The constructor member an instance carries, named by a runtime class name.
+fn class_named_value_named(
+    class: TjsString,
     receiver: &Rc<dyn Dispatch>,
     call: impl Fn(&[Variant], Option<&dyn Dispatch>) -> Result<Variant, ObjectError> + 'static,
 ) -> Variant {

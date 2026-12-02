@@ -1,0 +1,4 @@
+// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:175-185
+// The empty value has no text form either.
+function w(x) { return x; }
+out = typeof w("abc")[void];
