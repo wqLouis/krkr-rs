@@ -141,8 +141,12 @@ fn function_argument(
                 return Ok(Variant::Object(Closure::null()));
             }
             let retained = engine.retain_object_detached(Tjs2ValueId::from_raw(raw))?;
+            // the two handles are independent facts: a call whose receiver is
+            // the callee itself still carries the receiver, and the value it
+            // makes prints both, so the receiver is kept even when it names
+            // the same object as the handle above
             let receiver = value.object_objthis();
-            let receiver = if receiver.is_null() || receiver == raw {
+            let receiver = if receiver.is_null() {
                 None
             } else {
                 Some(engine.retain_object_detached(Tjs2ValueId::from_raw(receiver))?)
