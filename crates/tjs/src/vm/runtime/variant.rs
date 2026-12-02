@@ -174,9 +174,17 @@ impl Handles {
 
 /// Whether two object handles name the same object; two absent handles match.
 fn same_handle(left: Option<&Rc<dyn Dispatch>>, right: Option<&Rc<dyn Dispatch>>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
-        (None, None) => true,
+    let (Some(left), Some(right)) = (left, right) else {
+        return left.is_none() && right.is_none();
+    };
+    if Rc::ptr_eq(left, right) {
+        return true;
+    }
+    // one object can be named by more than one handle -- a native call hands
+    // its receiver over as a second one -- so identity is the object's own id,
+    // which a runtime never reuses, and not the address of the handle it arrived in
+    match (left.object_id(), right.object_id()) {
+        (Some(left), Some(right)) => left == right,
         _ => false,
     }
 }
