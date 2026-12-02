@@ -1,0 +1,5 @@
+// A not-a-number index truncates to zero and starts at the text's first unit.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2423
+function w(x) { return x; }
+var nan = w(0.0 / 0.0);
+out = w("x").substring(nan);

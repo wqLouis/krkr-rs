@@ -1,0 +1,4 @@
+// An index past 32 bits wraps to its low 32 bits rather than staying past the end.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2423
+function w(x) { return x; }
+out = w("xy").substring(w(4294967296));

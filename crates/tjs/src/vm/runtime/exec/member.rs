@@ -558,9 +558,13 @@ fn object_get(
     let objthis = closure.objthis().or_else(|| frame.receiver_ref());
     match (form, name.value()) {
         // the indirect form takes an integer subscript to the by-number entry
-        (Form::Indirect, Some(Variant::Integer(index))) => object
-            .prop_get_by_num(*index, flags, objthis.map(|handle| &**handle))
-            .map_err(MemberFault::Surface),
+        (Form::Indirect, Some(value @ Variant::Integer(_))) => {
+            let index =
+                crate::vm::runtime::natives::index_of(value).map_err(op::refused_conversion)?;
+            object
+                .prop_get_by_num(index, flags, objthis.map(|handle| &**handle))
+                .map_err(MemberFault::Surface)
+        }
         _ => {
             let text = name.text()?;
             Ok(machine
@@ -615,9 +619,13 @@ fn object_set(
         site,
     } = write;
     match (form, name.value()) {
-        (Form::Indirect, Some(Variant::Integer(index))) => object
-            .prop_set_by_num(*index, flags, value, receiver.map(|handle| &**handle))
-            .map_err(MemberFault::Surface),
+        (Form::Indirect, Some(number @ Variant::Integer(_))) => {
+            let index =
+                crate::vm::runtime::natives::index_of(number).map_err(op::refused_conversion)?;
+            object
+                .prop_set_by_num(index, flags, value, receiver.map(|handle| &**handle))
+                .map_err(MemberFault::Surface)
+        }
         _ => {
             let text = name.text()?;
             match site {
@@ -727,7 +735,7 @@ impl Dispatch for SiteWrite<'_> {
 /// units; a name that starts with a digit is a decimal index; anything else is
 /// not there.
 fn string_get(text: &TjsString, name: MemberName<'_>) -> Result<Variant, Unwind> {
-    if let Some(index) = index_of(name) {
+    if let Some(index) = index_of(name)? {
         return string_index(text, index);
     }
     let name = diversion_name(name)?;
@@ -746,8 +754,10 @@ fn string_get(text: &TjsString, name: MemberName<'_>) -> Result<Variant, Unwind>
 #[cold]
 #[inline(never)]
 fn write_refused(name: MemberName<'_>) -> Unwind {
-    if index_of(name).is_some() {
-        return access_denied();
+    match index_of(name) {
+        Ok(Some(_)) => return access_denied(),
+        Err(fault) => return fault,
+        Ok(None) => {}
     }
     let name = match diversion_name(name) {
         Ok(name) => name,
@@ -791,7 +801,7 @@ fn string_index(text: &TjsString, index: i64) -> Result<Variant, Unwind> {
 
 /// A byte string's member read.
 fn octet_get(octet: &Octet, name: MemberName<'_>) -> Result<Variant, Unwind> {
-    if let Some(index) = index_of(name) {
+    if let Some(index) = index_of(name)? {
         return octet_index(octet, index);
     }
     let name = diversion_name(name)?;
@@ -823,15 +833,18 @@ fn octet_index(octet: &Octet, index: i64) -> Result<Variant, Unwind> {
 
 /// The index a name spells, when the name is a number.
 ///
-/// A real converts with a truncating cast; a text is not a number here even
-/// when it reads as one, because the diversion tests the variant's kind.
-fn index_of(name: MemberName<'_>) -> Option<i64> {
-    match name.value()? {
-        Variant::Integer(index) => Some(*index),
-        // the engine casts a real with `(tjs_int)`; a value outside the range a
-        // 64-bit integer holds saturates rather than stopping the process
-        Variant::Real(real) => Some(*real as i64),
-        _ => None,
+/// A number reads through the engine's 32-bit integer; a text is not a number
+/// here even when it reads as one, because the diversion tests the variant's
+/// kind.
+fn index_of(name: MemberName<'_>) -> Result<Option<i64>, Unwind> {
+    let Some(value) = name.value() else {
+        return Ok(None);
+    };
+    match value {
+        Variant::Integer(_) | Variant::Real(_) => crate::vm::runtime::natives::index_of(value)
+            .map(Some)
+            .map_err(op::refused_conversion),
+        _ => Ok(None),
     }
 }
 

@@ -1,0 +1,5 @@
+// A not-a-number start truncates to zero for substr as for substring.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2423
+function w(x) { return x; }
+var nan = w(0.0 / 0.0);
+out = w("xy").substr(nan);

@@ -1,0 +1,4 @@
+// An indexOf start outside 32 bits wraps to its low 32 bits.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2360
+function w(x) { return x; }
+out = w("abcd").indexOf("b", w(4294967297));

@@ -22,7 +22,15 @@ pub mod string;
 
 use crate::vm::runtime::object::ObjectError;
 use crate::vm::runtime::string::TjsString;
-use crate::vm::runtime::variant::{VariantError, conversion_message};
+use crate::vm::runtime::variant::{Variant, VariantError, conversion_message};
+
+/// The 32-bit integer a value names when it is read as an index or a count.
+///
+/// The engine reads these through a 32-bit integer, so a converted value
+/// outside that width wraps to its low 32 bits and not-a-number reads as zero.
+pub(crate) fn index_of(value: &Variant) -> Result<i64, VariantError> {
+    Ok(i64::from(value.to_integer()? as i32))
+}
 
 /// The surface error a refused native conversion raises.
 ///

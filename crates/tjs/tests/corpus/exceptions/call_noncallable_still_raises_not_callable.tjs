@@ -1,0 +1,3 @@
+// A non-null value that is not callable still raises the callable failure.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:219-224
+var r = ""; try { var x = 1; x.foo(); } catch (e) { r = e.message; } out = r;

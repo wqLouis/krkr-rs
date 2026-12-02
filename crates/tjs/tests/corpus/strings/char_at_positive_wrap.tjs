@@ -1,0 +1,4 @@
+// A charAt index outside 32 bits wraps to its low 32 bits.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2330
+function w(x) { return x; }
+out = w("abcd").charAt(w(4294967297));

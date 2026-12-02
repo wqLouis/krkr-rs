@@ -1,0 +1,3 @@
+// A member read on null raises the null access.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:351-356
+var r = ""; try { var x = (null).foo; } catch (e) { r = e.message; } out = r;

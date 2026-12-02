@@ -1,0 +1,5 @@
+// A not-a-number array index truncates to zero.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:225
+function w(x) { return x; }
+var nan = w(0.0 / 0.0);
+var a = new Array(); a[0] = "hit"; out = a[nan];

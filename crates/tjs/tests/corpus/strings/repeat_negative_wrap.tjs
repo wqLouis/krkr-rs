@@ -1,0 +1,4 @@
+// A repeat count outside 32 bits wraps to its low 32 bits.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2554
+function w(x) { return x; }
+out = w("ab").repeat(w(-4294967295));

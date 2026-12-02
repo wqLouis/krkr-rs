@@ -1,0 +1,5 @@
+// A not-a-number index truncates to zero for charAt.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2423
+function w(x) { return x; }
+var nan = w(0.0 / 0.0);
+out = w("xy").charAt(nan);

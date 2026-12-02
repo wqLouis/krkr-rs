@@ -1,0 +1,3 @@
+// A bare call on null raises the null access.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:219-224
+var r = ""; try { var n = null; n(); } catch (e) { r = e.message; } out = r;

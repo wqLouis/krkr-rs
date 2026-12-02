@@ -1,0 +1,4 @@
+// An array index past 32 bits wraps to its low 32 bits.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:225
+function w(x) { return x; }
+var a = new Array(); a[0] = "hit"; out = a[w(4294967296)];

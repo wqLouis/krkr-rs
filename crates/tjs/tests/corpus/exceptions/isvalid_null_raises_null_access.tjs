@@ -1,0 +1,3 @@
+// isvalid on a null value raises the null access before it answers.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1082-1087
+var r = "no raise"; try { var x = isvalid null; r = "" + x; } catch (e) { r = e.message; } out = r;

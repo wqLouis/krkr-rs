@@ -283,6 +283,21 @@ enum Step {
     Return,
 }
 
+/// The object an operand reads when the instruction asks about validity.
+///
+/// Both instructions read the value as an object first, so a null closure
+/// raises the null access before either answers; a value with no object form
+/// keeps the answer the instruction gives it.
+fn object_of(value: &Variant) -> Result<Option<&Rc<dyn Dispatch>>, throw::Unwind> {
+    match value {
+        Variant::Object(closure) => match closure.object() {
+            Some(object) => Ok(Some(object)),
+            None => Err(Raise::NullAccess.into()),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// Leaves the dispatch block with an instruction's failure.
 macro_rules! attempt {
     ($target:lifetime, $result:expr) => {
@@ -797,24 +812,20 @@ impl Machine {
                     tag::INVALIDATE => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_INVALIDATE;
-                        let invalidated = match registers.slot(target) {
-                            Variant::Object(closure) => match closure.object() {
-                                Some(object) => object.invalidate(),
-                                None => false,
-                            },
-                            _ => false,
+                        let object = attempt!('instruction, object_of(registers.slot(target)));
+                        let invalidated = match object {
+                            Some(object) => object.invalidate(),
+                            None => false,
                         };
                         registers.store(target, Variant::Integer(i64::from(invalidated)));
                     }
                     tag::IS_VALID => {
                         let target = slot(bytes, base);
                         pc = at + tag::SIZE_IS_VALID;
-                        let valid = match registers.slot(target) {
-                            Variant::Object(closure) => match closure.object() {
-                                Some(object) => object.is_valid(),
-                                None => true,
-                            },
-                            _ => true,
+                        let object = attempt!('instruction, object_of(registers.slot(target)));
+                        let valid = match object {
+                            Some(object) => object.is_valid(),
+                            None => true,
                         };
                         registers.store(target, Variant::Integer(i64::from(valid)));
                     }

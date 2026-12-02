@@ -1,0 +1,3 @@
+// invalidate on a null value raises the null access before it answers.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1074-1077
+var r = "no raise"; try { invalidate null; } catch (e) { r = e.message; } out = r;

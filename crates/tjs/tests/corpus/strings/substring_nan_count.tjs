@@ -1,0 +1,5 @@
+// A not-a-number count truncates to zero, so the substring is empty.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2427
+function w(x) { return x; }
+var nan = w(0.0 / 0.0);
+out = w("xy").substring(1, nan);

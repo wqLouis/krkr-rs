@@ -71,7 +71,9 @@ use crate::vm::runtime::object::{CallerFrame, Dispatch, MemberFlags, ObjectError
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::octet_pack::PackError;
 use crate::vm::runtime::string::TjsString;
-use crate::vm::runtime::variant::{Closure, Variant};
+#[cfg(test)]
+use crate::vm::runtime::variant::Closure;
+use crate::vm::runtime::variant::Variant;
 
 use super::frame::{Argv, Code, Frame};
 use super::instruction::{Argument, Arguments, Call, Name, Slot};
@@ -315,17 +317,15 @@ fn call_value<'a>(
     construct: bool,
     caller: &mut Caller<'_, '_>,
 ) -> Result<Variant, Unwind> {
-    let closure = as_closure(value)?;
+    let callee = as_callee(value)?;
     // the receiver the callee is handed: the value's own, else the one the call
     // hands over. Both are borrowed: a value stored in a register keeps its own
     // handles, and the only frame that needs one of its own takes it there.
-    let receiver = match closure.objthis() {
+    let receiver = match callee.objthis {
         Some(objthis) => Some(objthis),
         None => receiver,
     };
-    let Some(holder) = closure.object() else {
-        return Err(not_callable());
-    };
+    let holder = callee.object;
     let surface: &dyn Dispatch = &**holder;
     // a member the engine cannot hold lives on the handle itself, and a named
     // call reaches it before the engine's own member surface
@@ -515,6 +515,7 @@ fn string_fault(error: StringError) -> Unwind {
         StringError::FormatString => Raise::FormatString.into(),
         StringError::Convert { error } => super::op::refused_conversion(error),
         StringError::LengthOutOfRange => Raise::RangeError.into(),
+        StringError::Delegated(error) => call_fault(error, None),
     }
 }
 
@@ -614,8 +615,8 @@ fn gather_with<T>(
 /// array it expands rather than answering an empty list.
 fn splice_array(arguments: &mut Vec<Variant>, frame: &Frame, slot: Slot) -> Result<(), Unwind> {
     let value = frame.slot(slot);
-    let closure = as_closure(value)?;
-    let object = closure.object().ok_or_else(|| not_an_array(value))?;
+    let callee = as_callee(value)?;
+    let object = callee.object;
     let names = object.class_names();
     if !names
         .iter()
@@ -623,7 +624,7 @@ fn splice_array(arguments: &mut Vec<Variant>, frame: &Frame, slot: Slot) -> Resu
     {
         return Err(not_an_array(value));
     }
-    let objthis = closure.objthis().map(|handle| &**handle);
+    let objthis = callee.objthis.map(|handle| &**handle);
     let count = object.prop_get(&TjsString::from(ARRAY_COUNT), MemberFlags::NONE, objthis)?;
     let count = count.to_integer().map_err(op::refused_conversion)?;
     let count =
@@ -654,12 +655,30 @@ fn splice_caller(arguments: &mut Vec<Variant>, argv: Argv<'_>, code: &Code) -> R
     Ok(())
 }
 
-/// The object a call reaches.
-fn as_closure(value: &Variant) -> Result<&Closure, Unwind> {
-    match value {
-        Variant::Object(closure) => Ok(closure),
-        _ => Err(throw::conversion_refused("Object", value)),
-    }
+/// The object a call reaches and the receiver it carries.
+struct Callee<'a> {
+    /// The object the call is made on.
+    object: &'a Rc<dyn Dispatch>,
+    /// The receiver the value carries, when it carries one.
+    objthis: Option<&'a Rc<dyn Dispatch>>,
+}
+
+/// The object and receiver a call reads from its value.
+///
+/// The engine reads the object part of a closure before it asks whether
+/// anything can be called, so a null closure raises the null access here and a
+/// non-null value that cannot be called keeps its own failure.
+fn as_callee(value: &Variant) -> Result<Callee<'_>, Unwind> {
+    let Variant::Object(closure) = value else {
+        return Err(throw::conversion_refused("Object", value));
+    };
+    let Some(object) = closure.object() else {
+        return Err(Raise::NullAccess.into());
+    };
+    Ok(Callee {
+        object,
+        objthis: closure.objthis(),
+    })
 }
 
 /// The receiver a member surface reads.

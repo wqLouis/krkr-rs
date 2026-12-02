@@ -29,7 +29,7 @@
 use std::rc::Rc;
 
 use crate::vm::runtime::array::{ArrayError, ArrayObject};
-use crate::vm::runtime::object::Dispatch;
+use crate::vm::runtime::object::{Dispatch, ObjectError};
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::octet_pack::{self, PackError};
 use crate::vm::runtime::string::TjsString;
@@ -127,8 +127,9 @@ impl StringMember {
     /// [`StringError::ParameterCount`] when the call gives a count the member
     /// does not accept, [`StringError::Convert`] when a parameter has no
     /// conversion the rule needs, [`StringError::FormatString`] when a format
-    /// string names no field, and [`StringError::LengthOutOfRange`] when the
-    /// answer cannot be held.
+    /// string names no field, [`StringError::LengthOutOfRange`] when the
+    /// answer cannot be held, and [`StringError::Delegated`] when a call this
+    /// member handed off to refused.
     pub fn call(self, target: &TjsString, parameters: &[Variant]) -> Result<Variant, StringError> {
         let arity = self.arity();
         if !arity.accepts(parameters.len()) {
@@ -359,6 +360,10 @@ pub enum StringError {
     /// The text the call would answer cannot be held.
     #[error("the text is too long")]
     LengthOutOfRange,
+
+    /// A member this member delegated to refused the call.
+    #[error("the delegated member refused the call")]
+    Delegated(ObjectError),
 }
 
 impl From<VariantError> for StringError {
@@ -406,6 +411,11 @@ fn integer_of(value: &Variant) -> Result<i64, StringError> {
     value.to_integer().map_err(StringError::from)
 }
 
+/// The index or count the value names, read as the engine's 32-bit integer.
+fn index_value(value: &Variant) -> Result<i64, StringError> {
+    super::index_of(value).map_err(StringError::from)
+}
+
 /// The text the value is read as.
 fn text_of(value: &Variant) -> Result<TjsString, StringError> {
     value.to_string().map_err(StringError::from)
@@ -413,7 +423,7 @@ fn text_of(value: &Variant) -> Result<TjsString, StringError> {
 
 /// `charAt`: the one unit at the position, or the empty text.
 fn char_at(target: &TjsString, index: &Variant) -> Result<Variant, StringError> {
-    let index = integer_of(index)?;
+    let index = index_value(index)?;
     let units = target.as_utf16();
     let length = i64::try_from(units.len()).map_err(|_| StringError::LengthOutOfRange)?;
     if index < 0 || index >= length {
@@ -441,7 +451,7 @@ fn index_of(
         return Ok(Variant::Integer(-1));
     }
     let start = match parameters.get(1) {
-        Some(value) => integer_of(value)?,
+        Some(value) => index_value(value)?,
         None => 0,
     };
     let length = i64::try_from(target.len()).map_err(|_| StringError::LengthOutOfRange)?;
@@ -484,7 +494,7 @@ fn substring(
     parameters: &[Variant],
     arity: Arity,
 ) -> Result<Variant, StringError> {
-    let start = integer_of(parameter(parameters, 0, arity)?)?;
+    let start = index_value(parameter(parameters, 0, arity)?)?;
     let units = target.as_utf16();
     let length = i64::try_from(units.len()).map_err(|_| StringError::LengthOutOfRange)?;
     if start < 0 || start >= length {
@@ -495,7 +505,7 @@ fn substring(
     let count = match parameters.get(1) {
         None => remaining,
         Some(value) => {
-            let count = integer_of(value)?;
+            let count = index_value(value)?;
             if count < 0 {
                 return Ok(Variant::String(TjsString::new()));
             }
@@ -557,7 +567,7 @@ fn reverse(target: &TjsString) -> TjsString {
 
 /// `repeat`: the text the given number of times.
 fn repeat(target: &TjsString, count: &Variant) -> Result<Variant, StringError> {
-    let count = integer_of(count)?;
+    let count = index_value(count)?;
     if count <= 0 || target.is_empty() {
         return Ok(Variant::String(TjsString::new()));
     }
@@ -604,8 +614,8 @@ fn replace(target: &TjsString, parameters: &[Variant]) -> Result<Variant, String
 /// `split`: a fresh array's `split`, with the text after the pattern.
 ///
 /// The pattern, the text and at most the two parameters after the pattern are
-/// handed to the array, and the array is the answer whatever the member did with
-/// them: the engine does not test the array's answer.
+/// handed to the array. The array is the answer whatever the member answered,
+/// but a refusal of the delegated call travels to the script.
 fn split(target: &TjsString, parameters: &[Variant]) -> Result<Variant, StringError> {
     let array = Rc::new(ArrayObject::new());
     let object: Rc<dyn Dispatch> = array;
@@ -614,15 +624,14 @@ fn split(target: &TjsString, parameters: &[Variant]) -> Result<Variant, StringEr
     arguments.push(parameters[0].clone());
     arguments.push(Variant::String(target.clone()));
     arguments.extend(parameters.iter().skip(1).take(2).cloned());
-    match object.func_call(
-        &TjsString::from("split"),
-        Some(&arguments),
-        Some(object.as_ref()),
-    ) {
-        Ok(_answer) => {}
-        Err(_refused) => {}
-    }
-    Ok(value)
+    object
+        .func_call(
+            &TjsString::from("split"),
+            Some(&arguments),
+            Some(object.as_ref()),
+        )
+        .map(|_| value)
+        .map_err(StringError::Delegated)
 }
 
 /// The field marker of a format string.

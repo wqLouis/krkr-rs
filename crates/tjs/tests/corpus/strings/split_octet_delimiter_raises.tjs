@@ -1,0 +1,5 @@
+// A split whose delimiter cannot become text raises the conversion refusal.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:2507-2509
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:771-772
+function w(x) { return x; }
+out = w("abc").split(w(<%01%>)).count;
