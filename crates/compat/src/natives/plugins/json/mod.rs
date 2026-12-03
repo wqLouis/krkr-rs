@@ -1079,18 +1079,18 @@ extern "C" fn native_to_json_string(
 /// Register the plugin's native surface on the VM.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // Install the null-classification helper once per engine. It is defined
-    // as a script global so the VM compiles it, then retained and its global
-    // binding removed: the reference exposes no free function for it
-    // (`reference/cpp/plugins/json/jsonPlugin.cpp:98-103`).
+    // as a script global in the Rust executor, retained there, and its global
+    // binding then removed, so no free function is left visible.
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
     engine
-        .exec_script(NULL_HELPER_SOURCE, "json")
+        .exec_script_rust(NULL_HELPER_SOURCE, "json")
         .map_err(|error| {
             CompatError::Register(format!("json: could not install the null helper: {error}"))
         })?;
-    let helper = match engine
-        .eval_retained(NULL_HELPER_NAME, "json")
+    let scope = crate::script::ScriptScope::new(engine, ctx);
+    let helper = match scope
+        .evaluate(NULL_HELPER_NAME, "json", Default::default())
         .map_err(|error| {
             CompatError::Register(format!("json: could not resolve the null helper: {error}"))
         })? {
@@ -1106,13 +1106,12 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
             )));
         }
     };
-    let global = engine.global_object().map_err(|error| {
-        CompatError::Register(format!(
-            "json: could not resolve the global object: {error}"
-        ))
-    })?;
-    engine
-        .delete_member(global.raw_id(), NULL_HELPER_NAME)
+    scope
+        .run(
+            &format!("delete {NULL_HELPER_NAME};"),
+            "json",
+            Default::default(),
+        )
         .map_err(|error| {
             CompatError::Register(format!(
                 "json: could not remove the null helper global: {error}"

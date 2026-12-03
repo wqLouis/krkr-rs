@@ -186,10 +186,10 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: the caller holds the live services.
     let services = unsafe { ctx.services() };
 
-    // The reference's `CBinaryAccessor` carries the `xor` helper; the port
-    // retains a script helper once and attaches it to each marshalled buffer
-    // as an own member (`reference/cpp/plugins/xp3filter.cpp:266-297`).
-    match engine.eval_retained(BUFFER_XOR_HELPER, "xp3_filter") {
+    // The buffer carries the `xor` helper; it is retained once and attached
+    // to each marshalled buffer as an own member.
+    let scope = crate::script::ScriptScope::new(engine, ctx);
+    match scope.evaluate(BUFFER_XOR_HELPER, "xp3_filter", Default::default()) {
         Ok(RetainedValue::Object(helper)) => {
             services.state::<Xp3FilterState>().buffer_xor = Some(helper);
         }
@@ -368,7 +368,7 @@ fn execute_filter_script(engine: &Tjs2Engine, text: &str) -> Result<(), String> 
          delete __krkr_rs_xp3_filter_script__;"
     );
     engine
-        .exec_script(&wrapped, FILTER_SCRIPT)
+        .exec_script_rust(&wrapped, FILTER_SCRIPT)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }

@@ -40,6 +40,7 @@
 
 use std::cmp::Ordering;
 use std::ffi::{c_char, c_int, c_void};
+use std::ptr;
 
 use tjs::{
     DetachedValue, MemberRead, NativeObjThisMethodDef, RetainedValue, Tjs2Engine, Tjs2ValueId,
@@ -48,6 +49,7 @@ use tjs::{
 
 use super::super::super::system::{resolve, set_string_out, try_value_as_i64};
 use crate::native_util::{args, report_error, value_as_string};
+use crate::natives::scripts::{run_text, script_options};
 use crate::{CompatCtx, CompatError};
 
 /// The formatting bit that indents the containers.
@@ -873,13 +875,21 @@ pub(crate) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
     engine
-        .exec_script(HELPER_SCRIPT, "saveStruct")
+        .exec_script_rust(HELPER_SCRIPT, "saveStruct")
         .map_err(|error| {
             CompatError::Register(format!(
                 "saveStruct: could not install the traversal helper: {error}"
             ))
         })?;
-    let namespace = match engine.eval_retained(NAMESPACE_NAME, "saveStruct") {
+    let globals = unsafe { ctx.services() }.script_globals();
+    let namespace = match run_text(
+        engine,
+        NAMESPACE_NAME,
+        "saveStruct",
+        true,
+        script_options(ptr::null_mut(), 0, true),
+        &globals,
+    ) {
         Ok(RetainedValue::Object(object)) => {
             let id = object.raw_id();
             // The engine owns the retention and frees it at destruction.
@@ -897,20 +907,21 @@ pub(crate) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
             )));
         }
     };
-    let global = engine.global_object().map_err(|error| {
+    // The helper's members live on the namespace, so retaining the namespace
+    // keeps them alive.
+    run_text(
+        engine,
+        &format!("delete {NAMESPACE_NAME};"),
+        "saveStruct",
+        false,
+        script_options(ptr::null_mut(), 0, false),
+        &globals,
+    )
+    .map_err(|error| {
         CompatError::Register(format!(
-            "saveStruct: could not resolve the global object: {error}"
+            "saveStruct: could not remove the traversal helper namespace: {error}"
         ))
     })?;
-    // The helper's members live on the namespace, so retaining the namespace
-    // keeps them alive and the script sees no free function.
-    engine
-        .delete_member(global.raw_id(), NAMESPACE_NAME)
-        .map_err(|error| {
-            CompatError::Register(format!(
-                "saveStruct: could not remove the traversal helper namespace: {error}"
-            ))
-        })?;
     // SAFETY: `ctx` is only created for a bound, live engine.
     unsafe { ctx.services() }.state::<ScriptsState>().namespace = Some(namespace);
 

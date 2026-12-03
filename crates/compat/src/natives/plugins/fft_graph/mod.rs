@@ -32,7 +32,7 @@ use crate::{CompatCtx, CompatError};
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.engine() }
-        .exec_script("function drawFFTGraph(){}", "fftgraph")
+        .exec_script_rust("function drawFFTGraph(){}", "fftgraph")
         .map_err(|error| CompatError::Register(format!("fft_graph: {error}")))?;
     Ok(())
 }

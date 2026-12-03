@@ -46,6 +46,7 @@ use crate::binding;
 use crate::collections::Map;
 use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
 use crate::natives::construct;
+use crate::natives::scripts::{run_text, script_options};
 use crate::natives::system::value_as_i64;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -334,7 +335,15 @@ fn cached_helper(
     if let Some(id) = services.state::<ScriptsExState>().helpers.get(key).copied() {
         return Ok(id);
     }
-    match engine.eval_retained(source, "scripts_ex") {
+    let globals = services.script_globals();
+    match run_text(
+        engine,
+        source,
+        "scripts_ex",
+        true,
+        script_options(ptr::null_mut(), 0, true),
+        &globals,
+    ) {
         Ok(RetainedValue::Object(object)) => {
             let id = object.raw_id();
             // The engine's retained map lives as long as the VM; dropping the
@@ -838,7 +847,15 @@ fn safe_eval_storage(
         .map_err(|error| format!("scripts_ex: safeEvalStorage '{name}': {error}"))?;
     let wrapped = format!("(const)[{text}]");
     let shortname = storage_name(&name);
-    match engine.eval_retained_with_context(&wrapped, &shortname, context, 0) {
+    let globals = services.script_globals();
+    match run_text(
+        engine,
+        &wrapped,
+        &shortname,
+        true,
+        script_options(context, 0, true),
+        &globals,
+    ) {
         Ok(RetainedValue::Object(object)) => {
             let value = engine.member(object.raw_id(), "0")?;
             owned_from_tjs(engine, value)
@@ -1484,7 +1501,15 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // onto the `Scripts` class object directly.
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    let class = match engine.eval_retained("Scripts", "scripts_ex") {
+    let globals = unsafe { ctx.services() }.script_globals();
+    let class = match run_text(
+        engine,
+        "Scripts",
+        "scripts_ex",
+        true,
+        script_options(ptr::null_mut(), 0, true),
+        &globals,
+    ) {
         Ok(RetainedValue::Object(class)) => class,
         Ok(_) => {
             return Err(CompatError::Register(

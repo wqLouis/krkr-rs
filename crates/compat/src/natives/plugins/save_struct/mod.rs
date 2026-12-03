@@ -76,12 +76,14 @@ mod scripts_member;
 
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::ptr;
 
 use api::fs::FsPath;
 use tjs::{NativeInstanceMembers, NativeObjThisMethodDef, RetainedValue, TjsValue, Value};
 
 use super::super::system::{resolve, set_string_out, value_as_i64};
 use crate::native_util::{args, report_error, set_void, value_as_string};
+use crate::natives::scripts::{run_text, script_options};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
@@ -534,17 +536,23 @@ extern "C" fn dict_to_struct_string(
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // Install the serializer helpers once per engine. The VM has no lexical
     // capture, so the helpers are defined as globals, collected into one
-    // namespace dictionary, and the globals are removed: the reference
-    // exposes no free functions for them
-    // (`reference/cpp/plugins/saveStruct.cpp:310-314,364-367`).
+    // namespace dictionary, and the globals are then removed.
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
     engine
-        .exec_script(SERIALIZER_SCRIPT, "saveStruct")
+        .exec_script_rust(SERIALIZER_SCRIPT, "saveStruct")
         .map_err(|error| {
             CompatError::Register(format!("saveStruct: could not install serializer: {error}"))
         })?;
-    let namespace = match engine.eval_retained(NAMESPACE_NAME, "saveStruct") {
+    let globals = unsafe { ctx.services() }.script_globals();
+    let namespace = match run_text(
+        engine,
+        NAMESPACE_NAME,
+        "saveStruct",
+        true,
+        script_options(ptr::null_mut(), 0, true),
+        &globals,
+    ) {
         Ok(RetainedValue::Object(object)) => {
             let id = object.raw_id();
             // The engine owns the C++ retention and frees it at destruction.
@@ -562,22 +570,22 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
             )));
         }
     };
-    let global = engine.global_object().map_err(|error| {
-        CompatError::Register(format!(
-            "saveStruct: could not resolve the global object: {error}"
-        ))
-    })?;
     // Remove the namespace global the serializer script created. Its
     // functions are namespace members, so retaining the namespace keeps them
-    // alive and the reference exposes no free functions
-    // (`reference/cpp/plugins/saveStruct.cpp:310-314,364-367`).
-    engine
-        .delete_member(global.raw_id(), NAMESPACE_NAME)
-        .map_err(|error| {
-            CompatError::Register(format!(
-                "saveStruct: could not remove the helper namespace: {error}"
-            ))
-        })?;
+    // alive.
+    run_text(
+        engine,
+        &format!("delete {NAMESPACE_NAME};"),
+        "saveStruct",
+        false,
+        script_options(ptr::null_mut(), 0, false),
+        &globals,
+    )
+    .map_err(|error| {
+        CompatError::Register(format!(
+            "saveStruct: could not remove the helper namespace: {error}"
+        ))
+    })?;
     // SAFETY: `ctx` is only created for a bound, live engine.
     unsafe { ctx.services() }
         .state::<SaveStructState>()

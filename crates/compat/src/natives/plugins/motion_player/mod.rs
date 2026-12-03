@@ -451,14 +451,14 @@ fn install_shortcut_globals(ctx: &CompatCtx) {
     if !global_exists(ctx, "ShortCutInitialPadKeyMap") {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
         if let Err(error) = unsafe { ctx.engine() }
-            .exec_script("global.ShortCutInitialPadKeyMap = %[];", "motion_player")
+            .exec_script_rust("global.ShortCutInitialPadKeyMap = %[];", "motion_player")
         {
             log::warn!("motion_player: cannot define ShortCutInitialPadKeyMap: {error}");
         }
     }
     if !global_exists(ctx, "ShortCutInitialGamePadKeyMap") {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-        if let Err(error) = unsafe { ctx.engine() }.exec_script(
+        if let Err(error) = unsafe { ctx.engine() }.exec_script_rust(
             "global.ShortCutInitialGamePadKeyMap = %[];",
             "motion_player",
         ) {

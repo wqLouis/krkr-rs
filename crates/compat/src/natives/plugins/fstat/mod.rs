@@ -275,13 +275,12 @@ fn validate_local_name(
 
 /// Build a fresh `Date` object and retain it.
 ///
-/// The `Date` class is the VM's own, and the VM exposes no constructor for
-/// it: the class object is a script value, and a script can only reach it
-/// through the compiler. The object is therefore built by evaluating the
-/// class's own constructor expression.
-fn new_date(engine: &Tjs2Engine) -> Result<DetachedValue, String> {
-    match engine
-        .eval_retained("new Date()", "fstat")
+/// The `Date` class is the VM's own, and no native surface exposes its
+/// constructor: the object is built by evaluating the class's own constructor
+/// expression in the member's script scope.
+fn new_date(engine: &Tjs2Engine, ctx: &CompatCtx) -> Result<DetachedValue, String> {
+    match ScriptScope::new(engine, ctx)
+        .evaluate("new Date()", "fstat", ScriptOptions::default())
         .map_err(|error| error.to_string())?
     {
         RetainedValue::Object(object) => Ok(object),
@@ -399,6 +398,7 @@ fn disk_info(path: &Path) -> DiskInfo {
 /// `reference/cpp/core/tjs2/tjsDate.cpp:209-219`).
 fn set_date_member(
     engine: &Tjs2Engine,
+    ctx: &CompatCtx,
     dict: Tjs2ValueId,
     key: &str,
     seconds: Option<i64>,
@@ -406,7 +406,7 @@ fn set_date_member(
     let Some(seconds) = seconds.filter(|seconds| *seconds > 0) else {
         return Ok(());
     };
-    let date = new_date(engine)?;
+    let date = new_date(engine, ctx)?;
     engine.call_member(date.raw_id(), "setTime", &[TjsValue::Integer(seconds)])?;
     engine.set_member(
         dict,
@@ -422,6 +422,7 @@ fn set_date_member(
 /// `_getTime` returns. `size` is omitted for directories and by `getTime`.
 fn build_time_dict(
     engine: &Tjs2Engine,
+    ctx: &CompatCtx,
     size: Option<u64>,
     times: &[(&str, Option<i64>)],
 ) -> Result<DetachedValue, String> {
@@ -432,7 +433,7 @@ fn build_time_dict(
         engine.set_member(dict.raw_id(), "size", &TjsValue::Integer(size))?;
     }
     for (key, seconds) in times {
-        set_date_member(engine, dict.raw_id(), key, *seconds)?;
+        set_date_member(engine, ctx, dict.raw_id(), key, *seconds)?;
     }
     Ok(dict)
 }
@@ -521,7 +522,7 @@ extern "C" fn storages_fstat(
                     return report_error(out_error, &format!("Storages.fstat: {error}"));
                 }
             };
-            match build_time_dict(host, Some(size), &[]) {
+            match build_time_dict(host, &ctx, Some(size), &[]) {
                 Ok(dict) => {
                     set_retained_out(out, dict);
                     0
@@ -543,7 +544,7 @@ extern "C" fn storages_fstat(
                 ("ctime", info.ctime),
                 ("atime", info.atime),
             ];
-            match build_time_dict(host, size, &times) {
+            match build_time_dict(host, &ctx, size, &times) {
                 Ok(dict) => {
                     set_retained_out(out, dict);
                     0
@@ -587,7 +588,7 @@ extern "C" fn storages_get_time(
         ("ctime", info.ctime),
         ("atime", info.atime),
     ];
-    match build_time_dict(host, None, &times) {
+    match build_time_dict(host, &ctx, None, &times) {
         Ok(dict) => {
             set_retained_out(out, dict);
             0
