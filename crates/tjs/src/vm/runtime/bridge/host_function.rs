@@ -16,7 +16,7 @@ use std::rc::{Rc, Weak};
 use super::{CHandle, GlobalMembers, SharedGlobals, retain_host_object, scope_global};
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::exec::Machine;
-use crate::vm::runtime::exec::throw::message_of;
+use crate::vm::runtime::exec::throw::boundary_message;
 use crate::vm::runtime::object::Dispatch;
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::string::TjsString;
@@ -343,7 +343,7 @@ pub(super) extern "C" fn dispatch_host_function(
                 };
                 context
                     .construct(&machine, &arguments)
-                    .map_err(|unwind| message_of(&unwind))
+                    .map_err(|unwind| boundary_message(&unwind))
             }
             None => host
                 .object
@@ -362,7 +362,7 @@ pub(super) extern "C" fn dispatch_host_function(
                 };
                 machine
                     .run_context_traced(context, receiver, &arguments)
-                    .map_err(|unwind| message_of(&unwind))
+                    .map_err(|unwind| boundary_message(&unwind))
             }
             None => host
                 .object

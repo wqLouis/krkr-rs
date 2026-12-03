@@ -1,0 +1,3 @@
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:823-844,1365-1367
+// A native raise caught and thrown again keeps the message the handler read
+var r = ""; try { try { var x = null.k; } catch (e) { throw e; } } catch (e2) { r = e2.message; } out = r;

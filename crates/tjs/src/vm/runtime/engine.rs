@@ -200,7 +200,7 @@ impl ScriptFailure {
 ///
 /// A thrown object's `message` member is quoted after the engine's own prefix;
 /// every other thrown value, including a text, reports only the prefix.
-fn thrown_message(unwind: &Unwind) -> String {
+pub(crate) fn thrown_message(unwind: &Unwind) -> String {
     let Some(Variant::Object(closure)) = unwind.thrown_value() else {
         return "script exception".to_string();
     };

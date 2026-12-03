@@ -442,6 +442,18 @@ pub fn message_of(unwind: &Unwind) -> String {
     }
 }
 
+/// The text a failure reports when it crosses a native callback.
+///
+/// A thrown value is a script exception and reads as its payload's message; a
+/// raise keeps the registered text of the reason it was raised with.
+pub fn boundary_message(unwind: &Unwind) -> String {
+    if matches!(unwind.fault(), Fault::Thrown) {
+        crate::vm::runtime::engine::thrown_message(unwind)
+    } else {
+        message_of(unwind)
+    }
+}
+
 /// The text of a registered id, with this raise's arguments substituted.
 ///
 /// The id is one of this module's message-table constants, so a miss is a
@@ -797,5 +809,40 @@ mod tests {
         ] {
             assert_eq!(message_of(&unwind), message);
         }
+    }
+
+    /// A rethrow crossing back to the compiled engine keeps the value's
+    /// message (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:823-844`,
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1365-1367`).
+    #[test]
+    fn a_rethrown_exception_keeps_its_message_at_the_native_boundary() {
+        let _vm_lock = crate::vm::runtime::test_support::vm_lock();
+        let engine = crate::Tjs2Engine::new().expect("create engine");
+        engine
+            .exec_script_rust(
+                "function rethrowNative() { \
+                 try { var unused = null.k; } catch (e) { throw e; } \
+                 } \
+                 function rethrowNamed() { \
+                 try { throw new Exception('payload-text'); } \
+                 catch (e) { throw e; } \
+                 }",
+                "rethrow",
+            )
+            .expect("install the functions");
+        let native = engine
+            .eval("rethrowNative()", "call")
+            .expect_err("the native raise reaches the caller");
+        assert!(
+            native.to_string().contains("Accessing to nullptr object"),
+            "the rethrown native raise lost its message: {native}"
+        );
+        let named = engine
+            .eval("rethrowNamed()", "call")
+            .expect_err("the named exception reaches the caller");
+        assert!(
+            named.to_string().contains("payload-text"),
+            "the rethrown exception lost its message: {named}"
+        );
     }
 }
