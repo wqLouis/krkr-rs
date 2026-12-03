@@ -158,46 +158,48 @@ fn failed(message: &str) -> *mut tjs2_script {
     }))
 }
 
-/// Compiles a script into the image of its block.
+/// Compiles a script into the image of its block, with the compile's mode.
 ///
 /// The text is the script's own, and every source position and every string
 /// constant in the image is counted in UTF-16 code units. `name` labels the
 /// block: it becomes the top-level context's name, which is the label a raised
-/// value's trace carries.
+/// value's trace carries. `expression` compiles the text as one expression;
+/// `result_needed` says whether the caller needs that expression's value.
 ///
 /// # Errors
 ///
 /// The first failure the front end reported, with its position. A panic in the
 /// image builder is reported as [`ParseError::Generator`] with the panic's
 /// text.
-pub fn compile(script: &str, name: &str) -> Result<Image, ParseError> {
+pub fn compile_with_mode(
+    script: &str,
+    name: &str,
+    expression: bool,
+    result_needed: bool,
+) -> Result<Image, ParseError> {
     let units: Vec<u16> = script.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, false, false, None, Some(name)))
+    let compiled = guard(|| compile_units(&units, expression, result_needed, None, Some(name)))
         .map_err(|message| ParseError::Generator { message })?;
     compiled.into_image()
 }
 
+/// Compiles a statement script into the image of its block.
+///
+/// This is the statement-and-discarded-result mode of
+/// [`compile_with_mode`].
+pub fn compile(script: &str, name: &str) -> Result<Image, ParseError> {
+    compile_with_mode(script, name, false, false)
+}
+
 /// Compiles an expression, saying whether the caller needs its value.
 ///
-/// The text is one expression. `name` labels the block as [`compile`] does.
-/// The `result_needed` flag is the caller's: a statement context compiles the
-/// same text without requiring a value, so an expression that produces none is
-/// not an error there.
-///
-/// # Errors
-///
-/// The first failure the front end reported, with its position. A panic in the
-/// image builder is reported as [`ParseError::Generator`] with the panic's
-/// text.
+/// This is the expression mode of [`compile_with_mode`].
 pub(crate) fn compile_expression_result(
     expression: &str,
     name: &str,
     result_needed: bool,
 ) -> Result<Image, ParseError> {
-    let units: Vec<u16> = expression.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, true, result_needed, None, Some(name)))
-        .map_err(|message| ParseError::Generator { message })?;
-    compiled.into_image()
+    compile_with_mode(expression, name, true, result_needed)
 }
 
 /// The outcome of one compile of the front end.

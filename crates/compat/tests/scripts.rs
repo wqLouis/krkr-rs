@@ -1131,6 +1131,134 @@ fn compile_fixture(
     compiled_name.to_string()
 }
 
+/// Compiles one source with both mode flags and returns the compiled storage
+/// name, or the message `compileStorage` raised.
+fn compile_flagged(
+    env: &common::Env,
+    source: &str,
+    source_name: &str,
+    compiled_name: &str,
+    isresult: bool,
+    isexpression: bool,
+) -> Result<String, String> {
+    let dir = env.game_dir().expect("game dir").clone();
+    let source_path = dir.join(source_name);
+    if let Some(parent) = source_path.parent() {
+        std::fs::create_dir_all(parent).expect("create source dir");
+    }
+    std::fs::write(&source_path, source).expect("write source");
+    let output_path = dir.join(compiled_name);
+    let call = format!(
+        "Scripts.compileStorage({source_name:?}, {:?}, {isresult}, false, {isexpression});",
+        output_path.to_string_lossy()
+    );
+    match env.eval(&call) {
+        Ok(_) => {
+            assert!(
+                output_path.is_file(),
+                "compileStorage did not write {compiled_name}"
+            );
+            Ok(compiled_name.to_string())
+        }
+        Err(error) => {
+            assert!(
+                !output_path.exists(),
+                "a refused compile wrote {compiled_name}"
+            );
+            Err(error)
+        }
+    }
+}
+
+/// The expression flag selects the expression program: an unterminated
+/// expression is a valid expression and an invalid statement script.
+///
+/// `reference/krkr2/cpp/core/tjs2/tjsScriptBlock.cpp:594-627` passes the
+/// flags to `Parse`, which hands them to the lexer
+/// (`reference/krkr2/cpp/core/tjs2/tjsScriptBlock.cpp:421-434`); expression
+/// mode appends the terminating semicolon
+/// (`reference/krkr2/cpp/core/tjs2/tjsLex.cpp:992-1010`), while the statement
+/// program requires one (`reference/krkr2/cpp/core/tjs2/bison/tjs.y:195-225`).
+#[test]
+fn compile_storage_expression_flag_selects_the_expression_program() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let compiled = compile_flagged(
+        &env,
+        "6 * 7",
+        "data/expr_mode_src.tjs",
+        "data/expr_mode.tjsb",
+        true,
+        true,
+    )
+    .expect("expression mode compiles an expression without a semicolon");
+    assert_eq!(
+        env.eval_ok(&format!("Scripts.execStorage({compiled:?})")),
+        TjsValue::Integer(42),
+        "the compiled expression runs through execStorage"
+    );
+
+    let refusal = compile_flagged(
+        &env,
+        "6 * 7",
+        "data/expr_mode_src.tjs",
+        "data/expr_mode_no_flag.tjsb",
+        false,
+        false,
+    )
+    .expect_err("the same source is not a statement script");
+    assert!(
+        refusal.contains("Scripts.compileStorage"),
+        "the refusal names the member: {refusal}"
+    );
+}
+
+/// The result flag puts the expression's value in the top level's return.
+///
+/// In expression mode with a result needed the lexer emits `return` as the
+/// first token (`reference/krkr2/cpp/core/tjs2/tjsLex.cpp:1676-1681`); without
+/// it the expression is parsed as a discarded statement expression
+/// (`reference/krkr2/cpp/core/tjs2/bison/tjs.y:223-225`).
+#[test]
+fn compile_storage_result_flag_keeps_the_expression_value() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let with_result = compile_flagged(
+        &env,
+        "6 * 7",
+        "data/expr_result_src.tjs",
+        "data/expr_result.tjsb",
+        true,
+        true,
+    )
+    .expect("result-needed expression compiles");
+    let without_result = compile_flagged(
+        &env,
+        "6 * 7",
+        "data/expr_result_src.tjs",
+        "data/expr_result_discarded.tjsb",
+        false,
+        true,
+    )
+    .expect("discarded expression compiles");
+
+    assert_eq!(
+        env.eval_ok(&format!("Scripts.execStorage({with_result:?})")),
+        TjsValue::Integer(42),
+        "the result-needed container answers the expression's value"
+    );
+    assert_eq!(
+        env.eval_ok(&format!("Scripts.execStorage({without_result:?})")),
+        TjsValue::Void,
+        "the discarded-result container has no top-level value"
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.eval('6 * 7')"),
+        TjsValue::Integer(42),
+        "running the source directly agrees with the result-needed container"
+    );
+}
+
 /// `Scripts.compileStorage` writes the reference's container, and
 /// `Scripts.execStorage` runs it: the storage defines its own member.
 #[test]

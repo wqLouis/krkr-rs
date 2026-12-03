@@ -1187,35 +1187,16 @@ extern "C" fn native_compile_storage(
         Ok(destination) => destination,
         Err(error) => return report_error(out_error, &format!("Scripts.compileStorage: {error}")),
     };
-    // The Rust front end compiles a statement block and the engine entry keeps
-    // the result-needed and expression modes. Both write the same container,
-    // so the mode selects which compile entry produces the image.
-    let outcome = if isresult || isexpression {
-        let Some(path) = destination.to_str() else {
-            return report_error(
-                out_error,
-                &format!(
-                    "Scripts.compileStorage: Cannot open storage {output}: the path is not UTF-8"
-                ),
-            );
-        };
-        resolved
-            .engine()
-            .compile_script(
-                &text,
-                path,
-                tjs::CompileOptions {
-                    isresult,
-                    outputdebug,
-                    isexpression,
-                    name: &name,
-                    lineofs: 0,
-                },
-            )
-            .map_err(|error| error.to_string())
-    } else {
-        compile_with_writer(storage, &destination, &output, &text, &name, outputdebug)
-    };
+    let outcome = compile_with_writer(
+        storage,
+        &destination,
+        &output,
+        &text,
+        &name,
+        outputdebug,
+        isresult,
+        isexpression,
+    );
     match outcome {
         Ok(()) => {
             set_void(out);
@@ -1288,8 +1269,11 @@ fn compile_with_writer(
     text: &str,
     name: &str,
     outputdebug: bool,
+    isresult: bool,
+    isexpression: bool,
 ) -> Result<(), String> {
-    let image = tjs::vm::compile(text, name).map_err(|error| error.to_string())?;
+    let image = tjs::vm::compile_with_mode(text, name, isexpression, isresult)
+        .map_err(|error| error.to_string())?;
     let options = if outputdebug {
         tjs::vm::codegen::ffi::WriteOptions::with_debug(text)
     } else {
