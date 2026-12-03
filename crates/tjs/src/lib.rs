@@ -21,12 +21,23 @@
 
 pub mod vm;
 
+pub use vm::runtime::object::ObjectError;
+pub use vm::runtime::variant::Variant;
+
+/// The Rust-native class registration seam, for the compatibility layer's
+/// classes whose member tables are owned by the Rust runtime.
+pub use vm::runtime::natives::seam as native_seam;
+pub use vm::runtime::natives::seam::{
+    MemberFn, NativeClass, NativeInstance, class_named_constructor, finalizer as finalizer_member,
+    instance as instance_member, property as property_member, static_member as static_member_fn,
+    value as value_member,
+};
+
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
 use crate::vm::runtime::bridge::{SharedGlobals, global_members};
 use crate::vm::runtime::engine as runtime_engine;
-use crate::vm::runtime::variant::Variant;
 
 // ---------------------------------------------------------------------------
 // C ABI mirror of the VM's exported entry points
@@ -1988,6 +1999,39 @@ impl Tjs2Engine {
         } else {
             Ok(RetainedValue::Value(v))
         }
+    }
+
+    /// Registers a Rust-owned native class with the one registry a script
+    /// reads, and publishes its member table to the engine global while the
+    /// compiled executor is still the default. This publication is an adapter:
+    /// deleting the engine's global executor deletes this call.
+    ///
+    /// # Errors
+    ///
+    /// The scope has no global object, or the engine refused the publication.
+    pub fn register_rust_class(&self, class: std::rc::Rc<NativeClass>) -> Result<(), String> {
+        use std::rc::Rc;
+        let globals = crate::vm::runtime::bridge::global_members();
+        // Registration happens at install time, before any script has made a
+        // scope. Creating the scope here is the same step the engine takes
+        // when a script first reads its global object; the registry then
+        // exists before the class is registered into it.
+        let engine = Rc::new(self.share());
+        let global_value = self
+            .global_object()
+            .map_err(|error| format!("register_rust_class: {error}"))?;
+        let scope = crate::vm::runtime::bridge::global_object(&engine, &globals, global_value)
+            .map_err(|error| error.to_string())?;
+        let name = class.name().to_string();
+        scope.natives_mut().register_table(class, None);
+        let key = crate::vm::runtime::string::TjsString::from(name.as_str());
+        let value = scope
+            .natives_mut()
+            .get(&key)
+            .ok_or_else(|| "register_rust_class: the class was not registered".to_string())?;
+        scope
+            .publish_class(&key, &value)
+            .map_err(|error| error.to_string())
     }
 
     /// Register a native class on the VM global object so scripts can call
@@ -5350,7 +5394,7 @@ var ra = a.get(); var rb = b.get();",
         let f2 = e2.eval("f", "test").unwrap();
         let dv2 = e2.retain_value_detached(&f2).unwrap();
         assert_eq!(e2.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(7));
-        drop(id2);
+        drop(dv2);
         drop(e2);
     }
 

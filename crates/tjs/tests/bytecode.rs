@@ -537,7 +537,8 @@ fn the_writer_reproduces_the_recorded_containers() {
 fn a_perturbed_container_is_refused() {
     // reference/krkr2/cpp/core/tjs2/tjsByteCodeLoader.cpp:29-64: a file whose
     // tag, size or code count disagrees with its contents is not a container.
-    let row = row(&record(), "x_add_eq");
+    let recorded = record();
+    let row = row(&recorded, "x_add_eq");
     let mut tag = row.bytes.clone();
     tag[0] = b'X';
     assert!(bytecode::load(&tag).is_err(), "a changed tag is refused");

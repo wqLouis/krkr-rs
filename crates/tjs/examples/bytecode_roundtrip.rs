@@ -660,6 +660,8 @@ fn compare(image: &Image, block: &Block) -> Result<usize, String> {
         let record = block
             .context(index)
             .ok_or_else(|| format!("the reader has no context {index}"))?;
+        // SAFETY: `context` is borrowed from `image`, which owns the code area
+        // its pointer names and keeps it unchanged for this borrow.
         let code = unsafe { slice(context.code, context.code_size, "code")? };
         if code != record.object().code().code.as_slice() {
             return Err(format!("context {index}: the code streams differ"));
@@ -671,6 +673,8 @@ fn compare(image: &Image, block: &Block) -> Result<usize, String> {
         let name = if context.name.is_null() {
             String::new()
         } else {
+            // SAFETY: `context.name` names an area `image` owns and keeps
+            // unchanged for this borrow; `slice` rejects a negative count.
             String::from_utf16_lossy(unsafe { slice(context.name, context.name_length, "name")? })
         };
         let actual_name = String::from_utf16_lossy(record.object().name().as_utf16());
@@ -737,6 +741,8 @@ fn compare(image: &Image, block: &Block) -> Result<usize, String> {
                 ));
             }
         }
+        // SAFETY: the constants area belongs to `image`, which stays borrowed
+        // and unmodified through this call.
         let constants = unsafe { slice(context.constants, context.constant_count, "constants")? };
         if constants.len() != code_object.data.len() {
             return Err(format!(
@@ -802,6 +808,8 @@ fn value_description(
             Ok(format!("real:{bits:016x}"))
         }
         TJS2_CG_VALUE_STRING => {
+            // SAFETY: `value` is borrowed from the image's constant area, so
+            // its string units are owned by that image and outlive this read.
             let units = unsafe { slice(value.string, value.string_length, "string")? };
             let end = match units.iter().position(|unit| *unit == 0) {
                 Some(end) => end,
@@ -813,6 +821,8 @@ fn value_description(
             ))
         }
         TJS2_CG_VALUE_OCTET => {
+            // SAFETY: `value` is borrowed from the image's constant area, so
+            // its octet bytes are owned by that image and outlive this read.
             let bytes = unsafe { slice(value.octet, value.octet_length, "octet")? };
             Ok(format!("octet:{}", hex_of(bytes)))
         }
@@ -858,6 +868,12 @@ fn variant_description(value: &Variant, block: &Block) -> Result<String, String>
 }
 
 /// A slice of an area the image owns.
+///
+/// # Safety
+///
+/// `pointer` must name `count` initialized elements of an area an `Image`
+/// owns, or be null when `count` is zero; the image must stay alive and its
+/// areas unchanged for the returned slice's lifetime `'a`.
 unsafe fn slice<'a, T>(pointer: *const T, count: i32, what: &str) -> Result<&'a [T], String> {
     if count < 0 {
         return Err(format!("{what} has a negative count"));

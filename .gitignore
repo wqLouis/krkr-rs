@@ -46,3 +46,10 @@ krkr-rs-logs*.txt
 
 # Archived migration record kept locally, not published
 /docs.old/
+
+# Stray storage files a probe wrote into the repository root: a UTF-16LE BOM
+# and a value list, named after the value the probe was testing. They are
+# never source, and a commit that carried one would be a commit of debris.
+/0
+/1
+/+0.0
