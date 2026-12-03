@@ -50,13 +50,13 @@
 //! A callable is published as a native function object, so the engine's own
 //! call entry runs the Rust object's code. A non-callable is an anchor: a
 //! dictionary whose members mirror the Rust object's, so the engine's own code
-//! reads them, and whose hidden token lets a handle find the object behind it.
+//! reads them, and whose scope store names the object behind it.
 //!
-//! The anchor carries the hidden token member from the moment it is made, so a
-//! handle made from any retention of it is known to be an anchor. A member read
-//! through such a handle is a lookup: the dictionary only mirrors the Rust
-//! object's members, so a key it does not hold is a missing member and not the
-//! empty value a script's own dictionary would answer. A frame's `this` view
+//! A handle made from any retention of an anchor finds the object in the
+//! scope's store, so it is known to be an anchor. A member read through such a
+//! handle is a lookup: the dictionary only mirrors the Rust object's members,
+//! so a key it does not hold is a missing member and not the empty value a
+//! script's own dictionary would answer. A frame's `this` view
 //! stops its member walk on a missing member and on nothing else, so a name the
 //! receiver does not hold has to reach the object behind it.
 
@@ -147,10 +147,8 @@ enum ReceiverId {
 /// object finds the Rust object it stands for.
 const HOST_TOKEN: &str = "__krkr_rust_host";
 
-/// The token an anchor carries before any Rust object is published on it.
-///
-/// The member is what makes the dictionary an anchor rather than a dictionary a
-/// script made, so it is written as soon as the anchor is made.
+/// The token an anchor made for a native receiver carries until its object
+/// is published on it.
 const NO_HOST: i64 = 0;
 
 impl GlobalMembers {
@@ -398,8 +396,8 @@ pub struct CHandle {
     /// releases through the engine, and the engine has to be alive then.
     retained: Rc<DetachedValue>,
     /// The canonical retained id of the object, resolved when this handle was
-    /// built. Crossings and scope keys use this id; engine calls on the
-    /// retention use [`Self::id`].
+    /// built. Scope keys and identity use this id; every engine call uses
+    /// [`Self::id`], because the engine resolves only the retention it made.
     canonical: Tjs2ValueId,
     /// The engine the object belongs to.
     engine: Rc<Tjs2Engine>,
@@ -539,19 +537,15 @@ impl CHandle {
         // engine object the scope published, so its host is found through the
         // id the scope already holds. Every other object is found by its store
         // or by the token an anchor carries.
-        if host.is_none() && class_names.is_empty() && canonical != id {
+        let dictionary = class_names.iter().any(|name| name.eq_str("Dictionary"));
+        if host.is_none() && (class_names.is_empty() || (anchor && dictionary)) && canonical != id {
             host = store_for(root, canonical).and_then(|store| store.host());
         }
         // A retained id names one value, and the same engine object can be
         // retained under a different id. An anchor carries a token member, so a
         // handle made from any retention of it finds the same object instead of
         // an empty dictionary.
-        let token = if host.is_none()
-            && anchor
-            && class_names
-                .iter()
-                .any(|name| name.to_string() == "Dictionary")
-        {
+        let token = if host.is_none() && anchor && dictionary {
             host_token(&engine, id)?
         } else {
             None
@@ -564,7 +558,7 @@ impl CHandle {
         // An anchor is a mirror even when its Rust object is known: a name the
         // object does not hold is looked for on the anchor, whose dictionary
         // members are only the copy the object published.
-        let mirror = token.is_some();
+        let mirror = token.is_some() || (anchor && dictionary && host.is_some());
         let receiver = root.function_receiver(canonical);
         Ok(Self {
             retained: Rc::new(value),
@@ -1269,11 +1263,12 @@ fn anchor_for_receiver(
     Ok(id)
 }
 
-/// Writes the hidden token member that makes a dictionary an anchor.
+/// Writes the hidden token member an anchor made for a native receiver
+/// carries.
 ///
-/// The member carries the host's token once a Rust object is published on the
-/// anchor, and [`NO_HOST`] before that: what the member marks is the dictionary
-/// itself, so any handle made from any retention of the object reads it.
+/// The member holds [`NO_HOST`] until the receiver crosses back into the
+/// engine. Anchors published from the Rust object model need no token: their
+/// scope store already names the object behind them.
 fn write_anchor_token(
     engine: &Tjs2Engine,
     anchor: Tjs2ValueId,
@@ -1320,19 +1315,11 @@ fn anchor_object(
     let key = object_key(object)?;
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
-        child_of(globals, id).set_host(Rc::clone(object));
-        // The anchor may have been made for a native base class call, before
-        // the Rust object had members to mirror onto it. Its token names no
-        // host in that case, and a later handle for the same engine object
-        // would find an empty dictionary instead of this object.
-        let published = match host_token(engine, id)? {
-            Some(token) => root.host_by_token(token).is_some(),
-            None => false,
-        };
-        if !published {
-            let token = root.register_host(Rc::clone(object));
-            write_anchor_token(engine, id, token)?;
+        let store = child_of(globals, id);
+        if store.host().is_none() {
+            root.register_host(Rc::clone(object));
         }
+        store.set_host(Rc::clone(object));
         // A native base class attached its members to this anchor, and a
         // property member is a live object there. The Rust object may hold a
         // snapshot of that property's value from construction, and writing it
@@ -1361,6 +1348,7 @@ fn anchor_object(
         .map_err(|_| ObjectError::CallNotServed)?;
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
+    root.register_host(Rc::clone(object));
     child_of(globals, id).set_host(Rc::clone(object));
     let key_id = canonical_id(engine, id)?;
     let generation = mirror_object(
@@ -1376,8 +1364,6 @@ fn anchor_object(
         },
     )?;
     root.set_mirrored_generation(key_id, generation);
-    let token = root.register_host(Rc::clone(object));
-    write_anchor_token(engine, id, token)?;
     engine
         .duplicate_retained(id)
         .map_err(|_| ObjectError::CallNotServed)
@@ -1613,7 +1599,7 @@ fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectE
         Some((generation, _)) => *generation,
         None => 0,
     };
-    let members = match changed {
+    let mut members = match changed {
         Some((_, members)) => members,
         None => {
             let mut all = Vec::new();
@@ -1626,6 +1612,38 @@ fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectE
             all
         }
     };
+    // The engine files the first name of a bucket in the bucket's own slot
+    // and each later name at the head of its chain, then walks the chain
+    // before the slot. Writing the object's walk backwards reproduces that
+    // walk as long as no rehash re-files the chains between those writes.
+    // Hidden pad members take the anchor's table to the width the object's
+    // walk already uses; they are removed before the real write, so the
+    // backwards write cannot rebuild and the resulting order is exact. The
+    // pads count to the member map's bucket widths: eight to start, a
+    // fourfold rehash on growth.
+    let mut padded = 8usize;
+    while padded < members.len() {
+        padded *= 4;
+    }
+    let mut pads = Vec::with_capacity(padded);
+    for index in 0..padded {
+        let name = format!("\u{1}krkr_mirror_pad_{index}");
+        engine
+            .set_member_with_flags(
+                anchor,
+                &name,
+                (MemberFlags::HIDDEN | MemberFlags::ENSURE).bits(),
+                &TjsValue::Integer(0),
+            )
+            .map_err(|_| ObjectError::CallNotServed)?;
+        pads.push(name);
+    }
+    for name in &pads {
+        engine
+            .delete_member(anchor, name)
+            .map_err(|_| ObjectError::CallNotServed)?;
+    }
+    members.reverse();
     for (name, value) in members {
         if preserve_properties
             && matches!(value, Variant::Object(_))
@@ -2165,7 +2183,11 @@ impl Dispatch for CHandle {
     }
 
     fn engine_id(&self) -> Option<Tjs2ValueId> {
-        Some(self.canonical)
+        // the id the engine acts on is the retention's own: a canonicalised id
+        // names the value the retention was made from, and the engine refuses
+        // it as a receiver ("invalid objthis retained value"), so identity and
+        // the retained handle stay two different ids
+        Some(self.id())
     }
 
     fn is_host_proxy(&self) -> bool {
