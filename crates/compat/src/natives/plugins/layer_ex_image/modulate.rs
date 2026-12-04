@@ -10,13 +10,15 @@
 //! The colour model is a double-precision HSL whose hue is a fraction of a
 //! turn, so this member is not another spelling of `colorize`.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use super::{for_each_pixel, integer_arg, receiver, with_clip};
+use crate::natives::plugins::layer_ex::{bound, engine_error};
+
+use super::{for_each_pixel, integer_arg, with_clip};
 use crate::CompatCtx;
-use crate::native_util::{callback_args, report_error, set_void};
 
 /// Apply the member to the layer's image.
 fn modulate(
@@ -154,45 +156,19 @@ fn to_byte(value: f64) -> u8 {
     value.trunc().rem_euclid(256.0) as u8
 }
 
-extern "C" fn layer_modulate(
+/// `Layer.modulate(hue, saturation, luminance)`.
+pub(super) fn modulate_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (ctx, id) = match receiver(engine, objthis, "modulate") {
-        Ok(pair) => pair,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let a = callback_args(argv, argc);
-    if a.len() < 3 {
-        return report_error(out_error, "Layer.modulate requires 3 arguments");
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    if arguments.len() < 3 {
+        return Err(engine_error("Layer.modulate requires 3 arguments"));
     }
-    let hue = match integer_arg(&a[0], "modulate", "hue") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let saturation = match integer_arg(&a[1], "modulate", "saturation") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let luminance = match integer_arg(&a[2], "modulate", "luminance") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Err(error) = modulate(&ctx, id, hue, saturation, luminance) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
-}
-
-/// The `Layer`-instance method definitions.
-pub(super) fn layer_method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![NativeObjThisMethodDef {
-        name: "modulate",
-        f: layer_modulate,
-    }]
+    let hue = integer_arg(&arguments[0], "modulate", "hue")?;
+    let saturation = integer_arg(&arguments[1], "modulate", "saturation")?;
+    let luminance = integer_arg(&arguments[2], "modulate", "luminance")?;
+    modulate(&ctx, layer_id, hue, saturation, luminance).map_err(engine_error)?;
+    Ok(Variant::Void)
 }

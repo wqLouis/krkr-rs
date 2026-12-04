@@ -27,11 +27,9 @@ pub mod value;
 #[cfg(test)]
 mod unary_forms;
 
-use std::rc::Rc;
-
 use context::{Context, ContextType, NonLocalFunctionDecl};
 use emit::SubParam;
-use node::Node;
+use node::NodeRef;
 use value::Value;
 
 /// The reason the generator fails.
@@ -120,7 +118,7 @@ impl Generator {
     ///
     /// The context becomes the one the code is generated for; the context
     /// that held it becomes its parent.
-    pub fn push_context(&mut self, name: Option<&[u16]>, kind: ContextType) -> usize {
+    pub fn push_context(&mut self, name: Option<&str>, kind: ContextType) -> usize {
         let index = {
             let mut emitter =
                 emit::Emitter::new(&mut self.contexts, self.current, self.lex_position);
@@ -265,7 +263,7 @@ impl Generator {
         // referred to before it is made
         if self.contexts[parent].kind == ContextType::TopLevel {
             let data_pos = self.contexts[parent].put_data(Value::Context(index));
-            let name_pos = self.contexts[parent].put_data(Value::String(name.clone()));
+            let name_pos = self.contexts[parent].put_data_str(&name);
             let change_this = matches!(kind, ContextType::Function | ContextType::Property);
             self.contexts[parent].add_non_local_function_decl(NonLocalFunctionDecl {
                 data_pos,
@@ -318,9 +316,12 @@ impl Generator {
     ) -> Result<(), CodegenError> {
         let mut frame = self.contexts[parent].frame_base;
         let position = self.lex_position;
-        self.contexts[parent].put_code(opcode::vm::CONST, position);
-        self.contexts[parent].put_code(opcode::vm_reg_addr(frame), position);
-        self.contexts[parent].put_code(opcode::vm_reg_addr(data), position);
+        self.contexts[parent].put_code3(
+            opcode::vm::CONST,
+            opcode::vm_reg_addr(frame),
+            opcode::vm_reg_addr(data),
+            position,
+        );
         frame += 1;
         {
             let mut emitter = emit::Emitter::new(&mut self.contexts, parent, self.lex_position);
@@ -349,7 +350,7 @@ impl Generator {
     }
 
     /// The code of a node.
-    pub fn create_expr_code(&mut self, node: &Rc<Node>) -> Result<(), CodegenError> {
+    pub fn create_expr_code(&mut self, node: NodeRef<'_>) -> Result<(), CodegenError> {
         let mut frame = self.current().frame_base;
         self.gen_node_code(&mut frame, Some(node), 0, SubParam::default())?;
         let base = self.current().frame_base;
@@ -361,7 +362,7 @@ impl Generator {
     pub fn gen_node_code(
         &mut self,
         frame: &mut i32,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         restype: u32,
         param: SubParam,
     ) -> Result<i32, CodegenError> {
@@ -382,7 +383,11 @@ impl Generator {
     }
 
     /// Creates a local variable with an initial value.
-    pub fn init_local_variable(&mut self, name: &str, node: &Rc<Node>) -> Result<(), CodegenError> {
+    pub fn init_local_variable(
+        &mut self,
+        name: &str,
+        node: NodeRef<'_>,
+    ) -> Result<(), CodegenError> {
         let mut frame = self.current().frame_base;
         let result =
             self.gen_node_code(&mut frame, Some(node), emit::RT_NEEDED, SubParam::default())?;
@@ -399,7 +404,7 @@ impl Generator {
     /// The code of the condition of a `while` loop.
     pub fn create_while_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         do_while: bool,
     ) -> Result<(), CodegenError> {
         self.emitter().create_while_expr_code(node, do_while)?;
@@ -418,7 +423,7 @@ impl Generator {
     }
 
     /// The code of the condition of an `if`.
-    pub fn create_if_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn create_if_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().create_if_expr_code(node)?;
         Ok(())
     }
@@ -446,7 +451,7 @@ impl Generator {
     }
 
     /// The code of the condition of a `for`.
-    pub fn create_for_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn create_for_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().create_for_expr_code(node)?;
         Ok(())
     }
@@ -458,7 +463,7 @@ impl Generator {
     }
 
     /// Opens a `switch`.
-    pub fn enter_switch_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn enter_switch_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().enter_switch_code(node)?;
         Ok(())
     }
@@ -470,13 +475,13 @@ impl Generator {
     }
 
     /// The code of a `case` or a `default`.
-    pub fn process_case_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn process_case_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().process_case_code(node)?;
         Ok(())
     }
 
     /// Opens a `with`.
-    pub fn enter_with_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn enter_with_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().enter_with_code(node)?;
         Ok(())
     }
@@ -502,7 +507,7 @@ impl Generator {
     pub fn add_function_decl_arg(
         &mut self,
         name: &str,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), CodegenError> {
         self.emitter().add_function_decl_arg(name, node)?;
         Ok(())
@@ -522,7 +527,10 @@ impl Generator {
 
     /// The code of the third clause of a `for` loop.
     /// The code of the third clause of a `for`.
-    pub fn set_for_third_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn set_for_third_expr_code(
+        &mut self,
+        node: Option<NodeRef<'_>>,
+    ) -> Result<(), CodegenError> {
         self.emitter().set_for_third_expr_code(node);
         Ok(())
     }
@@ -552,7 +560,7 @@ impl Generator {
 
     /// The code of a `throw`.
     /// The code of a `throw`.
-    pub fn process_throw_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn process_throw_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().process_throw_code(node)?;
         Ok(())
     }
@@ -571,7 +579,7 @@ impl Generator {
 
     /// The code of a `return`.
     /// The code of a `return`.
-    pub fn return_from_func(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    pub fn return_from_func(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         self.emitter().return_from_func(node)?;
         Ok(())
     }
@@ -580,7 +588,7 @@ impl Generator {
     /// The code of the super class of a class.
     pub fn create_extends_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         hold: bool,
     ) -> Result<(), CodegenError> {
         self.emitter().create_extends_expr_code(node, hold)?;

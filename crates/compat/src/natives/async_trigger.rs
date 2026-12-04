@@ -1,782 +1,595 @@
-//! `AsyncTrigger` native class.
+//! The `AsyncTrigger` deferred-callback class.
 //!
-//! Behavioral reference: `reference/cpp/core/base/EventIntf.cpp`
-//! (`tTJSNI_AsyncTrigger` / `tTJSNC_AsyncTrigger`) and `main`'s
-//! `crates/tvp-natives/src/async_trigger.rs`.
+//! A call to `trigger` posts a fire; the frame body's [`async_trigger_poll`]
+//! delivers it later by calling the object's `onFire` member, so a script
+//! subclass override wins and a re-trigger from inside a handler waits for the
+//! next poll. One registry entry per live object owns the retained action and
+//! its name; the queue holds a strong handle to each source until delivery.
 //!
-//! `AsyncTrigger` is a **deferred-callback** class: `trigger()` only
-//! *schedules* a handler, and the frame body fires it later at the
-//! [`async_trigger_poll`] step. No VM call is made from inside
-//! `trigger()`, so a handler can never re-enter the VM through the native
-//! call that scheduled it.
-//!
-//! The registry of scheduled fires is explicit L3 dispatch state in
-//! [`CompatServices::state`], modelled like the L2
-//! `engine_api::TimerState` registry: one
-//! entry per live object holds the retained action closure, the action name,
-//! the `cached`/`mode` flags and the object itself (for `onFire` dispatch),
-//! plus a FIFO of scheduled fires. No process global is used.
-//!
-//! The FIFO is a vector of slots: a fire that was dropped leaves its slot
-//! empty, so the fires around it keep the order they were posted in. Every
-//! trigger reaches its own slots through a chain of slot positions, so
-//! dropping one trigger's fires costs what that trigger has pending, not
-//! what every trigger has pending.
-//!
-//! # Ported semantics
-//!
-//! * The constructor is `AsyncTrigger(action [, actionName])`. An empty name
-//!   invokes `action` itself (the game's `new AsyncTrigger(onCleaning, "")`);
-//!   an omitted/void name defaults to `"action"`, mirroring `TVPActionName`
-//!   (`EventIntf.cpp:740`).
-//! * `cached` defaults to **true** (`tTJSNI_AsyncTrigger` ctor,
-//!   `EventIntf.cpp:1003-1011`) and, like the reference's native-instance
-//!   members, survives `invalidate` (only `Owner`/`ActionOwner` are released
-//!   at `EventIntf.cpp:1032-1040`). While a fire is scheduled, another
-//!   `trigger()` cancels it and re-posts it — the reference `Trigger()` does
-//!   `TVPCancelSourceEvents(Owner)` before `TVPPostEvent` when `Cached` is
-//!   set (`EventIntf.cpp:1043-1060`), so the re-triggered fire moves to the
-//!   end of the queue. With `cached = false` each `trigger()` queues its own
-//!   fire. Changing `cached` cancels the scheduled fires (`SetCached`,
-//!   `EventIntf.cpp:1072-1079`).
-//! * `mode` (`atmNormal` = 0, `atmExclusive` = 1, `atmAtIdle` = 2) is stored
-//!   and delivered uniformly at the poll. Changing it cancels the scheduled
-//!   fires (`SetMode`, `EventIntf.cpp:1082-1089`).
-//! * `cancel()` drops every scheduled fire (`Cancel`).
-//! * `onFire()` invokes the retained action with the reference
-//!   `TVP_ACTION_INVOKE_*` event dictionary `{type: "onFire", target:
-//!   <the trigger>}` (`EventIntf.h:208-237`, `EventIntf.cpp:709-739`);
-//!   [`async_trigger_poll`] dispatches the object's `onFire` member with the
-//!   posted-event convention (zero arguments, `EventIntf.cpp:96-110`), so a
-//!   script subclass override wins.
-//! * After `invalidate`, `trigger`/`cancel` are silent no-ops — the
-//!   reference guards them with `if(Owner)` and `Owner` is cleared at
-//!   invalidation (`EventIntf.cpp:1036-1037`, `1044`, `1065`).
-#![allow(unsafe_code)]
+//! `cached` and `mode` stay on the instance, so they keep their written values
+//! after the object is invalidated. `finalize` drops the entry, the action and
+//! every fire that object posted; the same cleanup runs when the instance is
+//! released without an explicit finalization.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::time::Instant;
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    Tjs2Engine, TjsValue, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
 use crate::collections::Map;
-use crate::native_util::{
-    args, object_is_valid, report_error, set_bool, set_int, set_void, value_as_string,
-};
-use crate::natives::event::event_object;
-use crate::natives::system::{resolve, value_as_bool, value_as_i64};
+use crate::native_util::services;
+use crate::natives::system::tjs_string_to_integer;
 use crate::{CompatCtx, CompatError, CompatServices};
 
-/// The action-event `type` the reference passes to the action
-/// (`TVP_ACTION_INVOKE_BEGIN(0, "onFire", objthis)`, `EventIntf.cpp:1139`).
+/// The event `type` the action receives.
 const EVENT_TYPE: &str = "onFire";
 
-/// The dispatch at least this long is logged, so the natives a slow frame's
-/// async poll spends its time in are named.
-const ASYNC_DISPATCH_LOG_MS: f64 = 5.0;
-
-/// The reference `TVPActionName`, the default action member (`EventIntf.cpp:740`).
+/// The action member used when the constructor's name is omitted or void.
 const DEFAULT_ACTION_NAME: &str = "action";
 
-/// Handle to one `AsyncTrigger` instance's registry entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct AsyncTriggerId(u64);
+/// A dispatch at least this long is logged, so a slow frame's async poll names
+/// the trigger that took the time.
+const ASYNC_DISPATCH_LOG_MS: f64 = 5.0;
 
-/// One object's deferred-callback state.
-struct AsyncTriggerBinding {
-    /// The retained constructor action (`param[0]`). Taken out while it runs
-    /// so the registry borrow is released across the VM call.
-    action: Option<DetachedValue>,
-    /// Member to invoke on `action`; `None` invokes `action` itself (the
-    /// reference's empty action name). Defaults to `"action"`.
-    action_name: Option<String>,
-    /// The raw `objthis` handle of the object itself (reference
-    /// `tTJSNI_AsyncTrigger::Owner`, `reference/cpp/core/base/EventIntf.h:322`,
-    /// held with no reference), for `onFire` dispatch through its class chain
-    /// so a script subclass override wins. `0` means no owner was recorded.
-    owner: usize,
+/// The one member table this class publishes.
+type MemberTable = Vec<(&'static str, MemberFn)>;
+
+/// The shared registry, held by the class and by the frame poll.
+type SharedState = Rc<RefCell<AsyncTriggerState>>;
+
+/// A native failure with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-/// One scheduled fire: the object to dispatch and a strong reference that
-/// keeps it alive until the poll delivers the fire.
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// One live trigger: its action and a weak handle to the object it belongs to.
+struct AsyncTriggerBinding {
+    action: Option<Variant>,
+    action_name: Option<String>,
+}
+
+/// One queued fire. The strong handle keeps a local trigger alive until the
+/// poll delivers it; a cancelled fire drops the handle immediately.
 struct PendingTrigger {
-    /// The object whose `onFire` is dispatched.
-    id: AsyncTriggerId,
-    /// A strong reference to the source object while the fire is queued.
-    owner: Option<DetachedValue>,
-    /// The next pending fire of the same trigger, as a position in
-    /// [`AsyncTriggerState::pending`]. The link lets a trigger reach its own
-    /// fires without a walk over the whole queue.
+    id: u64,
+    source: Rc<dyn Dispatch>,
     next_same: Option<usize>,
 }
 
-/// The `AsyncTrigger` registry: one entry per live object plus the FIFO of
-/// scheduled fires. Lives in [`CompatServices::state`] keyed by type.
-///
-/// `Cached` and `Mode` are deliberately *not* kept here: the reference holds
-/// them as native-instance members that outlive `Invalidate` (only `Owner` /
-/// `ActionOwner` are released, `EventIntf.cpp:1032-1040`), so they live in
-/// [`AsyncTriggerInst`].
 #[derive(Default)]
 struct AsyncTriggerState {
-    /// Monotonic id source; never reused.
     next_id: u64,
-    /// Per-object state keyed by [`AsyncTriggerId`].
-    triggers: Map<AsyncTriggerId, AsyncTriggerBinding>,
-    /// Scheduled fires in `trigger()` order. A `cached` object appears at
-    /// most once. Each entry retains its source object until delivery, like
-    /// the reference event queue.
-    /// A dropped fire leaves its slot empty, so the fires around it keep the
-    /// order they were posted in.
+    triggers: Map<u64, AsyncTriggerBinding>,
     pending: Vec<Option<PendingTrigger>>,
-    /// The pending fires of each trigger, chained through
-    /// [`PendingTrigger::next_same`]: the value is the position of one of
-    /// that trigger's own fires in `pending`. Only a trigger with a pending
-    /// fire is in this table.
-    chains: Map<AsyncTriggerId, usize>,
-}
-
-/// Typed `AsyncTrigger` failures.
-#[derive(Debug, thiserror::Error)]
-enum AsyncTriggerError {
-    /// No registry entry for the given handle.
-    #[error("unknown AsyncTrigger {0:?}")]
-    UnknownTrigger(AsyncTriggerId),
-    /// The retained action raised while firing.
-    #[error("AsyncTrigger action failed: {0}")]
-    Action(String),
-    /// The action event dictionary could not be built.
-    #[error("AsyncTrigger action event: {0}")]
-    Event(String),
+    chains: Map<u64, usize>,
 }
 
 impl AsyncTriggerState {
-    /// Register a constructed object's retained action and return its handle.
-    fn insert(
-        &mut self,
-        action: DetachedValue,
-        action_name: Option<String>,
-        owner: usize,
-    ) -> AsyncTriggerId {
-        let id = AsyncTriggerId(self.next_id);
+    /// Register a constructed object and return its handle.
+    fn insert(&mut self, action: Variant, action_name: Option<String>) -> u64 {
+        let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.triggers.insert(
             id,
             AsyncTriggerBinding {
                 action: Some(action),
                 action_name,
-                owner,
             },
         );
         id
     }
 
-    /// The entry for `id`, or [`AsyncTriggerError::UnknownTrigger`].
-    fn binding(&self, id: AsyncTriggerId) -> Result<&AsyncTriggerBinding, AsyncTriggerError> {
-        self.triggers
-            .get(&id)
-            .ok_or(AsyncTriggerError::UnknownTrigger(id))
-    }
-
-    /// Remove `id` and drop every scheduled fire for it.
-    fn remove(&mut self, id: AsyncTriggerId) -> Result<(), AsyncTriggerError> {
-        self.binding(id)?;
+    /// Remove an entry, releasing its action and every fire it posted.
+    fn remove(&mut self, id: u64) {
         self.drop_pending(id);
         self.triggers.remove(&id);
-        Ok(())
     }
 
-    /// Drop the pending fires `id` scheduled.
-    ///
-    /// The chain reaches that trigger's own fires only, so the walk costs
-    /// what that trigger has pending, not what every trigger has pending.
-    /// The fires around them keep the order they were posted in.
-    fn drop_pending(&mut self, id: AsyncTriggerId) {
+    /// Drop only this trigger's fires, leaving the other fires in order.
+    fn drop_pending(&mut self, id: u64) {
         let mut cursor = self.chains.remove(&id);
         while let Some(position) = cursor {
             // The chain links positions this state created, so the slot is
-            // there; taking it drops the retained source object.
+            // there. Taking it also drops the source handle.
             cursor = self.pending[position]
                 .take()
                 .and_then(|fire| fire.next_same);
         }
     }
 
-    /// Queue a fire for `id` at the end of the delivery order.
-    fn post(&mut self, id: AsyncTriggerId, owner: Option<DetachedValue>) {
+    /// Queue a fire at the end of the delivery order.
+    fn post(&mut self, id: u64, source: Rc<dyn Dispatch>) {
         let position = self.pending.len();
         let next_same = self.chains.get(&id).copied();
         self.pending.push(Some(PendingTrigger {
             id,
-            owner,
+            source,
             next_same,
         }));
         self.chains.insert(id, position);
     }
 
-    /// Schedule `id`'s `onFire`; returns `false` when the entry is gone (an
-    /// invalidated object), which the reference treats as a silent no-op
-    /// (`Trigger()`'s `if(Owner)` guard, `EventIntf.cpp:1044`).
-    ///
-    /// A `cached` object first drops its own scheduled fires and then
-    /// re-queues, mirroring the reference `TVPCancelSourceEvents(Owner)` +
-    /// `TVPPostEvent` pair (`EventIntf.cpp:1047-1058`): the re-triggered fire
-    /// moves to the end of the queue. An uncached object queues each call.
-    fn trigger(&mut self, id: AsyncTriggerId, cached: bool, owner: Option<DetachedValue>) -> bool {
+    /// Post this object's `onFire`; a cached trigger replaces its own fire.
+    fn trigger(&mut self, id: u64, cached: bool, source: Rc<dyn Dispatch>) {
         if !self.triggers.contains_key(&id) {
-            return false;
+            return;
         }
         if cached {
             self.drop_pending(id);
         }
-        self.post(id, owner);
-        true
+        self.post(id, source);
     }
 
-    /// Drop every scheduled fire for `id` (reference `Cancel`,
-    /// `EventIntf.cpp:1064-1069`); `false` when the entry is gone, which the
-    /// reference also treats as a silent no-op (`if(Owner)` guard).
-    fn cancel(&mut self, id: AsyncTriggerId) -> bool {
-        let known = self.triggers.contains_key(&id);
-        self.drop_pending(id);
-        known
-    }
-
-    /// Drop every scheduled fire for `id` — the reference `Cancel()` half of
-    /// `SetCached`/`SetMode` (`EventIntf.cpp:1076`, `1086`), valid for any
-    /// entry state (a gone entry has no pending fires anyway).
-    fn cancel_pending(&mut self, id: AsyncTriggerId) {
-        self.drop_pending(id);
-    }
-
-    /// Take the fires scheduled for this poll, leaving the queue empty.
-    ///
-    /// `trigger()` calls made while a handler runs land in the emptied queue
-    /// and are therefore deferred to the next poll instead of re-entering the
-    /// VM mid-dispatch.
+    /// Take the fires scheduled for this poll, emptying the queue first so a
+    /// trigger issued by a handler waits for the next poll.
     fn take_pending(&mut self) -> Vec<PendingTrigger> {
         let slots = std::mem::take(&mut self.pending);
         self.chains.clear();
-        let mut fires = Vec::with_capacity(slots.len());
-        fires.extend(slots.into_iter().flatten());
-        fires
+        slots.into_iter().flatten().collect()
     }
 }
 
-/// The `AsyncTrigger` native instance payload: its registry handle plus the
-/// reference native-instance members `Cached` / `Mode`.
-///
-/// Both live here rather than in the registry entry because the reference
-/// keeps writing/reading them after `Invalidate` — `Invalidate` only clears
-/// `Owner`/`ActionOwner` (`EventIntf.cpp:1032-1040`) — and the constructor
-/// defaults (`Cached = true`, `Mode = atmNormal`, `EventIntf.cpp:1003-1011`)
-/// apply to the instance from construction on.
+/// The registry handle the class, the instances and the poll all share.
+#[derive(Clone)]
+struct AsyncTriggerStateHandle(SharedState);
+
+impl Default for AsyncTriggerStateHandle {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(AsyncTriggerState::default())))
+    }
+}
+
+/// The per-instance payload. The instance holds `cached`/`mode` as live
+/// properties and a weak handle to the object whose class chain owns `onFire`.
 struct AsyncTriggerInst {
-    /// The registry handle, `None` until the constructor succeeded.
-    id: Option<AsyncTriggerId>,
-    /// Reference `Cached` — while set, one pending fire per object.
+    id: Option<u64>,
     cached: bool,
-    /// Reference `tTVPAsyncTriggerMode` (`atmNormal`/`atmExclusive`/`atmAtIdle`).
     mode: i64,
+    self_object: Option<Weak<dyn Dispatch>>,
+    /// The instance's own dispatch handle, held weakly so the payload never
+    /// roots its object. A member body records its script deliveries here,
+    /// and the instance runs them once its payload borrow is released.
+    self_dispatch: Option<Weak<dyn Dispatch>>,
 }
 
 impl Default for AsyncTriggerInst {
     fn default() -> Self {
         Self {
             id: None,
-            // Reference ctor: `Cached = true`, `Mode = atmNormal`.
             cached: true,
             mode: 0,
+            self_object: None,
+            self_dispatch: None,
         }
     }
 }
 
-/// Resolve the installed binding for a native callback.
-fn bound(engine: *mut c_void) -> Result<(&'static Tjs2Engine, CompatCtx), String> {
-    let resolved =
-        resolve(engine).ok_or_else(|| "async_trigger: compat context is not bound".to_string())?;
-    let ctx = resolved.ctx();
-    Ok((resolved.engine(), ctx))
-}
-
-/// Invoke the action retained for `id` (the reference `onFire` body,
-/// `EventIntf.cpp:1132-1147`).
+/// The instance that owns one payload cell.
 ///
-/// The action is taken out of the registry across the VM call, releasing the
-/// state borrow so a re-entrant `trigger`/`cancel` sees consistent state, then
-/// restored. A missing entry or an action already firing is a no-op (the
-/// reference checks `if(obj.Object)`). The action receives the reference
-/// `TVP_ACTION_INVOKE_*` event dictionary `{type: "onFire", target:
-/// <objthis>}` (`EventIntf.h:208-237`); `objthis` may be null for the
-/// poll's owner-less fallback, in which case `target` is omitted.
-fn invoke_action(
-    host: &Tjs2Engine,
-    services: &CompatServices,
-    id: AsyncTriggerId,
-    objthis: *mut c_void,
-) -> Result<(), AsyncTriggerError> {
-    let (action, action_name) = {
-        let mut state = services.state::<AsyncTriggerState>();
-        match state.triggers.get_mut(&id) {
-            Some(binding) => (binding.action.take(), binding.action_name.clone()),
-            None => return Ok(()),
-        }
-    };
-    let Some(action) = action else {
-        return Ok(());
-    };
-    let restore = |action: DetachedValue| {
-        if let Some(binding) = services.state::<AsyncTriggerState>().triggers.get_mut(&id) {
-            binding.action = Some(action);
-        }
-    };
-    // A trigger whose action was released fires nothing and says nothing.
-    if !object_is_valid(host, &action) {
-        restore(action);
-        return Ok(());
-    }
-    let event = action_event(host, objthis)?;
-    let event_id = event.raw_id().as_ptr() as u64;
-    let result = match action_name {
-        Some(name) => host.call_member(action.raw_id(), &name, &[TjsValue::Retained(event_id)]),
-        None => host.call_detached(&action, &[TjsValue::Retained(event_id)]),
-    };
-    // The call consumed the event retention (`value_to_variant`'s
-    // `TJS2_VAL_RETAINED` path erases the map entry); `DetachedValue`'s drop
-    // is the idempotent release. Restore the action unless the object was
-    // destroyed meanwhile (in which case dropping the handle releases the
-    // retention).
-    drop(event);
-    restore(action);
-    result.map(|_| ()).map_err(AsyncTriggerError::Action)
+/// A member body queues its script deliveries on it: the handle is the
+/// instance whose `call_member` borrowed the payload, so it is also the
+/// instance that runs them when the borrow ends.
+fn owning_dispatch(payload: &AsyncTriggerInst) -> Result<Rc<dyn Dispatch>, ObjectError> {
+    payload
+        .self_dispatch
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .ok_or(ObjectError::InvalidObject)
 }
 
-/// Build the reference action event dictionary `{type, target}` for a native
-/// `onFire` invocation (`TVPCreateEventObject`, `EventIntf.cpp:709-739`).
-fn action_event(
-    host: &Tjs2Engine,
-    objthis: *mut c_void,
-) -> Result<DetachedValue, AsyncTriggerError> {
-    event_object(host, EVENT_TYPE, objthis).map_err(|error| {
-        AsyncTriggerError::Event(format!(
-            "failed to create the action event dictionary: {error}"
-        ))
+/// An action taken out of the registry across a member call.
+struct TakenAction {
+    action: Variant,
+    action_name: Option<String>,
+}
+
+/// The payload cell an instance member works on.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<AsyncTriggerInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<AsyncTriggerInst>>()
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// The string form of one TJS variant, for the optional action name.
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) => !closure.is_null(),
+        Variant::Octet(_) => true,
+    }
+}
+
+fn variant_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
+}
+
+/// The action event dictionary the callback receives.
+fn event_variant(
+    event_type: &str,
+    target: Option<&Rc<dyn Dispatch>>,
+) -> Result<Variant, ObjectError> {
+    let event: Rc<dyn Dispatch> = Rc::new(CustomObject::new([TjsString::from("Dictionary")]));
+    event.prop_set(
+        &TjsString::from("type"),
+        MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+        &Variant::String(TjsString::from(event_type)),
+        Some(event.as_ref()),
+    )?;
+    if let Some(target) = target {
+        event.prop_set(
+            &TjsString::from("target"),
+            MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            &Variant::Object(Closure::bound(Rc::clone(target))),
+            Some(event.as_ref()),
+        )?;
+    }
+    Ok(Variant::Object(Closure::bound(event)))
+}
+
+/// Take the action out of the registry so a handler can re-enter `trigger` or
+/// `cancel` without borrowing the registry twice.
+fn take_action(state: &SharedState, id: u64) -> Option<TakenAction> {
+    let mut state = state.borrow_mut();
+    let binding = state.triggers.get_mut(&id)?;
+    Some(TakenAction {
+        action: binding.action.take()?,
+        action_name: binding.action_name.clone(),
     })
 }
 
-extern "C" fn async_trigger_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(AsyncTriggerInst::default())) as *mut c_void
+/// Restore a taken action, unless the object was destroyed while it ran.
+fn restore_action(state: &SharedState, id: u64, action: Variant) {
+    if let Some(binding) = state.borrow_mut().triggers.get_mut(&id) {
+        binding.action = Some(action);
+    }
 }
 
-extern "C" fn async_trigger_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_destroy`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    if let (Some(id), Ok((_host, ctx))) = (inst.id, bound(engine)) {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let services = unsafe { ctx.services() };
-        let _ = services.state::<AsyncTriggerState>().remove(id);
-    }
-    // SAFETY: instance came from `async_trigger_create`'s `Box::into_raw` and
-    // is freed exactly once by the VM.
-    drop(unsafe { Box::from_raw(instance as *mut AsyncTriggerInst) });
-}
-
-/// `AsyncTrigger(action [, actionName])` — retain the action and register it.
-extern "C" fn async_trigger_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(
-            out_error,
-            "AsyncTrigger: constructor requires an action callback",
-        );
-    }
-    let Ok((host, ctx)) = bound(engine) else {
-        return report_error(out_error, "AsyncTrigger: compat context is not bound");
+/// Invoke a taken action with its event dictionary.
+fn invoke_action(
+    state: &SharedState,
+    id: u64,
+    taken: TakenAction,
+    target: Option<&Rc<dyn Dispatch>>,
+) -> Result<(), ObjectError> {
+    let Variant::Object(closure) = &taken.action else {
+        restore_action(state, id, taken.action);
+        return Ok(());
     };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let callback = match host.retain_object_arg(&unsafe { args(argv, argc) }[0]) {
-        Ok(callback) => callback,
+    let Some(object) = closure.object().cloned() else {
+        restore_action(state, id, taken.action);
+        return Ok(());
+    };
+    if !object.is_valid() {
+        restore_action(state, id, taken.action);
+        return Ok(());
+    }
+    let event = match event_variant(EVENT_TYPE, target) {
+        Ok(event) => event,
         Err(error) => {
-            return report_error(
-                out_error,
-                &format!("AsyncTrigger: cannot retain action: {error}"),
-            );
+            restore_action(state, id, taken.action);
+            return Err(error);
         }
     };
-    // The optional second argument selects the member to invoke; empty means
-    // "invoke the object itself", omitted/void keeps the `TVPActionName`
-    // default.
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let action_name = match unsafe { args(argv, argc) }.get(1) {
-        Some(value) if value.ty != VAL_VOID => {
-            let name = value_as_string(value);
+    let result = match &taken.action_name {
+        Some(name) => object.func_call(
+            &TjsString::from(name.as_str()),
+            Some(&[event]),
+            Some(object.as_ref()),
+        ),
+        None => object.func_call(
+            &TjsString::new(),
+            Some(&[event]),
+            closure.objthis().map(|receiver| receiver.as_ref()),
+        ),
+    };
+    restore_action(state, id, taken.action);
+    result
+        .map(|_| ())
+        .map_err(|error| engine_error(format!("AsyncTrigger action failed: {error}")))
+}
+
+/// Drop an entry and every fire it posted, keeping `cached`/`mode` readable.
+fn release(state: &SharedState, payload: &mut AsyncTriggerInst) {
+    if let Some(id) = payload.id.take() {
+        state.borrow_mut().remove(id);
+    }
+}
+
+/// The cleanup attached to an instance's payload.
+fn cleanup(state: SharedState) -> Rc<dyn Fn(&mut AsyncTriggerInst)> {
+    Rc::new(move |payload| release(&state, payload))
+}
+
+/// Construct the instance's action and self handle.
+fn construct(
+    state: &SharedState,
+    payload: &mut AsyncTriggerInst,
+    arguments: &[Variant],
+    self_object: Option<Rc<dyn Dispatch>>,
+) -> Result<(), ObjectError> {
+    if payload.id.is_some() {
+        return Err(engine_error("AsyncTrigger: already constructed"));
+    }
+    let action = match arguments.first() {
+        Some(Variant::Object(closure)) if !closure.is_null() => closure.clone(),
+        _ => {
+            return Err(engine_error(
+                "AsyncTrigger: constructor requires an action callback",
+            ));
+        }
+    };
+    let action_name = match arguments.get(1) {
+        None | Some(Variant::Void) => Some(DEFAULT_ACTION_NAME.to_string()),
+        Some(value) => {
+            let name = variant_string(value);
             if name.is_empty() { None } else { Some(name) }
         }
-        _ => Some(DEFAULT_ACTION_NAME.to_string()),
     };
-    // `Owner = tjs_obj` (`reference/cpp/core/base/EventIntf.h:322`): the
-    // object itself, held as a raw pointer with no reference so it can reach
-    // reference count zero. The poll retains it on demand.
-    let owner = objthis as usize;
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; `async_trigger_ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AsyncTriggerInst) };
-    if inst.id.is_some() {
-        return report_error(out_error, "AsyncTrigger: already constructed");
-    }
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let id = services
-        .state::<AsyncTriggerState>()
-        .insert(callback, action_name, owner);
-    inst.id = Some(id);
-    set_void(out);
-    0
+    let self_object = self_object.ok_or_else(|| engine_error("AsyncTrigger: no object to bind"))?;
+    let id = state
+        .borrow_mut()
+        .insert(Variant::Object(action), action_name);
+    payload.id = Some(id);
+    payload.self_object = Some(Rc::downgrade(&self_object));
+    Ok(())
 }
 
-/// Reference `tTJSNI_AsyncTrigger::Invalidate` (`EventIntf.cpp:1032-1039`):
-/// cancel the source events and drop `Owner` / `ActionOwner`. Removing the
-/// registry entry does all three at once — it releases the retained action
-/// and owner and drops every scheduled fire — and the later `destroy` removal
-/// of the (already gone) entry is a safe no-op.
-extern "C" fn async_trigger_invalidate(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_invalidate`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    if let (Some(id), Ok((_host, ctx))) = (inst.id, bound(engine)) {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let services = unsafe { ctx.services() };
-        let _ = services.state::<AsyncTriggerState>().remove(id);
-    }
+/// Install the class-named constructor on a new object, including a subclass
+/// receiver that calls its base explicitly.
+fn install_constructor(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    state: SharedState,
+) -> Result<(), ObjectError> {
+    let weak = Rc::downgrade(receiver);
+    class.install_named_constructor(receiver, move |arguments, instance| {
+        let cell = payload_cell(instance.as_ref())?;
+        let mut payload = cell.borrow_mut();
+        construct(&state, &mut payload, arguments, weak.upgrade())?;
+        Ok(Variant::Void)
+    })
 }
 
-/// `trigger()` — schedule the action for the next [`async_trigger_poll`].
-extern "C" fn async_trigger_trigger(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "AsyncTrigger.trigger: compat context is not bound",
+/// The one class object and member table this class publishes.
+fn async_trigger_class(state: SharedState) -> Rc<NativeClass> {
+    let ctor_state = state.clone();
+    let trigger_state = state.clone();
+    let cancel_state = state.clone();
+    let fire_state = state.clone();
+    let cached_state = state.clone();
+    let mode_state = state.clone();
+    let final_state = state.clone();
+    let table: MemberTable = vec![
+        (
+            "AsyncTrigger",
+            native_seam::instance(move |payload: &mut AsyncTriggerInst, arguments, _objthis| {
+                let self_object = payload.self_object.as_ref().and_then(|weak| weak.upgrade());
+                construct(&ctor_state, payload, arguments, self_object)?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "trigger",
+            native_seam::instance(
+                move |payload: &mut AsyncTriggerInst, _arguments, _objthis| {
+                    let Some(id) = payload.id else {
+                        return Ok(Variant::Void);
+                    };
+                    let Some(source) = payload.self_object.as_ref().and_then(|weak| weak.upgrade())
+                    else {
+                        return Ok(Variant::Void);
+                    };
+                    trigger_state
+                        .borrow_mut()
+                        .trigger(id, payload.cached, source);
+                    Ok(Variant::Void)
+                },
+            ),
+        ),
+        (
+            "cancel",
+            native_seam::instance(
+                move |payload: &mut AsyncTriggerInst, _arguments, _objthis| {
+                    if let Some(id) = payload.id {
+                        cancel_state.borrow_mut().drop_pending(id);
+                    }
+                    Ok(Variant::Void)
+                },
+            ),
+        ),
+        (
+            "onFire",
+            native_seam::instance(
+                move |payload: &mut AsyncTriggerInst, _arguments, _objthis| {
+                    let Some(id) = payload.id else {
+                        return Ok(Variant::Void);
+                    };
+                    let target = payload.self_object.as_ref().and_then(|weak| weak.upgrade());
+                    // The action runs game script, so it waits for this
+                    // member's payload borrow to end.
+                    let queue = Rc::clone(&fire_state);
+                    owning_dispatch(payload)?.defer(Box::new(move || {
+                        let Some(taken) = take_action(&queue, id) else {
+                            return Ok(Variant::Void);
+                        };
+                        if let Err(error) = invoke_action(&queue, id, taken, target.as_ref()) {
+                            log::warn!("AsyncTrigger.onFire: {error}");
+                        }
+                        Ok(Variant::Void)
+                    }))?;
+                    Ok(Variant::Void)
+                },
+            ),
+        ),
+        (
+            "cached",
+            native_seam::property::<AsyncTriggerInst>(
+                |payload| Ok(Variant::Integer(i64::from(payload.cached))),
+                Some(
+                    move |payload: &mut AsyncTriggerInst,
+                          value: &Variant|
+                          -> Result<Variant, ObjectError> {
+                        let cached = variant_bool(value);
+                        let changed = payload.cached != cached;
+                        payload.cached = cached;
+                        if changed && let Some(id) = payload.id {
+                            cached_state.borrow_mut().drop_pending(id);
+                        }
+                        Ok(Variant::Void)
+                    },
+                ),
+                class_only,
+            ),
+        ),
+        (
+            "mode",
+            native_seam::property::<AsyncTriggerInst>(
+                |payload| Ok(Variant::Integer(payload.mode)),
+                Some(
+                    move |payload: &mut AsyncTriggerInst,
+                          value: &Variant|
+                          -> Result<Variant, ObjectError> {
+                        let mode = variant_i64(value);
+                        let changed = payload.mode != mode;
+                        payload.mode = mode;
+                        if changed && let Some(id) = payload.id {
+                            mode_state.borrow_mut().drop_pending(id);
+                        }
+                        Ok(Variant::Void)
+                    },
+                ),
+                class_only,
+            ),
+        ),
+        (
+            "finalize",
+            native_seam::instance(
+                move |payload: &mut AsyncTriggerInst, _arguments, _objthis| {
+                    release(&final_state, payload);
+                    Ok(Variant::Void)
+                },
+            ),
+        ),
+    ];
+    let class_state = state.clone();
+    let class = NativeClass::new(
+        "AsyncTrigger",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = NativeInstance::with_drop(
+                class,
+                "AsyncTrigger",
+                AsyncTriggerInst::default(),
+                Some(cleanup(class_state.clone())),
+            );
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            {
+                let cell = payload_cell(instance.as_ref())?;
+                let mut payload = cell.borrow_mut();
+                construct(
+                    &class_state,
+                    &mut payload,
+                    arguments,
+                    Some(Rc::clone(&receiver)),
+                )?;
+                payload.self_dispatch = Some(Rc::downgrade(&receiver));
+            }
+            install_constructor(class, &receiver, class_state.clone())?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    let base_state = state;
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::with_drop(
+            class,
+            "AsyncTrigger",
+            AsyncTriggerInst::default(),
+            Some(cleanup(base_state.clone())),
         );
-    };
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_trigger`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    // The registry entry is this port's owner: an unconstructed (or
-    // invalidated) object is a silent no-op, not an error.
-    let Some(id) = inst.id else {
-        set_void(out);
-        return 0;
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    // Retain the source object so it survives until the poll delivers the
-    // fire, even when the script held the trigger only in a local.
-    let source = services
-        .state::<AsyncTriggerState>()
-        .triggers
-        .get(&id)
-        .and_then(|binding| std::num::NonZeroUsize::new(binding.owner));
-    let owner =
-        source.and_then(
-            |source| match host.retain_object_detached(source.get() as *mut c_void) {
-                Ok(owner) => Some(owner),
-                Err(error) => {
-                    log::debug!("AsyncTrigger.trigger: cannot retain the source object: {error}");
-                    None
-                }
-            },
-        );
-    // An invalidated object has no registry entry: the reference's
-    // `Trigger()` guards on `Owner`, which `Invalidate` clears
-    // (`EventIntf.cpp:1036-1037`, `1044`) — a silent no-op, not an error.
-    if !services
-        .state::<AsyncTriggerState>()
-        .trigger(id, inst.cached, owner)
-    {
-        log::debug!("AsyncTrigger.trigger: {id:?} was invalidated; no-op");
-    }
-    set_void(out);
-    0
-}
-
-/// `cancel()` — drop every scheduled fire for this object.
-extern "C" fn async_trigger_cancel(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "AsyncTrigger.cancel: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_cancel`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    // See `async_trigger_trigger`: no registry entry is a silent no-op.
-    let Some(id) = inst.id else {
-        set_void(out);
-        return 0;
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    // Reference `Cancel()` guards on `Owner` (`EventIntf.cpp:1064-1069`):
-    // an invalidated object silently ignores `cancel()`.
-    if !services.state::<AsyncTriggerState>().cancel(id) {
-        log::debug!("AsyncTrigger.cancel: {id:?} was invalidated; no-op");
-    }
-    set_void(out);
-    0
-}
-
-/// `onFire()` — invoke the retained action now (the reference event body).
-extern "C" fn async_trigger_on_fire(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    // The reference event dictionary's `target` is `objthis`
-    // (`TVP_ACTION_INVOKE_BEGIN(0, "onFire", objthis)`, `EventIntf.cpp:1141`).
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "AsyncTrigger.onFire: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_on_fire`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    // See `async_trigger_trigger`: no registry entry (and therefore no
-    // retained action) makes `onFire` a no-op.
-    let Some(id) = inst.id else {
-        set_void(out);
-        return 0;
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    // The reference native body always invokes the action (guarded only by
-    // `if(obj.Object)`, `EventIntf.cpp:1134`); an invalidated object has no
-    // retained action left, which `invoke_action` treats as the same no-op.
-    if let Err(error) = invoke_action(host, services, id, objthis) {
-        log::warn!("AsyncTrigger.onFire: {error}");
-    }
-    set_void(out);
-    0
-}
-
-/// `cached` (reference `Cached`, defaults to true).
-///
-/// Read from the instance payload: the reference reads the native-instance
-/// member even after `Invalidate` (`EventIntf.cpp:1032-1040` only clears
-/// `Owner`/`ActionOwner`), so an invalidated-but-alive object still reports
-/// what the script last wrote.
-extern "C" fn async_trigger_cached_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if bound(engine).is_err() {
-        return report_error(
-            out_error,
-            "AsyncTrigger.cached: compat context is not bound",
-        );
-    }
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_cached_get`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    set_bool(out, inst.cached);
-    0
-}
-
-extern "C" fn async_trigger_cached_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "AsyncTrigger.cached: compat context is not bound",
-        );
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let cached = value_as_bool(unsafe { &*value });
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; `async_trigger_cached_set` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AsyncTriggerInst) };
-    // Only a change cancels, and cancelling without a registered owner is a
-    // no-op, so the flag is written even before the constructor runs.
-    let changed = inst.cached != cached;
-    inst.cached = cached;
-    if changed && let Some(id) = inst.id {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        unsafe { ctx.services() }
-            .state::<AsyncTriggerState>()
-            .cancel_pending(id);
-    }
-    0
-}
-
-/// `mode` (reference `tTVPAsyncTriggerMode`) — stored on the instance so it
-/// survives `Invalidate`, like the reference's native-instance member.
-extern "C" fn async_trigger_mode_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if bound(engine).is_err() {
-        return report_error(out_error, "AsyncTrigger.mode: compat context is not bound");
-    }
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; no `&mut` to it is live in `async_trigger_mode_get`.
-    let inst = unsafe { &*(instance as *const AsyncTriggerInst) };
-    set_int(out, inst.mode);
-    0
-}
-
-extern "C" fn async_trigger_mode_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(out_error, "AsyncTrigger.mode: compat context is not bound");
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let mode = value_as_i64(unsafe { &*value });
-    // SAFETY: `instance` is the live `AsyncTriggerInst` payload the VM allocated for this script object; `async_trigger_mode_set` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AsyncTriggerInst) };
-    // See `async_trigger_cached_set`: the mode is stored unconditionally and
-    // only a change cancels, which is a no-op before the join.
-    let changed = inst.mode != mode;
-    inst.mode = mode;
-    if changed && let Some(id) = inst.id {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        unsafe { ctx.services() }
-            .state::<AsyncTriggerState>()
-            .cancel_pending(id);
-    }
-    0
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        {
+            let cell = payload_cell(instance.as_ref())?;
+            cell.borrow_mut().self_dispatch = Some(Rc::downgrade(receiver));
+        }
+        install_constructor(class, receiver, base_state.clone())?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 /// Fire every scheduled `AsyncTrigger` (`FrameBody::async_trigger_poll`).
 ///
-/// The frame body calls this once per frame, after the media polls and before
-/// the continuous handlers. Each scheduled object's `onFire`
-/// member is dispatched, so a script subclass override runs; when the object
-/// could not be retained the action is invoked directly. The pending list is
-/// taken before any VM call, so a `trigger()` issued from inside a handler is
-/// deferred to the next poll rather than re-entering the VM mid-dispatch.
-///
-/// # Errors
-///
-/// Returns [`CompatError::Engine`] when a scheduled trigger cannot be
-/// dispatched; the remaining triggers still fire.
+/// The queue is taken before any member call, so a fire posted by a handler is
+/// delivered on the next frame. Errors from one object are logged and the
+/// remaining fires still run.
 pub fn async_trigger_poll(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let (host, services) = unsafe { (ctx.engine(), ctx.services()) };
-    let ready = services.state::<AsyncTriggerState>().take_pending();
-    for event in ready {
-        let id = event.id;
-        let started = std::time::Instant::now();
-        // The queued event's source retention keeps the trigger alive across
-        // the call; the event entry is dropped after dispatch, releasing it.
-        let result: Result<(), String> = match &event.owner {
-            Some(owner) => host.call_member(owner.raw_id(), "onFire", &[]).map(|_| ()),
-            // Reference-equivalent fallback for an event whose source could
-            // not be retained: run the native `onFire` body, i.e. the action
-            // with its event dictionary (no `target`, the object is
-            // unavailable).
-            None => invoke_action(host, services, id, std::ptr::null_mut())
-                .map_err(|error| error.to_string()),
-        };
+    let state = services(ctx).state::<AsyncTriggerStateHandle>().0.clone();
+    let ready = state.borrow_mut().take_pending();
+    let on_fire = TjsString::from("onFire");
+    for fire in ready {
+        let started = Instant::now();
+        let result = fire
+            .source
+            .func_call(&on_fire, Some(&[]), Some(fire.source.as_ref()));
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if elapsed_ms >= ASYNC_DISPATCH_LOG_MS {
-            log::debug!("compat.async: on_fire id={id:?} ms={elapsed_ms:.1}");
+            log::debug!(
+                "compat.event: AsyncTrigger on_fire id={} ms={elapsed_ms:.1}",
+                fire.id
+            );
         }
         if let Err(error) = result {
-            log::warn!("AsyncTrigger {id:?}: onFire failed ({error})");
+            log::warn!(
+                "compat.event: AsyncTrigger {}: onFire failed ({error})",
+                fire.id
+            );
         }
     }
     Ok(())
 }
 
-/// The number of live `AsyncTrigger` bindings in the dispatch state.
-///
-/// A host diagnostic: the trigger's destroy callback removes the binding, so a
-/// count that grows across create/drop cycles is a retention leak.
+/// The number of live `AsyncTrigger` entries; a diagnostic for retention leaks.
 pub(crate) fn trigger_count(services: &CompatServices) -> usize {
-    services.state::<AsyncTriggerState>().triggers.len()
+    services
+        .state::<AsyncTriggerStateHandle>()
+        .0
+        .borrow()
+        .triggers
+        .len()
 }
 
-/// Register the `AsyncTrigger` native class.
+/// Publish the `AsyncTrigger` class through the Rust member table.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "AsyncTrigger",
-        create: async_trigger_create,
-        destroy: async_trigger_destroy,
-        invalidate: Some(async_trigger_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "AsyncTrigger",
-                f: async_trigger_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "trigger",
-                f: async_trigger_trigger,
-            },
-            NativeInstanceMethodDef {
-                name: "cancel",
-                f: async_trigger_cancel,
-            },
-            NativeInstanceMethodDef {
-                name: "onFire",
-                f: async_trigger_on_fire,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "cached",
-                get: Some(async_trigger_cached_get),
-                set: Some(async_trigger_cached_set),
-            },
-            NativeInstancePropertyDef {
-                name: "mode",
-                get: Some(async_trigger_mode_get),
-                set: Some(async_trigger_mode_set),
-            },
-        ],
-    })
+    let state = AsyncTriggerStateHandle::default();
+    *services(ctx).state::<AsyncTriggerStateHandle>() = state.clone();
+    ctx.register_rust_class(async_trigger_class(state.0))
 }

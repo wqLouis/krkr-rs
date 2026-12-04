@@ -19,7 +19,16 @@
 //! class object, so the part that owns the class supplies it. The constants
 //! are read properties, not calls.
 
-use crate::vm::runtime::object::ObjectError;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::random::Xorshift;
+use super::registry::class_value;
+use super::seam::{self, MemberFn, NativeClass};
+use crate::vm::runtime::object::{Dispatch, ObjectError};
+
+/// The name the class is registered under.
+pub const CLASS_NAME: &str = "Math";
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Variant, VariantError};
 
@@ -226,37 +235,26 @@ impl MathMember {
     /// [`MathError::ParameterCount`] when a required parameter is missing,
     /// [`MathError::Convert`] when a parameter has no real, and
     /// [`MathError::NotCallable`] when the member is a constant.
+    #[inline]
     pub fn call(self, arguments: &[Variant]) -> Result<Variant, MathError> {
-        let Some(required) = self.min_params() else {
-            return Err(MathError::NotCallable);
-        };
-        if arguments.len() < required {
-            return Err(MathError::ParameterCount {
-                required,
-                actual: arguments.len(),
-            });
-        }
         match self {
-            Self::Abs => unary(arguments, required, f64::abs),
-            Self::Acos => unary(arguments, required, f64::acos),
-            Self::Asin => unary(arguments, required, f64::asin),
-            Self::Atan => unary(arguments, required, f64::atan),
-            Self::Atan2 => binary(arguments, required, f64::atan2),
-            Self::Ceil => unary(arguments, required, f64::ceil),
-            Self::Cos => unary(arguments, required, f64::cos),
-            Self::Exp => unary(arguments, required, f64::exp),
-            Self::Floor => unary(arguments, required, f64::floor),
-            Self::Log => unary(arguments, required, f64::ln),
+            Self::Floor => Ok(Variant::Real(fast_real(arguments)?.floor())),
+            Self::Ceil => Ok(Variant::Real(fast_real(arguments)?.ceil())),
+            Self::Abs => Ok(Variant::Real(fast_real(arguments)?.abs())),
+            Self::Sqrt => Ok(Variant::Real(fast_real(arguments)?.sqrt())),
+            Self::Round => Ok(Variant::Real((fast_real(arguments)? + 0.5).floor())),
+            Self::Sin => Ok(Variant::Real(fast_real(arguments)?.sin())),
+            Self::Cos => Ok(Variant::Real(fast_real(arguments)?.cos())),
+            Self::Tan => Ok(Variant::Real(fast_real(arguments)?.tan())),
+            Self::Exp => Ok(Variant::Real(fast_real(arguments)?.exp())),
+            Self::Log => Ok(Variant::Real(fast_real(arguments)?.ln())),
+            Self::Acos => Ok(Variant::Real(fast_real(arguments)?.acos())),
+            Self::Asin => Ok(Variant::Real(fast_real(arguments)?.asin())),
+            Self::Atan => Ok(Variant::Real(fast_real(arguments)?.atan())),
+            Self::Atan2 => binary(arguments, 2, f64::atan2),
+            Self::Pow => binary(arguments, 2, f64::powf),
             Self::Max => maximum(arguments),
             Self::Min => minimum(arguments),
-            Self::Pow => binary(arguments, required, f64::powf),
-            Self::Round => {
-                let value = real_argument(arguments, 0, required)?;
-                Ok(Variant::Real((value + 0.5).floor()))
-            }
-            Self::Sin => unary(arguments, required, f64::sin),
-            Self::Sqrt => unary(arguments, required, f64::sqrt),
-            Self::Tan => unary(arguments, required, f64::tan),
             Self::E
             | Self::Log2E
             | Self::Log10E
@@ -306,14 +304,20 @@ pub(crate) fn object_error(error: MathError) -> ObjectError {
     }
 }
 
-/// Applies a one-parameter function to the first argument.
-fn unary(
-    arguments: &[Variant],
-    required: usize,
-    operation: fn(f64) -> f64,
-) -> Result<Variant, MathError> {
-    let value = real_argument(arguments, 0, required)?;
-    Ok(Variant::Real(operation(value)))
+/// Reads the first argument as a real, avoiding slice indirection for numbers.
+#[inline(always)]
+fn fast_real(arguments: &[Variant]) -> Result<f64, MathError> {
+    match arguments.first() {
+        Some(Variant::Real(value)) => Ok(*value),
+        Some(Variant::Integer(value)) => Ok(*value as f64),
+        Some(other) => other
+            .to_real()
+            .map_err(|error| MathError::Convert { error }),
+        None => Err(MathError::ParameterCount {
+            required: 1,
+            actual: 0,
+        }),
+    }
 }
 
 /// Applies a two-parameter function to the first two arguments.
@@ -322,6 +326,12 @@ fn binary(
     required: usize,
     operation: fn(f64, f64) -> f64,
 ) -> Result<Variant, MathError> {
+    if arguments.len() < required {
+        return Err(MathError::ParameterCount {
+            required,
+            actual: arguments.len(),
+        });
+    }
     let left = real_argument(arguments, 0, required)?;
     let right = real_argument(arguments, 1, required)?;
     Ok(Variant::Real(operation(left, right)))
@@ -378,4 +388,51 @@ fn minimum(arguments: &[Variant]) -> Result<Variant, MathError> {
         }
     }
     Ok(Variant::Real(smallest))
+}
+
+/// The class this module publishes, with its member table in Rust.
+///
+/// The generator class and the seeded stream belong to the class, so they are
+/// state here and their two members are entries in this table.
+pub(crate) fn class(generator: Rc<dyn Dispatch>, seed: u32) -> Rc<NativeClass> {
+    struct State {
+        random: RefCell<Xorshift>,
+        generator: Rc<dyn Dispatch>,
+    }
+
+    let mut table: Vec<(&'static str, MemberFn)> = MathMember::ALL
+        .iter()
+        .map(|&member| {
+            let function = match member.value() {
+                Some(value) => seam::value(move |_| value.clone()),
+                None => seam::static_member(move |_class, arguments, _objthis| {
+                    member.call(arguments).map_err(object_error)
+                }),
+            };
+            (member.name(), function)
+        })
+        .collect();
+    table.push((
+        "random",
+        seam::static_member(|class, _arguments, _objthis| {
+            Ok(Variant::Real(
+                class.state::<State>().random.borrow_mut().next_real(),
+            ))
+        }),
+    ));
+    table.push((
+        "RandomGenerator",
+        seam::value(|class| class_value(Rc::clone(&class.state::<State>().generator))),
+    ));
+    table.push(("finalize", seam::finalizer()));
+
+    NativeClass::new(
+        CLASS_NAME,
+        Rc::new(State {
+            random: RefCell::new(Xorshift::seeded(seed)),
+            generator,
+        }),
+        table,
+        None,
+    )
 }

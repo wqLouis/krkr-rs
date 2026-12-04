@@ -126,6 +126,7 @@ impl Code {
     /// A count outside the range a length can hold is refused: a context whose
     /// frame does not fit is a defect in the stream, and there is no substitute
     /// size to guess.
+    #[inline(always)]
     pub fn block_len(&self) -> Result<usize, Fault> {
         let counts = [
             self.max_variable_count,
@@ -148,6 +149,7 @@ impl Code {
     }
 
     /// The index of the frame base inside a block of [`Self::block_len`].
+    #[inline(always)]
     pub fn frame_base(&self) -> Result<usize, Fault> {
         let base = self
             .max_variable_count
@@ -844,71 +846,77 @@ impl Frame {
         fallback: Option<Rc<dyn Dispatch>>,
         argv: Argv<'_>,
     ) -> Result<Self, Fault> {
+        Self::new_borrowed(block, code, receiver.as_ref(), fallback.as_ref(), argv)
+    }
+
+    /// Builds a frame window from borrowed receiver and fallback handles,
+    /// avoiding handle-count churn when the pooled block already holds the
+    /// same reserved registers.
+    #[inline]
+    pub(super) fn new_borrowed(
+        mut block: Vec<Variant>,
+        code: &Code,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        fallback: Option<&Rc<dyn Dispatch>>,
+        argv: Argv<'_>,
+    ) -> Result<Self, Fault> {
         let base = code.frame_base()?;
         if block.len() != code.block_len()? || base >= block.len() {
             return Err(Fault::Broken("a block is not the size its code asks for"));
         }
-        // The page carries the registers the last call of this size left in it,
-        // and the receiver a call in a loop hands over is the same object every
-        // time. A register that already holds the value this call would write
-        // keeps it: the handle the write would make is not made, and the one the
-        // register holds is not released to make room for a copy of itself.
-        let kept_this = kept_receiver(&block, base.checked_sub(1), receiver.as_ref());
-        // the objthis-context, in ra[-2]: the receiver with the object behind it
-        // that its members fall through to, or the fallback alone when there is
-        // no receiver. A receiver with no fallback of its own *is* the view: the
-        // wrapper exists to continue a lookup into another object, and there is
-        // no other object when the two are one. The register is what a bare name
-        // is read through, so its value is one object and not a pair.
-        //
-        // The receiver and the fallback are moved in, not cloned: the frame is
-        // the last owner the caller hands them to. The context shares ra[-1]'s
-        // value when the two registers name one object, so the pair costs one
-        // handle, not two.
-        let context = match (&receiver, fallback) {
-            (Some(receiver), Some(fallback)) if !Rc::ptr_eq(receiver, &fallback) => Some(Rc::new(
-                ObjThisContext::new(receiver.clone(), Some(fallback)),
-            )
-                as Rc<dyn Dispatch>),
-            (None, Some(fallback)) => Some(fallback),
-            _ => None,
-        };
-        let this = match kept_this {
-            Some(kept) => Variant::Object(kept.clone()),
-            None => object_or_null(receiver),
-        };
-        let context = match context {
-            Some(context) => object_or_null(Some(context)),
-            None => this.clone(),
-        };
+        // ra[-2]: the objthis-context. Keep the existing slot value when the
+        // reused page already carries the exact target object.
+        if let Some(context_index) = base.checked_sub(2) {
+            match (receiver, fallback) {
+                (Some(receiver), Some(fallback)) if !Rc::ptr_eq(receiver, fallback) => {
+                    let context: Rc<dyn Dispatch> = Rc::new(ObjThisContext::new(
+                        Rc::clone(receiver),
+                        Some(Rc::clone(fallback)),
+                    ));
+                    block[context_index].replace(object_or_null(Some(context)));
+                }
+                _ => {
+                    let target = receiver.or(fallback);
+                    if !holds_bound(&block[context_index], target) {
+                        block[context_index].replace(object_or_null(target.map(Rc::clone)));
+                    }
+                }
+            }
+        }
+        // ra[-1]: the receiver itself, bound to itself.
+        if let Some(this_index) = base.checked_sub(1)
+            && !holds_bound(&block[this_index], receiver)
+        {
+            block[this_index].replace(object_or_null(receiver.map(Rc::clone)));
+        }
+        // ra[0]: the discard register, cleared.
+        if !matches!(block[base], Variant::Void) {
+            block[base].replace(Variant::Void);
+        }
+        // The declared arguments, into ra[-3] downwards, the missing ones empty.
+        let declared = usize::try_from(code.func_decl_arg_count)
+            .map_err(|_| Fault::Broken("a declared argument count is negative"))?;
+        for index in 0..declared {
+            let value = argv.get(index)?;
+            let Some(slot_index) = base.checked_sub(3 + index) else {
+                continue;
+            };
+            match value {
+                Some(Variant::Integer(n)) => block[slot_index].store_integer(*n),
+                Some(Variant::Real(n)) => block[slot_index].store_real(*n),
+                Some(other) => block[slot_index].replace(other.clone()),
+                None => {
+                    if !matches!(block[slot_index], Variant::Void) {
+                        block[slot_index].replace(Variant::Void);
+                    }
+                }
+            }
+        }
         let mut frame = Self {
             block,
             base,
             absent: Variant::Void,
         };
-        // The three registers at and below the base are the caller's, and a
-        // context that reserves fewer than they need still builds: the puts that
-        // fall below the block write nothing.
-        let base = i64::try_from(base)
-            .map_err(|_| Fault::Broken("a frame base does not fit an address"))?;
-        frame.place(base + REGISTER_OFFSET_CONTEXT, context);
-        // ra[-1]: the receiver itself, with itself as its own receiver
-        frame.place(base + REGISTER_OFFSET_THIS, this);
-        // ra[0]: the discard register, cleared
-        frame.place(base, Variant::Void);
-        // the declared arguments, into ra[-3] downwards, the missing ones empty
-        let declared = usize::try_from(code.func_decl_arg_count)
-            .map_err(|_| Fault::Broken("a declared argument count is negative"))?;
-        for index in 0..declared {
-            let register = i64::try_from(index)
-                .map_err(|_| Fault::Broken("a declared argument count is too large"))?;
-            match argv.get(index)? {
-                // the argument stays where the caller laid it, and the frame
-                // takes a copy of it
-                Some(value) => frame.put(base - 3 - register, value),
-                None => frame.put(base - 3 - register, Variant::Void),
-            }
-        }
         // the named collapse argument: an array of the surplus arguments
         if code.func_decl_collapse_base >= 0 {
             frame.build_collapse(code, argv)?;
@@ -949,25 +957,6 @@ impl Frame {
         };
         if let Some(cell) = self.block.get_mut(index) {
             value.write(cell);
-        }
-    }
-
-    /// Writes the value a reserved register takes, unless it already holds it.
-    ///
-    /// The receiver, its context and the discard register are written before the
-    /// code runs, and the page a call takes back from the call before it may
-    /// already carry those values. The register keeps the value it holds then: it
-    /// is the value this frame would write, and writing it again would make a
-    /// handle and release the one that is already there.
-    #[inline(always)]
-    fn place(&mut self, index: i64, value: Variant) {
-        let Some(index) = usize::try_from(index).ok() else {
-            return;
-        };
-        match self.block.get_mut(index) {
-            Some(cell) if holds(cell, &value) => {}
-            Some(cell) => value.write(cell),
-            None => {}
         }
     }
 
@@ -1070,9 +1059,11 @@ impl Frame {
     }
 
     /// The receiver the frame acts on, borrowed from the frame.
+    #[inline(always)]
     pub fn receiver_ref(&self) -> Option<&Rc<dyn Dispatch>> {
-        match self.reg(REG_THIS) {
-            Ok(Variant::Object(closure)) => closure.object(),
+        let index = self.base.checked_sub(1)?;
+        match self.block.get(index) {
+            Some(Variant::Object(closure)) => closure.object(),
             _ => None,
         }
     }
@@ -1131,12 +1122,6 @@ pub const REG_THIS: i32 = -crate::vm::codegen::opcode::VARIANT_SIZE;
 /// The register address of the objthis-context.
 pub const REG_CONTEXT: i32 = -2 * crate::vm::codegen::opcode::VARIANT_SIZE;
 
-/// The receiver's slot, from the frame base.
-const REGISTER_OFFSET_THIS: i64 = -1;
-
-/// The objthis-context's slot, from the frame base.
-const REGISTER_OFFSET_CONTEXT: i64 = -2;
-
 /// The register address the `index`-th declared argument is stored at.
 ///
 /// The first argument is at `ra[-3]`, so the argument's own register is
@@ -1161,52 +1146,23 @@ fn object_or_null(handle: Option<Rc<dyn Dispatch>>) -> Variant {
     }
 }
 
-/// The receiver the register at `index` already holds for `receiver`.
-///
-/// The register takes the receiver as both the object it names and its own
-/// receiver, which is what [`object_or_null`] builds. A register that already
-/// holds exactly that value keeps it, so the value is answered here instead of
-/// being built again.
-fn kept_receiver<'a>(
-    block: &'a [Variant],
-    index: Option<usize>,
-    receiver: Option<&Rc<dyn Dispatch>>,
-) -> Option<&'a Closure> {
-    let Variant::Object(closure) = block.get(index?)? else {
-        return None;
+/// Whether `cell` already holds `target` bound to itself (or null when `None`).
+#[inline(always)]
+fn holds_bound(cell: &Variant, target: Option<&Rc<dyn Dispatch>>) -> bool {
+    let Variant::Object(closure) = cell else {
+        return false;
     };
-    let held = match receiver {
-        Some(receiver) => {
-            let object = closure.object()?;
-            let objthis = closure.objthis()?;
-            Rc::ptr_eq(object, receiver) && Rc::ptr_eq(objthis, receiver)
+    match target {
+        Some(target) => {
+            let Some(object) = closure.object() else {
+                return false;
+            };
+            let Some(objthis) = closure.objthis() else {
+                return false;
+            };
+            Rc::ptr_eq(object, target) && Rc::ptr_eq(objthis, target)
         }
         None => closure.is_null(),
-    };
-    held.then_some(closure)
-}
-
-/// Whether `cell` already holds the value `value` is.
-///
-/// Two object values are the same value when they name the same object and the
-/// same receiver; the four forms an object value takes are told apart only by
-/// which of the two they carry, so the pair answers for the whole value.
-fn holds(cell: &Variant, value: &Variant) -> bool {
-    match (cell, value) {
-        (Variant::Void, Variant::Void) => true,
-        (Variant::Object(cell), Variant::Object(value)) => {
-            same(cell.object(), value.object()) && same(cell.objthis(), value.objthis())
-        }
-        _ => false,
-    }
-}
-
-/// Whether two handles name one object, or both name none.
-fn same(left: Option<&Rc<dyn Dispatch>>, right: Option<&Rc<dyn Dispatch>>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => Rc::ptr_eq(left, right),
-        (None, None) => true,
-        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 

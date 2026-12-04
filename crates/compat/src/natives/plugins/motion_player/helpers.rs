@@ -10,11 +10,9 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
-use tjs::{RetainedValue, TjsValue, VAL_INTEGER, VAL_REAL, VAL_RETAINED, VAL_STRING, Value};
+use tjs::{TjsValue, VAL_INTEGER, VAL_REAL, VAL_STRING, Value};
 
-use crate::native_util::{
-    args, report_error, set_bool, set_int, set_octet, set_void, value_as_string,
-};
+use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::construct;
 use crate::natives::system::{resolve, value_as_bool, value_as_i64};
 use crate::script::{ScriptOptions, ScriptScope};
@@ -34,31 +32,6 @@ pub(crate) fn require_args(args: &[Value], min: usize, method: &str) -> Result<(
     } else {
         Ok(())
     }
-}
-
-/// Whether `objthis` is an `EmotePlayer` / `D3DEmotePlayer` shell instance.
-///
-/// The reference registers the shell-only members (`getRot`, `skip`,
-/// `queing`, ...) exclusively on the `EmotePlayer` classes
-/// (`reference/cpp/plugins/motionplayer/main.cpp:300-401`), while the plain
-/// `Player` class never has them (`main.cpp:129-296`). Probing for `getRot`
-/// therefore tells the shared callbacks which arity/behaviour set the
-/// reference uses for the receiver — no registration-table changes needed.
-pub(crate) fn is_emote_instance(ctx: &crate::CompatCtx, objthis: *mut c_void) -> bool {
-    if objthis.is_null() {
-        return false;
-    }
-    // SAFETY: the VM passed a live `objthis` for this callback; the binding
-    // was resolved by the caller, so the engine outlives the retained id.
-    let Ok(target) = (unsafe { ctx.engine() }).retain_object_detached(objthis) else {
-        return false;
-    };
-    // SAFETY: `target` keeps the id valid for this call.
-    matches!(
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `is_emote_instance`.
-        unsafe { ctx.engine() }.member(target.raw_id(), "getRot"),
-        Ok(value) if !matches!(value, TjsValue::Void)
-    )
 }
 
 /// Recover the mutable instance payload.
@@ -139,55 +112,6 @@ pub(crate) fn set_string(ctx: &crate::CompatCtx, out: *mut Value, text: &str) {
     }
 }
 
-/// Write a retained object result, transferring ownership of `value` to the
-/// C++ side (which consumes the retention while copying the result).
-pub(crate) fn set_retained(out: *mut Value, value: tjs::DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = value.raw_id().as_ptr() as usize;
-        }
-    }
-    std::mem::forget(value);
-}
-
-/// Write a scalar [`TjsValue`] into an out slot (object values are void).
-pub(crate) fn set_scalar(
-    ctx: &crate::CompatCtx,
-    out: *mut Value,
-    value: TjsValue,
-) -> Result<(), String> {
-    match value {
-        TjsValue::Void | TjsValue::Object | TjsValue::Retained(_) => {
-            set_void(out);
-            Ok(())
-        }
-        TjsValue::Integer(i) => {
-            set_int(out, i);
-            Ok(())
-        }
-        TjsValue::Real(r) => {
-            set_real(out, r);
-            Ok(())
-        }
-        TjsValue::String(s) => {
-            set_string(ctx, out, &s);
-            Ok(())
-        }
-        TjsValue::Octet(bytes) => {
-            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-            let services = unsafe { ctx.services() };
-            set_octet(out, services, &bytes)
-        }
-    }
-}
-
 /// A fresh TJS array: the VM's own array class, the object an array literal
 /// produces.
 pub(crate) fn new_array(ctx: &crate::CompatCtx) -> Result<tjs::DetachedValue, String> {
@@ -209,37 +133,6 @@ pub(crate) fn array_of(
 ) -> Result<tjs::DetachedValue, String> {
     // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `array_of`.
     construct::array_of(unsafe { ctx.engine() }, values)
-}
-
-/// Getter helper for a member that holds a TJS array.
-///
-/// The array is built once and kept on the instance, so every read hands out
-/// the same array and a script that writes into it keeps the write until the
-/// instance is rebuilt. The cached array is handed out under a fresh id, which
-/// keeps the same object alive for the script.
-pub(crate) fn get_value_array<T>(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    f: impl FnOnce(&T) -> Option<tjs::Tjs2ValueId>,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_ref::<T>(instance) }) else {
-        return report_error(out_error, "motionplayer: null instance");
-    };
-    let Some(id) = f(inst) else {
-        set_void(out);
-        return 0;
-    };
-    let Ok(duplicate) = binding.engine().duplicate_retained(id) else {
-        return report_error(out_error, "motionplayer: the cached array is gone");
-    };
-    set_retained(out, duplicate);
-    0
 }
 
 /// Getter helper for a `f64` member.
@@ -426,59 +319,6 @@ pub(crate) fn set_string_member<T>(
     0
 }
 
-/// Getter helper for a member that yields a retained TJS value.
-pub(crate) fn get_variant<T>(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    f: impl FnOnce(&T, &crate::CompatCtx) -> Result<RetainedValue, String>,
-) -> c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_ref::<T>(instance) }) else {
-        return report_error(out_error, "motionplayer: null instance");
-    };
-    match f(inst, &res.ctx()) {
-        Ok(RetainedValue::Value(v)) => match set_scalar(&res.ctx(), out, v) {
-            Ok(()) => 0,
-            Err(error) => report_error(out_error, &error),
-        },
-        Ok(RetainedValue::Object(dv)) => {
-            set_retained(out, dv);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
-/// Setter helper for a member that consumes a raw TJS value.
-pub(crate) fn set_variant_member<T>(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    f: impl FnOnce(&mut T, super::StoredValue),
-) -> c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<T>(instance) }) else {
-        return report_error(out_error, "motionplayer: null instance");
-    };
-    // SAFETY: the VM passes a valid value for the duration of the call.
-    let stored = if value.is_null() {
-        super::StoredValue::Void
-    } else {
-        super::StoredValue::from_value(unsafe { &*value }, &res.ctx())
-    };
-    f(inst, stored);
-    0
-}
-
 /// Instance method helper for a `void` return.
 pub(crate) fn method_void<T>(
     engine: *mut c_void,
@@ -613,38 +453,6 @@ pub(crate) fn method_string<T>(
     match f(inst, arguments, &res.ctx()) {
         Ok(v) => {
             set_string(&res.ctx(), out, &v);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
-/// Instance method helper for a retained TJS value return.
-pub(crate) fn method_variant<T>(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    f: impl FnOnce(&mut T, &[Value], &crate::CompatCtx) -> Result<RetainedValue, String>,
-) -> c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<T>(instance) }) else {
-        return report_error(out_error, "motionplayer: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries for the call.
-    let arguments = unsafe { args(argv, argc) };
-    match f(inst, arguments, &res.ctx()) {
-        Ok(RetainedValue::Value(v)) => match set_scalar(&res.ctx(), out, v) {
-            Ok(()) => 0,
-            Err(error) => report_error(out_error, &error),
-        },
-        Ok(RetainedValue::Object(dv)) => {
-            set_retained(out, dv);
             0
         }
         Err(error) => report_error(out_error, &error),

@@ -48,40 +48,61 @@ pub(crate) const SKIP_CODE: u16 = 0xffff;
 pub(crate) struct Cursor {
     text: Vec<u16>,
     position: usize,
+    has_skip: bool,
 }
 
 impl Cursor {
     /// A cursor over the given code units.
     pub fn new(text: Vec<u16>) -> Self {
-        Self { text, position: 0 }
+        let has_skip = text.contains(&SKIP_CODE);
+        Self {
+            text,
+            position: 0,
+            has_skip,
+        }
+    }
+
+    /// A cursor over text whose skip-marker presence is already known.
+    pub(crate) fn with_skip(text: Vec<u16>, has_skip: bool) -> Self {
+        Self {
+            text,
+            position: 0,
+            has_skip,
+        }
     }
 
     /// The position of the cursor, counted in code units.
+    #[inline(always)]
     pub fn position(&self) -> usize {
         self.position
     }
 
     /// Move the cursor to a position.
+    #[inline(always)]
     pub fn move_to(&mut self, position: usize) {
         self.position = position;
     }
 
     /// The code unit at the cursor.
+    #[inline(always)]
     pub fn current(&self) -> Option<u16> {
         self.text.get(self.position).copied()
     }
 
     /// The code unit `offset` code units after the cursor.
+    #[inline(always)]
     pub fn ahead(&self, offset: usize) -> Option<u16> {
         self.text.get(self.position + offset).copied()
     }
 
     /// The code unit at an absolute position.
+    #[inline(always)]
     pub fn unit_at(&self, position: usize) -> Option<u16> {
         self.text.get(position).copied()
     }
 
     /// The code units of the script.
+    #[inline(always)]
     pub fn units(&self) -> &[u16] {
         &self.text
     }
@@ -89,17 +110,29 @@ impl Cursor {
     /// Move to the next code unit, stepping over the newline markers.
     ///
     /// Returns whether there is a code unit left to read.
+    #[inline(always)]
     pub fn advance(&mut self) -> bool {
         self.position += 1;
-        if self.current() == Some(SKIP_CODE) {
-            while self.current() == Some(SKIP_CODE) {
-                self.position += 1;
-            }
+        if !self.has_skip {
+            return self.position < self.text.len();
         }
-        self.current().is_some()
+        self.advance_skip()
+    }
+
+    /// Slow path when the buffer contains `SKIP_CODE` markers.
+    #[cold]
+    fn advance_skip(&mut self) -> bool {
+        while let Some(&unit) = self.text.get(self.position) {
+            if unit != SKIP_CODE {
+                return true;
+            }
+            self.position += 1;
+        }
+        false
     }
 
     /// Move forward by the given number of code units.
+    #[inline(always)]
     pub fn advance_by(&mut self, count: usize) {
         self.position += count;
     }
@@ -107,22 +140,31 @@ impl Cursor {
     /// Step over the whitespace and the newline markers.
     ///
     /// Returns whether there is a code unit left to read.
+    #[inline(always)]
     pub fn skip_space(&mut self) -> bool {
         self.position = self.skip_space_at(self.position);
-        self.current().is_some()
+        self.position < self.text.len()
     }
 
     /// The position after the whitespace at a position.
-    ///
-    /// The scan is written as a search for the first code unit that is not
-    /// whitespace, so the compiler can vectorise it.
+    #[inline(always)]
     pub fn skip_space_at(&self, position: usize) -> usize {
-        let units = &self.text[position.min(self.text.len())..];
-        let length = units
-            .iter()
-            .position(|&unit| !is_space(unit) && unit != SKIP_CODE)
-            .unwrap_or(units.len());
-        position + length
+        let len = self.text.len();
+        let mut idx = position.min(len);
+        if !self.has_skip {
+            while idx < len && is_space(self.text[idx]) {
+                idx += 1;
+            }
+        } else {
+            while idx < len {
+                let unit = self.text[idx];
+                if !is_space(unit) && unit != SKIP_CODE {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        idx
     }
 
     /// Step over a comment, if there is one at the cursor.
@@ -133,58 +175,94 @@ impl Cursor {
         match self.ahead(1) {
             Some(unit) if unit == u16::from(b'/') => {
                 // a line comment, up to the line feed
-                while let Some(unit) = self.current() {
-                    if unit == u16::from(b'\n') {
-                        break;
+                let start = self.position + 2;
+                let nl = u16::from(b'\n');
+                if let Some(rel) = self.text[start.min(self.text.len())..]
+                    .iter()
+                    .position(|&u| u == nl)
+                {
+                    self.position = start + rel + 1;
+                    self.skip_space();
+                    if self.position >= self.text.len() {
+                        Comment::Ended
+                    } else {
+                        Comment::Skipped
                     }
-                    if !self.advance() {
-                        break;
-                    }
+                } else {
+                    self.position = self.text.len();
+                    Comment::Ended
                 }
-                if self.current().is_none() {
-                    return Comment::Ended;
-                }
-                self.position += 1;
-                self.skip_space();
-                if self.current().is_none() {
-                    return Comment::Ended;
-                }
-                Comment::Skipped
             }
             Some(unit) if unit == u16::from(b'*') => {
                 // a block comment, which may nest
-                self.position += 2;
-                if self.current().is_none() {
+                let mut pos = self.position + 2;
+                if pos >= self.text.len() {
+                    self.position = pos;
                     return Comment::Unterminated;
                 }
-                let mut level = 0;
-                loop {
-                    if self.current() == Some(u16::from(b'/'))
-                        && self.ahead(1) == Some(u16::from(b'*'))
-                    {
+                let slash = u16::from(b'/');
+                let star = u16::from(b'*');
+                let mut level = 0usize;
+                let units = &self.text;
+                while pos < units.len() {
+                    let Some(rel) = units[pos..].iter().position(|&u| u == slash || u == star)
+                    else {
+                        self.position = units.len();
+                        return Comment::Unterminated;
+                    };
+                    pos += rel;
+                    let u = units[pos];
+                    let next = if !self.has_skip {
+                        units.get(pos + 1).copied()
+                    } else {
+                        let mut p = pos + 1;
+                        while units.get(p) == Some(&SKIP_CODE) {
+                            p += 1;
+                        }
+                        units.get(p).copied()
+                    };
+                    if u == slash && next == Some(star) {
                         level += 1;
+                        pos += 1;
+                        if self.has_skip {
+                            while units.get(pos) == Some(&SKIP_CODE) {
+                                pos += 1;
+                            }
+                        }
+                        continue;
                     }
-                    if self.current() == Some(u16::from(b'*'))
-                        && self.ahead(1) == Some(u16::from(b'/'))
-                    {
+                    if u == star && next == Some(slash) {
+                        let mut end = pos + 1;
+                        if self.has_skip {
+                            while units.get(end) == Some(&SKIP_CODE) {
+                                end += 1;
+                            }
+                        }
+                        end += 1;
                         if level == 0 {
-                            self.position += 2;
-                            break;
+                            self.position = end;
+                            if self.position >= self.text.len() {
+                                return Comment::Ended;
+                            }
+                            self.skip_space();
+                            if self.position >= self.text.len() {
+                                return Comment::Ended;
+                            }
+                            return Comment::Skipped;
                         }
                         level -= 1;
+                        pos += 1;
+                        if self.has_skip {
+                            while units.get(pos) == Some(&SKIP_CODE) {
+                                pos += 1;
+                            }
+                        }
+                        continue;
                     }
-                    if !self.advance() {
-                        return Comment::Unterminated;
-                    }
+                    pos += 1;
                 }
-                if self.current().is_none() {
-                    return Comment::Ended;
-                }
-                self.skip_space();
-                if self.current().is_none() {
-                    return Comment::Ended;
-                }
-                Comment::Skipped
+                self.position = units.len();
+                Comment::Unterminated
             }
             _ => Comment::Absent,
         }
@@ -425,8 +503,42 @@ impl Lexer {
         Self::with_text(script.to_vec(), true, result_needed, values, false)
     }
 
+    /// An analyser taking ownership of UTF-16 code units.
+    pub(crate) fn from_owned(
+        text: Vec<u16>,
+        has_cr: bool,
+        expression: bool,
+        result_needed: bool,
+        conditional_values: Option<PpValues>,
+    ) -> Self {
+        let (values, persist_pp) = match conditional_values {
+            Some(values) => (values, false),
+            None => (crate::vm::take_pp_values(), true),
+        };
+        Self::with_text_cr(text, has_cr, expression, result_needed, values, persist_pp)
+    }
+
     fn with_text(
+        text: Vec<u16>,
+        expression: bool,
+        result_needed: bool,
+        conditional_values: PpValues,
+        persist_pp: bool,
+    ) -> Self {
+        let has_cr = text.contains(&u16::from(b'\r'));
+        Self::with_text_cr(
+            text,
+            has_cr,
+            expression,
+            result_needed,
+            conditional_values,
+            persist_pp,
+        )
+    }
+
+    fn with_text_cr(
         mut text: Vec<u16>,
+        has_cr: bool,
         expression: bool,
         result_needed: bool,
         conditional_values: PpValues,
@@ -435,7 +547,11 @@ impl Lexer {
         if let Some(end) = text.iter().position(|&unit| unit == 0) {
             text.truncate(end);
         }
-        unify_newlines(&mut text);
+        let has_skip = if has_cr {
+            unify_newlines(&mut text)
+        } else {
+            text.contains(&SKIP_CODE)
+        };
         if !expression
             && text.first() == Some(&u16::from(b'#'))
             && text.get(1) == Some(&u16::from(b'!'))
@@ -448,7 +564,7 @@ impl Lexer {
             text.push(u16::from(b';'));
         }
         Self {
-            cursor: Cursor::new(text),
+            cursor: Cursor::with_skip(text, has_skip),
             previous_position: 0,
             first: true,
             expression,
@@ -465,6 +581,16 @@ impl Lexer {
             values: Vec::new(),
             strings: Vec::new(),
             octets: Vec::new(),
+        }
+    }
+
+    /// The underlying script code units (without the synthetic expression terminator).
+    pub(crate) fn source_units(&self) -> &[u16] {
+        let units = self.cursor.units();
+        if self.expression && !units.is_empty() {
+            &units[..units.len() - 1]
+        } else {
+            units
         }
     }
 
@@ -497,40 +623,52 @@ impl Lexer {
     }
 
     /// Keep a value and name it.
+    #[inline(always)]
     fn push_value(&mut self, value: Value) -> u32 {
+        let index = self.values.len() as u32;
         self.values.push(value);
-        (self.values.len() - 1) as u32
+        index
     }
 
-    /// Keep the code units of a string and name the value.
-    fn push_string(&mut self, units: &[u16]) -> u32 {
-        let offset = self.strings.len() as u32;
-        self.strings.extend_from_slice(units);
-        let len = units.len() as u32;
-        self.push_value(Value::String { offset, len })
+    /// Keep a written string slice `offset..len` and name the value.
+    #[inline(always)]
+    fn finish_string(&mut self, offset: usize) -> u32 {
+        let len = (self.strings.len() - offset) as u32;
+        self.push_value(Value::String {
+            offset: offset as u32,
+            len,
+        })
+    }
+
+    /// Keep a written octet slice `offset..len` and name the value.
+    #[inline(always)]
+    fn finish_octet(&mut self, offset: usize) -> u32 {
+        let len = (self.octets.len() - offset) as u32;
+        self.push_value(Value::Octet {
+            offset: offset as u32,
+            len,
+        })
     }
 
     /// Keep the text of a name and name the value.
     ///
     /// The newline markers are not part of the name, so they do not go into
     /// the buffer.
+    #[inline(always)]
     fn push_name(&mut self, start: usize, end: usize) -> u32 {
         let offset = self.strings.len() as u32;
-        for &unit in &self.cursor.units()[start..end] {
-            if unit != SKIP_CODE {
-                self.strings.push(unit);
+        let slice = &self.cursor.units()[start..end];
+        if !self.cursor.has_skip {
+            self.strings.extend_from_slice(slice);
+        } else {
+            for &unit in slice {
+                if unit != SKIP_CODE {
+                    self.strings.push(unit);
+                }
             }
         }
         let len = self.strings.len() as u32 - offset;
         self.push_value(Value::String { offset, len })
-    }
-
-    /// Keep the bytes of a binary value and name the value.
-    fn push_octet(&mut self, bytes: &[u8]) -> u32 {
-        let offset = self.octets.len() as u32;
-        self.octets.extend_from_slice(bytes);
-        let len = bytes.len() as u32;
-        self.push_value(Value::Octet { offset, len })
     }
 
     /// The values the conditional-compilation statements read and write.
@@ -633,8 +771,9 @@ impl Lexer {
             self.regular_expression = false;
             self.cursor.move_to(self.previous_position);
             self.cursor.advance();
-            let pattern = self.cursor.scan_regexp()?;
-            let value = self.push_string(pattern.units());
+            let offset = self.strings.len();
+            self.cursor.scan_regexp_into(&mut self.strings)?;
+            let value = self.finish_string(offset);
             return Ok(Scan::Token(Token::with_value(TokenKind::Regexp, value)));
         }
 
@@ -643,162 +782,185 @@ impl Lexer {
             let Some(character) = self.cursor.current() else {
                 return Ok(Scan::End);
             };
-            if character == u16::from(b'/') {
-                match self.cursor.skip_comment() {
-                    Comment::Skipped => continue,
-                    Comment::Ended => return Ok(Scan::End),
-                    Comment::Unterminated => return Err(self.unterminated_comment()),
-                    Comment::Absent => {}
-                }
-            }
-            if character == u16::from(b'.') && self.cursor.ahead(1).is_some_and(is_digit) {
-                let Some(value) = self.cursor.scan_number() else {
-                    return Err(self.number_error());
-                };
-                let value = self.push_value(value);
-                return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
-            }
-            if let Some(kind) = self.match_operator() {
-                return Ok(Scan::Token(Token::new(kind)));
-            }
-            match character {
-                unit if unit == u16::from(b'.') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Dot)));
-                }
-                unit if unit == u16::from(b'<') => {
-                    if self.cursor.ahead(1) == Some(u16::from(b'%')) {
-                        let bytes = self.cursor.scan_octet()?;
-                        let value = self.push_octet(&bytes);
+            if character < 0x80 {
+                match character as u8 {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                        return Ok(Scan::Token(self.scan_identifier()));
+                    }
+                    b'0'..=b'9' => {
+                        let Some(value) = self.cursor.scan_number() else {
+                            return Err(self.number_error());
+                        };
+                        let value = self.push_value(value);
                         return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
                     }
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::LessThan)));
-                }
-                unit if unit == u16::from(b'/') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Slash)));
-                }
-                unit if unit == u16::from(b'[') => {
-                    self.nesting += 1;
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::LeftBracket)));
-                }
-                unit if unit == u16::from(b']') => {
-                    self.nesting -= 1;
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::RightBracket)));
-                }
-                unit if unit == u16::from(b'(') => {
-                    self.nesting += 1;
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::LeftParenthesis)));
-                }
-                unit if unit == u16::from(b')') => {
-                    self.nesting -= 1;
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::RightParenthesis)));
-                }
-                unit if unit == u16::from(b'{') => {
-                    self.nesting += 1;
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::LeftBrace)));
-                }
-                unit if unit == u16::from(b'}') => {
-                    self.nesting -= 1;
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::RightBrace)));
-                }
-                unit if unit == u16::from(b'~') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Tilde)));
-                }
-                unit if unit == u16::from(b'?') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Question)));
-                }
-                unit if unit == u16::from(b':') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Colon)));
-                }
-                unit if unit == u16::from(b',') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Comma)));
-                }
-                unit if unit == u16::from(b';') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Semicolon)));
-                }
-                unit if unit == u16::from(b'#') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Sharp)));
-                }
-                unit if unit == u16::from(b'$') => {
-                    self.cursor.advance();
-                    return Ok(Scan::Token(Token::new(TokenKind::Dollar)));
-                }
-                unit if unit == u16::from(b'\'') || unit == u16::from(b'"') => {
-                    let scan = self.cursor.scan_string(unit, false)?;
-                    let value = self.push_string(scan.text.units());
-                    return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
-                }
-                unit if unit == u16::from(b'@') => match self.scan_at()? {
-                    At::Embeddable => return Ok(Scan::Pending),
-                    At::Continue => continue,
-                    At::End => return Ok(Scan::End),
-                    At::Invalid => return Err(self.invalid_character(character)),
-                },
-                unit if is_digit(unit) => {
-                    let Some(value) = self.cursor.scan_number() else {
-                        return Err(self.number_error());
-                    };
-                    let value = self.push_value(value);
-                    return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
-                }
-                _ => {
-                    if let Some(kind) = single_operator(character) {
+                    b'(' => {
+                        self.nesting += 1;
                         self.cursor.advance();
-                        return Ok(Scan::Token(Token::new(kind)));
+                        return Ok(Scan::Token(Token::new(TokenKind::LeftParenthesis)));
                     }
-                    if !is_letter(character) && character != u16::from(b'_') {
+                    b')' => {
+                        self.nesting -= 1;
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::RightParenthesis)));
+                    }
+                    b';' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Semicolon)));
+                    }
+                    b',' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Comma)));
+                    }
+                    b'[' => {
+                        self.nesting += 1;
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::LeftBracket)));
+                    }
+                    b']' => {
+                        self.nesting -= 1;
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::RightBracket)));
+                    }
+                    b'{' => {
+                        self.nesting += 1;
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::LeftBrace)));
+                    }
+                    b'}' => {
+                        self.nesting -= 1;
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::RightBrace)));
+                    }
+                    b'\'' | b'"' => {
+                        let offset = self.strings.len();
+                        self.cursor
+                            .scan_string_into(character, false, &mut self.strings)?;
+                        let value = self.finish_string(offset);
+                        return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
+                    }
+                    b'.' => {
+                        if self.cursor.ahead(1).is_some_and(is_digit) {
+                            let Some(value) = self.cursor.scan_number() else {
+                                return Err(self.number_error());
+                            };
+                            let value = self.push_value(value);
+                            return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
+                        }
+                        if let Some(kind) = self.match_operator() {
+                            return Ok(Scan::Token(Token::new(kind)));
+                        }
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Dot)));
+                    }
+                    b':' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Colon)));
+                    }
+                    b'?' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Question)));
+                    }
+                    b'~' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Tilde)));
+                    }
+                    b'#' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Sharp)));
+                    }
+                    b'$' => {
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Dollar)));
+                    }
+                    b'/' => {
+                        match self.cursor.skip_comment() {
+                            Comment::Skipped => continue,
+                            Comment::Ended => return Ok(Scan::End),
+                            Comment::Unterminated => return Err(self.unterminated_comment()),
+                            Comment::Absent => {}
+                        }
+                        if let Some(kind) = self.match_operator() {
+                            return Ok(Scan::Token(Token::new(kind)));
+                        }
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::Slash)));
+                    }
+                    b'<' => {
+                        if let Some(kind) = self.match_operator() {
+                            return Ok(Scan::Token(Token::new(kind)));
+                        }
+                        if self.cursor.ahead(1) == Some(u16::from(b'%')) {
+                            let offset = self.octets.len();
+                            self.cursor.scan_octet_into(&mut self.octets)?;
+                            let value = self.finish_octet(offset);
+                            return Ok(Scan::Token(Token::with_value(TokenKind::ConstVal, value)));
+                        }
+                        self.cursor.advance();
+                        return Ok(Scan::Token(Token::new(TokenKind::LessThan)));
+                    }
+                    b'>' | b'=' | b'!' | b'&' | b'|' | b'+' | b'-' | b'*' | b'\\' | b'%' | b'^' => {
+                        if let Some(kind) = self.match_operator() {
+                            return Ok(Scan::Token(Token::new(kind)));
+                        }
+                        if let Some(kind) = single_operator(character) {
+                            self.cursor.advance();
+                            return Ok(Scan::Token(Token::new(kind)));
+                        }
                         return Err(self.invalid_character(character));
                     }
-                    let start = self.cursor.position();
-                    let end = self.scan_name();
-                    let kind = if self.bare_word {
-                        None
-                    } else {
-                        reserved_word(&self.cursor.units()[start..end])
-                    };
-                    self.bare_word = false;
-                    return Ok(Scan::Token(match kind {
-                        Some(TokenKind::False) => {
-                            let value = self.push_value(Value::Integer(0));
-                            Token::with_value(TokenKind::ConstVal, value)
-                        }
-                        Some(TokenKind::True) => {
-                            let value = self.push_value(Value::Integer(1));
-                            Token::with_value(TokenKind::ConstVal, value)
-                        }
-                        Some(TokenKind::Null) => {
-                            let value = self.push_value(Value::Null);
-                            Token::with_value(TokenKind::ConstVal, value)
-                        }
-                        Some(TokenKind::NaN) => {
-                            let value = self.push_value(Value::Real(f64::NAN));
-                            Token::with_value(TokenKind::ConstVal, value)
-                        }
-                        Some(TokenKind::Infinity) => {
-                            let value = self.push_value(Value::Real(f64::INFINITY));
-                            Token::with_value(TokenKind::ConstVal, value)
-                        }
-                        Some(kind) => Token::new(kind),
-                        None => {
-                            let value = self.push_name(start, end);
-                            Token::with_value(TokenKind::Symbol, value)
-                        }
-                    }));
+                    b'@' => match self.scan_at()? {
+                        At::Embeddable => return Ok(Scan::Pending),
+                        At::Continue => continue,
+                        At::End => return Ok(Scan::End),
+                        At::Invalid => return Err(self.invalid_character(character)),
+                    },
+                    _ => return Err(self.invalid_character(character)),
                 }
+            }
+            if !is_letter(character) {
+                return Err(self.invalid_character(character));
+            }
+            return Ok(Scan::Token(self.scan_identifier()));
+        }
+    }
+
+    /// Scans an identifier or reserved word at the current cursor position.
+    #[inline(always)]
+    fn scan_identifier(&mut self) -> Token {
+        let start = self.cursor.position();
+        let end = self.scan_name();
+        let kind = if self.bare_word {
+            None
+        } else {
+            reserved_word_fast(&self.cursor.units()[start..end], self.cursor.has_skip)
+        };
+        self.bare_word = false;
+        match kind {
+            Some(TokenKind::False) => {
+                let value = self.push_value(Value::Integer(0));
+                Token::with_value(TokenKind::ConstVal, value)
+            }
+            Some(TokenKind::True) => {
+                let value = self.push_value(Value::Integer(1));
+                Token::with_value(TokenKind::ConstVal, value)
+            }
+            Some(TokenKind::Null) => {
+                let value = self.push_value(Value::Null);
+                Token::with_value(TokenKind::ConstVal, value)
+            }
+            Some(TokenKind::NaN) => {
+                let value = self.push_value(Value::Real(f64::NAN));
+                Token::with_value(TokenKind::ConstVal, value)
+            }
+            Some(TokenKind::Infinity) => {
+                let value = self.push_value(Value::Real(f64::INFINITY));
+                Token::with_value(TokenKind::ConstVal, value)
+            }
+            Some(kind) => Token::new(kind),
+            None => {
+                let value = self.push_name(start, end);
+                Token::with_value(TokenKind::Symbol, value)
             }
         }
     }
@@ -809,16 +971,20 @@ impl Lexer {
     /// newline marker inside the operator is stepped over while the
     /// operator is matched, so an operator written across a newline pair is
     /// one operator.
+    #[inline(always)]
     fn match_operator(&mut self) -> Option<TokenKind> {
-        // The operator characters are ASCII. A code unit that is not one --
-        // a newline marker, or a character of the script -- can hide a
-        // longer operator behind it, so the window goes to the slow path.
-        let first = self.cursor.current()?;
-        let second = self.cursor.ahead(1);
-        let third = self.cursor.ahead(2);
-        let fourth = self.cursor.ahead(3);
-        let ascii = |unit: Option<u16>| unit.is_some_and(|unit| unit < 0x80);
-        if first < 0x80 && ascii(second) && ascii(third) && ascii(fourth) {
+        let units = self.cursor.units();
+        let pos = self.cursor.position();
+        let first = *units.get(pos)?;
+        let second = units.get(pos + 1).copied();
+        let third = units.get(pos + 2).copied();
+        let fourth = units.get(pos + 3).copied();
+        if !self.cursor.has_skip
+            || (first < 0x80
+                && second.is_some_and(|u| u < 0x80)
+                && third.is_some_and(|u| u < 0x80)
+                && fourth.is_some_and(|u| u < 0x80))
+        {
             let window = [
                 first as u8,
                 second.unwrap_or(0) as u8,
@@ -826,9 +992,7 @@ impl Lexer {
                 fourth.unwrap_or(0) as u8,
             ];
             if let Some((kind, length)) = operator_kind(&window) {
-                if length == 4 && self.cursor.ahead(4) == Some(SKIP_CODE) {
-                    // a marker right after the operator means a longer
-                    // operator may be hidden behind it
+                if self.cursor.has_skip && length == 4 && self.cursor.ahead(4) == Some(SKIP_CODE) {
                     return self.match_operator_with_markers();
                 }
                 self.cursor.advance_by(length);
@@ -971,16 +1135,22 @@ impl Lexer {
                     });
                     (state.delimiter, state.needs_plus)
                 };
-                let scan = self.cursor.scan_string_content(delimiter, true)?;
-                match scan.end {
+                let offset = self.strings.len();
+                let end =
+                    self.cursor
+                        .scan_string_content_into(delimiter, true, &mut self.strings)?;
+                let has_text = self.strings.len() > offset;
+                match end {
                     StringEnd::Delimiter => {
-                        if !scan.text.is_empty() && needs_plus {
+                        if has_text && needs_plus {
                             self.pending.push_back(Token::new(TokenKind::Plus));
                         }
-                        if !scan.text.is_empty() || !needs_plus {
-                            let value = self.push_string(scan.text.units());
+                        if has_text || !needs_plus {
+                            let value = self.finish_string(offset);
                             self.pending
                                 .push_back(Token::with_value(TokenKind::ConstVal, value));
+                        } else {
+                            self.strings.truncate(offset);
                         }
                         self.pending
                             .push_back(Token::new(TokenKind::RightParenthesis));
@@ -988,14 +1158,16 @@ impl Lexer {
                         Ok(Scan::Pending)
                     }
                     _ => {
-                        if !scan.text.is_empty() {
+                        if has_text {
                             if needs_plus {
                                 self.pending.push_back(Token::new(TokenKind::Plus));
                             }
-                            let value = self.push_string(scan.text.units());
+                            let value = self.finish_string(offset);
                             self.pending
                                 .push_back(Token::with_value(TokenKind::ConstVal, value));
                             needs_plus = true;
+                        } else {
+                            self.strings.truncate(offset);
                         }
                         if needs_plus {
                             self.pending.push_back(Token::new(TokenKind::Plus));
@@ -1003,7 +1175,7 @@ impl Lexer {
                         self.pending.push_back(Token::new(TokenKind::String));
                         self.pending
                             .push_back(Token::new(TokenKind::LeftParenthesis));
-                        let waiting = match scan.end {
+                        let waiting = match end {
                             StringEnd::Ampersand => TokenKind::Semicolon,
                             _ => {
                                 self.nesting += 1;
@@ -1100,16 +1272,27 @@ pub(crate) enum Statement {
 /// count is the line count of the text; the carriage return becomes the
 /// marker, so a position counts the same number of code units before and
 /// after the pair.
-fn unify_newlines(text: &mut [u16]) {
-    for index in 0..text.len() {
-        if text[index] == u16::from(b'\r') {
-            if text.get(index + 1) == Some(&u16::from(b'\n')) {
+fn unify_newlines(text: &mut [u16]) -> bool {
+    let cr = u16::from(b'\r');
+    let nl = u16::from(b'\n');
+    let Some(first) = text.iter().position(|&unit| unit == cr) else {
+        return text.contains(&SKIP_CODE);
+    };
+    let mut has_skip = text[..first].contains(&SKIP_CODE);
+    for index in first..text.len() {
+        let unit = text[index];
+        if unit == cr {
+            if text.get(index + 1) == Some(&nl) {
                 text[index] = SKIP_CODE;
+                has_skip = true;
             } else {
-                text[index] = u16::from(b'\n');
+                text[index] = nl;
             }
+        } else if unit == SKIP_CODE {
+            has_skip = true;
         }
     }
+    has_skip
 }
 
 /// The operator a single character stands for.
@@ -1131,13 +1314,24 @@ fn single_operator(character: u16) -> Option<TokenKind> {
     })
 }
 
-/// The token kind a reserved word stands for.
-///
-/// The reserved words are ASCII, so a name that holds another character is
-/// not one. The newline markers are not part of the name, so they are
-/// stepped over.
-fn reserved_word(name: &[u16]) -> Option<TokenKind> {
-    let mut bytes = [0u8; 16];
+/// The token kind a reserved word stands for, dispatching by length.
+#[inline(always)]
+fn reserved_word_fast(name: &[u16], has_skip: bool) -> Option<TokenKind> {
+    if !has_skip {
+        let len = name.len();
+        if !(2..=12).contains(&len) {
+            return None;
+        }
+        let mut bytes = [0u8; 12];
+        for (i, &unit) in name.iter().enumerate() {
+            if unit >= 0x80 {
+                return None;
+            }
+            bytes[i] = unit as u8;
+        }
+        return match_reserved_bytes(&bytes[..len]);
+    }
+    let mut bytes = [0u8; 12];
     let mut length = 0;
     for &unit in name {
         if unit == SKIP_CODE {
@@ -1149,62 +1343,104 @@ fn reserved_word(name: &[u16]) -> Option<TokenKind> {
         bytes[length] = unit as u8;
         length += 1;
     }
-    Some(match &bytes[..length] {
-        b"break" => TokenKind::Break,
-        b"continue" => TokenKind::Continue,
-        b"const" => TokenKind::Const,
-        b"catch" => TokenKind::Catch,
-        b"class" => TokenKind::Class,
-        b"case" => TokenKind::Case,
-        b"debugger" => TokenKind::Debugger,
-        b"default" => TokenKind::Default,
-        b"delete" => TokenKind::Delete,
-        b"do" => TokenKind::Do,
-        b"extends" => TokenKind::Extends,
-        b"export" => TokenKind::Export,
-        b"enum" => TokenKind::Enum,
-        b"else" => TokenKind::Else,
-        b"function" => TokenKind::Function,
-        b"finally" => TokenKind::Finally,
-        b"false" => TokenKind::False,
-        b"for" => TokenKind::For,
-        b"global" => TokenKind::Global,
-        b"getter" => TokenKind::Getter,
-        b"goto" => TokenKind::Goto,
-        b"incontextof" => TokenKind::InContextOf,
-        b"invalidate" => TokenKind::Invalidate,
-        b"instanceof" => TokenKind::InstanceOf,
-        b"isvalid" => TokenKind::IsValid,
-        b"import" => TokenKind::Import,
-        b"int" => TokenKind::Int,
-        b"in" => TokenKind::In,
-        b"if" => TokenKind::If,
-        b"null" => TokenKind::Null,
-        b"new" => TokenKind::New,
-        b"octet" => TokenKind::Octet,
-        b"protected" => TokenKind::Protected,
-        b"property" => TokenKind::Property,
-        b"private" => TokenKind::Private,
-        b"public" => TokenKind::Public,
-        b"return" => TokenKind::Return,
-        b"real" => TokenKind::Real,
-        b"synchronized" => TokenKind::Synchronized,
-        b"switch" => TokenKind::Switch,
-        b"static" => TokenKind::Static,
-        b"setter" => TokenKind::Setter,
-        b"string" => TokenKind::String,
-        b"super" => TokenKind::Super,
-        b"typeof" => TokenKind::TypeOf,
-        b"throw" => TokenKind::Throw,
-        b"this" => TokenKind::This,
-        b"true" => TokenKind::True,
-        b"try" => TokenKind::Try,
-        b"void" => TokenKind::Void,
-        b"var" => TokenKind::Var,
-        b"while" => TokenKind::While,
-        b"NaN" => TokenKind::NaN,
-        b"Infinity" => TokenKind::Infinity,
-        b"with" => TokenKind::With,
+    if length < 2 {
+        return None;
+    }
+    match_reserved_bytes(&bytes[..length])
+}
+
+/// Match an ASCII identifier slice of length `2..=12` against keywords.
+#[inline(always)]
+fn match_reserved_bytes(bytes: &[u8]) -> Option<TokenKind> {
+    Some(match bytes.len() {
+        2 => match bytes {
+            b"do" => TokenKind::Do,
+            b"if" => TokenKind::If,
+            b"in" => TokenKind::In,
+            _ => return None,
+        },
+        3 => match bytes {
+            b"for" => TokenKind::For,
+            b"int" => TokenKind::Int,
+            b"new" => TokenKind::New,
+            b"try" => TokenKind::Try,
+            b"var" => TokenKind::Var,
+            b"NaN" => TokenKind::NaN,
+            _ => return None,
+        },
+        4 => match bytes {
+            b"case" => TokenKind::Case,
+            b"else" => TokenKind::Else,
+            b"enum" => TokenKind::Enum,
+            b"goto" => TokenKind::Goto,
+            b"null" => TokenKind::Null,
+            b"real" => TokenKind::Real,
+            b"this" => TokenKind::This,
+            b"true" => TokenKind::True,
+            b"void" => TokenKind::Void,
+            b"with" => TokenKind::With,
+            _ => return None,
+        },
+        5 => match bytes {
+            b"break" => TokenKind::Break,
+            b"catch" => TokenKind::Catch,
+            b"class" => TokenKind::Class,
+            b"const" => TokenKind::Const,
+            b"false" => TokenKind::False,
+            b"octet" => TokenKind::Octet,
+            b"super" => TokenKind::Super,
+            b"throw" => TokenKind::Throw,
+            b"while" => TokenKind::While,
+            _ => return None,
+        },
+        6 => match bytes {
+            b"delete" => TokenKind::Delete,
+            b"export" => TokenKind::Export,
+            b"getter" => TokenKind::Getter,
+            b"global" => TokenKind::Global,
+            b"import" => TokenKind::Import,
+            b"public" => TokenKind::Public,
+            b"return" => TokenKind::Return,
+            b"setter" => TokenKind::Setter,
+            b"static" => TokenKind::Static,
+            b"string" => TokenKind::String,
+            b"switch" => TokenKind::Switch,
+            b"typeof" => TokenKind::TypeOf,
+            _ => return None,
+        },
+        7 => match bytes {
+            b"default" => TokenKind::Default,
+            b"extends" => TokenKind::Extends,
+            b"finally" => TokenKind::Finally,
+            b"isvalid" => TokenKind::IsValid,
+            b"private" => TokenKind::Private,
+            _ => return None,
+        },
+        8 => match bytes {
+            b"continue" => TokenKind::Continue,
+            b"debugger" => TokenKind::Debugger,
+            b"function" => TokenKind::Function,
+            b"Infinity" => TokenKind::Infinity,
+            b"property" => TokenKind::Property,
+            _ => return None,
+        },
+        9 => match bytes {
+            b"protected" => TokenKind::Protected,
+            _ => return None,
+        },
+        10 => match bytes {
+            b"instanceof" => TokenKind::InstanceOf,
+            b"invalidate" => TokenKind::Invalidate,
+            _ => return None,
+        },
+        11 => match bytes {
+            b"incontextof" => TokenKind::InContextOf,
+            _ => return None,
+        },
+        12 => match bytes {
+            b"synchronized" => TokenKind::Synchronized,
+            _ => return None,
+        },
         _ => return None,
     })
 }

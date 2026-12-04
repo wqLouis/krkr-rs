@@ -97,7 +97,7 @@
 //! A class name a script deletes stays deleted: the registry does not come back
 //! through a deletion, and neither does the engine's copy of the name.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, RefMut};
 use std::fmt;
 use std::rc::Rc;
 
@@ -168,9 +168,12 @@ pub struct GlobalObject {
     /// The members the script and the host declared.
     members: CustomObject,
     /// The class objects the object publishes.
-    natives: NativeRegistry,
+    natives: Rc<RefCell<NativeRegistry>>,
     /// The class names a script deleted.
     removed: RefCell<NameSet>,
+    /// Whether `removed` is empty, cached to skip borrowing on every published
+    /// class lookup.
+    removed_empty: Cell<bool>,
     /// The names the engine's global object holds a copy of, with the state of
     /// that copy: pending, held as of a moment, or never given to the engine.
     mirror: RefCell<MemberMap<Mirror>>,
@@ -210,11 +213,32 @@ impl NameSet {
 
     /// Whether the name is held.
     fn contains(&self, name: &TjsString) -> bool {
-        self.names.binary_search_by(|held| held.cmp(name)).is_ok()
+        !self.names.is_empty() && self.names.binary_search_by(|held| held.cmp(name)).is_ok()
     }
 }
 
 impl GlobalObject {
+    /// The registry this scope's scripts read, for a Rust-side class
+    /// registration entry.
+    pub(crate) fn natives_mut(&self) -> RefMut<'_, NativeRegistry> {
+        self.natives.borrow_mut()
+    }
+
+    /// Mirrors a registered class onto the engine global for the compiled
+    /// executor. This forwarding is the whole adapter: the engine holds a copy
+    /// of the registry's class object, and no member table is rebuilt here.
+    /// It goes away with the compiled executor.
+    pub(crate) fn publish_class(
+        &self,
+        name: &TjsString,
+        _value: &Variant,
+    ) -> Result<(), ObjectError> {
+        let Some(fallback) = self.fallback.as_ref() else {
+            return Ok(());
+        };
+        self.natives.borrow().publish(&name.to_string(), fallback)
+    }
+
     /// A global with the registry's classes, no declared member and nothing
     /// behind it.
     pub fn new() -> Self {
@@ -227,10 +251,26 @@ impl GlobalObject {
     /// this object does not hold is asked of, and the object the copies of the
     /// members this object owns are written to.
     pub fn over(fallback: Option<Rc<CHandle>>) -> Self {
+        Self::with_registry(
+            Rc::new(RefCell::new(NativeRegistry::over(fallback.clone()))),
+            fallback,
+        )
+    }
+
+    /// A global that publishes the classes of a registry someone else owns.
+    ///
+    /// One registry serves every global that must expose the same classes, so
+    /// a class object is the same object whichever global a script reads it
+    /// through.
+    pub fn with_registry(
+        natives: Rc<RefCell<NativeRegistry>>,
+        fallback: Option<Rc<CHandle>>,
+    ) -> Self {
         Self {
             members: CustomObject::new(Vec::new()),
-            natives: NativeRegistry::over(fallback.clone()),
+            natives,
             removed: RefCell::new(NameSet::default()),
+            removed_empty: Cell::new(true),
             mirror: RefCell::new(MemberMap::new()),
             pending: RefCell::new(MemberMap::new()),
             fallback,
@@ -240,15 +280,17 @@ impl GlobalObject {
     /// Whether the registry publishes the name and the script has not deleted
     /// it.
     fn is_published(&self, name: &TjsString) -> bool {
-        !self.removed.borrow().contains(name) && self.natives.contains(name)
+        (self.removed_empty.get() || !self.removed.borrow().contains(name))
+            && self.natives.borrow().contains(name)
     }
 
     /// The class object the name denotes, when the object publishes it.
+    #[inline]
     fn published(&self, name: &TjsString) -> Option<Variant> {
-        if !self.is_published(name) {
+        if !self.removed_empty.get() && self.removed.borrow().contains(name) {
             return None;
         }
-        self.natives.get(name)
+        self.natives.borrow().get(name)
     }
 
     /// The moment the engine may last have changed a member of its global
@@ -336,15 +378,17 @@ impl GlobalObject {
     /// the value takes records nothing because the member kept its value.
     /// Gives an object the host did not number an identity before it is
     /// stored, so the value that reaches the bridge can name its anchor.
-    fn identified(value: &Variant) -> Variant {
+    ///
+    /// Returns `None` when `value` already carries an identity or is not an
+    /// object, avoiding an unnecessary clone on every global write.
+    #[inline]
+    fn identified(value: &Variant) -> Option<Variant> {
         let Variant::Object(closure) = value else {
-            return value.clone();
+            return None;
         };
-        let Some(object) = closure.object() else {
-            return value.clone();
-        };
+        let object = closure.object()?;
         if object.object_id().is_some() || object.engine_id().is_some() {
-            return value.clone();
+            return None;
         }
         let identified: Rc<dyn Dispatch> = Rc::new(Identified::over(Rc::clone(object)));
         let closure = match closure.objthis() {
@@ -352,7 +396,7 @@ impl GlobalObject {
             Some(receiver) => Closure::with(Some(identified), Some(Rc::clone(receiver))),
             None => Closure::new(identified),
         };
-        Variant::Object(closure)
+        Some(Variant::Object(closure))
     }
 
     fn write(
@@ -362,45 +406,56 @@ impl GlobalObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
         through: Through,
+        site: Option<&MemberSite>,
     ) -> Result<Option<Closure>, ObjectError> {
-        let identified = Self::identified(value);
-        let value = &identified;
-        // the object is the one every source is read through, so a write it
-        // cannot take is refused before any source changes
-        if !self.members.is_valid() {
-            return Err(ObjectError::InvalidObject);
-        }
-        // a write that creates the member it names may name a class the object
-        // publishes: the member it makes is this object's own, and the engine is
-        // never given a copy of it
-        if flags.contains(MemberFlags::ENSURE) && self.is_published(name) {
-            return self.write_published(name, flags, value, objthis, through);
-        }
+        let wrapped = Self::identified(value);
+        let value = wrapped.as_ref().unwrap_or(value);
+        // A name in the store is the one this write changes. The ensuring flag
+        // asks for a name the store does not hold, so the probe leaves it out;
+        // a published class and the engine are asked only when the store misses.
+        let probe = MemberFlags::from_bits(flags.bits() & !MemberFlags::ENSURE.bits());
         match self.members.write_member(MemberWrite {
             name,
-            flags,
+            flags: probe,
             value,
             receiver: objthis,
             through,
             missing: Missing::ByFlags,
-            site: None,
+            site,
         }) {
             Ok(Some(held)) => Ok(Some(held)),
             Ok(None) => {
-                self.record_write(name);
+                if self.fallback.is_some() {
+                    self.record_write(name);
+                }
                 Ok(None)
             }
             // the name is not a member yet: a class name the object publishes is
             // the member this write makes, whatever the flags say about creating
-            // one, and any other name is the engine's. A write that does not ask
-            // for the member to be created reaches the member the engine holds,
-            // and only that one: an absent name is refused rather than made here
-            // or there.
-            Err(error @ (ObjectError::MemberNotFound | ObjectError::MemberMustExist))
-                if !flags.contains(MemberFlags::ENSURE) =>
-            {
+            // one, and any other name is the engine's. A write that asks for the
+            // member to be created makes it here, with the store's own rule for
+            // a name that must already exist.
+            Err(error @ (ObjectError::MemberNotFound | ObjectError::MemberMustExist)) => {
                 if self.is_published(name) {
                     return self.write_published(name, flags, value, objthis, through);
+                }
+                if flags.contains(MemberFlags::ENSURE) {
+                    return match self.members.write_member(MemberWrite {
+                        name,
+                        flags,
+                        value,
+                        receiver: objthis,
+                        through,
+                        missing: Missing::ByFlags,
+                        site,
+                    }) {
+                        Ok(Some(held)) => Ok(Some(held)),
+                        Ok(None) => {
+                            self.record_write(name);
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    };
                 }
                 let flags = flags | MemberFlags::MUST_EXIST;
                 match &self.fallback {
@@ -584,7 +639,7 @@ impl GlobalObject {
         flags: MemberFlags,
     ) -> Result<Vec<(TjsString, Variant)>, ObjectError> {
         let mut entries = Vec::new();
-        for published in self.natives.names() {
+        for published in self.natives.borrow().names() {
             let name = TjsString::from(published);
             if !self.is_published(&name) {
                 continue;
@@ -592,7 +647,7 @@ impl GlobalObject {
             let value = if flags.contains(MemberFlags::ENUM_NO_VALUE) {
                 Variant::Void
             } else {
-                match self.natives.get(&name) {
+                match self.natives.borrow().get(&name) {
                     Some(value) => value,
                     None => return Err(ObjectError::CallNotServed),
                 }
@@ -635,6 +690,14 @@ impl Dispatch for GlobalObject {
         self.members.mirror_generation()
     }
 
+    #[inline]
+    fn call_generation(&self) -> Option<u64> {
+        if self.fallback.is_some() {
+            return None;
+        }
+        self.members.call_generation()
+    }
+
     fn mirror_changes(
         &self,
         generation: u64,
@@ -649,48 +712,33 @@ impl Dispatch for GlobalObject {
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        // Only an owned member in a scope with no engine behind it is a held
-        // value: without the fallback no engine can move a mirror copy, and an
-        // ensuring read may name a published class instead of the store.
-        if site.is_some() && self.fallback.is_none() && !flags.contains(MemberFlags::ENSURE) {
-            match self.members.prop_get_with(site, name, flags, objthis) {
-                Ok(value) => return Ok(value),
-                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        self.prop_get(name, flags, objthis)
-    }
-
-    fn prop_get(
-        &self,
-        name: &TjsString,
-        flags: MemberFlags,
-        objthis: Option<&dyn Dispatch>,
-    ) -> Result<Variant, ObjectError> {
-        // a class name is a member of this object, so a read that creates the
-        // member it names finds it instead of shadowing the class object with an
-        // empty member
-        if flags.contains(MemberFlags::ENSURE)
-            && let Some(value) = self.published(name)
-        {
-            return Ok(value);
-        }
-        match self.members.prop_get(name, flags, objthis) {
-            Ok(value) => {
-                if !self.engine_copy_moved(name) {
+        if !flags.contains(MemberFlags::ENSURE) {
+            if let Some(value) = self.members.read_own(name, flags, objthis, site)? {
+                if self.fallback.is_none() || !self.engine_copy_moved(name) {
                     return Ok(value);
                 }
-                // the engine's copy may have moved, but the value this object
-                // changed after the last flush is newer than the engine's: it
-                // is written first, and the engine is asked after
                 self.flush()?;
                 if let Some(value) = self.reconfirm(name, flags, objthis)? {
                     return Ok(value);
                 }
             }
-            Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
-            Err(error) => return Err(error),
+        } else {
+            if let Some(value) = self.published(name) {
+                return Ok(value);
+            }
+            match self.members.prop_get_with(None, name, flags, objthis) {
+                Ok(value) => {
+                    if self.fallback.is_none() || !self.engine_copy_moved(name) {
+                        return Ok(value);
+                    }
+                    self.flush()?;
+                    if let Some(value) = self.reconfirm(name, flags, objthis)? {
+                        return Ok(value);
+                    }
+                }
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
         }
         if let Some(value) = self.published(name) {
             return Ok(value);
@@ -705,6 +753,15 @@ impl Dispatch for GlobalObject {
         Err(absent(flags))
     }
 
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.prop_get_with(None, name, flags, objthis)
+    }
+
     fn prop_set(
         &self,
         name: &TjsString,
@@ -713,7 +770,7 @@ impl Dispatch for GlobalObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         // a write of the member lands on the member, whatever it holds
-        self.write(name, flags, value, objthis, Through::Store)
+        self.write(name, flags, value, objthis, Through::Store, None)
             .map(|_held| ())
     }
 
@@ -726,7 +783,20 @@ impl Dispatch for GlobalObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Option<Closure>, ObjectError> {
-        self.write(name, flags, value, objthis, Through::Held)
+        self.write(name, flags, value, objthis, Through::Held, None)
+    }
+
+    /// Writes through the member the instruction's site found, when it found
+    /// one.
+    fn prop_set_through_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.write(name, flags, value, objthis, Through::Held, site)
     }
 
     fn delete_member(
@@ -745,6 +815,8 @@ impl Dispatch for GlobalObject {
         self.pending.borrow_mut().remove(name);
         if published {
             self.removed.borrow_mut().insert(name);
+            self.removed_empty.set(false);
+            self.members.bump_generation();
         }
         let engine = match &self.fallback {
             Some(fallback) => match fallback.delete_member(name, flags, objthis) {
@@ -912,7 +984,7 @@ impl fmt::Debug for GlobalObject {
         formatter
             .debug_struct("GlobalObject")
             .field("members", &self.members.len())
-            .field("natives", &self.natives.names().count())
+            .field("natives", &self.natives.borrow().names().count())
             .field("pending", &self.pending.borrow().len())
             .field("mirror", &self.mirror.borrow().len())
             .field("fallback", &self.fallback.is_some())

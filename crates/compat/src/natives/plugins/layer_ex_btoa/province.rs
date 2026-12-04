@@ -5,16 +5,17 @@
 //! the members write into it and one reads it: a plane that is written is
 //! created on demand, while a plane that is read must already be there.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::engine_api::Scene;
 
 use super::{
-    bound, callback_args, done, fail, integer_value, layer_clip, layer_image, low_byte,
-    mark_modified, mark_region, optional_argument, pixel_offset, plane_offset, receiver_id,
-    request_refresh, scene_mut, set_integer_array_out, word_to_rgba,
+    bound, engine_error, integer_array_result, integer_value, layer_clip, layer_image, low_byte,
+    mark_modified, mark_region, optional_argument, pixel_offset, plane_offset, request_refresh,
+    scene_mut, word_to_rgba,
 };
 
 /// The message a member raises when the layer has no usable image.
@@ -29,24 +30,6 @@ const NO_PROVINCE_PITCH: &str = "dst has no province pitch.";
 const NO_PLANE: &str = "no province image.";
 /// The message `fillByProvince` raises when the province plane has no pitch.
 const NO_PLANE_PITCH: &str = "no province pitch.";
-
-/// The `Layer` method definitions of this group.
-pub(super) fn method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "copyAlphaToProvince",
-            f: layer_copy_alpha_to_province,
-        },
-        NativeObjThisMethodDef {
-            name: "fillByProvince",
-            f: layer_fill_by_province,
-        },
-        NativeObjThisMethodDef {
-            name: "fillToProvince",
-            f: layer_fill_to_province,
-        },
-    ]
-}
 
 /// How the province byte of a pixel is decided.
 #[derive(Clone, Copy)]
@@ -337,135 +320,70 @@ fn fill_to_province(
 }
 
 /// `Layer.copyAlphaToProvince(threshold, matched, otherwise)`.
-extern "C" fn layer_copy_alpha_to_province(
+pub(super) fn copy_alpha_to_province_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_SRC) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let arguments = callback_args(argv, argc);
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let threshold = match optional_argument(arguments, 0) {
-        Some(value) => match integer_value(value) {
-            Ok(value) => Some(value),
-            Err(error) => return fail(out_error, &error),
-        },
+        Some(value) => Some(integer_value(value)?),
         None => None,
     };
     let matched = match optional_argument(arguments, 1) {
-        Some(value) => match integer_value(value) {
-            Ok(value) => value,
-            Err(error) => return fail(out_error, &error),
-        },
+        Some(value) => integer_value(value)?,
         None => 1,
     };
     let otherwise = match optional_argument(arguments, 2) {
-        Some(value) => match integer_value(value) {
-            Ok(value) => value,
-            Err(error) => return fail(out_error, &error),
-        },
+        Some(value) => integer_value(value)?,
         None => 0,
     };
-    let result = scene_mut(&ctx)
-        .and_then(|scene| copy_alpha_to_province(scene, id, threshold, matched, otherwise));
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    copy_alpha_to_province(scene, layer_id, threshold, matched, otherwise).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.fillByProvince(index, color)`.
-extern "C" fn layer_fill_by_province(
+pub(super) fn fill_by_province_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_LAYER) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let arguments = callback_args(argv, argc);
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     if arguments.len() < 2 {
-        return fail(out_error, "Invalid argument count");
+        return Err(engine_error("Invalid argument count"));
     }
-    let index = match integer_value(&arguments[0]) {
-        Ok(value) => value,
-        Err(error) => return fail(out_error, &error),
-    };
-    let color = match integer_value(&arguments[1]) {
-        Ok(value) => value,
-        Err(error) => return fail(out_error, &error),
-    };
     // The index names one plane byte, and the colour is a packed word.
-    let index = low_byte(index);
-    let color = word_to_rgba(color as u32);
-    let result = scene_mut(&ctx).and_then(|scene| fill_by_province(scene, id, index, color));
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    let index = low_byte(integer_value(&arguments[0])?);
+    let color = word_to_rgba(integer_value(&arguments[1])? as u32);
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    fill_by_province(scene, layer_id, index, color).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.fillToProvince(color, index, threshold)`.
-extern "C" fn layer_fill_to_province(
+pub(super) fn fill_to_province_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_SRC) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let arguments = callback_args(argv, argc);
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
     if arguments.len() < 2 {
-        return fail(out_error, "Invalid argument count");
+        return Err(engine_error("Invalid argument count"));
     }
-    let color = match integer_value(&arguments[0]) {
-        Ok(value) => value,
-        Err(error) => return fail(out_error, &error),
-    };
-    let index = match integer_value(&arguments[1]) {
-        Ok(value) => value,
-        Err(error) => return fail(out_error, &error),
-    };
+    let color = integer_value(&arguments[0])? as u32;
+    // The colour is a packed word and the index names one plane byte.
+    let index = low_byte(integer_value(&arguments[1])?);
     let threshold = match optional_argument(arguments, 2) {
-        Some(value) => match integer_value(value) {
-            Ok(value) => value,
-            Err(error) => return fail(out_error, &error),
-        },
+        Some(value) => integer_value(value)?,
         None => 64,
     };
-    // The colour is a packed word and the index names one plane byte.
-    let color = color as u32;
-    let index = low_byte(index);
-    let result =
-        scene_mut(&ctx).and_then(|scene| fill_to_province(scene, id, color, index, threshold));
-    match result {
-        Ok(Some(bounds)) => match set_integer_array_out(resolved.engine(), out, &bounds) {
-            Ok(()) => 0,
-            Err(error) => fail(out_error, &error),
-        },
-        Ok(None) => done(out),
-        Err(error) => fail(out_error, &error),
+    let bounds = {
+        let scene = scene_mut(&ctx).map_err(engine_error)?;
+        fill_to_province(scene, layer_id, color, index, threshold).map_err(engine_error)?
+    };
+    match bounds {
+        Some(bounds) => integer_array_result(resolved.engine(), &bounds),
+        None => Ok(Variant::Void),
     }
 }

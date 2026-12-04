@@ -158,6 +158,22 @@ fn failed(message: &str) -> *mut tjs2_script {
     }))
 }
 
+/// Widens UTF-8 script text into UTF-16 code units, using an ASCII fast path.
+fn script_to_utf16(script: &str) -> (Vec<u16>, bool, bool) {
+    let bytes = script.as_bytes();
+    let has_cr = bytes.contains(&b'\r');
+    let has_nul = bytes.contains(&0);
+    if script.is_ascii() {
+        let mut units = Vec::with_capacity(bytes.len());
+        units.extend(bytes.iter().map(|&byte| u16::from(byte)));
+        (units, has_cr, has_nul)
+    } else {
+        let mut units = Vec::with_capacity(script.len());
+        units.extend(script.encode_utf16());
+        (units, has_cr, has_nul)
+    }
+}
+
 /// Compiles a script into the image of its block, with the compile's mode.
 ///
 /// The text is the script's own, and every source position and every string
@@ -177,9 +193,19 @@ pub fn compile_with_mode(
     expression: bool,
     result_needed: bool,
 ) -> Result<Image, ParseError> {
-    let units: Vec<u16> = script.encode_utf16().collect();
-    let compiled = guard(|| compile_units(&units, expression, result_needed, None, Some(name)))
-        .map_err(|message| ParseError::Generator { message })?;
+    let (units, has_cr, has_nul) = script_to_utf16(script);
+    let compiled = guard(|| {
+        compile_units_owned(
+            units,
+            has_cr,
+            has_nul,
+            expression,
+            result_needed,
+            None,
+            Some(name),
+        )
+    })
+    .map_err(|message| ParseError::Generator { message })?;
     compiled.into_image()
 }
 
@@ -301,13 +327,40 @@ fn compile_units(
     // that is not measured keeps no clock.
     let measurement = stats::Measurement::start();
 
-    let mut lexer = match (expression, initial) {
+    let lexer = match (expression, initial) {
         (false, Some(values)) => Lexer::with_values(units, values),
         (true, Some(values)) => Lexer::expression_with_values(units, result_needed, values),
         (false, None) => Lexer::new(units),
         (true, None) => Lexer::expression(units, result_needed),
     };
 
+    finish_compile(measurement, lexer, Some(units), name)
+}
+
+fn compile_units_owned(
+    units: Vec<u16>,
+    has_cr: bool,
+    has_nul: bool,
+    expression: bool,
+    result_needed: bool,
+    initial: Option<PpValues>,
+    name: Option<&str>,
+) -> Compiled {
+    let measurement = stats::Measurement::start();
+    // If CR or NUL is present, prebuild `line_table` source because the lexer
+    // modifies `\r\n` and truncates at NUL; otherwise `lexer.source_units()` holds
+    // the unmodified units without duplicating the buffer.
+    let orig_lines_buf = (has_cr || has_nul).then(|| units.clone());
+    let lexer = Lexer::from_owned(units, has_cr, expression, result_needed, initial);
+    finish_compile(measurement, lexer, orig_lines_buf.as_deref(), name)
+}
+
+fn finish_compile(
+    measurement: stats::Measurement,
+    mut lexer: Lexer,
+    original_units: Option<&[u16]>,
+    name: Option<&str>,
+) -> Compiled {
     let mut generator = Generator::new();
     // The parse window holds the lexer, the parser and the generator: the two
     // timed columns write their own times into the totals, and what is left of
@@ -328,8 +381,10 @@ fn compile_units(
     // The image of the script block, and the block's line table.
     let mut image = Box::new(Image::default());
     image.generator = generator;
+    let source_units = original_units.unwrap_or_else(|| lexer.source_units());
+    let code_units_len = source_units.len() as u64;
     let (built, image_ns) = measurement.timed(|| {
-        image.lines = crate::vm::codegen::ffi::line_table(units);
+        image.lines = crate::vm::codegen::ffi::line_table(source_units);
         crate::vm::codegen::ffi::build_image(&mut image)
     });
 
@@ -349,7 +404,7 @@ fn compile_units(
 
     // The whole compile's time, and the phases it holds.
     let total_ns = measurement.elapsed_ns();
-    measurement.finish(total_ns, parse_ns, image_ns, units.len() as u64);
+    measurement.finish(total_ns, parse_ns, image_ns, code_units_len);
 
     Compiled {
         image,

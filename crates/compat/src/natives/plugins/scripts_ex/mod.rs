@@ -37,9 +37,8 @@ use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use tjs::{
-    DetachedValue, Engine, NativeMethodDef, NativeObjThisMethodDef, NativeStaticMembers,
-    RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_OCTET, VAL_REAL,
-    VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
+    DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_OBJECT,
+    VAL_OCTET, VAL_REAL, VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
 };
 
 use crate::binding;
@@ -1417,115 +1416,68 @@ const PF_CONSTANTS: &[(&str, i64)] = &[
 // registration
 // ---------------------------------------------------------------------------
 
-/// Static members of `Scripts`.
-fn static_methods() -> Vec<NativeMethodDef> {
-    vec![
-        NativeMethodDef {
-            name: "getObjectKeys",
-            f: scripts_get_object_keys,
-        },
-        NativeMethodDef {
-            name: "getObjectCount",
-            f: scripts_get_object_count,
-        },
-        NativeMethodDef {
-            name: "getObjectContext",
-            f: scripts_get_object_context,
-        },
-        NativeMethodDef {
-            name: "isNullContext",
-            f: scripts_is_null_context,
-        },
-        NativeMethodDef {
-            name: "equalStruct",
-            f: scripts_equal_struct,
-        },
-        NativeMethodDef {
-            name: "equalStructNumericLoose",
-            f: scripts_equal_struct_numeric_loose,
-        },
-        NativeMethodDef {
-            name: "getMD5HashString",
-            f: scripts_get_md5_hash_string,
-        },
-        NativeMethodDef {
-            name: "clone",
-            f: scripts_clone,
-        },
-        NativeMethodDef {
-            name: "propSet",
-            f: scripts_prop_set,
-        },
-        NativeMethodDef {
-            name: "propGet",
-            f: scripts_prop_get,
-        },
-        NativeMethodDef {
-            name: "safeEvalStorage",
-            f: scripts_safe_eval_storage,
-        },
-        NativeMethodDef {
-            name: "rehash",
-            f: scripts_rehash,
-        },
-    ]
-}
-
 /// Register the plugin's native surface on the VM.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Scripts",
-        methods: static_methods(),
-        properties: vec![],
-    })?;
-
-    // `Scripts.foreach` runs an anonymous callback with the helper's calling
-    // context as its `this` when the callback carries no receiver of its own
-    // (reference `ScriptsAdd::foreach`, `scriptsEx.cpp:690-693`). The plain
-    // static dispatch drops that receiver, so the member is attached through
-    // the objthis dispatch while staying `TJS_STATICMEMBER`.
-    crate::native_util::register_builtin_static_members(
-        // SAFETY: `ctx` is only created for a bound, live engine.
-        unsafe { ctx.engine() },
-        "Scripts",
-        &[NativeObjThisMethodDef {
-            name: "foreach",
-            f: scripts_foreach,
-        }],
-        &[],
-    )
-    .map_err(CompatError::Register)?;
-
-    // The `pf*` flags are plain class data members rather than accessor
-    // properties, so a script assignment overwrites the value. Write them
-    // onto the `Scripts` class object directly.
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
+    let raw = engine.raw() as *mut c_void;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let globals = unsafe { ctx.services() }.script_globals();
-    let class = match run_text(
-        engine,
-        "Scripts",
-        "scripts_ex",
-        true,
-        script_options(ptr::null_mut(), 0, true),
+
+    let methods: [(&'static str, tjs::NativeMethodFn); 12] = [
+        ("getObjectKeys", scripts_get_object_keys),
+        ("getObjectCount", scripts_get_object_count),
+        ("getObjectContext", scripts_get_object_context),
+        ("isNullContext", scripts_is_null_context),
+        ("equalStruct", scripts_equal_struct),
+        (
+            "equalStructNumericLoose",
+            scripts_equal_struct_numeric_loose,
+        ),
+        ("getMD5HashString", scripts_get_md5_hash_string),
+        ("clone", scripts_clone),
+        ("propSet", scripts_prop_set),
+        ("propGet", scripts_prop_get),
+        ("safeEvalStorage", scripts_safe_eval_storage),
+        ("rehash", scripts_rehash),
+    ];
+    for (name, f) in methods {
+        tjs::vm::runtime::natives::registry::add_member(
+            &globals,
+            "Scripts",
+            name,
+            tjs::native_seam::static_member(move |_class, arguments, _objthis| {
+                crate::native_util::invoke_static_c_abi(raw, f, arguments)
+            }),
+        )
+        .map_err(|error| CompatError::Register(format!("scripts_ex: Scripts.{name}: {error}")))?;
+    }
+
+    // `Scripts.foreach` runs an anonymous callback with the helper's calling
+    // context as its `this` when the callback carries no receiver of its own.
+    tjs::vm::runtime::natives::registry::add_member(
         &globals,
-    ) {
-        Ok(RetainedValue::Object(class)) => class,
-        Ok(_) => {
-            return Err(CompatError::Register(
-                "scripts_ex: Scripts is not a class object".into(),
-            ));
-        }
-        Err(error) => {
-            return Err(CompatError::Register(format!(
-                "scripts_ex: Scripts lookup failed: {error}"
-            )));
-        }
-    };
+        "Scripts",
+        "foreach",
+        tjs::native_seam::static_member(move |_class, arguments, objthis| {
+            crate::native_util::invoke_static_objthis_c_abi(
+                raw,
+                scripts_foreach,
+                arguments,
+                objthis,
+            )
+        }),
+    )
+    .map_err(|error| CompatError::Register(format!("scripts_ex: Scripts.foreach: {error}")))?;
+
     for &(name, value) in PF_CONSTANTS {
-        engine
-            .set_member(class.raw_id(), name, &TjsValue::Integer(value))
-            .map_err(|error| CompatError::Register(format!("scripts_ex: {name}: {error}")))?;
+        tjs::vm::runtime::natives::registry::add_member(
+            &globals,
+            "Scripts",
+            name,
+            tjs::native_seam::value(move |_| tjs::Variant::Integer(value)),
+        )
+        .map_err(|error| CompatError::Register(format!("scripts_ex: Scripts.{name}: {error}")))?;
     }
     Ok(())
 }

@@ -1,63 +1,45 @@
 //! Geometry hit-test classes and the separate-layer / D3D / source-cache
 //! adaptors.
 //!
-//! Behavioural reference: `reference/cpp/plugins/motionplayer/main.cpp`
-//! (`NCB_REGISTER_SUBCLASS_DELAY(Point/Circle/Rect/Quad/LayerGetter/
-//! SeparateLayerAdaptor/D3DAdaptor/SourceCache/ObjSource)`),
-//! `SeparateLayerAdaptor.cpp`, `D3DAdaptor.cpp`, `SourceCache.cpp` and
-//! `HitTestInternal.h`.
+//! Each class is one class object built from a single Rust member table, and
+//! every object it makes carries its own state in that class's payload. The
+//! three arrays a layer getter reports are built once and kept, so a script
+//! that writes into one of them keeps the write until the getter is rebuilt.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    TjsValue, VAL_OBJECT, Value,
-};
+use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use super::StoredValue;
-use super::helpers::{array_of, inst_mut, set_retained, value_as_f64};
+use super::helpers::array_of;
 use super::model::MotionNode;
+use super::resource::MotionStore;
 use crate::engine_api::Scene;
 use crate::engine_api::layer_ops::blit_copy;
-use crate::native_util::{args, report_error, set_void};
-use crate::natives::system::{resolve, try_value_as_i64, value_as_bool, value_as_i64};
-use crate::{CompatCtx, CompatError};
+use crate::natives::system::resolve;
+use crate::{CompatCtx, CompatError, CompatServices};
 
 // ---------------------------------------------------------------------------
 // Point / Circle / Rect / Quad
 // ---------------------------------------------------------------------------
 
-/// `Motion.Point` payload.
-pub(crate) struct PointInst {
-    x: f64,
-    y: f64,
-}
-
-impl Default for PointInst {
-    fn default() -> Self {
-        Self { x: 0.0, y: 0.0 }
-    }
-}
-
 /// `Motion.Circle` payload.
+#[derive(Default)]
 pub(crate) struct CircleInst {
     x: f64,
     y: f64,
     r: f64,
 }
 
-impl Default for CircleInst {
-    fn default() -> Self {
-        Self {
-            x: 0.0,
-            y: 0.0,
-            r: 0.0,
-        }
-    }
-}
-
 /// `Motion.Rect` payload.
+#[derive(Default)]
 pub(crate) struct RectInst {
     l: f64,
     t: f64,
@@ -65,33 +47,19 @@ pub(crate) struct RectInst {
     h: f64,
 }
 
-impl Default for RectInst {
-    fn default() -> Self {
-        Self {
-            l: 0.0,
-            t: 0.0,
-            w: 0.0,
-            h: 0.0,
-        }
-    }
-}
-
 /// `Motion.Quad` payload.
 ///
-/// The reference stores four corners but exposes them through nothing: the
-/// registered `p` getter is a stub returning void
-/// (`reference/cpp/plugins/motionplayer/SourceCache.h:158-162`), so the
-/// payload carries no script-readable state.
+/// The registered `p` getter reports no value and carries no script-readable
+/// state, so the payload has none either.
 #[derive(Default)]
 pub(crate) struct QuadInst;
 
 /// `Motion.LayerGetter` payload.
 ///
-/// Defaults mirror the reference class
-/// (`reference/cpp/plugins/motionplayer/SourceCache.h:205-224`): visible
-/// flags start true, zoom starts at 1.0 and `opacity` is the integer 255.
-/// The three array members hold no value until the player fills them in,
-/// which is how an instance the script created on its own reports them.
+/// The visible flags start true, zoom starts at 1.0 and `opacity` is the
+/// integer 255. The three array members hold no value until the player fills
+/// them in, which is how an instance the script created on its own reports
+/// them.
 pub(crate) struct LayerGetterInst {
     kind: i32,
     label: String,
@@ -206,258 +174,19 @@ pub(crate) fn populate_layer_getter(
     Ok(())
 }
 
-macro_rules! simple_ctor {
-    ($create:ident, $destroy:ident, $ty:ty) => {
-        extern "C" fn $create(_engine: *mut c_void) -> *mut c_void {
-            Box::into_raw(Box::new(<$ty>::default())) as *mut c_void
-        }
-
-        extern "C" fn $destroy(_engine: *mut c_void, instance: *mut c_void) {
-            if instance.is_null() {
-                return;
-            }
-            // SAFETY: `instance` came from the matching create callback.
-            drop(unsafe { Box::from_raw(instance as *mut $ty) });
-        }
-    };
-}
-
-simple_ctor!(point_create, point_destroy, PointInst);
-simple_ctor!(circle_create, circle_destroy, CircleInst);
-simple_ctor!(rect_create, rect_destroy, RectInst);
-simple_ctor!(quad_create, quad_destroy, QuadInst);
-simple_ctor!(getter_create, getter_destroy, LayerGetterInst);
-
-extern "C" fn geometry_ctor(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    }
-    set_void(out);
-    0
-}
-
-mp_get_int!(point_get_type, PointInst, |_p: &PointInst| 0);
-mp_get_real!(point_get_x, PointInst, |p: &PointInst| p.x);
-mp_get_real!(point_get_y, PointInst, |p: &PointInst| p.y);
-// `Point::contains` is a stub that always misses and takes exactly the two
-// hit-test coordinates (`reference/cpp/plugins/motionplayer/SourceCache.h:136`,
-// arity gate `reference/cpp/core/plugin/ncbind.hpp:1178`).
-mp_method_bool!(
-    point_contains,
-    PointInst,
-    |_p: &mut PointInst, args: &[Value], _ctx: &CompatCtx| {
-        super::helpers::require_args(args, 2, "Point.contains")?;
-        Ok(false)
-    }
-);
-
-mp_get_int!(circle_get_type, CircleInst, |_p: &CircleInst| 1);
-mp_get_real!(circle_get_x, CircleInst, |p: &CircleInst| p.x);
-mp_get_real!(circle_get_y, CircleInst, |p: &CircleInst| p.y);
-mp_get_real!(circle_get_r, CircleInst, |p: &CircleInst| p.r);
-mp_method_bool!(
-    circle_contains,
-    CircleInst,
-    |p: &mut CircleInst, args: &[Value], _ctx: &CompatCtx| {
-        // `reference/cpp/plugins/motionplayer/SourceCache.h:148-151`.
-        super::helpers::require_args(args, 2, "Circle.contains")?;
-        let x = value_as_f64(&args[0]);
-        let y = value_as_f64(&args[1]);
-        Ok((x - p.x).powi(2) + (y - p.y).powi(2) <= p.r * p.r)
-    }
-);
-
-mp_get_int!(rect_get_type, RectInst, |_p: &RectInst| 2);
-mp_get_real!(rect_get_l, RectInst, |p: &RectInst| p.l);
-mp_get_real!(rect_get_t, RectInst, |p: &RectInst| p.t);
-mp_get_real!(rect_get_w, RectInst, |p: &RectInst| p.w);
-mp_get_real!(rect_get_h, RectInst, |p: &RectInst| p.h);
-mp_method_bool!(
-    rect_contains,
-    RectInst,
-    |p: &mut RectInst, args: &[Value], _ctx: &CompatCtx| {
-        // Half-open edges, exactly like the reference
-        // (`reference/cpp/plugins/motionplayer/SourceCache.h:164-166`).
-        super::helpers::require_args(args, 2, "Rect.contains")?;
-        let x = value_as_f64(&args[0]);
-        let y = value_as_f64(&args[1]);
-        Ok(x >= p.l && x < p.l + p.w && y >= p.t && y < p.t + p.h)
-    }
-);
-
-mp_get_int!(quad_get_type, QuadInst, |_p: &QuadInst| 3);
-mp_method_bool!(
-    quad_contains,
-    QuadInst,
-    |_p: &mut QuadInst, args: &[Value], _ctx: &CompatCtx| {
-        // `Quad::contains` is an unimplemented stub that always misses
-        // (`reference/cpp/plugins/motionplayer/SourceCache.h:162`).
-        super::helpers::require_args(args, 2, "Quad.contains")?;
-        Ok(false)
-    }
-);
-
-extern "C" fn quad_get_p(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    // `Quad::getP` is an unimplemented stub that returns void
-    // (`reference/cpp/plugins/motionplayer/SourceCache.h:161`).
-    if resolve(engine).is_none() {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    }
-    set_void(out);
-    0
-}
-
-mp_get_int!(
-    getter_get_type,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.kind as i64
-);
-mp_get_string!(getter_get_label, LayerGetterInst, |p: &LayerGetterInst| p
-    .label
-    .clone());
-mp_get_bool!(
-    getter_get_visible,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.visible
-);
-mp_get_bool!(
-    getter_get_branch_visible,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.branch_visible
-);
-mp_get_bool!(
-    getter_get_layer_visible,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.layer_visible
-);
-mp_get_real!(getter_get_x, LayerGetterInst, |p: &LayerGetterInst| p.x);
-mp_get_real!(getter_get_y, LayerGetterInst, |p: &LayerGetterInst| p.y);
-mp_get_real!(getter_get_left, LayerGetterInst, |p: &LayerGetterInst| p.x);
-mp_get_real!(getter_get_top, LayerGetterInst, |p: &LayerGetterInst| p.y);
-mp_get_bool!(getter_get_flip_x, LayerGetterInst, |p: &LayerGetterInst| p
-    .flip_x);
-mp_get_bool!(getter_get_flip_y, LayerGetterInst, |p: &LayerGetterInst| p
-    .flip_y);
-mp_get_real!(getter_get_zoom_x, LayerGetterInst, |p: &LayerGetterInst| p
-    .zoom_x);
-mp_get_real!(getter_get_zoom_y, LayerGetterInst, |p: &LayerGetterInst| p
-    .zoom_y);
-mp_get_real!(
-    getter_get_angle_deg,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.angle_deg
-);
-mp_get_real!(
-    getter_get_angle_rad,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.angle_rad
-);
-mp_get_real!(
-    getter_get_slant_x,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.slant_x
-);
-mp_get_real!(
-    getter_get_slant_y,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.slant_y
-);
-mp_get_real!(
-    getter_get_origin_x,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.origin_x
-);
-mp_get_real!(
-    getter_get_origin_y,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.origin_y
-);
-// `LayerGetter::getOpacity` returns the raw integer (default 255)
-// (`reference/cpp/plugins/motionplayer/SourceCache.h:199`, `:221`).
-mp_get_int!(
-    getter_get_opacity,
-    LayerGetterInst,
-    |p: &LayerGetterInst| p.opacity
-);
-
-// The array members of the layer getter. The player fills them with the
-// node's matrix, its vertex list and its colour; an instance the script
-// created on its own reports no value at all.
-mp_get_value_array!(getter_get_mtx, LayerGetterInst, |p: &LayerGetterInst| p
-    .mtx
-    .as_ref()
-    .map(DetachedValue::raw_id));
-mp_get_value_array!(getter_get_vtx, LayerGetterInst, |p: &LayerGetterInst| p
-    .vtx
-    .as_ref()
-    .map(DetachedValue::raw_id));
-mp_get_value_array!(getter_get_color, LayerGetterInst, |p: &LayerGetterInst| p
-    .color
-    .as_ref()
-    .map(DetachedValue::raw_id));
-
-/// The remaining variant-valued `LayerGetter` members (`bezierPatch`,
-/// `shape`, `motion`, `particle`). Nothing fills them, so the getters
-/// return an unset `tTJSVariant`, i.e. void.
-macro_rules! getter_void {
-    ($name:ident) => {
-        extern "C" fn $name(
-            engine: *mut c_void,
-            _instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut std::ffi::c_char,
-            _objthis: *mut c_void,
-        ) -> std::os::raw::c_int {
-            if resolve(engine).is_none() {
-                return report_error(out_error, super::helpers::NO_BINDING);
-            }
-            set_void(out);
-            0
-        }
-    };
-}
-getter_void!(getter_get_bezier);
-getter_void!(getter_get_shape);
-getter_void!(getter_get_motion);
-getter_void!(getter_get_particle);
-
 // ---------------------------------------------------------------------------
 // SeparateLayerAdaptor
 // ---------------------------------------------------------------------------
 
 /// `Motion.SeparateLayerAdaptor` payload.
+#[derive(Default)]
 pub(crate) struct SeparateInst {
-    /// The reference field is a `tjs_int`
-    /// (`reference/cpp/plugins/motionplayer/SeparateLayerAdaptor.h:147`).
+    /// The property round-trips integers, not booleans.
     absolute: i64,
     target: StoredValue,
-    /// The reference `_owner`, computed once from the construction-time
-    /// `targetLayer.window` (`SeparateLayerAdaptor.cpp:26-34`, `:231`).
+    /// The owner interface, computed once from the construction-time
+    /// `targetLayer.window`.
     owner: Option<DetachedValue>,
-}
-
-impl Default for SeparateInst {
-    fn default() -> Self {
-        Self {
-            absolute: 0,
-            target: StoredValue::Void,
-            owner: None,
-        }
-    }
 }
 
 impl SeparateInst {
@@ -465,153 +194,6 @@ impl SeparateInst {
     pub(crate) fn target_object_id(&self) -> Option<usize> {
         self.target.object_id()
     }
-}
-
-extern "C" fn separate_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(SeparateInst::default())) as *mut c_void
-}
-
-extern "C" fn separate_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `separate_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut SeparateInst) });
-}
-
-extern "C" fn separate_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<SeparateInst>(instance) }) else {
-        return report_error(out_error, "SeparateLayerAdaptor: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    if let Some(value) = arguments.first() {
-        inst.target = StoredValue::from_value(value, &res.ctx());
-        // `_owner(separateLayerOwnerLike_0x6C69D4(targetLayer))`
-        // (`SeparateLayerAdaptor.cpp:231`): read `targetLayer.window` once at
-        // construction. A non-object, a missing member or a failed read
-        // leaves the owner unset, like the reference's unset variant.
-        if let Some(target_id) = inst.target.object_id() {
-            let host = res.engine();
-            if matches!(
-                host.member(
-                    tjs::Tjs2ValueId::from_raw(target_id as *mut std::ffi::c_void),
-                    "window"
-                ),
-                Ok(TjsValue::Object)
-            ) && let Ok(owner) = host.retain_value_detached(&TjsValue::Object)
-            {
-                inst.owner = Some(owner);
-            }
-        }
-    }
-    set_void(out);
-    0
-}
-
-// `absolute` is a `tjs_int` in the reference (`SeparateLayerAdaptor.h:97-98`),
-// so the property round-trips integers, not booleans.
-mp_get_int!(separate_get_absolute, SeparateInst, |p: &SeparateInst| p
-    .absolute);
-mp_set_int!(
-    separate_set_absolute,
-    SeparateInst,
-    |p: &mut SeparateInst, v: i64| p.absolute = v
-);
-mp_get_variant!(
-    separate_get_target,
-    SeparateInst,
-    |p: &SeparateInst, ctx: &CompatCtx| p.target.to_retained(ctx)
-);
-mp_set_variant!(
-    separate_set_target,
-    SeparateInst,
-    |p: &mut SeparateInst, value: StoredValue| {
-        p.target = value;
-    }
-);
-mp_method_void!(
-    separate_clear,
-    SeparateInst,
-    |_p: &mut SeparateInst, _args: &[Value], _ctx: &CompatCtx| {
-        // `clear()` only releases the adaptor's private render state;
-        // `targetLayer` and `absolute` are untouched
-        // (`reference/cpp/plugins/motionplayer/SeparateLayerAdaptor.cpp:262-279`).
-        Ok(())
-    }
-);
-mp_method_void!(
-    separate_assign,
-    SeparateInst,
-    |_p: &mut SeparateInst, args: &[Value], _ctx: &CompatCtx| {
-        // `assign` copies another adaptor's managed render lists; none of
-        // that state is script-visible, and unlike this port's old
-        // behaviour it never overwrites `targetLayer` — a non-adaptor
-        // argument is a plain no-op
-        // (`reference/cpp/plugins/motionplayer/SeparateLayerAdaptor.cpp:438-467`).
-        let _ = args;
-        Ok(())
-    }
-);
-
-extern "C" fn separate_owner_interface(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<SeparateInst>(instance) }) else {
-        return report_error(out_error, "SeparateLayerAdaptor: null instance");
-    };
-    // `getLayerTreeOwnerInterfaceCompat` (`SeparateLayerAdaptor.cpp:297-330`):
-    // an unset owner returns `TJS_S_OK` with the result left void; otherwise
-    // the result is the owner's `layerTreeOwnerInterface` property. This port's
-    // `Window.layerTreeOwnerInterface` is the window object itself.
-    let Some(owner) = inst.owner.as_ref() else {
-        set_void(out);
-        return 0;
-    };
-    match res
-        .engine()
-        .member(owner.raw_id(), "layerTreeOwnerInterface")
-    {
-        Ok(TjsValue::Object) => match res.engine().retain_value_detached(&TjsValue::Object) {
-            Ok(object) => set_retained(out, object),
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("SeparateLayerAdaptor.layerTreeOwnerInterface: {error}"),
-                );
-            }
-        },
-        Ok(_) => set_void(out),
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("SeparateLayerAdaptor.layerTreeOwnerInterface: {error}"),
-            );
-        }
-    }
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -636,9 +218,6 @@ pub(crate) struct D3DInst {
 
 impl Default for D3DInst {
     fn default() -> Self {
-        // Reference field defaults (`D3DAdaptor.h:99-107`): `_visible`,
-        // `_alphaOpAdd`, `_canvasCaptureEnabled` and `_resizable` are false,
-        // `_clearEnabled` is true, and the size/clear color are 0.
         Self {
             visible: false,
             alpha_op_add: false,
@@ -799,222 +378,6 @@ fn release_render_target(adaptor: &mut D3DInst, ctx: &CompatCtx) {
     scene.remove_layer(layer);
 }
 
-extern "C" fn d3d_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(D3DInst::default())) as *mut c_void
-}
-
-extern "C" fn d3d_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `d3d_create` and is released once.
-    let mut adaptor = unsafe { Box::from_raw(instance as *mut D3DInst) };
-    // The render target is a scene layer; it goes with the adaptor.
-    if let Some(res) = resolve(engine) {
-        let ctx = res.ctx();
-        release_render_target(&mut adaptor, &ctx);
-    }
-}
-
-extern "C" fn d3d_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<D3DInst>(instance) }) else {
-        return report_error(out_error, "D3DAdaptor: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `if(numparams < 5) return TJS_E_BADPARAMCOUNT;` (`D3DAdaptor.cpp:19-20`).
-    if arguments.len() < 5 {
-        return report_error(
-            out_error,
-            "D3DAdaptor requires a Window, width, height, centerX and centerY",
-        );
-    }
-    // `param[0]->AsObjectNoAddRef()` must be a `Window` instance or the
-    // reference throws `"must set Window object"` (`D3DAdaptor.cpp:21-27`).
-    if arguments[0].ty != VAL_OBJECT {
-        return report_error(out_error, "must set Window object");
-    }
-    let Ok(window) = res.engine().retain_object_arg(&arguments[0]) else {
-        return report_error(out_error, "must set Window object");
-    };
-    match res
-        .engine()
-        .native_instance_payload(window.raw_id(), "Window")
-    {
-        Ok(Some(_)) => {}
-        Ok(None) => return report_error(out_error, "must set Window object"),
-        Err(error) => {
-            return report_error(out_error, &format!("D3DAdaptor: window lookup: {error}"));
-        }
-    }
-    // `static_cast<int>(param[1..4]->AsInteger())`
-    // (`D3DAdaptor.cpp:38-42`): `AsInteger` raises on an object, `null` or an
-    // octet.
-    let mut values = [0i32; 4];
-    for (slot, value) in values.iter_mut().zip(&arguments[1..5]) {
-        match try_value_as_i64(value) {
-            Ok(value) => *slot = value as i32,
-            Err(error) => return report_error(out_error, &error),
-        }
-    }
-    inst.size = (values[0], values[1]);
-    set_void(out);
-    0
-}
-
-mp_method_void!(
-    d3d_set_pos,
-    D3DInst,
-    |_p: &mut D3DInst, args: &[Value], _ctx: &CompatCtx| {
-        // `void setPos(int, int)` (`D3DAdaptor.h:39`) — ncbind arity 2.
-        super::helpers::require_args(args, 2, "D3DAdaptor.setPos")?;
-        Ok(())
-    }
-);
-mp_method_void!(
-    d3d_set_size,
-    D3DInst,
-    |p: &mut D3DInst, args: &[Value], ctx: &CompatCtx| {
-        // `void setSize(int w, int h)` (`D3DAdaptor.h:40`) — ncbind arity 2.
-        super::helpers::require_args(args, 2, "D3DAdaptor.setSize")?;
-        p.size = (value_as_i64(&args[0]) as i32, value_as_i64(&args[1]) as i32);
-        // The old render target goes with the old canvas size, so the next
-        // draw starts from an empty target.
-        release_render_target(p, ctx);
-        Ok(())
-    }
-);
-mp_method_void!(
-    d3d_set_clear_color,
-    D3DInst,
-    |p: &mut D3DInst, args: &[Value], _ctx: &CompatCtx| {
-        // `void setClearColor(int color)` (`D3DAdaptor.h:41`).
-        super::helpers::require_args(args, 1, "D3DAdaptor.setClearColor")?;
-        p.clear_color = value_as_i64(&args[0]) as i32;
-        Ok(())
-    }
-);
-mp_method_void!(
-    d3d_set_resizable,
-    D3DInst,
-    |p: &mut D3DInst, args: &[Value], _ctx: &CompatCtx| {
-        // `void setResizable(bool v)` (`D3DAdaptor.h:42`).
-        super::helpers::require_args(args, 1, "D3DAdaptor.setResizable")?;
-        p.resizable = value_as_bool(&args[0]);
-        Ok(())
-    }
-);
-mp_method_void!(
-    d3d_remove_all,
-    D3DInst,
-    |_p: &mut D3DInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
-);
-mp_method_void!(
-    d3d_register,
-    D3DInst,
-    |_p: &mut D3DInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
-);
-mp_method_void!(
-    d3d_unload_unused,
-    D3DInst,
-    |_p: &mut D3DInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
-);
-mp_get_bool!(d3d_get_visible, D3DInst, |p: &D3DInst| p.visible);
-mp_set_bool!(d3d_set_visible, D3DInst, |p: &mut D3DInst, v: bool| p
-    .visible =
-    v);
-mp_get_bool!(d3d_get_alpha_add, D3DInst, |p: &D3DInst| p.alpha_op_add);
-mp_set_bool!(d3d_set_alpha_add, D3DInst, |p: &mut D3DInst, v: bool| p
-    .alpha_op_add =
-    v);
-mp_get_bool!(d3d_get_canvas, D3DInst, |p: &D3DInst| p.canvas_capture);
-mp_set_bool!(d3d_set_canvas, D3DInst, |p: &mut D3DInst, v: bool| p
-    .canvas_capture =
-    v);
-mp_get_bool!(d3d_get_clear, D3DInst, |p: &D3DInst| p.clear);
-mp_set_bool!(d3d_set_clear, D3DInst, |p: &mut D3DInst, v: bool| p.clear =
-    v);
-
-extern "C" fn d3d_capture_canvas(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<D3DInst>(instance) }) else {
-        return report_error(out_error, "D3DAdaptor: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `if(numparams < 1 || !param[0]) return TJS_E_BADPARAMCOUNT;`
-    // (`D3DAdaptor.cpp:65-67`).
-    if arguments.is_empty() || arguments[0].ty != VAL_OBJECT {
-        return report_error(out_error, "D3DAdaptor.captureCanvas expects a Layer");
-    }
-    let Ok(layer) = res.engine().retain_object_arg(&arguments[0]) else {
-        return report_error(out_error, "D3DAdaptor.captureCanvas expects a Layer object");
-    };
-    // `layerObj->NativeInstanceSupport(..., tTJSNC_Layer::ClassID, ...)`;
-    // failure is `TJS_E_INVALIDPARAM` (`D3DAdaptor.cpp:69-76`).
-    let destination =
-        match crate::CompatCtx::native_instance_id(res.engine(), layer.raw_id(), &["Layer"]) {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                return report_error(
-                    out_error,
-                    "D3DAdaptor.captureCanvas expects a native Layer object",
-                );
-            }
-            Err(error) => {
-                return report_error(out_error, &format!("D3DAdaptor.captureCanvas: {error}"));
-            }
-        };
-    // `if(_width <= 0 || _height <= 0) return TJS_S_OK;` — the result stays
-    // void (`D3DAdaptor.cpp:78-80`).
-    if inst.size.0 <= 0 || inst.size.1 <= 0 {
-        set_void(out);
-        return 0;
-    }
-    // The remaining work copies the adaptor's render target into the layer.
-    // The render target is a layer in the scene, sized like the adaptor, that
-    // `Player.draw` composites the pose into.
-    let ctx = res.ctx();
-    // SAFETY: the host keeps the attached scene alive for the binding.
-    let Some(scene) = (unsafe { ctx.services() }).scene() else {
-        return report_error(
-            out_error,
-            "D3DAdaptor.captureCanvas: no scene is attached to the compat host",
-        );
-    };
-    // SAFETY: the host keeps the attached scene alive for the binding.
-    let scene = unsafe { &mut *scene };
-    if let Err(error) = capture_render_target(inst, scene, destination) {
-        return report_error(out_error, &error);
-    }
-    // The capture hands the layer back to the script.
-    set_retained(out, layer);
-    0
-}
-
 // ---------------------------------------------------------------------------
 // SourceCache / ObjSource
 // ---------------------------------------------------------------------------
@@ -1026,559 +389,1053 @@ pub(crate) struct SourceCacheInst {
     cached: bool,
 }
 
-/// `Motion.ObjSource` payload: a plain marker, the reference's `created`
-/// state is never read by this port.
+/// `Motion.ObjSource` payload: a plain marker.
+#[derive(Default)]
 pub(crate) struct ObjSourceInst;
 
-extern "C" fn source_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(SourceCacheInst::default())) as *mut c_void
-}
-
-extern "C" fn source_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `source_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut SourceCacheInst) });
-}
-
-extern "C" fn source_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<SourceCacheInst>(instance) }) else {
-        return report_error(out_error, "SourceCache: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `NCB_CONSTRUCTOR((tTJSVariant, tjs_int))` registers an arity of 2
-    // (`reference/cpp/plugins/motionplayer/main.cpp:28`,
-    // `reference/cpp/core/plugin/ncbind.hpp:1178`); the second parameter is
-    // the layer type stored by the reference constructor
-    // (`reference/cpp/plugins/motionplayer/SourceCache.h:47`).
-    if arguments.len() < 2 {
-        return report_error(out_error, "SourceCache: bad parameter count");
-    }
-    let _ = res;
-    inst.size = value_as_i64(&arguments[1]);
-    set_void(out);
-    0
-}
-
-mp_method_void!(
-    source_load,
-    SourceCacheInst,
-    |p: &mut SourceCacheInst, args: &[Value], _ctx: &CompatCtx| {
-        // `loadSource(tTJSVariant keyOrSource, tTJSVariant currentSource)`
-        // is a two-parameter method
-        // (`reference/cpp/plugins/motionplayer/SourceCache.h:62-63`,
-        // `main.cpp:29`) — ncbind arity 2 (`ncbind.hpp:1178`).
-        super::helpers::require_args(args, 2, "SourceCache.loadSource")?;
-        p.cached = true;
-        Ok(())
-    }
-);
-mp_method_void!(
-    source_clear,
-    SourceCacheInst,
-    |p: &mut SourceCacheInst, _args: &[Value], _ctx: &CompatCtx| {
-        p.cached = false;
-        Ok(())
-    }
-);
-mp_get_variant!(
-    source_get_buf,
-    SourceCacheInst,
-    |_p: &SourceCacheInst, _ctx: &CompatCtx| { Ok(tjs::RetainedValue::Value(tjs::TjsValue::Void)) }
-);
-
-extern "C" fn obj_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(ObjSourceInst)) as *mut c_void
-}
-
-extern "C" fn obj_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `obj_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut ObjSourceInst) });
-}
-
-extern "C" fn obj_ctor(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    }
-    set_void(out);
-    0
-}
-
 // ---------------------------------------------------------------------------
-// Registration
+// The Rust member-table seam
 // ---------------------------------------------------------------------------
+
+/// An engine-facing failure, with the text a script sees.
+pub(crate) fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The write a class object answers for an instance property.
+pub(crate) fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The write of a property the script cannot write.
+pub(crate) fn read_only(what: &str) -> ObjectError {
+    engine_error(format!("{what} cannot be written"))
+}
+
+/// Require the named number of arguments.
+pub(crate) fn require(
+    arguments: &[Variant],
+    count: usize,
+    method: &str,
+) -> Result<(), ObjectError> {
+    if arguments.len() < count {
+        return Err(engine_error(format!("{method}: bad parameter count")));
+    }
+    Ok(())
+}
+
+/// One script value as an integer, with the language's conversion rules.
+pub(crate) fn integer(value: &Variant, what: &str) -> Result<i64, ObjectError> {
+    value
+        .to_integer()
+        .map_err(|error| engine_error(format!("{what}: {error}")))
+}
+
+/// One script value as a real, with the language's conversion rules.
+pub(crate) fn real(value: &Variant, what: &str) -> Result<f64, ObjectError> {
+    value
+        .to_real()
+        .map_err(|error| engine_error(format!("{what}: {error}")))
+}
+
+/// One script value as a boolean, with the language's conversion rules.
+pub(crate) fn boolean(value: &Variant) -> bool {
+    match value {
+        Variant::Void => false,
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => {
+            crate::natives::system::tjs_string_to_integer(&String::from_utf16_lossy(
+                text.as_utf16(),
+            )) != 0
+        }
+        Variant::Octet(_) => true,
+        Variant::Object(closure) => !closure.is_null(),
+    }
+}
+
+/// The retained value a member hands back to the script.
+pub(crate) fn retained_variant(
+    host: &Tjs2Engine,
+    value: &DetachedValue,
+) -> Result<Variant, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(value.raw_id())
+        .map_err(|error| engine_error(format!("motionplayer: {error}")))?;
+    let handle = CHandle::new(Rc::new(host.share()), duplicate)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// A script object argument as a retained engine value.
+///
+/// An object the engine owns keeps its identity; an object the Rust side owns
+/// is anchored in the script scope so a member that must store it has an id.
+pub(crate) fn retained_argument(
+    host: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+    what: &str,
+) -> Result<DetachedValue, ObjectError> {
+    let Variant::Object(closure) = value else {
+        return Err(engine_error(format!(
+            "{what}: the argument is not an object"
+        )));
+    };
+    let object = closure
+        .object()
+        .ok_or_else(|| engine_error(format!("{what}: the object is null")))?;
+    match object.engine_id() {
+        Some(id) => host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("{what}: {error}"))),
+        None => retain_host_object(host, object, &services.script_globals())
+            .map_err(|error| engine_error(format!("{what}: {error}"))),
+    }
+}
+
+/// A property the script reads and cannot write.
+pub(crate) fn read_only_property<P: 'static>(
+    what: &'static str,
+    get: impl Fn(&P) -> Variant + 'static,
+) -> MemberFn {
+    native_seam::property::<P>(
+        move |payload| Ok(get(payload)),
+        Some(move |_payload: &mut P, _value: &Variant| Err(read_only(what))),
+        class_only,
+    )
+}
+
+/// A property the script reads and writes.
+pub(crate) fn writable_property<P: 'static>(
+    get: impl Fn(&P) -> Variant + 'static,
+    set: impl Fn(&mut P, &Variant) -> Result<(), ObjectError> + 'static,
+) -> MemberFn {
+    native_seam::property::<P>(
+        move |payload| Ok(get(payload)),
+        Some(move |payload: &mut P, value: &Variant| {
+            set(payload, value)?;
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
+}
+
+/// The integer-backed boolean member a getter reports.
+fn flag(value: bool) -> Variant {
+    Variant::Integer(i64::from(value))
+}
+
+/// Install the class-named constructor on `receiver`.
+///
+/// The construction runs with the receiver's live payload: a class whose
+/// constructor reads arguments writes them into the state the instance keeps.
+pub(crate) fn install_named_constructor<P: 'static>(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    ctor: impl Fn(&mut P, &[Variant]) -> Result<Variant, ObjectError> + 'static,
+) -> Result<(), ObjectError> {
+    class.install_named_constructor(receiver, move |arguments, instance| {
+        let cell = instance
+            .payload()
+            .downcast_ref::<std::cell::RefCell<P>>()
+            .ok_or(ObjectError::InvalidObject)?;
+        let mut payload = cell
+            .try_borrow_mut()
+            .map_err(|_| ObjectError::InvalidObject)?;
+        ctor(&mut payload, arguments)
+    })
+}
+
+/// Build a class whose instances carry `P`.
+///
+/// `make` starts the payload, `ctor` is the body of the class-named member,
+/// and every instance is both constructible with `new` and subclassable, so
+/// `super.<ClassName>()` runs the same body on the subclass receiver. A class
+/// that owns a resource outside its payload attaches `cleanup`, which runs
+/// when the instance is released.
+pub(crate) fn instance_class<P: 'static>(
+    name: &'static str,
+    table: Vec<(&'static str, MemberFn)>,
+    make: fn() -> P,
+    ctor: impl Fn(&mut P, &[Variant]) -> Result<Variant, ObjectError> + 'static,
+    cleanup: Option<DropHook<P>>,
+) -> Rc<NativeClass> {
+    let ctor = Rc::new(ctor);
+    let construct: Option<Rc<native_seam::ConstructorFn>> = {
+        let ctor = Rc::clone(&ctor);
+        let cleanup = cleanup.clone();
+        Some(Rc::new(
+            move |class: &Rc<NativeClass>, arguments: &[Variant]| {
+                let instance = NativeInstance::with_drop(class, name, make(), cleanup.clone());
+                let receiver: Rc<dyn Dispatch> = instance.clone();
+                install_named_constructor(class, &receiver, {
+                    let ctor = Rc::clone(&ctor);
+                    move |payload, arguments| ctor(payload, arguments)
+                })?;
+                run_constructor(&instance, name, arguments, ctor.as_ref())?;
+                Ok(Variant::Object(Closure::bound(receiver)))
+            },
+        ))
+    };
+    let class = NativeClass::new(name, Rc::new(()), table, construct);
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::with_drop(class, name, make(), cleanup.clone());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        install_named_constructor(class, receiver, {
+            let ctor = Rc::clone(&ctor);
+            move |payload, arguments| ctor(payload, arguments)
+        })?;
+        Ok(Some(instance))
+    });
+    class
+}
+
+/// Run a class-named constructor body on an instance's payload.
+type ConstructorBody<P> = dyn Fn(&mut P, &[Variant]) -> Result<Variant, ObjectError>;
+
+fn run_constructor<P: 'static>(
+    instance: &Rc<NativeInstance<P>>,
+    name: &str,
+    arguments: &[Variant],
+    ctor: &ConstructorBody<P>,
+) -> Result<Variant, ObjectError> {
+    let cell = instance
+        .payload()
+        .downcast_ref::<std::cell::RefCell<P>>()
+        .ok_or(ObjectError::InvalidObject)?;
+    let mut payload = cell
+        .try_borrow_mut()
+        .map_err(|_| engine_error(format!("{name}: the instance is in use")))?;
+    ctor(&mut payload, arguments)
+}
+
+/// The class-named member of a class whose construction only sets void.
+fn ignores_arguments<P: 'static>(
+    _payload: &mut P,
+    _arguments: &[Variant],
+    _objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    Ok(Variant::Void)
+}
+
+/// The construction of a class that reads no argument.
+fn no_arguments<P: 'static>(
+    _payload: &mut P,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    Ok(Variant::Void)
+}
+
+/// The `Circle` class.
+fn circle_class() -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "Circle",
+            native_seam::instance::<CircleInst>(ignores_arguments),
+        ),
+        (
+            "contains",
+            native_seam::refused_instance::<CircleInst>(|payload, arguments, _objthis| {
+                require(arguments, 2, "Circle.contains")?;
+                let x = real(&arguments[0], "Circle.contains")?;
+                let y = real(&arguments[1], "Circle.contains")?;
+                Ok(flag(
+                    (x - payload.x).powi(2) + (y - payload.y).powi(2) <= payload.r * payload.r,
+                ))
+            }),
+        ),
+        (
+            "type",
+            read_only_property::<CircleInst>("Circle.type", |_| Variant::Integer(1)),
+        ),
+        (
+            "x",
+            read_only_property::<CircleInst>("Circle.x", |payload| Variant::Real(payload.x)),
+        ),
+        (
+            "y",
+            read_only_property::<CircleInst>("Circle.y", |payload| Variant::Real(payload.y)),
+        ),
+        (
+            "r",
+            read_only_property::<CircleInst>("Circle.r", |payload| Variant::Real(payload.r)),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class("Circle", table, CircleInst::default, no_arguments, None)
+}
+
+/// The `Rect` class, registered as `MotionRect`.
+fn rect_class() -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "MotionRect",
+            native_seam::instance::<RectInst>(ignores_arguments),
+        ),
+        (
+            "contains",
+            native_seam::refused_instance::<RectInst>(|payload, arguments, _objthis| {
+                // Half-open edges.
+                require(arguments, 2, "Rect.contains")?;
+                let x = real(&arguments[0], "Rect.contains")?;
+                let y = real(&arguments[1], "Rect.contains")?;
+                Ok(flag(
+                    x >= payload.l
+                        && x < payload.l + payload.w
+                        && y >= payload.t
+                        && y < payload.t + payload.h,
+                ))
+            }),
+        ),
+        (
+            "type",
+            read_only_property::<RectInst>("Rect.type", |_| Variant::Integer(2)),
+        ),
+        (
+            "l",
+            read_only_property::<RectInst>("Rect.l", |payload| Variant::Real(payload.l)),
+        ),
+        (
+            "t",
+            read_only_property::<RectInst>("Rect.t", |payload| Variant::Real(payload.t)),
+        ),
+        (
+            "w",
+            read_only_property::<RectInst>("Rect.w", |payload| Variant::Real(payload.w)),
+        ),
+        (
+            "h",
+            read_only_property::<RectInst>("Rect.h", |payload| Variant::Real(payload.h)),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class("MotionRect", table, RectInst::default, no_arguments, None)
+}
+
+/// The `Quad` class.
+fn quad_class() -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("Quad", native_seam::instance::<QuadInst>(ignores_arguments)),
+        (
+            "contains",
+            native_seam::refused_instance::<QuadInst>(|_payload, arguments, _objthis| {
+                // The geometry test always misses.
+                require(arguments, 2, "Quad.contains")?;
+                Ok(flag(false))
+            }),
+        ),
+        (
+            "type",
+            read_only_property::<QuadInst>("Quad.type", |_| Variant::Integer(3)),
+        ),
+        (
+            "p",
+            read_only_property::<QuadInst>("Quad.p", |_| Variant::Void),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class("Quad", table, QuadInst::default, no_arguments, None)
+}
+
+/// One layer getter array member.
+fn layer_getter_array(
+    engine: *mut c_void,
+    what: &'static str,
+    field: fn(&LayerGetterInst) -> Option<&DetachedValue>,
+) -> MemberFn {
+    native_seam::property::<LayerGetterInst>(
+        move |payload| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let Some(value) = field(payload) else {
+                return Ok(Variant::Void);
+            };
+            retained_variant(binding.engine(), value)
+        },
+        Some(move |_payload: &mut LayerGetterInst, _value: &Variant| Err(read_only(what))),
+        class_only,
+    )
+}
+
+/// The `LayerGetter` class.
+fn layer_getter_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "LayerGetter",
+            native_seam::instance::<LayerGetterInst>(ignores_arguments),
+        ),
+        (
+            "type",
+            read_only_property::<LayerGetterInst>("LayerGetter.type", |payload| {
+                Variant::Integer(i64::from(payload.kind))
+            }),
+        ),
+        (
+            "label",
+            read_only_property::<LayerGetterInst>("LayerGetter.label", |payload| {
+                Variant::String(TjsString::from(payload.label.clone()))
+            }),
+        ),
+        (
+            "visible",
+            read_only_property::<LayerGetterInst>("LayerGetter.visible", |payload| {
+                flag(payload.visible)
+            }),
+        ),
+        (
+            "branchVisible",
+            read_only_property::<LayerGetterInst>("LayerGetter.branchVisible", |payload| {
+                flag(payload.branch_visible)
+            }),
+        ),
+        (
+            "layerVisible",
+            read_only_property::<LayerGetterInst>("LayerGetter.layerVisible", |payload| {
+                flag(payload.layer_visible)
+            }),
+        ),
+        (
+            "x",
+            read_only_property::<LayerGetterInst>("LayerGetter.x", |payload| {
+                Variant::Real(payload.x)
+            }),
+        ),
+        (
+            "y",
+            read_only_property::<LayerGetterInst>("LayerGetter.y", |payload| {
+                Variant::Real(payload.y)
+            }),
+        ),
+        (
+            "left",
+            read_only_property::<LayerGetterInst>("LayerGetter.left", |payload| {
+                Variant::Real(payload.x)
+            }),
+        ),
+        (
+            "top",
+            read_only_property::<LayerGetterInst>("LayerGetter.top", |payload| {
+                Variant::Real(payload.y)
+            }),
+        ),
+        (
+            "flipX",
+            read_only_property::<LayerGetterInst>("LayerGetter.flipX", |payload| {
+                flag(payload.flip_x)
+            }),
+        ),
+        (
+            "flipY",
+            read_only_property::<LayerGetterInst>("LayerGetter.flipY", |payload| {
+                flag(payload.flip_y)
+            }),
+        ),
+        (
+            "zoomX",
+            read_only_property::<LayerGetterInst>("LayerGetter.zoomX", |payload| {
+                Variant::Real(payload.zoom_x)
+            }),
+        ),
+        (
+            "zoomY",
+            read_only_property::<LayerGetterInst>("LayerGetter.zoomY", |payload| {
+                Variant::Real(payload.zoom_y)
+            }),
+        ),
+        (
+            "angleDeg",
+            read_only_property::<LayerGetterInst>("LayerGetter.angleDeg", |payload| {
+                Variant::Real(payload.angle_deg)
+            }),
+        ),
+        (
+            "angleRad",
+            read_only_property::<LayerGetterInst>("LayerGetter.angleRad", |payload| {
+                Variant::Real(payload.angle_rad)
+            }),
+        ),
+        (
+            "slantX",
+            read_only_property::<LayerGetterInst>("LayerGetter.slantX", |payload| {
+                Variant::Real(payload.slant_x)
+            }),
+        ),
+        (
+            "slantY",
+            read_only_property::<LayerGetterInst>("LayerGetter.slantY", |payload| {
+                Variant::Real(payload.slant_y)
+            }),
+        ),
+        (
+            "originX",
+            read_only_property::<LayerGetterInst>("LayerGetter.originX", |payload| {
+                Variant::Real(payload.origin_x)
+            }),
+        ),
+        (
+            "originY",
+            read_only_property::<LayerGetterInst>("LayerGetter.originY", |payload| {
+                Variant::Real(payload.origin_y)
+            }),
+        ),
+        (
+            "opacity",
+            read_only_property::<LayerGetterInst>("LayerGetter.opacity", |payload| {
+                Variant::Integer(payload.opacity)
+            }),
+        ),
+        (
+            "mtx",
+            layer_getter_array(engine, "LayerGetter.mtx", |payload| payload.mtx.as_ref()),
+        ),
+        (
+            "vtx",
+            layer_getter_array(engine, "LayerGetter.vtx", |payload| payload.vtx.as_ref()),
+        ),
+        (
+            "color",
+            layer_getter_array(engine, "LayerGetter.color", |payload| {
+                payload.color.as_ref()
+            }),
+        ),
+        // The player fills the matrix, the vertex list and the colour; nothing
+        // fills the remaining variant-valued members.
+        (
+            "bezierPatch",
+            read_only_property::<LayerGetterInst>("LayerGetter.bezierPatch", |_| Variant::Void),
+        ),
+        (
+            "shape",
+            read_only_property::<LayerGetterInst>("LayerGetter.shape", |_| Variant::Void),
+        ),
+        (
+            "motion",
+            read_only_property::<LayerGetterInst>("LayerGetter.motion", |_| Variant::Void),
+        ),
+        (
+            "particle",
+            read_only_property::<LayerGetterInst>("LayerGetter.particle", |_| Variant::Void),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class(
+        "LayerGetter",
+        table,
+        LayerGetterInst::default,
+        no_arguments,
+        None,
+    )
+}
+
+/// The construction of a `SeparateLayerAdaptor`.
+///
+/// The owner is read once from the construction-time `targetLayer.window`;
+/// a non-object, a missing member or a failed read leaves it unset.
+fn separate_ctor(
+    engine: *mut c_void,
+    payload: &mut SeparateInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Ok(Variant::Void);
+    };
+    let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+    let ctx = binding.ctx();
+    payload.target = StoredValue::from_variant(value, &ctx).map_err(engine_error)?;
+    let Some(target_id) = payload.target.object_id() else {
+        return Ok(Variant::Void);
+    };
+    let host = binding.engine();
+    let target = Tjs2ValueId::from_raw(target_id as *mut c_void);
+    if matches!(host.member(target, "window"), Ok(TjsValue::Object))
+        && let Ok(owner) = host.retain_value_detached(&TjsValue::Object)
+    {
+        payload.owner = Some(owner);
+    }
+    Ok(Variant::Void)
+}
+
+/// The `SeparateLayerAdaptor` class.
+fn separate_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "SeparateLayerAdaptor",
+            native_seam::instance::<SeparateInst>(move |payload, arguments, _objthis| {
+                separate_ctor(engine, payload, arguments)
+            }),
+        ),
+        (
+            "clear",
+            native_seam::refused_instance::<SeparateInst>(|_payload, _arguments, _objthis| {
+                // `clear` releases the adaptor's private render state;
+                // `targetLayer` and `absolute` are untouched.
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "assign",
+            native_seam::refused_instance::<SeparateInst>(|_payload, _arguments, _objthis| {
+                // `assign` copies another adaptor's managed render lists, none
+                // of which is script-visible, and never overwrites
+                // `targetLayer`.
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "layerTreeOwnerInterface",
+            native_seam::refused_instance::<SeparateInst>(move |payload, _arguments, _objthis| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                // An unset owner answers void; otherwise the result is the
+                // owner's `layerTreeOwnerInterface` property.
+                let Some(owner) = payload.owner.as_ref() else {
+                    return Ok(Variant::Void);
+                };
+                let host = binding.engine();
+                match host.member(owner.raw_id(), "layerTreeOwnerInterface") {
+                    Ok(TjsValue::Object) => {
+                        let interface =
+                            host.retain_value_detached(&TjsValue::Object)
+                                .map_err(|error| {
+                                    engine_error(format!(
+                                        "SeparateLayerAdaptor.layerTreeOwnerInterface: {error}"
+                                    ))
+                                })?;
+                        retained_variant(host, &interface)
+                    }
+                    Ok(_) => Ok(Variant::Void),
+                    Err(error) => Err(engine_error(format!(
+                        "SeparateLayerAdaptor.layerTreeOwnerInterface: {error}"
+                    ))),
+                }
+            }),
+        ),
+        (
+            "absolute",
+            writable_property::<SeparateInst>(
+                |payload| Variant::Integer(payload.absolute),
+                |payload, value| {
+                    payload.absolute = integer(value, "SeparateLayerAdaptor.absolute")?;
+                    Ok(())
+                },
+            ),
+        ),
+        (
+            "targetLayer",
+            native_seam::property::<SeparateInst>(
+                move |payload| {
+                    let binding =
+                        resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                    payload
+                        .target
+                        .to_variant(&binding.ctx())
+                        .map_err(engine_error)
+                },
+                Some(move |payload: &mut SeparateInst, value: &Variant| {
+                    let binding =
+                        resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                    payload.target =
+                        StoredValue::from_variant(value, &binding.ctx()).map_err(engine_error)?;
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class(
+        "SeparateLayerAdaptor",
+        table,
+        SeparateInst::default,
+        move |payload: &mut SeparateInst, arguments| separate_ctor(engine, payload, arguments),
+        None,
+    )
+}
+
+/// The construction of a `D3DAdaptor`.
+///
+/// It requires a `Window`, a width, a height, a centre X and a centre Y; a
+/// missing argument or a first argument that is not a `Window` raises.
+fn d3d_ctor(
+    engine: *mut c_void,
+    payload: &mut D3DInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+    if arguments.len() < 5 {
+        return Err(engine_error(
+            "D3DAdaptor requires a Window, width, height, centerX and centerY",
+        ));
+    }
+    let ctx = binding.ctx();
+    let host = binding.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    if !matches!(arguments[0], Variant::Object(_)) {
+        return Err(engine_error("must set Window object"));
+    }
+    let window = retained_argument(host, services, &arguments[0], "D3DAdaptor")?;
+    match crate::CompatCtx::native_instance_id(host, window.raw_id(), &["Window"]) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(engine_error("must set Window object")),
+        Err(error) => return Err(engine_error(format!("D3DAdaptor: window lookup: {error}"))),
+    }
+    let mut size = [0i32; 4];
+    for (slot, value) in size.iter_mut().zip(&arguments[1..5]) {
+        *slot = integer(value, "D3DAdaptor")? as i32;
+    }
+    payload.size = (size[0], size[1]);
+    Ok(Variant::Void)
+}
+
+/// The `D3DAdaptor` class.
+fn d3d_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "D3DAdaptor",
+            native_seam::instance::<D3DInst>(move |payload, arguments, _objthis| {
+                d3d_ctor(engine, payload, arguments)
+            }),
+        ),
+        (
+            "setPos",
+            native_seam::refused_instance::<D3DInst>(|_payload, arguments, _objthis| {
+                require(arguments, 2, "D3DAdaptor.setPos")?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "setSize",
+            native_seam::refused_instance::<D3DInst>(move |payload, arguments, _objthis| {
+                require(arguments, 2, "D3DAdaptor.setSize")?;
+                payload.size = (
+                    integer(&arguments[0], "D3DAdaptor.setSize")? as i32,
+                    integer(&arguments[1], "D3DAdaptor.setSize")? as i32,
+                );
+                // The old render target goes with the old canvas size, so the
+                // next draw starts from an empty target.
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                release_render_target(payload, &binding.ctx());
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "setClearColor",
+            native_seam::refused_instance::<D3DInst>(|payload, arguments, _objthis| {
+                require(arguments, 1, "D3DAdaptor.setClearColor")?;
+                payload.clear_color = integer(&arguments[0], "D3DAdaptor.setClearColor")? as i32;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "setResizable",
+            native_seam::refused_instance::<D3DInst>(|payload, arguments, _objthis| {
+                require(arguments, 1, "D3DAdaptor.setResizable")?;
+                payload.resizable = boolean(&arguments[0]);
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "removeAllTextures",
+            native_seam::refused_instance::<D3DInst>(|_payload, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "removeAllBg",
+            native_seam::refused_instance::<D3DInst>(|_payload, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "removeAllCaption",
+            native_seam::refused_instance::<D3DInst>(|_payload, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "registerBg",
+            native_seam::refused_instance::<D3DInst>(|_payload, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "registerCaption",
+            native_seam::refused_instance::<D3DInst>(|_payload, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "unloadUnusedTextures",
+            native_seam::refused_instance::<D3DInst>(|_payload, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "captureCanvas",
+            native_seam::refused_instance::<D3DInst>(move |payload, arguments, _objthis| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let Some(layer) = arguments.first() else {
+                    return Err(engine_error("D3DAdaptor.captureCanvas expects a Layer"));
+                };
+                if !matches!(layer, Variant::Object(_)) {
+                    return Err(engine_error("D3DAdaptor.captureCanvas expects a Layer"));
+                }
+                let ctx = binding.ctx();
+                let host = binding.engine();
+                // SAFETY: the caller resolved the context from the installed binding.
+                let services = unsafe { ctx.services() };
+                let retained =
+                    retained_argument(host, services, layer, "D3DAdaptor.captureCanvas")?;
+                let destination =
+                    match crate::CompatCtx::native_instance_id(host, retained.raw_id(), &["Layer"])
+                    {
+                        Ok(Some(id)) => id,
+                        Ok(None) => {
+                            return Err(engine_error(
+                                "D3DAdaptor.captureCanvas expects a native Layer object",
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(engine_error(format!("D3DAdaptor.captureCanvas: {error}")));
+                        }
+                    };
+                // A canvas with no size leaves the result void.
+                if payload.size.0 <= 0 || payload.size.1 <= 0 {
+                    return Ok(Variant::Void);
+                }
+                // SAFETY: the host keeps the attached scene alive for the binding.
+                let Some(scene) = (unsafe { ctx.services() }).scene() else {
+                    return Err(engine_error(
+                        "D3DAdaptor.captureCanvas: no scene is attached to the compat host",
+                    ));
+                };
+                // SAFETY: the host keeps the attached scene alive for the binding.
+                let scene = unsafe { &mut *scene };
+                capture_render_target(payload, scene, destination).map_err(engine_error)?;
+                // The capture hands the layer back to the script.
+                Ok(layer.clone())
+            }),
+        ),
+        (
+            "visible",
+            writable_property::<D3DInst>(
+                |payload| flag(payload.visible),
+                |payload, value| {
+                    payload.visible = boolean(value);
+                    Ok(())
+                },
+            ),
+        ),
+        (
+            "alphaOpAdd",
+            writable_property::<D3DInst>(
+                |payload| flag(payload.alpha_op_add),
+                |payload, value| {
+                    payload.alpha_op_add = boolean(value);
+                    Ok(())
+                },
+            ),
+        ),
+        (
+            "canvasCaptureEnabled",
+            writable_property::<D3DInst>(
+                |payload| flag(payload.canvas_capture),
+                |payload, value| {
+                    payload.canvas_capture = boolean(value);
+                    Ok(())
+                },
+            ),
+        ),
+        (
+            "clearEnabled",
+            writable_property::<D3DInst>(
+                |payload| flag(payload.clear),
+                |payload, value| {
+                    payload.clear = boolean(value);
+                    Ok(())
+                },
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class(
+        "D3DAdaptor",
+        table,
+        D3DInst::default,
+        move |payload: &mut D3DInst, arguments| d3d_ctor(engine, payload, arguments),
+        Some(Rc::new(move |payload: &mut D3DInst| {
+            if let Some(binding) = resolve(engine) {
+                release_render_target(payload, &binding.ctx());
+            }
+        })),
+    )
+}
+
+/// The construction of a `SourceCache`.
+fn source_ctor(
+    payload: &mut SourceCacheInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    require(arguments, 2, "SourceCache")?;
+    payload.size = integer(&arguments[1], "SourceCache")?;
+    Ok(Variant::Void)
+}
+
+/// The `SourceCache` class.
+fn source_cache_class() -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "SourceCache",
+            native_seam::instance::<SourceCacheInst>(|payload, arguments, _objthis| {
+                source_ctor(payload, arguments)
+            }),
+        ),
+        (
+            "loadSource",
+            native_seam::refused_instance::<SourceCacheInst>(|payload, arguments, _objthis| {
+                require(arguments, 2, "SourceCache.loadSource")?;
+                payload.cached = true;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "clearCache",
+            native_seam::refused_instance::<SourceCacheInst>(|payload, _arguments, _objthis| {
+                payload.cached = false;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "bufLayer",
+            read_only_property::<SourceCacheInst>("SourceCache.bufLayer", |_| Variant::Void),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class(
+        "SourceCache",
+        table,
+        SourceCacheInst::default,
+        source_ctor,
+        None,
+    )
+}
+
+/// The `ObjSource` class.
+fn obj_source_class() -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "ObjSource",
+            native_seam::instance::<ObjSourceInst>(ignores_arguments),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class(
+        "ObjSource",
+        table,
+        ObjSourceInst::default,
+        no_arguments,
+        None,
+    )
+}
+
+/// The class this plugin published under `name`.
+pub(crate) fn seam_class(ctx: &CompatCtx, name: &str) -> Result<Rc<NativeClass>, ObjectError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    services
+        .state::<MotionStore>()
+        .class(name)
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// A script object retained by its engine id, as a dispatch value.
+pub(crate) fn object_dispatch(
+    host: &Tjs2Engine,
+    id: Tjs2ValueId,
+) -> Result<Rc<dyn Dispatch>, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(id)
+        .map_err(|error| engine_error(format!("motionplayer: {error}")))?;
+    let handle = CHandle::new(Rc::new(host.share()), duplicate)?;
+    Ok(Rc::new(handle))
+}
+
+/// The instance `class` made for the script object `object`.
+///
+/// A compiled-VM proxy keeps the class-named member on the Rust receiver it
+/// mirrors; that member carries the receiver the class indexed.
+pub(crate) fn class_instance(
+    class: &NativeClass,
+    object: &Rc<dyn Dispatch>,
+) -> Option<Rc<dyn NativeObject>> {
+    if let Some(instance) = class.instance_for_lookup(Some(object.as_ref())) {
+        return Some(instance);
+    }
+    if let Some(Variant::Object(closure)) = object.rust_member(&TjsString::from(class.name()))
+        && let Some(receiver) = closure.objthis()
+        && let Some(instance) = class.instance_for_lookup(Some(receiver.as_ref()))
+    {
+        return Some(instance);
+    }
+    None
+}
+
+/// Run `use` on the payload of the instance `class` made for a retained
+/// object id.
+pub(crate) fn with_instance_payload<T: 'static, R>(
+    ctx: &CompatCtx,
+    class_name: &str,
+    raw: usize,
+    use_payload: impl FnOnce(&mut T) -> R,
+) -> Result<R, ObjectError> {
+    let class = seam_class(ctx, class_name)?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let host = unsafe { ctx.engine() };
+    let object = object_dispatch(host, Tjs2ValueId::from_raw(raw as *mut c_void))?;
+    let instance = class_instance(&class, &object).ok_or(ObjectError::InvalidObject)?;
+    let cell = instance
+        .payload()
+        .downcast_ref::<std::cell::RefCell<T>>()
+        .ok_or(ObjectError::InvalidObject)?;
+    let mut payload = cell
+        .try_borrow_mut()
+        .map_err(|_| engine_error(format!("motionplayer: the {class_name} instance is in use")))?;
+    Ok(use_payload(&mut payload))
+}
+
+/// Publish a class built here and record it for the object-to-instance
+/// resolver.
+fn publish(ctx: &CompatCtx, class: Rc<NativeClass>) -> Result<(), CompatError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    services.state::<MotionStore>().publish_class(&class);
+    ctx.register_rust_class(class)
+}
 
 /// Register `Point`, `Circle`, `Rect`, `Quad` and `LayerGetter`.
 pub(crate) fn register_geometry(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Point",
-        create: point_create,
-        destroy: point_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Point",
-                f: geometry_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "contains",
-                f: point_contains,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "type",
-                get: Some(point_get_type),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "x",
-                get: Some(point_get_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "y",
-                get: Some(point_get_y),
-                set: None,
-            },
-        ],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Circle",
-        create: circle_create,
-        destroy: circle_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Circle",
-                f: geometry_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "contains",
-                f: circle_contains,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "type",
-                get: Some(circle_get_type),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "x",
-                get: Some(circle_get_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "y",
-                get: Some(circle_get_y),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "r",
-                get: Some(circle_get_r),
-                set: None,
-            },
-        ],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "MotionRect",
-        create: rect_create,
-        destroy: rect_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "MotionRect",
-                f: geometry_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "contains",
-                f: rect_contains,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "type",
-                get: Some(rect_get_type),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "l",
-                get: Some(rect_get_l),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "t",
-                get: Some(rect_get_t),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "w",
-                get: Some(rect_get_w),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "h",
-                get: Some(rect_get_h),
-                set: None,
-            },
-        ],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Quad",
-        create: quad_create,
-        destroy: quad_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Quad",
-                f: geometry_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "contains",
-                f: quad_contains,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "type",
-                get: Some(quad_get_type),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "p",
-                get: Some(quad_get_p),
-                set: None,
-            },
-        ],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "LayerGetter",
-        create: getter_create,
-        destroy: getter_destroy,
-        invalidate: None,
-        methods: vec![NativeInstanceMethodDef {
-            name: "LayerGetter",
-            f: geometry_ctor,
-        }],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "type",
-                get: Some(getter_get_type),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "label",
-                get: Some(getter_get_label),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "visible",
-                get: Some(getter_get_visible),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "branchVisible",
-                get: Some(getter_get_branch_visible),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "layerVisible",
-                get: Some(getter_get_layer_visible),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "x",
-                get: Some(getter_get_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "y",
-                get: Some(getter_get_y),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "left",
-                get: Some(getter_get_left),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "top",
-                get: Some(getter_get_top),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "flipX",
-                get: Some(getter_get_flip_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "flipY",
-                get: Some(getter_get_flip_y),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "zoomX",
-                get: Some(getter_get_zoom_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "zoomY",
-                get: Some(getter_get_zoom_y),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "angleDeg",
-                get: Some(getter_get_angle_deg),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "angleRad",
-                get: Some(getter_get_angle_rad),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "slantX",
-                get: Some(getter_get_slant_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "slantY",
-                get: Some(getter_get_slant_y),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "originX",
-                get: Some(getter_get_origin_x),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "originY",
-                get: Some(getter_get_origin_y),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "opacity",
-                get: Some(getter_get_opacity),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "mtx",
-                get: Some(getter_get_mtx),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "vtx",
-                get: Some(getter_get_vtx),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "color",
-                get: Some(getter_get_color),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "bezierPatch",
-                get: Some(getter_get_bezier),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "shape",
-                get: Some(getter_get_shape),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "motion",
-                get: Some(getter_get_motion),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "particle",
-                get: Some(getter_get_particle),
-                set: None,
-            },
-        ],
-    })?;
+    crate::natives::point::register(ctx)?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    publish(ctx, circle_class())?;
+    publish(ctx, rect_class())?;
+    publish(ctx, quad_class())?;
+    publish(ctx, layer_getter_class(engine))?;
     Ok(())
 }
 
 /// Register `SeparateLayerAdaptor`, `D3DAdaptor`, `SourceCache` and
 /// `ObjSource`.
 pub(crate) fn register_adaptors(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "SeparateLayerAdaptor",
-        create: separate_create,
-        destroy: separate_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "SeparateLayerAdaptor",
-                f: separate_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "clear",
-                f: separate_clear,
-            },
-            NativeInstanceMethodDef {
-                name: "assign",
-                f: separate_assign,
-            },
-            NativeInstanceMethodDef {
-                name: "layerTreeOwnerInterface",
-                f: separate_owner_interface,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "absolute",
-                get: Some(separate_get_absolute),
-                set: Some(separate_set_absolute),
-            },
-            NativeInstancePropertyDef {
-                name: "targetLayer",
-                get: Some(separate_get_target),
-                set: Some(separate_set_target),
-            },
-        ],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "D3DAdaptor",
-        create: d3d_create,
-        destroy: d3d_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "D3DAdaptor",
-                f: d3d_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "setPos",
-                f: d3d_set_pos,
-            },
-            NativeInstanceMethodDef {
-                name: "setSize",
-                f: d3d_set_size,
-            },
-            NativeInstanceMethodDef {
-                name: "setClearColor",
-                f: d3d_set_clear_color,
-            },
-            NativeInstanceMethodDef {
-                name: "setResizable",
-                f: d3d_set_resizable,
-            },
-            NativeInstanceMethodDef {
-                name: "removeAllTextures",
-                f: d3d_remove_all,
-            },
-            NativeInstanceMethodDef {
-                name: "removeAllBg",
-                f: d3d_remove_all,
-            },
-            NativeInstanceMethodDef {
-                name: "removeAllCaption",
-                f: d3d_remove_all,
-            },
-            NativeInstanceMethodDef {
-                name: "registerBg",
-                f: d3d_register,
-            },
-            NativeInstanceMethodDef {
-                name: "registerCaption",
-                f: d3d_register,
-            },
-            NativeInstanceMethodDef {
-                name: "unloadUnusedTextures",
-                f: d3d_unload_unused,
-            },
-            NativeInstanceMethodDef {
-                name: "captureCanvas",
-                f: d3d_capture_canvas,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "visible",
-                get: Some(d3d_get_visible),
-                set: Some(d3d_set_visible),
-            },
-            NativeInstancePropertyDef {
-                name: "alphaOpAdd",
-                get: Some(d3d_get_alpha_add),
-                set: Some(d3d_set_alpha_add),
-            },
-            NativeInstancePropertyDef {
-                name: "canvasCaptureEnabled",
-                get: Some(d3d_get_canvas),
-                set: Some(d3d_set_canvas),
-            },
-            NativeInstancePropertyDef {
-                name: "clearEnabled",
-                get: Some(d3d_get_clear),
-                set: Some(d3d_set_clear),
-            },
-        ],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "SourceCache",
-        create: source_create,
-        destroy: source_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "SourceCache",
-                f: source_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "loadSource",
-                f: source_load,
-            },
-            NativeInstanceMethodDef {
-                name: "clearCache",
-                f: source_clear,
-            },
-        ],
-        properties: vec![NativeInstancePropertyDef {
-            name: "bufLayer",
-            get: Some(source_get_buf),
-            set: None,
-        }],
-    })?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "ObjSource",
-        create: obj_create,
-        destroy: obj_destroy,
-        invalidate: None,
-        methods: vec![NativeInstanceMethodDef {
-            name: "ObjSource",
-            f: obj_ctor,
-        }],
-        properties: vec![],
-    })?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    publish(ctx, separate_class(engine))?;
+    publish(ctx, d3d_class(engine))?;
+    publish(ctx, source_cache_class())?;
+    publish(ctx, obj_source_class())?;
     Ok(())
 }

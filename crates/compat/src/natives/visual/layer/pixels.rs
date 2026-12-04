@@ -20,7 +20,9 @@ use crate::engine_api::{BitmapState, DecodedImageKey, DecodedImageMode, DestAlph
 use api::blend::{BlendMode, DstBlend};
 use api::geometry::PixelRegion;
 use api::media::DecodedImage;
-use tjs::{NativeInstanceMethodDef, Tjs2Engine, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{Tjs2Engine, Value};
 
 use super::super::bitmap::{
     COLOR_KEY_NONE, ImageLoadError, install_pending_image, load_cached_storage_image,
@@ -33,13 +35,12 @@ use super::super::common::{
 };
 use super::LayerInst;
 use super::util::{
-    self, clip_dest_src, layer_clip, main_bitmap, normalize_rect, operation_mode_from_layer_type,
-    opt_bool, opt_f64, opt_i64, resolve_source_bitmap, resolve_source_layer, scale_rect,
-    value_as_f64, with_two_bitmaps,
+    self, Argument, clip_dest_src, layer_clip, main_bitmap, normalize_rect,
+    operation_mode_from_layer_type, opt_bool, opt_f64, opt_i64, resolve_source_bitmap,
+    resolve_source_layer, scale_rect, value_as_f64, with_two_bitmaps,
 };
 use crate::CompatCtx;
-use crate::native_util::{args, report_error, set_int, set_null, set_void};
-use crate::natives::system::value_as_i64;
+use crate::native_util::{args, report_error, set_int, set_void};
 use crate::resource::{TextDrawParams, draw_text_into_bitmap, glyph_text, resource_state};
 
 /// Operation modes (`tTVPBlendOperationMode`).
@@ -583,16 +584,16 @@ fn resolve_mode(mode: i64, src_type: Option<BlendMode>, method: &str) -> Result<
 /// `operateAffine`.
 fn affine_points(
     affine: bool,
-    coords: &[Value],
+    coords: &[Variant],
     src_rect: RectI,
 ) -> ((f64, f64), (f64, f64), (f64, f64)) {
     let c = [
-        value_as_f64(&coords[0]),
-        value_as_f64(&coords[1]),
-        value_as_f64(&coords[2]),
-        value_as_f64(&coords[3]),
-        value_as_f64(&coords[4]),
-        value_as_f64(&coords[5]),
+        coords[0].as_real(),
+        coords[1].as_real(),
+        coords[2].as_real(),
+        coords[3].as_real(),
+        coords[4].as_real(),
+        coords[5].as_real(),
     ];
     if affine {
         let [a, b, cc, d, tx, ty] = c;
@@ -682,40 +683,27 @@ fn affine_run(run: AffineRun<'_>) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// `operateRect(dx, dy, src, sx, sy, sw, sh [, mode [, opa]])`.
-extern "C" fn layer_operate_rect(
+pub(super) fn operate_rect(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 7 {
-        return report_error(out_error, "Layer.operateRect requires 7 arguments");
+    payload: &LayerInst,
+    a: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if a.len() < 7 {
+        return Err(super::engine_error(
+            "Layer.operateRect requires 7 arguments",
+        ));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_operate_rect`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Layer.operateRect: this layer is not constructed",
-        );
-    };
-    let Ok((host, ctx)) = super::bound(engine) else {
-        return report_error(out_error, "Layer.operateRect: compat context is not bound");
-    };
+    let id = super::layer_id(payload, "operateRect")?;
+    let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
     let result: Result<(), String> = (|| {
-        let dx = value_as_i64(&a[0]) as i32;
-        let dy = value_as_i64(&a[1]) as i32;
+        let dx = a[0].as_integer() as i32;
+        let dy = a[1].as_integer() as i32;
         let (src_id, src_type) =
             resolve_source_bitmap(&ctx, host.engine(), &a[2], "operateRect", false)?;
-        let sx = value_as_i64(&a[3]) as i32;
-        let sy = value_as_i64(&a[4]) as i32;
-        let sw = value_as_i64(&a[5]) as i32;
-        let sh = value_as_i64(&a[6]) as i32;
+        let sx = a[3].as_integer() as i32;
+        let sy = a[4].as_integer() as i32;
+        let sw = a[5].as_integer() as i32;
+        let sh = a[6].as_integer() as i32;
         let mode = resolve_mode(opt_i64(a, 7, OM_AUTO), src_type, "operateRect")?;
         let opa = opt_i64(a, 8, 255).clamp(0, 255) as u8;
         let scene = scene_mut(&ctx)?;
@@ -757,56 +745,35 @@ extern "C" fn layer_operate_rect(
         mark_image_modified(scene, id);
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    result.map_err(super::engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `operateStretch(dx, dy, dw, dh, src, sx, sy, sw, sh [, mode [, opa
 /// [, type]]])`.
-extern "C" fn layer_operate_stretch(
+pub(super) fn operate_stretch(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 9 {
-        return report_error(out_error, "Layer.operateStretch requires 9 arguments");
+    payload: &LayerInst,
+    a: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if a.len() < 9 {
+        return Err(super::engine_error(
+            "Layer.operateStretch requires 9 arguments",
+        ));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_operate_stretch`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Layer.operateStretch: this layer is not constructed",
-        );
-    };
-    let Ok((host, ctx)) = super::bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.operateStretch: compat context is not bound",
-        );
-    };
+    let id = super::layer_id(payload, "operateStretch")?;
+    let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
     let result: Result<(), String> = (|| {
-        let dx = value_as_i64(&a[0]) as i32;
-        let dy = value_as_i64(&a[1]) as i32;
-        let dw = value_as_i64(&a[2]) as i32;
-        let dh = value_as_i64(&a[3]) as i32;
+        let dx = a[0].as_integer() as i32;
+        let dy = a[1].as_integer() as i32;
+        let dw = a[2].as_integer() as i32;
+        let dh = a[3].as_integer() as i32;
         let (src_id, src_type) =
             resolve_source_bitmap(&ctx, host.engine(), &a[4], "operateStretch", false)?;
-        let sx = value_as_i64(&a[5]) as i32;
-        let sy = value_as_i64(&a[6]) as i32;
-        let sw = value_as_i64(&a[7]) as i32;
-        let sh = value_as_i64(&a[8]) as i32;
+        let sx = a[5].as_integer() as i32;
+        let sy = a[6].as_integer() as i32;
+        let sw = a[7].as_integer() as i32;
+        let sh = a[8].as_integer() as i32;
         let mode = resolve_mode(opt_i64(a, 9, OM_AUTO), src_type, "operateStretch")?;
         let opa = opt_i64(a, 10, 255).clamp(0, 255) as u8;
         let stretch_type = opt_i64(a, 11, 0);
@@ -853,26 +820,20 @@ extern "C" fn layer_operate_stretch(
         mark_image_modified(scene, id);
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    result.map_err(super::engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// Shared body of the four affine methods.
 fn affine_op(
-    argc: c_int,
-    a: &[Value],
+    a: &[Variant],
     id: u32,
     ctx: &CompatCtx,
     host: &Tjs2Engine,
     method: &str,
     kind: AffineKind,
 ) -> Result<(), String> {
-    if argc < 12 {
+    if a.len() < 12 {
         return Err(format!("Layer.{method} requires 12 arguments"));
     }
     // Reference source classes: `affineCopy`/`operateAffine` accept Layer or
@@ -885,11 +846,11 @@ fn affine_op(
         method,
         matches!(kind, AffineKind::Pile | AffineKind::Blend),
     )?;
-    let sx = value_as_i64(&a[1]) as i32;
-    let sy = value_as_i64(&a[2]) as i32;
-    let sw = value_as_i64(&a[3]) as i32;
-    let sh = value_as_i64(&a[4]) as i32;
-    let affine = crate::natives::system::value_as_bool(&a[5]);
+    let sx = a[1].as_integer() as i32;
+    let sy = a[2].as_integer() as i32;
+    let sw = a[3].as_integer() as i32;
+    let sh = a[4].as_integer() as i32;
+    let affine = a[5].as_flag();
     let src_rect = (sx, sy, sx.saturating_add(sw), sy.saturating_add(sh));
     let coords = &a[6..12];
     let (p0, p1, p2) = affine_points(affine, coords, src_rect);
@@ -1015,38 +976,15 @@ enum AffineKind {
 
 macro_rules! affine_method {
     ($name:ident, $method:literal, $kind:expr) => {
-        extern "C" fn $name(
+        pub(super) fn $name(
             engine: *mut c_void,
-            instance: *mut c_void,
-            argc: c_int,
-            argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-            let a = unsafe { args(argv, argc) };
-            // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live during this callback.
-            let inst = unsafe { &*(instance as *const LayerInst) };
-            let Some(id) = inst.id else {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, ": this layer is not constructed"),
-                );
-            };
-            let Ok((host, ctx)) = super::bound(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, ": compat context is not bound"),
-                );
-            };
-            match affine_op(argc, a, id, &ctx, host.engine(), $method, $kind) {
-                Ok(()) => {
-                    set_void(out);
-                    0
-                }
-                Err(error) => report_error(out_error, &error),
-            }
+            payload: &LayerInst,
+            a: &[Variant],
+        ) -> Result<Variant, ObjectError> {
+            let id = super::layer_id(payload, $method)?;
+            let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
+            affine_op(a, id, &ctx, host.engine(), $method, $kind).map_err(super::engine_error)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -1068,7 +1006,7 @@ enum StretchKind {
 }
 
 fn stretch_op(
-    a: &[Value],
+    a: &[Variant],
     id: u32,
     ctx: &CompatCtx,
     host: &Tjs2Engine,
@@ -1085,14 +1023,14 @@ fn stretch_op(
         method,
         matches!(kind, StretchKind::Pile | StretchKind::Blend),
     )?;
-    let dx = value_as_i64(&a[0]) as i32;
-    let dy = value_as_i64(&a[1]) as i32;
-    let dw = value_as_i64(&a[2]) as i32;
-    let dh = value_as_i64(&a[3]) as i32;
-    let sx = value_as_i64(&a[5]) as i32;
-    let sy = value_as_i64(&a[6]) as i32;
-    let sw = value_as_i64(&a[7]) as i32;
-    let sh = value_as_i64(&a[8]) as i32;
+    let dx = a[0].as_integer() as i32;
+    let dy = a[1].as_integer() as i32;
+    let dw = a[2].as_integer() as i32;
+    let dh = a[3].as_integer() as i32;
+    let sx = a[5].as_integer() as i32;
+    let sy = a[6].as_integer() as i32;
+    let sw = a[7].as_integer() as i32;
+    let sh = a[8].as_integer() as i32;
     let scene = scene_mut(ctx)?;
     let Some((dst, layer_hold_alpha)) = dest_info(scene, id, method)? else {
         return Ok(());
@@ -1172,44 +1110,15 @@ fn stretch_op(
 
 macro_rules! stretch_method {
     ($name:ident, $method:literal, $kind:expr) => {
-        extern "C" fn $name(
+        pub(super) fn $name(
             engine: *mut c_void,
-            instance: *mut c_void,
-            argc: c_int,
-            argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            if argc < 9 {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, " requires 9 arguments"),
-                );
-            }
-            // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-            let a = unsafe { args(argv, argc) };
-            // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live during this callback.
-            let inst = unsafe { &*(instance as *const LayerInst) };
-            let Some(id) = inst.id else {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, ": this layer is not constructed"),
-                );
-            };
-            let Ok((host, ctx)) = super::bound(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, ": compat context is not bound"),
-                );
-            };
-            match stretch_op(a, id, &ctx, host.engine(), $method, $kind) {
-                Ok(()) => {
-                    set_void(out);
-                    0
-                }
-                Err(error) => report_error(out_error, &error),
-            }
+            payload: &LayerInst,
+            a: &[Variant],
+        ) -> Result<Variant, ObjectError> {
+            let id = super::layer_id(payload, $method)?;
+            let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
+            stretch_op(a, id, &ctx, host.engine(), $method, $kind).map_err(super::engine_error)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -1231,7 +1140,7 @@ enum RectKind {
 }
 
 fn rect_op(
-    a: &[Value],
+    a: &[Variant],
     id: u32,
     ctx: &CompatCtx,
     host: &Tjs2Engine,
@@ -1255,12 +1164,12 @@ fn rect_op(
     } else {
         None
     };
-    let dx = value_as_i64(&a[0]) as i32;
-    let dy = value_as_i64(&a[1]) as i32;
-    let sx = value_as_i64(&a[3]) as i32;
-    let sy = value_as_i64(&a[4]) as i32;
-    let sw = value_as_i64(&a[5]) as i32;
-    let sh = value_as_i64(&a[6]) as i32;
+    let dx = a[0].as_integer() as i32;
+    let dy = a[1].as_integer() as i32;
+    let sx = a[3].as_integer() as i32;
+    let sy = a[4].as_integer() as i32;
+    let sw = a[5].as_integer() as i32;
+    let sh = a[6].as_integer() as i32;
     let scene = scene_mut(ctx)?;
     let Some((dst, hold_alpha)) = dest_info(scene, id, method)? else {
         return Ok(());
@@ -1409,44 +1318,22 @@ fn clear_province_region(scene: &mut Scene, id: u32, args: (i32, i32, i32, i32, 
 
 macro_rules! rect_method {
     ($name:ident, $method:literal, $kind:expr) => {
-        extern "C" fn $name(
+        pub(super) fn $name(
             engine: *mut c_void,
-            instance: *mut c_void,
-            argc: c_int,
-            argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            if argc < 7 {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, " requires 7 arguments"),
-                );
+            payload: &LayerInst,
+            a: &[Variant],
+        ) -> Result<Variant, ObjectError> {
+            if a.len() < 7 {
+                return Err(super::engine_error(concat!(
+                    "Layer.",
+                    $method,
+                    " requires 7 arguments"
+                )));
             }
-            // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-            let a = unsafe { args(argv, argc) };
-            // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live during this callback.
-            let inst = unsafe { &*(instance as *const LayerInst) };
-            let Some(id) = inst.id else {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, ": this layer is not constructed"),
-                );
-            };
-            let Ok((host, ctx)) = super::bound(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("Layer.", $method, ": compat context is not bound"),
-                );
-            };
-            match rect_op(a, id, &ctx, host.engine(), $method, $kind) {
-                Ok(()) => {
-                    set_void(out);
-                    0
-                }
-                Err(error) => report_error(out_error, &error),
-            }
+            let id = super::layer_id(payload, $method)?;
+            let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
+            rect_op(a, id, &ctx, host.engine(), $method, $kind).map_err(super::engine_error)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -1457,48 +1344,27 @@ rect_method!(layer_blend_rect, "blendRect", RectKind::Blend);
 rect_method!(layer_piled_copy, "piledCopy", RectKind::PiledCopy);
 
 /// `copy9Patch(src)` → the margin `Rect` or `void`.
-extern "C" fn layer_copy_9patch(
+///
+/// The source is a `Layer` (its MainImage is copied) or a `Bitmap`; the
+/// margins are the stretchable region, answered as a `Rect`
+/// object.
+pub(super) fn copy_9patch(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Layer.copy9Patch requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_copy_9patch`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.copy9Patch: this layer is not constructed");
+    payload: &LayerInst,
+    a: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = a.first() else {
+        return Err(super::engine_error("Layer.copy9Patch requires 1 argument"));
     };
-    let Ok((host, ctx)) = super::bound(engine) else {
-        return report_error(out_error, "Layer.copy9Patch: compat context is not bound");
-    };
-    let (src_id, _) = match resolve_source_bitmap(&ctx, host.engine(), &a[0], "copy9Patch", false) {
-        Ok(v) => v,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(s) => s,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let dst = match main_bitmap(scene, id, "copy9Patch") {
-        Ok(d) => d,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let result = with_two_bitmaps(scene, dst, src_id, layer_ops::copy_9patch);
-    match result {
-        Ok(margins) => {
-            util::set_rect_ltrb_out(&ctx, out, margins);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let id = super::layer_id(payload, "copy9Patch")?;
+    let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
+    let (src_id, _) = resolve_source_bitmap(&ctx, host.engine(), value, "copy9Patch", false)
+        .map_err(super::engine_error)?;
+    let scene = scene_mut(&ctx).map_err(super::engine_error)?;
+    let dst = main_bitmap(scene, id, "copy9Patch").map_err(super::engine_error)?;
+    let margins = with_two_bitmaps(scene, dst, src_id, layer_ops::copy_9patch)
+        .map_err(super::engine_error)?;
+    util::rect_ltrb_variant(&ctx, margins)
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,7 +1372,7 @@ extern "C" fn layer_copy_9patch(
 // ---------------------------------------------------------------------------
 
 /// `colorRect(x, y, w, h, color [, opa])`.
-extern "C" fn layer_color_rect(
+pub(super) extern "C" fn layer_color_rect(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -1529,11 +1395,11 @@ extern "C" fn layer_color_rect(
         return report_error(out_error, "Layer.colorRect: compat context is not bound");
     };
     let result: Result<(), String> = (|| {
-        let x = value_as_i64(&a[0]) as i32;
-        let y = value_as_i64(&a[1]) as i32;
-        let w = value_as_i64(&a[2]) as i32;
-        let h = value_as_i64(&a[3]) as i32;
-        let script_color = value_as_i64(&a[4]);
+        let x = a[0].as_integer() as i32;
+        let y = a[1].as_integer() as i32;
+        let w = a[2].as_integer() as i32;
+        let h = a[3].as_integer() as i32;
+        let script_color = a[4].as_integer();
         let color = argb_to_rgba(script_color);
         // The faces that paint the colour take it through the system-colour
         // table first, so an identifier names its table entry and the red and
@@ -1645,7 +1511,7 @@ pub(super) fn fill_province_region(scene: &mut Scene, id: u32, dest: RectI, valu
 // ---------------------------------------------------------------------------
 
 /// `convertType(fromtype)`.
-extern "C" fn layer_convert_type(
+pub(super) extern "C" fn layer_convert_type(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -1671,7 +1537,7 @@ extern "C" fn layer_convert_type(
         return report_error(out_error, "Layer.convertType: compat context is not bound");
     };
     let result: Result<(), String> = (|| {
-        let fromtype = value_as_i64(&a[0]) as i32;
+        let fromtype = a[0].as_integer() as i32;
         let scene = scene_mut(&ctx)?;
         let Some((dst, _)) = dest_info(scene, id, "convertType")? else {
             return Ok(());
@@ -1705,7 +1571,7 @@ extern "C" fn layer_convert_type(
 }
 
 /// `flipLR()`.
-extern "C" fn layer_flip_lr(
+pub(super) extern "C" fn layer_flip_lr(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -1718,7 +1584,7 @@ extern "C" fn layer_flip_lr(
 }
 
 /// `flipUD()`.
-extern "C" fn layer_flip_ud(
+pub(super) extern "C" fn layer_flip_ud(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -1807,7 +1673,7 @@ fn flip_province(scene: &mut Scene, id: u32, horizontal: bool) {
 }
 
 /// `doBoxBlur([xblur [, yblur]])`.
-extern "C" fn layer_do_box_blur(
+pub(super) extern "C" fn layer_do_box_blur(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -1879,7 +1745,7 @@ extern "C" fn layer_do_box_blur(
 
 /// `adjustGamma(rgamma, rfloor, rceil, ggamma, gfloor, gceil, bgamma,
 /// bfloor, bceil)`.
-extern "C" fn layer_adjust_gamma(
+pub(super) extern "C" fn layer_adjust_gamma(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -1947,7 +1813,7 @@ extern "C" fn layer_adjust_gamma(
 }
 
 /// `gaussianBlur(radius [, sigma])`.
-extern "C" fn layer_gaussian_blur(
+pub(super) extern "C" fn layer_gaussian_blur(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2024,7 +1890,7 @@ extern "C" fn layer_gaussian_blur(
 }
 
 /// `doGrayScale()`.
-extern "C" fn layer_do_gray_scale(
+pub(super) extern "C" fn layer_do_gray_scale(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -2069,7 +1935,7 @@ extern "C" fn layer_do_gray_scale(
 }
 
 /// `light(brightness, contrast)`.
-extern "C" fn layer_light(
+pub(super) extern "C" fn layer_light(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2134,7 +2000,7 @@ extern "C" fn layer_light(
 
 /// `getMainPixel(x, y)` → the pixel's packed colour word: the red in the low
 /// byte, the green in the second, the blue in the third.
-extern "C" fn layer_get_main_pixel(
+pub(super) extern "C" fn layer_get_main_pixel(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2159,8 +2025,8 @@ extern "C" fn layer_get_main_pixel(
     let Ok((_host, ctx)) = super::bound(engine) else {
         return report_error(out_error, "Layer.getMainPixel: compat context is not bound");
     };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
+    let x = a[0].as_integer() as i32;
+    let y = a[1].as_integer() as i32;
     let scene = match super::super::common::scene_mut(&ctx) {
         Ok(s) => s,
         Err(error) => return report_error(out_error, &error),
@@ -2176,7 +2042,7 @@ extern "C" fn layer_get_main_pixel(
 
 /// `setMainPixel(x, y, color)` (the red, green and blue planes written, the
 /// mask plane held).
-extern "C" fn layer_set_main_pixel(
+pub(super) extern "C" fn layer_set_main_pixel(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2201,9 +2067,9 @@ extern "C" fn layer_set_main_pixel(
     let Ok((_host, ctx)) = super::bound(engine) else {
         return report_error(out_error, "Layer.setMainPixel: compat context is not bound");
     };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let color = actual_color_bytes(value_as_i64(&a[2]));
+    let x = a[0].as_integer() as i32;
+    let y = a[1].as_integer() as i32;
+    let color = actual_color_bytes(a[2].as_integer());
     let scene = match scene_mut(&ctx) {
         Ok(s) => s,
         Err(error) => return report_error(out_error, &error),
@@ -2234,7 +2100,7 @@ extern "C" fn layer_set_main_pixel(
 }
 
 /// `getMaskPixel(x, y)` → alpha.
-extern "C" fn layer_get_mask_pixel(
+pub(super) extern "C" fn layer_get_mask_pixel(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2259,8 +2125,8 @@ extern "C" fn layer_get_mask_pixel(
     let Ok((_host, ctx)) = super::bound(engine) else {
         return report_error(out_error, "Layer.getMaskPixel: compat context is not bound");
     };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
+    let x = a[0].as_integer() as i32;
+    let y = a[1].as_integer() as i32;
     let scene = match super::super::common::scene_mut(&ctx) {
         Ok(s) => s,
         Err(error) => return report_error(out_error, &error),
@@ -2275,7 +2141,7 @@ extern "C" fn layer_get_mask_pixel(
 }
 
 /// `setMaskPixel(x, y, alpha)`.
-extern "C" fn layer_set_mask_pixel(
+pub(super) extern "C" fn layer_set_mask_pixel(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2300,12 +2166,12 @@ extern "C" fn layer_set_mask_pixel(
     let Ok((_host, ctx)) = super::bound(engine) else {
         return report_error(out_error, "Layer.setMaskPixel: compat context is not bound");
     };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
+    let x = a[0].as_integer() as i32;
+    let y = a[1].as_integer() as i32;
     // Reference `SetPointMask` stores `(mask & 0xff)`
     // (`reference/cpp/core/visual/LayerBitmapIntf.cpp:210-220`), so the
     // script value is truncated to its low eight bits, not clamped.
-    let mask = value_as_i64(&a[2]) as u8;
+    let mask = a[2].as_integer() as u8;
     let scene = match scene_mut(&ctx) {
         Ok(s) => s,
         Err(error) => return report_error(out_error, &error),
@@ -2344,7 +2210,7 @@ fn read_pixel(bitmap: &BitmapState, x: i32, y: i32) -> Option<[u8; 4]> {
 }
 
 /// `independProvinceImage([copy])`.
-extern "C" fn layer_independ_province_image(
+pub(super) extern "C" fn layer_independ_province_image(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2356,7 +2222,7 @@ extern "C" fn layer_independ_province_image(
     // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
     let a = unsafe { args(argv, argc) };
     let copy = if argc >= 1 && a[0].ty != tjs::VAL_VOID {
-        crate::natives::system::value_as_bool(&a[0])
+        a[0].as_flag()
     } else {
         true
     };
@@ -2391,81 +2257,56 @@ extern "C" fn layer_independ_province_image(
     }
 }
 
-/// `copyToBitmapFromMainImage(bitmap)`.
-extern "C" fn layer_copy_to_bitmap_from_main_image(
+/// `Layer.copyToBitmapFromMainImage(bitmap)` — copy the layer's MainImage
+/// into the destination bitmap, replacing its pixels.
+pub(super) fn copy_to_bitmap_from_main_image(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(
-            out_error,
+    payload: &LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Err(super::engine_error(
             "Layer.copyToBitmapFromMainImage requires a Bitmap",
-        );
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_copy_to_bitmap_from_main_image`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Layer.copyToBitmapFromMainImage: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((host, ctx)) = super::bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.copyToBitmapFromMainImage: compat context is not bound",
-        );
-    };
-    let result: Result<(), String> = (|| {
-        let dst_id =
-            match super::super::common::resolve_object_id(host.engine(), &a[0], &["Bitmap"]) {
-                Ok(id) if id >= 0 => id as u32,
-                _ => {
-                    return Err(
-                        "Layer.copyToBitmapFromMainImage: the argument is not a Bitmap".into(),
-                    );
-                }
-            };
-        let scene = scene_mut(&ctx)?;
-        let src_id = main_bitmap(scene, id, "copyToBitmapFromMainImage")?;
-        // Both images may still be decoding: the source is copied and the
-        // destination replaced from the resolved pixels.
-        let (width, height, rgba) =
-            super::resolved_bitmap_pixels(scene, src_id, "Layer.copyToBitmapFromMainImage")?;
-        if scene.bitmap(dst_id).is_none() {
-            return Err(format!(
-                "Layer.copyToBitmapFromMainImage: the destination bitmap {dst_id} does not exist"
-            ));
-        }
-        // The copy replaces the destination's pixels: a decode the destination
-        // still carries is cancelled, so the copied pixels are not overwritten
-        // by the stale image.
-        if !scene.replace_bitmap_image(dst_id, width, height, rgba) {
-            return Err(format!(
-                "Layer.copyToBitmapFromMainImage: the destination bitmap {dst_id} could not be \
-                 replaced"
-            ));
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
+    let id = super::layer_id(payload, "copyToBitmapFromMainImage")?;
+    let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
+    let dst_id = super::object_argument_id(
+        host.engine(),
+        value,
+        &["Bitmap"],
+        "Layer.copyToBitmapFromMainImage: the argument is not a Bitmap",
+    )?
+    .ok_or_else(|| {
+        super::engine_error("Layer.copyToBitmapFromMainImage: the argument is not a Bitmap")
+    })?;
+    let scene = scene_mut(&ctx).map_err(super::engine_error)?;
+    let src_id =
+        main_bitmap(scene, id, "copyToBitmapFromMainImage").map_err(super::engine_error)?;
+    // Both images may still be decoding: the source is copied and the
+    // destination replaced from the resolved pixels.
+    let (width, height, rgba) =
+        super::resolved_bitmap_pixels(scene, src_id, "Layer.copyToBitmapFromMainImage")
+            .map_err(super::engine_error)?;
+    if scene.bitmap(dst_id).is_none() {
+        return Err(super::engine_error(format!(
+            "Layer.copyToBitmapFromMainImage: the destination bitmap {dst_id} does not exist"
+        )));
     }
+    // The copy replaces the destination's pixels: a decode the destination
+    // still carries is cancelled, so the copied pixels are not overwritten by
+    // the stale image.
+    if !scene.replace_bitmap_image(dst_id, width, height, rgba) {
+        return Err(super::engine_error(format!(
+            "Layer.copyToBitmapFromMainImage: the destination bitmap {dst_id} could not be \
+             replaced"
+        )));
+    }
+    Ok(Variant::Void)
 }
 
 /// `dump()` — log the layer structure (the reference `DumpStructure`).
-extern "C" fn layer_dump(
+pub(super) extern "C" fn layer_dump(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -2513,54 +2354,33 @@ extern "C" fn layer_dump(
 // Deferred members (typed errors, never silent stubs)
 // ---------------------------------------------------------------------------
 
-/// `loadImages(name [, key])` — load the layer's main image (reference
-/// `tTJSNI_BaseLayer::LoadImages`). The bytes are read through the attached
-/// storage (probing the shared extension list), decoded by the host image codec, and
-/// installed as the layer's bitmap with the image size set. Returns void:
-/// the codec reports no per-format metainfo, so the reference's optional
-/// metainfo dictionary is absent.
-extern "C" fn layer_load_images(
+/// `loadImages(name [, colorkey])` — load the MainImage from a storage image
+/// and, when the storage holds it, its province image.
+///
+/// The result is the graphic metainfo, which is `null` when the format
+/// carries none (the common case): returning `void` would make a caller's
+/// `ret != null` guard pass and then fault on `ret.mode`.
+pub(super) fn load_images(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Layer.loadImages requires 1 argument");
-    }
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_load_images`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.loadImages: this layer is not constructed");
+    payload: &LayerInst,
+    a: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = a.first() else {
+        return Err(super::engine_error("Layer.loadImages requires 1 argument"));
     };
-    let Ok((_host, ctx)) = super::bound(engine) else {
-        return report_error(out_error, "Layer.loadImages: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = crate::native_util::value_as_string(&a[0]);
+    let name = super::variant_text(value);
     let colorkey = a
         .get(1)
-        .filter(|value| value.ty != tjs::VAL_VOID)
-        .map_or(COLOR_KEY_NONE, |value| value_as_i64(value) as u32);
-    match load_layer_image(&ctx, id, &name, colorkey) {
-        Ok(()) => {
-            // The graphic's province image, when the storage holds it.
-            if let Err(error) = load_auto_province(&ctx, id, &name) {
-                return report_error(out_error, &error.message_with("Layer.loadImages: "));
-            }
-            // The reference returns the graphic metainfo, which is `null`
-            // when the format carries none (the common case). Returning
-            // `void` would make the game's `ret != null` guard pass and then
-            // fault on `ret.mode`.
-            set_null(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error.message_with("Layer.loadImages: ")),
-    }
+        .filter(|value| !value.is_void())
+        .map_or(COLOR_KEY_NONE, |value| value.as_integer() as u32);
+    let id = super::layer_id(payload, "loadImages")?;
+    let (_host, ctx) = super::bound(engine).map_err(super::engine_error)?;
+    load_layer_image(&ctx, id, &name, colorkey)
+        .map_err(|error| super::engine_error(error.message_with("Layer.loadImages: ")))?;
+    // The graphic's province image, when the storage holds it.
+    load_auto_province(&ctx, id, &name)
+        .map_err(|error| super::engine_error(error.message_with("Layer.loadImages: ")))?;
+    Ok(Variant::Object(Closure::null()))
 }
 
 /// Loads the province image that belongs to a loaded graphic, when the
@@ -2674,7 +2494,7 @@ fn install_layer_image(
 
 /// `loadProvinceImage(name)` — load an 8-bit province (mask) plane matching
 /// the main image's size (reference `tTJSNI_BaseLayer::LoadProvinceImage`).
-extern "C" fn layer_load_province_image(
+pub(super) extern "C" fn layer_load_province_image(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2844,7 +2664,7 @@ fn province_plane(image: &DecodedImage, width: u32, height: u32) -> Result<Vec<u
 
 /// `saveLayerImage(name [, type])` — encode the layer's main image through
 /// the host image codec and write it through the attached storage.
-extern "C" fn layer_save_layer_image(
+pub(super) extern "C" fn layer_save_layer_image(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2924,7 +2744,7 @@ extern "C" fn layer_save_layer_image(
 }
 
 /// `drawText(...)` — draw a text run into the layer's main image.
-extern "C" fn layer_draw_text(
+pub(super) extern "C" fn layer_draw_text(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2948,7 +2768,7 @@ extern "C" fn layer_draw_text(
 }
 
 /// `drawGlyph(...)` — draw the glyph's text into the layer's main image.
-extern "C" fn layer_draw_glyph(
+pub(super) extern "C" fn layer_draw_glyph(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2980,7 +2800,7 @@ struct TextKind<'a> {
 ///
 /// A mapped pre-rendered font contributes each character's `Inc`; otherwise
 /// the width is the sum of the rasterizer advances.
-extern "C" fn layer_get_text_width(
+pub(super) extern "C" fn layer_get_text_width(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -2993,7 +2813,7 @@ extern "C" fn layer_get_text_width(
 }
 
 /// `getTextHeight(text)` — the absolute height of the layer's current font.
-extern "C" fn layer_get_text_height(
+pub(super) extern "C" fn layer_get_text_height(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -3132,11 +2952,11 @@ fn layer_draw_text_common(
         crate::native_util::value_as_string(&a[2])
     };
     let result: Result<(), String> = (|| {
-        let x = value_as_i64(&a[0]) as i32;
-        let y = value_as_i64(&a[1]) as i32;
+        let x = a[0].as_integer() as i32;
+        let y = a[1].as_integer() as i32;
         // The main colour goes through the system-colour table; the shadow
         // colour is taken as it is.
-        let rgb = actual_color_bytes(value_as_i64(&a[3]));
+        let rgb = actual_color_bytes(a[3].as_integer());
         let mut color = [rgb[0], rgb[1], rgb[2], 255];
         let opacity = opt_i64(a, 4, 255) as i32;
         {
@@ -3275,53 +3095,3 @@ fn ensure_layer_bitmap(scene: &mut Scene, layer_id: u32, method: &str) -> Result
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
-
-/// Every group-1 member as a `NativeInstanceMethodDef`.
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        d("operateAffine", layer_operate_affine),
-        d("operateRect", layer_operate_rect),
-        d("operateStretch", layer_operate_stretch),
-        d("affineCopy", layer_affine_copy),
-        d("affineBlend", layer_affine_blend),
-        d("affinePile", layer_affine_pile),
-        d("stretchCopy", layer_stretch_copy),
-        d("stretchBlend", layer_stretch_blend),
-        d("stretchPile", layer_stretch_pile),
-        d("pileRect", layer_pile_rect),
-        d("piledCopy", layer_piled_copy),
-        d("blendRect", layer_blend_rect),
-        d("colorRect", layer_color_rect),
-        d("copyRect", layer_copy_rect),
-        d("copy9Patch", layer_copy_9patch),
-        d(
-            "copyToBitmapFromMainImage",
-            layer_copy_to_bitmap_from_main_image,
-        ),
-        d("convertType", layer_convert_type),
-        d("flipLR", layer_flip_lr),
-        d("flipUD", layer_flip_ud),
-        d("doBoxBlur", layer_do_box_blur),
-        d("gaussianBlur", layer_gaussian_blur),
-        d("adjustGamma", layer_adjust_gamma),
-        d("doGrayScale", layer_do_gray_scale),
-        d("light", layer_light),
-        d("independProvinceImage", layer_independ_province_image),
-        d("loadImages", layer_load_images),
-        d("loadProvinceImage", layer_load_province_image),
-        d("saveLayerImage", layer_save_layer_image),
-        d("getMainPixel", layer_get_main_pixel),
-        d("setMainPixel", layer_set_main_pixel),
-        d("getMaskPixel", layer_get_mask_pixel),
-        d("setMaskPixel", layer_set_mask_pixel),
-        d("dump", layer_dump),
-        d("drawText", layer_draw_text),
-        d("drawGlyph", layer_draw_glyph),
-        d("getTextWidth", layer_get_text_width),
-        d("getTextHeight", layer_get_text_height),
-    ]
-}
-
-fn d(name: &'static str, f: tjs::NativeInstanceMethodFn) -> NativeInstanceMethodDef {
-    NativeInstanceMethodDef { name, f }
-}

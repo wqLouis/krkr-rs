@@ -18,6 +18,7 @@ pub mod math;
 pub mod random;
 pub mod regexp;
 pub mod registry;
+pub mod seam;
 pub mod string;
 
 use crate::vm::runtime::object::ObjectError;
@@ -80,7 +81,7 @@ mod tests {
 
         let engine = Tjs2Engine::new().expect("the Rust engine starts");
         let rust = engine
-            .exec_script_rust(script, name)
+            .exec_script(script, name)
             .map_err(|error| error.to_string());
         assert_eq!(rust, compiled, "{name}: the Rust executor's live answer");
         compiled

@@ -17,6 +17,7 @@
 //! | the member site | [`cache`] | what a member instruction remembers about its last read |
 //! | the message table | [`message`] | the registered messages and the text a raise reads |
 //! | the object model | [`object`] | the member surface and the objects that hold members |
+//! | the identity | `identity` | the id a value answers, and the anchors the bridge published |
 //! | the variant | [`variant`] | the value a script holds, and its operators |
 //! | the interpreter | [`exec`] | the frame and the instructions a compiled block runs |
 //! | the engine adapter | [`bridge`] | an object the engine owns, seen as a dispatch object |
@@ -66,6 +67,7 @@ pub mod engine_core;
 pub mod exec;
 pub mod global;
 pub mod hash;
+pub(crate) mod identity;
 pub(crate) mod local_time;
 pub mod member;
 pub mod message;

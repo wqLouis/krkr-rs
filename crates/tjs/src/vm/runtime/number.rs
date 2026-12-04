@@ -123,6 +123,32 @@ impl Number {
         }
     }
 
+    /// The difference of two numbers: two integers wrap, every other pair
+    /// subtracts as a real.
+    #[inline(always)]
+    pub(crate) fn subtract(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => Self::Integer(left.wrapping_sub(right)),
+            (left, right) => Self::Real(left.to_real() - right.to_real()),
+        }
+    }
+
+    /// The product of two numbers: two integers wrap, every other pair
+    /// multiplies as a real.
+    #[inline(always)]
+    pub(crate) fn multiply(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => Self::Integer(left.wrapping_mul(right)),
+            (left, right) => Self::Real(left.to_real() * right.to_real()),
+        }
+    }
+
+    /// The quotient of two numbers: a real division even of two integers.
+    #[inline(always)]
+    pub(crate) fn divide(self, other: Self) -> Self {
+        Self::Real(self.to_real() / other.to_real())
+    }
+
     /// The value with its sign flipped.
     fn negated(self) -> Self {
         match self {

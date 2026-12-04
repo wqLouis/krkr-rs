@@ -8,13 +8,11 @@
 //! object. The families share their shape, so the families are one
 //! function each.
 
-use std::rc::Rc;
-
 use crate::vm::codegen::emit::{
     EmitError, GNC_CFLAG, GNC_CFLAG_I, RT_CFLAG, RT_NEEDED, SubParam, is_cond_flag, is_frame,
     is_modify_sub_type, kind,
 };
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::codegen::opcode::{self, vm};
 use crate::vm::codegen::token;
 
@@ -116,12 +114,12 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     pub fn gen_operation_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         param: SubParam,
     ) -> Result<i32, EmitError> {
-        let node_pos = node.position;
-        match node.opcode {
+        let node_pos = node.position();
+        match node.opcode() {
             token::T_INCONTEXTOF => {
                 if restype & RT_NEEDED == 0 {
                     return Ok(0);
@@ -213,7 +211,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 let resaddr =
                     self.gen_node_code(frame, node.child(1), RT_NEEDED, SubParam::default())?;
                 let param2 = SubParam {
-                    sub_type: assign_kind(node.opcode),
+                    sub_type: assign_kind(node.opcode()),
                     sub_address: resaddr,
                 };
                 self.gen_node_code(frame, node.child(0), restype, param2)
@@ -324,7 +322,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 }
                 let address1 = self.context().code_size();
                 self.context_mut().add_jump();
-                let jump = if node.opcode == token::T_LOGICALOR {
+                let jump = if node.opcode() == token::T_LOGICALOR {
                     if inverted { vm::JNF } else { vm::JF }
                 } else if inverted {
                     vm::JF
@@ -421,12 +419,12 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 }
                 let resaddr2 =
                     self.gen_node_code(frame, node.child(1), RT_NEEDED, SubParam::default())?;
-                self.context_mut()
-                    .put_code(binary_opcode(node.opcode), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr1), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr2), node_pos);
+                self.context_mut().put_code3(
+                    binary_opcode(node.opcode()),
+                    opcode::vm_reg_addr(resaddr1),
+                    opcode::vm_reg_addr(resaddr2),
+                    node_pos,
+                );
                 Ok(resaddr1)
             }
             token::T_NOTEQUAL
@@ -453,16 +451,16 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 }
                 let resaddr2 =
                     self.gen_node_code(frame, node.child(1), RT_NEEDED, SubParam::default())?;
-                let (code1, code2) = compare_opcodes(node.opcode);
-                self.context_mut().put_code(code1, node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr1), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr2), node_pos);
+                let (code1, code2) = compare_opcodes(node.opcode());
+                self.context_mut().put_code3(
+                    code1,
+                    opcode::vm_reg_addr(resaddr1),
+                    opcode::vm_reg_addr(resaddr2),
+                    node_pos,
+                );
                 if restype & RT_CFLAG == 0 {
-                    self.context_mut().put_code(code2, node_pos);
                     self.context_mut()
-                        .put_code(opcode::vm_reg_addr(resaddr1), node_pos);
+                        .put_code2(code2, opcode::vm_reg_addr(resaddr1), node_pos);
                 }
                 Ok(if restype & RT_CFLAG != 0 {
                     if code2 == vm::SETNF {
@@ -534,10 +532,11 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                     resaddr = *frame;
                     *frame += 1;
                 }
-                self.context_mut()
-                    .put_code(unary_opcode(node.opcode, restype), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr), node_pos);
+                self.context_mut().put_code2(
+                    unary_opcode(node.opcode(), restype),
+                    opcode::vm_reg_addr(resaddr),
+                    node_pos,
+                );
                 Ok(resaddr)
             }
             _ => self.gen_remaining_code(frame, node, restype, param),

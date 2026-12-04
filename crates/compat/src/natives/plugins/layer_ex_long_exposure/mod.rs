@@ -44,10 +44,15 @@ mod report;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use tjs::{NativeInstanceMembers, Tjs2Engine};
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
 
 use crate::engine_api::Scene;
+use crate::native_util::services;
 use crate::natives::system::resolve;
+
+use super::layer_ex::engine_error;
+use crate::natives::visual::LayerInst;
 use crate::{CompatCtx, CompatError};
 
 // ---------------------------------------------------------------------------
@@ -56,13 +61,69 @@ use crate::{CompatCtx, CompatError};
 
 /// Register the five `Layer` members.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let mut methods = accumulate::method_defs();
-    methods.extend(report::method_defs());
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Layer",
-        methods,
-        properties: Vec::new(),
-    })?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
+    };
+    add_member(
+        "initExposure",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error(NOT_A_LAYER))?;
+                accumulate::init_exposure_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "snapExposure",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error(NOT_A_LAYER))?;
+                accumulate::snap_exposure_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "termExposure",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error(NOT_A_LAYER))?;
+                accumulate::term_exposure_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "statExposure",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error(NOT_A_LAYER))?;
+                report::stat_exposure_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "copyExposure",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error(NOT_A_LAYER))?;
+                report::copy_exposure_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
     Ok(())
 }
 
@@ -103,27 +164,6 @@ pub(super) fn scene_ref<'a>(ctx: &CompatCtx) -> Result<&'a Scene, String> {
         .ok_or_else(|| "LongExposure: no scene attached".to_string())?;
     // SAFETY: see above.
     Ok(unsafe { &*ptr })
-}
-
-/// The scene id of the layer a member was called on.
-///
-/// The member is a `Layer` method, so the receiver names a layer; a receiver
-/// that names none carries the member's own message.
-pub(super) fn receiver_id(
-    host: &Tjs2Engine,
-    objthis: *mut c_void,
-    message: &str,
-) -> Result<u32, String> {
-    if objthis.is_null() {
-        return Err(message.to_string());
-    }
-    let object = host
-        .retain_object_detached(objthis)
-        .map_err(|error| format!("{message}: {error}"))?;
-    match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"])? {
-        Some(id) => Ok(id),
-        None => Err(message.to_string()),
-    }
 }
 
 /// The layer's image size, when it has an image to work on.

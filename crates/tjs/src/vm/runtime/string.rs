@@ -29,33 +29,233 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::number::{self, Number, NumberError};
+
+/// Maximum number of UTF-16 code units stored inline inside [`TjsText`].
+const INLINE_CAP: usize = 24;
+
+/// Cached number state: not yet parsed.
+const NUM_UNPARSED: u8 = 0;
+/// Cached number state: parsed as an integer.
+const NUM_INTEGER: u8 = 1;
+/// Cached number state: parsed as a real.
+const NUM_REAL: u8 = 2;
+/// Cached number state: text does not begin with a number.
+const NUM_NOT_A_NUMBER: u8 = 3;
+
+/// Two-digit ASCII decimal table for fast integer formatting.
+const DEC_DIGITS: [u8; 200] = *b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
 
 /// A script string: an immutable sequence of UTF-16 code units.
 #[derive(Clone)]
 pub struct TjsString {
     /// The text, shared between the values that hold the same text.
-    text: Rc<TjsText>,
+    ///
+    /// Always `Some` while the value is alive; taken only in [`Drop`] so a
+    /// uniquely-owned short allocation can return to the thread-local pool.
+    text: Option<Rc<TjsText>>,
 }
 
-/// The storage a text value shares: its code units and their member hash.
+const _: () = assert!(
+    std::mem::size_of::<TjsString>() == std::mem::size_of::<Rc<TjsText>>(),
+    "TjsString stays one pointer wide"
+);
+
+/// The code-unit storage of a [`TjsText`].
+enum Storage {
+    /// Short strings live inline in the shared allocation without a second heap
+    /// indirection.
+    Inline {
+        /// Active length in code units (`<= INLINE_CAP`).
+        len: u8,
+        /// Inline code-unit buffer.
+        units: [u16; INLINE_CAP],
+    },
+    /// Longer strings keep a boxed slice.
+    Heap(Box<[u16]>),
+}
+
+/// The storage a text value shares: its code units, member hash, and cached
+/// numeric parse.
 struct TjsText {
-    /// The code units.
-    units: Box<[u16]>,
     /// The member hash of the units, computed the first time a table files the
-    /// value under it. The units are immutable, so the hash is a property of
-    /// the text. Zero means it has not been computed, which is unambiguous
-    /// because the empty value's hash is zero and no other value's is: a
-    /// computed hash of zero is answered as the greatest word.
+    /// value under it. Zero means uncomputed (the empty string also hashes to
+    /// zero, and any non-empty hash of zero maps to `u32::MAX`).
     hash: Cell<u32>,
+    /// Cached [`number::parse`] kind (`NUM_*`).
+    num_tag: Cell<u8>,
+    /// Cached [`number::parse`] payload (raw `i64` or `f64::to_bits()`).
+    num_bits: Cell<u64>,
+    /// The code units.
+    storage: Storage,
+}
+
+impl TjsText {
+    /// An empty text record.
+    const fn empty() -> Self {
+        Self {
+            hash: Cell::new(0),
+            num_tag: Cell::new(NUM_NOT_A_NUMBER),
+            num_bits: Cell::new(0),
+            storage: Storage::Inline {
+                len: 0,
+                units: [0; INLINE_CAP],
+            },
+        }
+    }
+
+    /// The stored UTF-16 code units.
+    #[inline(always)]
+    fn units(&self) -> &[u16] {
+        match &self.storage {
+            Storage::Inline { len, units } => &units[..usize::from(*len)],
+            Storage::Heap(units) => units,
+        }
+    }
+}
+
+/// Two-slot thread-local cache for uniquely-owned inline [`TjsText`] blocks.
+struct ShortPool {
+    first: Cell<Option<Rc<TjsText>>>,
+    second: Cell<Option<Rc<TjsText>>>,
+}
+
+impl ShortPool {
+    const fn new() -> Self {
+        Self {
+            first: Cell::new(None),
+            second: Cell::new(None),
+        }
+    }
+}
+
+thread_local! {
+    /// Shared empty text so [`TjsString::new`] never allocates.
+    static EMPTY_TEXT: Rc<TjsText> = Rc::new(TjsText::empty());
+    /// Thread-local cache for uniquely-owned inline [`TjsText`] blocks.
+    static SHORT_POOL: ShortPool = const { ShortPool::new() };
+}
+
+/// Returns a uniquely-owned inline text block to the thread-local cache.
+#[inline(never)]
+fn recycle_short(rc: Rc<TjsText>) {
+    // During thread teardown TLS is already destroyed, so `try_with` returns
+    // `Err` and the text deallocates normally.
+    if SHORT_POOL
+        .try_with(|pool| {
+            if let Some(prev) = pool.first.replace(Some(rc)) {
+                pool.second.set(Some(prev));
+            }
+        })
+        .is_err()
+    {}
+}
+
+/// Takes a recycled inline text block from the thread-local cache, if one is
+/// available.
+#[inline(always)]
+fn take_short() -> Option<Rc<TjsText>> {
+    SHORT_POOL.with(|pool| pool.first.take().or_else(|| pool.second.take()))
+}
+
+impl Drop for TjsString {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(rc) = self.text.take()
+            && Rc::strong_count(&rc) == 1
+            && matches!(rc.storage, Storage::Inline { .. })
+        {
+            recycle_short(rc);
+        }
+    }
+}
+
+/// Writes `value` in decimal UTF-16 into the end of `buffer` and returns the
+/// filled slice.
+#[inline(always)]
+fn format_integer_units(value: i64, buffer: &mut [u16; 20]) -> &[u16] {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut at = buffer.len();
+    while magnitude >= 100 {
+        let pair = ((magnitude % 100) as usize) * 2;
+        magnitude /= 100;
+        at -= 2;
+        buffer[at] = u16::from(DEC_DIGITS[pair]);
+        buffer[at + 1] = u16::from(DEC_DIGITS[pair + 1]);
+    }
+    if magnitude >= 10 {
+        let pair = (magnitude as usize) * 2;
+        at -= 2;
+        buffer[at] = u16::from(DEC_DIGITS[pair]);
+        buffer[at + 1] = u16::from(DEC_DIGITS[pair + 1]);
+    } else {
+        at -= 1;
+        buffer[at] = u16::from(b'0') + magnitude as u16;
+    }
+    if negative {
+        at -= 1;
+        buffer[at] = u16::from(b'-');
+    }
+    &buffer[at..]
 }
 
 impl TjsString {
     /// The empty string.
+    #[inline]
     pub fn new() -> Self {
-        Self::from_units(&[])
+        Self {
+            text: Some(EMPTY_TEXT.with(Rc::clone)),
+        }
+    }
+
+    /// Borrows the underlying text record, returning the empty record if absent.
+    #[inline(always)]
+    fn inner(&self) -> Option<&TjsText> {
+        self.text.as_deref()
+    }
+
+    /// Builds an inline [`TjsString`] of `len` units (`len <= INLINE_CAP`),
+    /// reusing a cached allocation when available.
+    #[inline(always)]
+    fn build_inline(len: usize, fill: impl FnOnce(&mut [u16])) -> Self {
+        if len == 0 {
+            return Self::new();
+        }
+        if let Some(mut rc) = take_short()
+            && let Some(text) = Rc::get_mut(&mut rc)
+            && let Storage::Inline {
+                len: slot_len,
+                units,
+            } = &mut text.storage
+        {
+            text.hash.set(0);
+            text.num_tag.set(NUM_UNPARSED);
+            *slot_len = len as u8;
+            fill(&mut units[..len]);
+            return Self { text: Some(rc) };
+        }
+        let mut units = [0u16; INLINE_CAP];
+        fill(&mut units[..len]);
+        Self {
+            text: Some(Rc::new(TjsText {
+                hash: Cell::new(0),
+                num_tag: Cell::new(NUM_UNPARSED),
+                num_bits: Cell::new(0),
+                storage: Storage::Inline {
+                    len: len as u8,
+                    units,
+                },
+            })),
+        }
     }
 
     /// The string of the given code units, cut at the first zero.
@@ -64,7 +264,16 @@ impl TjsString {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(units.len());
-        Self::from_shared(units[..end].to_vec().into_boxed_slice())
+        Self::from_clean_units(&units[..end])
+    }
+
+    /// The string of code units known to contain no zero unit.
+    #[inline]
+    fn from_clean_units(units: &[u16]) -> Self {
+        if units.len() <= INLINE_CAP {
+            return Self::build_inline(units.len(), |dst| dst.copy_from_slice(units));
+        }
+        Self::from_shared(units.to_vec().into_boxed_slice())
     }
 
     /// The string of the given code units, cut at the first zero, taking the
@@ -73,38 +282,53 @@ impl TjsString {
         if let Some(end) = units.iter().position(|&unit| unit == 0) {
             units.truncate(end);
         }
+        if units.len() <= INLINE_CAP {
+            return Self::build_inline(units.len(), |dst| dst.copy_from_slice(&units));
+        }
         Self::from_shared(units.into_boxed_slice())
     }
 
     /// The value of units the caller already owns.
     fn from_shared(units: Box<[u16]>) -> Self {
+        if units.len() <= INLINE_CAP {
+            return Self::build_inline(units.len(), |dst| dst.copy_from_slice(&units));
+        }
         Self {
-            text: Rc::new(TjsText {
-                units,
+            text: Some(Rc::new(TjsText {
                 hash: Cell::new(0),
-            }),
+                num_tag: Cell::new(NUM_UNPARSED),
+                num_bits: Cell::new(0),
+                storage: Storage::Heap(units),
+            })),
         }
     }
 
     /// The number of code units.
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.text.units.len()
+        self.as_utf16().len()
     }
 
     /// Whether the value holds no code units.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.text.units.is_empty()
+        self.as_utf16().is_empty()
     }
 
     /// The code units.
+    #[inline(always)]
     pub fn as_utf16(&self) -> &[u16] {
-        &self.text.units
+        match self.inner() {
+            Some(text) => text.units(),
+            None => &[],
+        }
     }
 
     /// Whether the value is the text `text`, compared by code unit.
     ///
     /// A constant written as UTF-8 is compared with the value's units
     /// directly, so a member lookup does not encode the constant again.
+    #[inline]
     pub fn eq_str(&self, text: &str) -> bool {
         let bytes = text.as_bytes();
         let value = self.as_utf16();
@@ -129,17 +353,64 @@ impl TjsString {
 
     /// The text with the text of `other` after it.
     pub fn concat(&self, other: &Self) -> Self {
+        let left = self.as_utf16();
         if other.is_empty() {
             return self.clone();
         }
-        if self.is_empty() {
+        let right = other.as_utf16();
+        if left.is_empty() {
             return other.clone();
+        }
+        let total = left.len() + right.len();
+        if total <= INLINE_CAP {
+            return Self::build_inline(total, |dst| {
+                dst[..left.len()].copy_from_slice(left);
+                dst[left.len()..].copy_from_slice(right);
+            });
         }
         // neither text holds a zero, so the joined text does not either, and
         // the length is known: the joined text is written once
-        let mut units = Vec::with_capacity(self.len() + other.len());
-        units.extend(self.text.units.iter().copied());
-        units.extend(other.text.units.iter().copied());
+        let mut units = Vec::with_capacity(total);
+        units.extend_from_slice(left);
+        units.extend_from_slice(right);
+        Self::from_shared(units.into_boxed_slice())
+    }
+
+    /// The text with the decimal representation of `value` after it.
+    #[inline]
+    pub fn concat_integer(&self, value: i64) -> Self {
+        let mut buffer = [0u16; 20];
+        let digits = format_integer_units(value, &mut buffer);
+        let left = self.as_utf16();
+        let total = left.len() + digits.len();
+        if total <= INLINE_CAP {
+            return Self::build_inline(total, |dst| {
+                dst[..left.len()].copy_from_slice(left);
+                dst[left.len()..].copy_from_slice(digits);
+            });
+        }
+        let mut units = Vec::with_capacity(total);
+        units.extend_from_slice(left);
+        units.extend_from_slice(digits);
+        Self::from_shared(units.into_boxed_slice())
+    }
+
+    /// The decimal representation of `value` with `other` after it.
+    #[inline]
+    pub fn integer_concat(value: i64, other: &Self) -> Self {
+        let mut buffer = [0u16; 20];
+        let digits = format_integer_units(value, &mut buffer);
+        let right = other.as_utf16();
+        let total = digits.len() + right.len();
+        if total <= INLINE_CAP {
+            return Self::build_inline(total, |dst| {
+                dst[..digits.len()].copy_from_slice(digits);
+                dst[digits.len()..].copy_from_slice(right);
+            });
+        }
+        let mut units = Vec::with_capacity(total);
+        units.extend_from_slice(digits);
+        units.extend_from_slice(right);
         Self::from_shared(units.into_boxed_slice())
     }
 
@@ -149,36 +420,25 @@ impl TjsString {
     /// the code units, and zero for the empty value. It is computed the first
     /// time the value is asked for it and kept from then on, so a text that no
     /// table files under a key never pays for it.
-    #[inline]
+    #[inline(always)]
     pub fn member_hash(&self) -> u32 {
-        let cached = self.text.hash.get();
+        let Some(text) = self.inner() else {
+            return 0;
+        };
+        let cached = text.hash.get();
         if cached != 0 {
             return cached;
         }
-        let hash = hash_units(&self.text.units);
-        self.text.hash.set(hash);
+        let hash = hash_units(text.units());
+        text.hash.set(hash);
         hash
     }
 
     /// The decimal text of an integer, written into a stack buffer.
     fn from_integer(value: i64) -> Self {
-        let negative = value < 0;
-        let mut magnitude = value.unsigned_abs();
         let mut buffer = [0u16; 20];
-        let mut at = buffer.len();
-        loop {
-            at -= 1;
-            buffer[at] = u16::from(b'0') + (magnitude % 10) as u16;
-            magnitude /= 10;
-            if magnitude == 0 {
-                break;
-            }
-        }
-        if negative {
-            at -= 1;
-            buffer[at] = u16::from(b'-');
-        }
-        Self::from_units(&buffer[at..])
+        let digits = format_integer_units(value, &mut buffer);
+        Self::from_clean_units(digits)
     }
 
     /// The text as a script's escape rules write it.
@@ -191,7 +451,7 @@ impl TjsString {
     pub fn escape_c(&self) -> Self {
         let mut units: Vec<u16> = Vec::with_capacity(self.len());
         let mut hexadecimal = false;
-        for &unit in self.text.units.iter() {
+        for &unit in self.as_utf16().iter() {
             if let Some(escape) = control_escape(unit) {
                 units.extend(escape.encode_utf16());
                 hexadecimal = false;
@@ -230,8 +490,41 @@ impl TjsString {
     ///
     /// [`NumberError::NotANumber`] when the text does not begin with a
     /// number.
+    #[inline(always)]
     pub fn to_number(&self) -> Result<Number, NumberError> {
-        number::parse(self.as_utf16()).map(|parsed| parsed.number)
+        let Some(text) = self.inner() else {
+            return Err(NumberError::NotANumber);
+        };
+        match text.num_tag.get() {
+            NUM_INTEGER => Ok(Number::Integer(text.num_bits.get() as i64)),
+            NUM_REAL => Ok(Number::Real(f64::from_bits(text.num_bits.get()))),
+            NUM_NOT_A_NUMBER => Err(NumberError::NotANumber),
+            _ => Self::parse_and_cache_number(text),
+        }
+    }
+
+    /// Parses `text` as a number and caches the result on the immutable record.
+    #[inline(never)]
+    fn parse_and_cache_number(text: &TjsText) -> Result<Number, NumberError> {
+        match number::parse(text.units()) {
+            Ok(parsed) => match parsed.number {
+                Number::Integer(value) => {
+                    text.num_bits.set(value as u64);
+                    text.num_tag.set(NUM_INTEGER);
+                    Ok(Number::Integer(value))
+                }
+                Number::Real(value) => {
+                    text.num_bits.set(value.to_bits());
+                    text.num_tag.set(NUM_REAL);
+                    Ok(Number::Real(value))
+                }
+            },
+            Err(NumberError::NotANumber) => {
+                text.num_tag.set(NUM_NOT_A_NUMBER);
+                Err(NumberError::NotANumber)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The integer this text is read as, with a real truncated toward zero.
@@ -241,9 +534,9 @@ impl TjsString {
     /// [`NumberError::NotANumber`] when the text does not begin with a
     /// number, and [`NumberError::RealOutOfRange`] when it is a real that no
     /// 64-bit integer can hold.
+    #[inline]
     pub fn to_integer(&self) -> Result<i64, NumberError> {
-        let parsed = number::parse(self.as_utf16())?;
-        parsed.number.to_integer()
+        self.to_number()?.to_integer()
     }
 
     /// The real this text is read as.
@@ -252,9 +545,9 @@ impl TjsString {
     ///
     /// [`NumberError::NotANumber`] when the text does not begin with a
     /// number.
+    #[inline]
     pub fn to_real(&self) -> Result<f64, NumberError> {
-        let parsed = number::parse(self.as_utf16())?;
-        Ok(parsed.number.to_real())
+        Ok(self.to_number()?.to_real())
     }
 }
 
@@ -269,14 +562,21 @@ impl From<&str> for TjsString {
         // the first byte that is either not plain ASCII or the zero that
         // ends the text; everything before it is one code unit per byte, so
         // one scan decides between the two routes
-        let end = text
-            .as_bytes()
+        let bytes = text.as_bytes();
+        let end = bytes
             .iter()
             .position(|&byte| byte == 0 || !byte.is_ascii())
-            .unwrap_or(text.len());
-        if end == text.len() || text.as_bytes()[end] == 0 {
+            .unwrap_or(bytes.len());
+        if end == bytes.len() || bytes[end] == 0 {
+            if end <= INLINE_CAP {
+                return Self::build_inline(end, |dst| {
+                    for (slot, &byte) in dst.iter_mut().zip(&bytes[..end]) {
+                        *slot = u16::from(byte);
+                    }
+                });
+            }
             let mut units = Vec::with_capacity(end);
-            units.extend(text.as_bytes()[..end].iter().copied().map(u16::from));
+            units.extend(bytes[..end].iter().copied().map(u16::from));
             return Self::from_shared(units.into_boxed_slice());
         }
         // a character of four bytes is two code units and every other
@@ -320,8 +620,28 @@ impl From<&Number> for TjsString {
 }
 
 impl PartialEq for TjsString {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.as_utf16() == other.as_utf16()
+        match (&self.text, &other.text) {
+            (Some(left), Some(right)) => {
+                if Rc::ptr_eq(left, right) {
+                    return true;
+                }
+                let left_units = left.units();
+                let right_units = right.units();
+                if left_units.len() != right_units.len() {
+                    return false;
+                }
+                let left_hash = left.hash.get();
+                let right_hash = right.hash.get();
+                if left_hash != 0 && right_hash != 0 && left_hash != right_hash {
+                    return false;
+                }
+                left_units == right_units
+            }
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -348,14 +668,20 @@ impl Ord for TjsString {
 
 impl fmt::Display for TjsString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&String::from_utf16_lossy(&self.text.units))
+        for unit in char::decode_utf16(self.as_utf16().iter().copied()) {
+            match unit {
+                Ok(character) => formatter.write_char(character)?,
+                Err(_) => formatter.write_char('\u{fffd}')?,
+            }
+        }
+        Ok(())
     }
 }
 
 impl fmt::Debug for TjsString {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("\"")?;
-        for unit in char::decode_utf16(self.text.units.iter().copied()) {
+        for unit in char::decode_utf16(self.as_utf16().iter().copied()) {
             match unit {
                 Ok(character) => {
                     for escaped in character.escape_debug() {

@@ -23,27 +23,6 @@ macro_rules! mp_get_real {
     };
 }
 
-/// Generate a property getter for a member that holds a TJS array.
-///
-/// The closure returns the array's entries, or `None` when the member holds
-/// no value.
-#[macro_export]
-macro_rules! mp_get_value_array {
-    ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::get_value_array::<$ty>(
-                engine, instance, out, out_error, $f,
-            )
-        }
-    };
-}
-
 /// Generate a `f64` property setter.
 #[macro_export]
 macro_rules! mp_set_real {
@@ -170,42 +149,6 @@ macro_rules! mp_set_string {
     };
 }
 
-/// Generate a retained-value property getter.
-#[macro_export]
-macro_rules! mp_get_variant {
-    ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::get_variant::<$ty>(
-                engine, instance, out, out_error, $f,
-            )
-        }
-    };
-}
-
-/// Generate a raw-variant property setter.
-#[macro_export]
-macro_rules! mp_set_variant {
-    ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            value: *const ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::set_variant_member::<$ty>(
-                engine, instance, value, out_error, $f,
-            )
-        }
-    };
-}
-
 /// Generate a `void`-returning instance method.
 #[macro_export]
 macro_rules! mp_method_void {
@@ -300,26 +243,6 @@ macro_rules! mp_method_string {
             _objthis: *mut ::std::ffi::c_void,
         ) -> ::std::os::raw::c_int {
             $crate::natives::plugins::motion_player::helpers::method_string::<$ty>(
-                engine, instance, argc, argv, out, out_error, $f,
-            )
-        }
-    };
-}
-
-/// Generate a retained-value-returning instance method.
-#[macro_export]
-macro_rules! mp_method_variant {
-    ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            argc: ::std::os::raw::c_int,
-            argv: *const ::tjs::Value,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::method_variant::<$ty>(
                 engine, instance, argc, argv, out, out_error, $f,
             )
         }

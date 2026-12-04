@@ -7,13 +7,21 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::rc::Rc;
 use std::slice;
 
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::object::Dispatch;
+use tjs::vm::runtime::variant::Closure;
 use tjs::{
-    DetachedValue, NativeObjThisMethod, NativeObjThisMethodDef, NativeObjThisProperty,
-    NativeObjThisPropertyDef, Tjs2Engine, VAL_INTEGER, VAL_NULL, VAL_OCTET, VAL_VOID, Value,
+    DetachedValue, NativeInstanceMethodFn, NativeInstancePropertyGetFn,
+    NativeInstancePropertySetFn, NativeMethodFn, NativeObjThisMethod, NativeObjThisMethodDef,
+    NativeObjThisMethodFn, NativeObjThisProperty, NativeObjThisPropertyDef, ObjectError,
+    Tjs2Engine, Tjs2ValueId, TjsValue, VAL_ARRAY, VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_OCTET,
+    VAL_REAL, VAL_RETAINED, VAL_STRING, VAL_VOID, Value, Variant, native_seam, tjs2_free_string,
     tjs2_malloc,
 };
+use tjs::{NativePropertyGetFn, NativePropertySetFn};
 
 use crate::{CompatCtx, CompatServices};
 
@@ -35,17 +43,6 @@ pub(crate) unsafe fn args<'a>(argv: *const Value, argc: c_int) -> &'a [Value] {
     unsafe { slice::from_raw_parts(argv, argc as usize) }
 }
 
-/// View a native callback's `argc`/`argv` for the duration of the call.
-///
-/// The slice is only valid while the callback runs; this safe form exists so
-/// a callback does not repeat the pointer contract, and callers must not let
-/// the slice escape the call.
-pub(crate) fn callback_args(argv: *const Value, argc: c_int) -> &'static [Value] {
-    // SAFETY: the callback trampoline passes `argc` valid `Value`s in `argv`
-    // that stay valid for the callback, and the slice is used only there.
-    unsafe { args(argv, argc) }
-}
-
 /// Whether a retained script object is still valid and may be dispatched to.
 ///
 /// A callback value whose object was invalidated is never dispatched to: it
@@ -64,31 +61,6 @@ pub(crate) fn value_ref(value: *const Value) -> &'static Value {
     // trampoline with a non-null `Value` valid for the callback, and the
     // borrow is used only inside it.
     unsafe { &*value }
-}
-
-/// Recover the mutable native payload a callback received.
-///
-/// Returns `None` for a null instance pointer, which the trampoline only
-/// passes when the object has no payload.
-pub(crate) fn inst_mut<T>(instance: *mut c_void) -> Option<&'static mut T> {
-    if instance.is_null() {
-        return None;
-    }
-    // SAFETY: the VM passes each callback the live native payload it allocated
-    // for the script object, valid for the call.
-    Some(unsafe { &mut *(instance as *mut T) })
-}
-
-/// Recover the shared native payload a callback received.
-///
-/// See [`inst_mut`] for the null case and the payload contract.
-pub(crate) fn inst_ref<T>(instance: *mut c_void) -> Option<&'static T> {
-    if instance.is_null() {
-        return None;
-    }
-    // SAFETY: the VM passes each callback the live native payload it allocated
-    // for the script object, valid for the call.
-    Some(unsafe { &*(instance as *const T) })
 }
 
 /// Borrow an L2 object the host attached for the binding's lifetime.
@@ -166,65 +138,9 @@ pub(crate) fn set_int(out: *mut Value, value: i64) {
     }
 }
 
-/// Scratch buffer for an octet result. The trampoline copies the bytes after
-/// the callback returns, so the buffer lives in the per-engine services.
-#[derive(Default)]
-pub(crate) struct OctetScratch(Vec<u8>);
-
-/// Write raw bytes into a native callback's out slot as a TJS octet.
-pub(crate) fn set_octet(
-    out: *mut Value,
-    services: &CompatServices,
-    bytes: &[u8],
-) -> Result<(), String> {
-    let length = c_int::try_from(bytes.len())
-        .map_err(|_| format!("octet result is too long: {} bytes", bytes.len()))?;
-    if out.is_null() {
-        return Ok(());
-    }
-    let mut scratch = services.state::<OctetScratch>();
-    scratch.0.clear();
-    scratch.0.extend_from_slice(bytes);
-    let pointer = scratch.0.as_ptr() as *const c_char;
-    drop(scratch);
-    // SAFETY: `out` is a valid result slot and the scratch buffer outlives
-    // the callback (the trampoline copies the octet before it returns).
-    unsafe {
-        (*out).ty = VAL_OCTET;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = pointer;
-        (*out).array = ptr::null();
-        (*out).array_count = length;
-        (*out).retained = 0;
-    }
-    Ok(())
-}
-
 /// Write a boolean result as a TJS integer (`true` = 1, `false` = 0).
 pub(crate) fn set_bool(out: *mut Value, value: bool) {
     set_int(out, i64::from(value));
-}
-
-/// Write TJS `null` into a native callback's out slot.
-///
-/// TJS `null` is an object value with no object pointer, and the C ABI
-/// carries it as `VAL_NULL`: the VM turns it into exactly that value, so no
-/// script has to be compiled to produce it.
-pub(crate) fn set_null(out: *mut Value) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_NULL;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
 }
 
 /// Set the native callback error slot and return the non-zero status code.
@@ -361,4 +277,514 @@ pub(crate) fn test_vm_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The one carrier from a compat `extern "C"` member to the Rust member table.
+///
+/// Every migrated class uses this adapter: the member table is owned by
+/// `NativeClass`, and these callbacks are the implementations that table
+/// reaches. No class keeps a second table of its own.
+pub(crate) fn method<P: 'static>(
+    engine: *mut c_void,
+    f: NativeInstanceMethodFn,
+) -> native_seam::MemberFn {
+    native_seam::instance(move |payload: &mut P, arguments, _objthis| {
+        let mut stored: Vec<CString> = Vec::new();
+        let values = match variant_values(arguments, &mut stored) {
+            Ok(values) => values,
+            Err(error) => return Err(error),
+        };
+        invoke(engine, f, payload as *mut P as *mut c_void, &values)
+    })
+}
+
+/// The getter half of the same carrier.
+pub(crate) fn getter<P: 'static>(
+    engine: *mut c_void,
+    f: NativeInstancePropertyGetFn,
+) -> native_seam::MemberFn {
+    native_seam::property::<P>(
+        move |payload| invoke_get(engine, f, payload as *const P as *mut c_void),
+        None::<fn(&mut P, &Variant) -> Result<Variant, ObjectError>>,
+        not_served,
+    )
+}
+
+/// Fills the C argument array from a Rust member call.
+fn variant_values(
+    arguments: &[Variant],
+    stored: &mut Vec<CString>,
+) -> Result<Vec<Value>, ObjectError> {
+    arguments
+        .iter()
+        .map(|value| variant_value(value, stored))
+        .collect()
+}
+
+fn variant_value(value: &Variant, stored: &mut Vec<CString>) -> Result<Value, ObjectError> {
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    match value {
+        Variant::Void => {}
+        Variant::Integer(number) => {
+            out.ty = VAL_INTEGER;
+            out.integer = *number;
+        }
+        Variant::Real(number) => {
+            out.ty = VAL_REAL;
+            out.real = *number;
+        }
+        Variant::String(text) => {
+            let text = CString::new(String::from_utf16_lossy(text.as_utf16()))
+                .map_err(|_| ObjectError::InvalidType)?;
+            out.ty = VAL_STRING;
+            out.string = text.as_ptr();
+            stored.push(text);
+        }
+        Variant::Octet(bytes) => {
+            out.ty = VAL_OCTET;
+            out.string = bytes.as_slice().as_ptr() as *const c_char;
+            out.array_count = c_int::try_from(bytes.len()).map_err(|_| ObjectError::InvalidType)?;
+        }
+        Variant::Object(_) => return Err(ObjectError::InvalidType),
+    }
+    Ok(out)
+}
+
+fn blank() -> Value {
+    Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    }
+}
+
+fn result(out: Value, error: *mut c_char) -> Result<Variant, ObjectError> {
+    if !error.is_null() {
+        // SAFETY: the callback wrote a malloc-compatible string in its error
+        // slot; this adapter is its only owner after the callback returned.
+        let message = unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: the callback's error slot holds a NUL-terminated message
+        // allocated with `tjs2_malloc`, handed to this caller by the callback
+        // convention; `message` now owns a copy of its bytes, and each invoke
+        // passes its error slot to `result` exactly once, so `tjs2_free_string`
+        // (the matching `free`) is the only release of this pointer on this path.
+        unsafe { tjs2_free_string(error) };
+        return Err(ObjectError::Engine(
+            tjs::vm::runtime::string::TjsString::from(message),
+        ));
+    }
+    match out.ty {
+        VAL_VOID => Ok(Variant::Void),
+        VAL_INTEGER => Ok(Variant::Integer(out.integer)),
+        VAL_REAL => Ok(Variant::Real(out.real)),
+        VAL_STRING => {
+            // SAFETY: a string result is NUL-terminated and owned by the
+            // callback until this adapter reads it.
+            let text = unsafe { CStr::from_ptr(out.string) }
+                .to_string_lossy()
+                .into_owned();
+            Ok(Variant::String(tjs::vm::runtime::string::TjsString::from(
+                text,
+            )))
+        }
+        _ => Err(ObjectError::InvalidType),
+    }
+}
+
+fn invoke(
+    engine: *mut c_void,
+    f: NativeInstanceMethodFn,
+    instance: *mut c_void,
+    values: &[Value],
+) -> Result<Variant, ObjectError> {
+    let mut out = blank();
+    let mut error = ptr::null_mut();
+    // SAFETY: the values live for the call and the out/error slots are local.
+    let rc = f(
+        engine,
+        instance,
+        c_int::try_from(values.len()).map_err(|_| ObjectError::ParameterCount)?,
+        values.as_ptr(),
+        &mut out,
+        &mut error,
+        ptr::null_mut(),
+    );
+    if rc != 0 && error.is_null() {
+        return Err(ObjectError::CallNotServed);
+    }
+    result(out, error)
+}
+
+fn invoke_get(
+    engine: *mut c_void,
+    f: NativeInstancePropertyGetFn,
+    instance: *mut c_void,
+) -> Result<Variant, ObjectError> {
+    let mut out = blank();
+    let mut error = ptr::null_mut();
+    // SAFETY: the out/error slots are local and live for the call.
+    let rc = f(engine, instance, &mut out, &mut error, ptr::null_mut());
+    if rc != 0 && error.is_null() {
+        return Err(ObjectError::CallNotServed);
+    }
+    result(out, error)
+}
+
+fn invoke_set(
+    engine: *mut c_void,
+    f: NativeInstancePropertySetFn,
+    instance: *mut c_void,
+    value: &Value,
+) -> Result<Variant, ObjectError> {
+    let mut error = ptr::null_mut();
+    // SAFETY: the value is a local `Value` that lives for the call.
+    let rc = f(engine, instance, value, &mut error, ptr::null_mut());
+    if !error.is_null() {
+        return result(blank(), error);
+    }
+    if rc != 0 {
+        return Err(ObjectError::CallNotServed);
+    }
+    Ok(Variant::Void)
+}
+
+/// Read one compat property callback with an already-resolved payload pointer.
+pub(crate) fn get_body(
+    engine: *mut c_void,
+    f: NativeInstancePropertyGetFn,
+    instance: *mut c_void,
+) -> Result<Variant, ObjectError> {
+    invoke_get(engine, f, instance)
+}
+
+/// Write one compat property callback with an already-resolved payload pointer.
+pub(crate) fn set_body(
+    engine: *mut c_void,
+    f: NativeInstancePropertySetFn,
+    instance: *mut c_void,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let mut stored: Vec<CString> = Vec::new();
+    let value = variant_value(value, &mut stored)?;
+    invoke_set(engine, f, instance, &value)
+}
+
+/// The class-object write answer for an instance property.
+fn not_served() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// Invoke a C-ABI static method callback from a Rust member table.
+pub(crate) fn invoke_static_c_abi(
+    engine: *mut c_void,
+    f: NativeMethodFn,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = crate::natives::system::resolve(engine).ok_or_else(|| {
+        ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(
+            "compat context is not bound",
+        ))
+    })?;
+    let host = resolved.engine();
+    let ctx = resolved.ctx();
+    // SAFETY: `resolve` only succeeds for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let globals = services.script_globals();
+    let mut stored_strings = Vec::new();
+    let mut stored_retained = Vec::new();
+    let values = c_abi_values(
+        host,
+        &globals,
+        arguments,
+        &mut stored_strings,
+        &mut stored_retained,
+    )?;
+    let mut out = blank();
+    let mut error = ptr::null_mut();
+    let rc = f(
+        engine,
+        c_int::try_from(values.len()).map_err(|_| ObjectError::ParameterCount)?,
+        if values.is_empty() {
+            ptr::null()
+        } else {
+            values.as_ptr()
+        },
+        &mut out,
+        &mut error,
+    );
+    drop(stored_retained);
+    drop(stored_strings);
+    if rc != 0 && error.is_null() {
+        return Err(ObjectError::CallNotServed);
+    }
+    c_abi_result(host, out, error)
+}
+
+/// Invoke a C-ABI `objthis` static method callback from a Rust member table.
+pub(crate) fn invoke_static_objthis_c_abi(
+    engine: *mut c_void,
+    f: NativeObjThisMethodFn,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let resolved = crate::natives::system::resolve(engine).ok_or_else(|| {
+        ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(
+            "compat context is not bound",
+        ))
+    })?;
+    let host = resolved.engine();
+    let ctx = resolved.ctx();
+    // SAFETY: `resolve` only succeeds for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let globals = services.script_globals();
+    let mut stored_strings = Vec::new();
+    let mut stored_retained = Vec::new();
+    let values = c_abi_values(
+        host,
+        &globals,
+        arguments,
+        &mut stored_strings,
+        &mut stored_retained,
+    )?;
+    let objthis_ptr = objthis
+        .and_then(|obj| obj.engine_id())
+        .map_or(ptr::null_mut(), |id| id.as_ptr());
+    let mut out = blank();
+    let mut error = ptr::null_mut();
+    let rc = f(
+        engine,
+        objthis_ptr,
+        c_int::try_from(values.len()).map_err(|_| ObjectError::ParameterCount)?,
+        if values.is_empty() {
+            ptr::null()
+        } else {
+            values.as_ptr()
+        },
+        &mut out,
+        &mut error,
+    );
+    drop(stored_retained);
+    drop(stored_strings);
+    if rc != 0 && error.is_null() {
+        return Err(ObjectError::CallNotServed);
+    }
+    c_abi_result(host, out, error)
+}
+
+/// Read a C-ABI static property getter from a Rust member table.
+pub(crate) fn invoke_static_get_c_abi(
+    engine: *mut c_void,
+    f: NativePropertyGetFn,
+) -> Result<Variant, ObjectError> {
+    let resolved = crate::natives::system::resolve(engine).ok_or_else(|| {
+        ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(
+            "compat context is not bound",
+        ))
+    })?;
+    let host = resolved.engine();
+    let mut out = blank();
+    let mut error = ptr::null_mut();
+    let rc = f(engine, &mut out, &mut error);
+    if rc != 0 && error.is_null() {
+        return Err(ObjectError::CallNotServed);
+    }
+    c_abi_result(host, out, error)
+}
+
+/// Write a C-ABI static property setter from a Rust member table.
+pub(crate) fn invoke_static_set_c_abi(
+    engine: *mut c_void,
+    f: NativePropertySetFn,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let resolved = crate::natives::system::resolve(engine).ok_or_else(|| {
+        ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(
+            "compat context is not bound",
+        ))
+    })?;
+    let host = resolved.engine();
+    let ctx = resolved.ctx();
+    // SAFETY: `resolve` only succeeds for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let globals = services.script_globals();
+    let mut stored_strings = Vec::new();
+    let mut stored_retained = Vec::new();
+    let values = c_abi_values(
+        host,
+        &globals,
+        std::slice::from_ref(value),
+        &mut stored_strings,
+        &mut stored_retained,
+    )?;
+    let mut error = ptr::null_mut();
+    let rc = f(engine, &values[0], &mut error);
+    drop(stored_retained);
+    drop(stored_strings);
+    if !error.is_null() {
+        return c_abi_result(host, blank(), error);
+    }
+    if rc != 0 {
+        return Err(ObjectError::CallNotServed);
+    }
+    Ok(Variant::Void)
+}
+
+fn c_abi_values(
+    host: &Tjs2Engine,
+    globals: &tjs::vm::runtime::bridge::SharedGlobals,
+    arguments: &[Variant],
+    stored_strings: &mut Vec<CString>,
+    stored_retained: &mut Vec<DetachedValue>,
+) -> Result<Vec<Value>, ObjectError> {
+    let mut values = Vec::with_capacity(arguments.len());
+    for value in arguments {
+        let mut out = blank();
+        match value {
+            Variant::Void => {}
+            Variant::Integer(number) => {
+                out.ty = VAL_INTEGER;
+                out.integer = *number;
+            }
+            Variant::Real(number) => {
+                out.ty = VAL_REAL;
+                out.real = *number;
+            }
+            Variant::String(text) => {
+                let text = CString::new(String::from_utf16_lossy(text.as_utf16()))
+                    .map_err(|_| ObjectError::InvalidType)?;
+                out.ty = VAL_STRING;
+                out.string = text.as_ptr();
+                stored_strings.push(text);
+            }
+            Variant::Octet(bytes) => {
+                out.ty = VAL_OCTET;
+                out.string = bytes.as_slice().as_ptr() as *const c_char;
+                out.array_count =
+                    c_int::try_from(bytes.len()).map_err(|_| ObjectError::InvalidType)?;
+            }
+            Variant::Object(closure) => match closure.object() {
+                None => {
+                    out.ty = VAL_NULL;
+                }
+                Some(object) => {
+                    let id = match object.engine_id() {
+                        Some(id) => id,
+                        None => {
+                            let retained = retain_host_object(host, object, globals)?;
+                            let id = retained.raw_id();
+                            stored_retained.push(retained);
+                            id
+                        }
+                    };
+                    let ctx_ptr = match closure.objthis() {
+                        Some(ctx_obj) => match ctx_obj.engine_id() {
+                            Some(ctx_id) => ctx_id.as_ptr() as *const *const c_char,
+                            None => {
+                                let retained = retain_host_object(host, ctx_obj, globals)?;
+                                let ptr = retained.raw_id().as_ptr() as *const *const c_char;
+                                stored_retained.push(retained);
+                                ptr
+                            }
+                        },
+                        None => ptr::null(),
+                    };
+                    out.ty = VAL_OBJECT;
+                    out.retained = id.as_ptr() as usize;
+                    out.array = ctx_ptr;
+                }
+            },
+        }
+        values.push(out);
+    }
+    Ok(values)
+}
+
+fn c_abi_result(host: &Tjs2Engine, out: Value, error: *mut c_char) -> Result<Variant, ObjectError> {
+    if !error.is_null() {
+        // SAFETY: the callback wrote a malloc-compatible string in its error slot.
+        let message = unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `tjs2_free_string` releases the callback's error string.
+        unsafe { tjs2_free_string(error) };
+        return Err(ObjectError::Engine(
+            tjs::vm::runtime::string::TjsString::from(message),
+        ));
+    }
+    match out.ty {
+        VAL_VOID => Ok(Variant::Void),
+        VAL_NULL => Ok(Variant::Object(Closure::null())),
+        VAL_INTEGER => Ok(Variant::Integer(out.integer)),
+        VAL_REAL => Ok(Variant::Real(out.real)),
+        VAL_STRING => {
+            if out.string.is_null() {
+                return Ok(Variant::String(tjs::vm::runtime::string::TjsString::new()));
+            }
+            // SAFETY: a string result is NUL-terminated and owned by the callback until read.
+            let text = unsafe { CStr::from_ptr(out.string) }
+                .to_string_lossy()
+                .into_owned();
+            Ok(Variant::String(tjs::vm::runtime::string::TjsString::from(
+                text,
+            )))
+        }
+        VAL_OCTET => {
+            let len = usize::try_from(out.array_count).map_err(|_| ObjectError::InvalidType)?;
+            let bytes = if len == 0 || out.string.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: the callback's octet scratch stays live until the next call.
+                unsafe { slice::from_raw_parts(out.string as *const u8, len) }.to_vec()
+            };
+            Ok(Variant::Octet(tjs::vm::runtime::octet::Octet::from(bytes)))
+        }
+        VAL_ARRAY => {
+            let count = usize::try_from(out.array_count).map_err(|_| ObjectError::InvalidType)?;
+            let mut items = Vec::with_capacity(count);
+            if count > 0 && !out.array.is_null() {
+                // SAFETY: the callback's array scratch holds `count` NUL-terminated pointers.
+                let ptrs = unsafe { slice::from_raw_parts(out.array, count) };
+                for &ptr in ptrs {
+                    let s = if ptr.is_null() {
+                        String::new()
+                    } else {
+                        // SAFETY: each element is a NUL-terminated string.
+                        unsafe { CStr::from_ptr(ptr) }
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    items.push(TjsValue::String(s));
+                }
+            }
+            let array = crate::natives::construct::array_of(host, &items)
+                .map_err(|e| ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(e)))?;
+            let handle = CHandle::new(Rc::new(host.share()), array)?;
+            Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+        }
+        VAL_RETAINED => {
+            let Some(retained) = std::num::NonZeroUsize::new(out.retained) else {
+                return Ok(Variant::Object(Closure::null()));
+            };
+            let id = Tjs2ValueId::from(retained.get() as *mut c_void);
+            // SAFETY: `VAL_RETAINED` transfers ownership of the retention to us.
+            let detached = unsafe { host.adopt_retained(id) };
+            let handle = CHandle::new(Rc::new(host.share()), detached)?;
+            Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+        }
+        _ => Err(ObjectError::InvalidType),
+    }
 }

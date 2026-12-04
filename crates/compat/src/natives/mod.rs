@@ -25,6 +25,7 @@ pub mod input;
 pub mod kag;
 pub mod menu_item;
 pub mod plugins;
+pub(crate) mod point;
 pub mod rect;
 pub mod scripts;
 pub mod sound;

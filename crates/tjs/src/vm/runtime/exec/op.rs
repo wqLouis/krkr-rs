@@ -37,15 +37,14 @@ use crate::vm::runtime::number::Number;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Variant, VariantError};
 
-/// The value of `left op right`, written into `out`, with `op` naming the
-/// operator.
+/// The value of `left op right`, written into `out`, with `operator` naming
+/// the operator.
 ///
-/// Every rule here is the language's; a pair the language has no operation for
-/// is a [`Raise`], never a fabricated value.
-///
-/// A sum of two numbers is answered here, so an instruction that keeps a total
-/// in a register reads the tags and writes the sum into the register itself.
-/// Every other pair is [`apply_rule`]'s.
+/// The operand kinds are inspected here, where the instruction has them: a
+/// pair of numbers is written straight into the destination, and a pair that
+/// needs a conversion keeps the variant's rule. Every rule here is the
+/// language's; a pair the language has no operation for is a [`Raise`], never
+/// a fabricated value.
 ///
 /// `out` must not be either operand: a rule reads both before it writes. A
 /// caller whose destination is an operand reads that operand into a place of
@@ -57,10 +56,22 @@ pub fn apply_into(
     right: &Variant,
     out: &mut Variant,
 ) -> Result<(), Unwind> {
-    if operator == Operator::Add && left.add_numbers(right, out) {
-        return Ok(());
+    match operator {
+        Operator::LOr | Operator::LAnd | Operator::Sr => apply_rule(operator, left, right, out),
+        Operator::Add => left.add_into(right, out).map_err(refused_conversion),
+        Operator::Sub => left.subtract_into(right, out).map_err(refused_conversion),
+        Operator::Mul => left.multiply_into(right, out).map_err(refused_conversion),
+        Operator::Div => left.divide_into(right, out).map_err(refused_conversion),
+        Operator::IDiv => left.idivide_into(right, out).map_err(refused_conversion),
+        Operator::Mod => left.remainder_into(right, out).map_err(refused_conversion),
+        Operator::BOr => left.bit_or_into(right, out).map_err(refused_conversion),
+        Operator::BXor => left.bit_xor_into(right, out).map_err(refused_conversion),
+        Operator::BAnd => left.bit_and_into(right, out).map_err(refused_conversion),
+        Operator::Sar => left
+            .shift_right_into(right, out)
+            .map_err(refused_conversion),
+        Operator::Sal => left.shift_left_into(right, out).map_err(refused_conversion),
     }
-    apply_rule(operator, left, right, out)
 }
 
 /// The value of `left op right`, for a caller that keeps the answer rather than
@@ -72,7 +83,9 @@ pub fn apply(operator: Operator, left: &Variant, right: &Variant) -> Result<Vari
     Ok(answer)
 }
 
-/// Every operator's rule, for the pairs a sum of two numbers does not answer.
+/// Every operator's rule, for the pairs the inline operand checks do not
+/// answer.
+#[cold]
 #[inline(never)]
 fn apply_rule(
     operator: Operator,
@@ -310,6 +323,8 @@ fn remainder(left: &Variant, right: &Variant) -> Result<Variant, Unwind> {
 /// A refused conversion carries the operand it was asked of, so the raise quotes
 /// the value that could not convert and the instruction names no operand of its
 /// own.
+#[cold]
+#[inline(never)]
 pub fn refused_conversion(error: VariantError) -> Unwind {
     match error {
         VariantError::Convert { to, value } => {
@@ -399,7 +414,7 @@ mod tests {
 
         let engine = Tjs2Engine::new().expect("the Rust engine starts");
         let rust = engine
-            .exec_script_rust(script, "real_integer_conversion")
+            .exec_script(script, "real_integer_conversion")
             .map_err(|error| error.to_string());
         assert_eq!(rust, compiled, "the Rust executor's live answer");
         compiled

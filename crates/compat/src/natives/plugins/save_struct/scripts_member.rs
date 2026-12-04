@@ -39,16 +39,18 @@
 #![allow(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
-use tjs::{
-    DetachedValue, MemberRead, NativeObjThisMethodDef, RetainedValue, Tjs2Engine, Tjs2ValueId,
-    TjsValue, VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_OCTET, VAL_REAL, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::native_seam;
+use tjs::vm::runtime::bridge::{SharedGlobals, retain_host_object};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{DetachedValue, MemberRead, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
-use super::super::super::system::{resolve, set_string_out, try_value_as_i64};
-use crate::native_util::{args, report_error, value_as_string};
+use super::super::super::system::resolve;
 use crate::natives::scripts::{run_text, script_options};
 use crate::{CompatCtx, CompatError};
 
@@ -735,116 +737,88 @@ impl<'a> Tokens<'a> {
 // The member
 // ---------------------------------------------------------------------------
 
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
 /// `Scripts.toStructString(target [, newline [, option]])`.
 ///
 /// The member serializes the target into the plugin's second text form.
-extern "C" fn scripts_to_struct_string(
+fn scripts_to_struct_string(
     engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(target) = arguments.first() else {
-        return report_error(out_error, "Scripts.toStructString requires 1 argument");
+        return Err(engine_error("Scripts.toStructString requires 1 argument"));
     };
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.toStructString: compat context is not bound",
-        );
+        ));
     };
     let newline = match arguments.get(1) {
-        Some(value) => match try_value_as_i64(value) {
-            Ok(value) => value,
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("Scripts.toStructString: newline: {error}"),
-                );
-            }
-        },
+        Some(value) => value
+            .to_integer()
+            .map_err(|error| engine_error(format!("Scripts.toStructString: newline: {error}")))?,
         // The newline defaults to the selector `1`, which is LF.
         None => 1,
     };
     let option = match arguments.get(2) {
-        Some(value) => match try_value_as_i64(value) {
-            Ok(value) => value,
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("Scripts.toStructString: option: {error}"),
-                );
-            }
-        },
+        Some(value) => value
+            .to_integer()
+            .map_err(|error| engine_error(format!("Scripts.toStructString: option: {error}")))?,
         None => 0,
     };
     if option & SSO_HIDDEN != 0 {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.toStructString: the hidden-member option (8) is not supported: the \
              engine's member enumeration does not report the hidden members",
-        );
+        ));
     }
     let options = Options::new(newline, option);
     let ctx = resolved.ctx();
     // SAFETY: `ctx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    let namespace = {
-        let state = services.state::<ScriptsState>();
-        state.namespace
-    };
+    let namespace = services.state::<ScriptsState>().namespace;
     let Some(namespace) = namespace else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.toStructString: the traversal helper is not installed",
-        );
+        ));
     };
-    match serialize(resolved.engine(), namespace, target, &options) {
-        Ok(text) => {
-            set_string_out(&ctx, out, &text);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.toStructString: {error}")),
-    }
+    let globals = services.script_globals();
+    let text = serialize(resolved.engine(), namespace, target, &options, &globals)
+        .map_err(|error| engine_error(format!("Scripts.toStructString: {error}")))?;
+    Ok(Variant::String(TjsString::from(text)))
 }
 
 /// Serialize the target into the text form.
 fn serialize(
     engine: &Tjs2Engine,
     namespace: Tjs2ValueId,
-    target: &Value,
+    target: &Variant,
     options: &Options,
+    globals: &SharedGlobals,
 ) -> Result<String, String> {
     let mut text = String::new();
-    match target.ty {
-        VAL_VOID => text.push_str("void"),
-        VAL_NULL => text.push_str("null"),
-        VAL_INTEGER => {
+    match target {
+        Variant::Void => text.push_str("void"),
+        Variant::Integer(value) => {
             write_type_prefix(&mut text, options, "int ");
-            text.push_str(&target.integer.to_string());
+            text.push_str(&value.to_string());
         }
-        VAL_REAL => {
+        Variant::Real(value) => {
             write_type_prefix(&mut text, options, "real ");
-            text.push_str(&real_expression_text(target.real));
+            text.push_str(&real_expression_text(*value));
         }
-        VAL_STRING => text.push_str(&quote_c(&value_as_string(target))),
-        VAL_OCTET => {
-            // SAFETY: the bytes are owned by the VM and valid for the call.
-            let bytes = match unsafe { target.octet_bytes() } {
-                Some(bytes) => bytes,
-                None => &[],
-            };
-            text.push_str(&octet_text(bytes));
-        }
-        VAL_OBJECT => {
-            let node = read_target(engine, namespace, target)?;
-            write_node(&mut text, &node, options, 0);
-        }
-        other => return Err(format!("the value of type {other} cannot be serialized")),
+        Variant::String(value) => text.push_str(&quote_c(&value.to_string())),
+        Variant::Octet(bytes) => text.push_str(&octet_text(bytes.as_slice())),
+        Variant::Object(closure) => match closure.object() {
+            None => text.push_str("null"),
+            Some(object) => {
+                let node = read_target(engine, namespace, object, globals)?;
+                write_node(&mut text, &node, options, 0);
+            }
+        },
     }
     Ok(text)
 }
@@ -853,13 +827,21 @@ fn serialize(
 fn read_target(
     engine: &Tjs2Engine,
     namespace: Tjs2ValueId,
-    target: &Value,
+    object: &std::rc::Rc<dyn tjs::vm::runtime::object::Dispatch>,
+    globals: &SharedGlobals,
 ) -> Result<Node, String> {
-    let object = engine.retain_object_arg(target)?;
+    let retained;
+    let id = match object.engine_id() {
+        Some(id) => id,
+        None => {
+            retained = retain_host_object(engine, object, globals).map_err(|e| e.to_string())?;
+            retained.raw_id()
+        }
+    };
     let stream = engine.call_member(
         namespace,
         TREE_MEMBER,
-        &[TjsValue::Retained(object.raw_id().as_ptr() as u64)],
+        &[TjsValue::Retained(id.as_ptr() as u64)],
     )?;
     let array = engine.retain_value_detached(&stream)?;
     let mut tokens = Tokens::new(engine, &array);
@@ -875,12 +857,13 @@ pub(crate) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
     engine
-        .exec_script_rust(HELPER_SCRIPT, "saveStruct")
+        .exec_script(HELPER_SCRIPT, "saveStruct")
         .map_err(|error| {
             CompatError::Register(format!(
                 "saveStruct: could not install the traversal helper: {error}"
             ))
         })?;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let globals = unsafe { ctx.services() }.script_globals();
     let namespace = match run_text(
         engine,
@@ -925,16 +908,18 @@ pub(crate) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
     unsafe { ctx.services() }.state::<ScriptsState>().namespace = Some(namespace);
 
-    crate::native_util::register_builtin_static_members(
-        engine,
+    let raw = engine.raw() as *mut c_void;
+    registry::add_member(
+        &globals,
         "Scripts",
-        &[NativeObjThisMethodDef {
-            name: "toStructString",
-            f: scripts_to_struct_string,
-        }],
-        &[],
+        "toStructString",
+        native_seam::static_member(move |_class, arguments, _objthis| {
+            scripts_to_struct_string(raw, arguments)
+        }),
     )
-    .map_err(CompatError::Register)?;
+    .map_err(|error| {
+        CompatError::Register(format!("saveStruct: Scripts.toStructString: {error}"))
+    })?;
 
     Ok(())
 }

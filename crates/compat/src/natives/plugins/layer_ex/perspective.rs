@@ -21,14 +21,19 @@
 //! source rectangle is `[sleft, sleft+swidth) x [stop, stop+sheight)`.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
 use crate::engine_api::{BitmapState, layer_ops};
-use tjs::{NativeObjThisMethodDef, Tjs2Engine, VAL_OBJECT, Value};
+use tjs::Tjs2Engine;
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use super::{bound, layer_from_objthis, scene_mut};
-use crate::CompatCtx;
-use crate::native_util::{args, report_error, set_void};
+use super::{argument_id, bound, engine_error, loose_real, object_of, scene_mut};
+use crate::native_util::services;
+use crate::natives::visual::LayerInst;
+use crate::{CompatCtx, CompatError};
 
 // ---------------------------------------------------------------------------
 // Projective sampling
@@ -256,42 +261,28 @@ fn perspective_blit(
 // Shared implementation
 // ---------------------------------------------------------------------------
 
-/// The reference `AsReal` conversion (`reference/cpp/core/tjs2/tjsVariant.h:
-/// 947-966`) for the twelve scalar coordinates of `PerspectiveCopy_GL`
-/// (`reference/cpp/plugins/layerExPerspective.cpp:181-199`): `void`/strings
-/// coerce, objects and octets raise a conversion error instead of silently
-/// coercing to 0.
-fn strict_real(value: &Value) -> Result<f64, String> {
-    match value.ty {
-        tjs::VAL_INTEGER | tjs::VAL_REAL | tjs::VAL_STRING | tjs::VAL_VOID => {
-            Ok(super::value_as_f64(value))
+/// The `AsReal` conversion for the twelve scalar coordinates: `void` and
+/// strings coerce, objects and octets raise a conversion error instead of
+/// silently coercing to 0.
+fn strict_real(value: &Variant) -> Result<f64, ObjectError> {
+    match value {
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Void => {
+            Ok(loose_real(value))
         }
-        _ => Err("the argument is not a number".to_string()),
+        Variant::Octet(_) | Variant::Object(_) => Err(engine_error("the argument is not a number")),
     }
 }
 
-/// Resolve the `src` argument: the reference accepts *only* a `Layer`
-/// object (`objthis->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
-/// tTJSNC_Layer::ClassID, …)` on `param[0]` and
-/// `TVPThrowExceptionMessage(TVPSpecifyLayer)` otherwise —
-/// `reference/cpp/plugins/layerExPerspective.cpp:171-176`). A non-object
-/// argument leaves the reference with a null `src` and crashes; the port
-/// reports a typed error instead.
-fn layer_source_id(host: &Tjs2Engine, value: &Value) -> Result<u32, String> {
-    if value.ty != VAL_OBJECT {
-        return Err("Layer.perspectiveCopy: the source is not a Layer".to_string());
-    }
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("Layer.perspectiveCopy: {error}"))?;
-    match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"])? {
-        Some(id) => Ok(id),
-        None => Err("Layer.perspectiveCopy: the source is not a Layer".to_string()),
-    }
+/// Resolve the `src` argument: only a `Layer` object is accepted, and any
+/// other value is a typed error naming the source.
+fn layer_source_id(host: &Tjs2Engine, value: &Variant) -> Result<u32, ObjectError> {
+    let what = "Layer.perspectiveCopy";
+    let object = object_of(value, what)?;
+    argument_id(host, object, &["Layer"], what)?
+        .ok_or_else(|| engine_error("Layer.perspectiveCopy: the source is not a Layer"))
 }
 
-/// Run the reference `perspectiveCopy` with the destination layer already
-/// resolved.
+/// Run `perspectiveCopy` with the destination layer already resolved.
 ///
 /// # Errors
 ///
@@ -300,18 +291,19 @@ fn layer_source_id(host: &Tjs2Engine, value: &Value) -> Result<u32, String> {
 /// pixels its size names.
 pub(super) fn perspective_copy(
     ctx: &CompatCtx,
-    host: &tjs::Tjs2Engine,
+    host: &Tjs2Engine,
     dst_id: u32,
-    a: &[Value],
-) -> Result<(), String> {
-    if a.len() < 13 {
-        return Err("Layer.perspectiveCopy requires 13 arguments".to_string());
+    arguments: &[Variant],
+) -> Result<(), ObjectError> {
+    if arguments.len() < 13 {
+        return Err(engine_error("Layer.perspectiveCopy requires 13 arguments"));
     }
-    let src_id = layer_source_id(host, &a[0])?;
+    let src_id = layer_source_id(host, &arguments[0])?;
 
     let mut coords = [0.0f64; 12];
-    for (slot, value) in coords.iter_mut().zip(a[1..].iter()) {
-        *slot = strict_real(value).map_err(|error| format!("Layer.perspectiveCopy: {error}"))?;
+    for (slot, value) in coords.iter_mut().zip(arguments[1..].iter()) {
+        *slot = strict_real(value)
+            .map_err(|error| engine_error(format!("Layer.perspectiveCopy: {error}")))?;
     }
     let g_x1 = coords[0];
     let g_y1 = coords[1];
@@ -325,22 +317,23 @@ pub(super) fn perspective_copy(
         (coords[10], coords[11]),
     ];
 
-    let scene = scene_mut(ctx)?;
+    let scene = scene_mut(ctx).map_err(engine_error)?;
     let src_bitmap_id = match scene.layer(src_id) {
         Some(layer) => layer.bitmap.ok_or_else(|| {
-            "Layer.perspectiveCopy: the source layer has no main image".to_string()
+            engine_error("Layer.perspectiveCopy: the source layer has no main image")
         })?,
         None => {
-            // The resolved id must name a live scene layer: the reference
-            // `NativeInstanceSupport` lookup only ever yields one
-            // (`reference/cpp/plugins/layerExPerspective.cpp:171-175`).
-            return Err("Layer.perspectiveCopy: the source is not a Layer".to_string());
+            // The resolved id must name a live scene layer: the instance
+            // lookup only ever yields one.
+            return Err(engine_error(
+                "Layer.perspectiveCopy: the source is not a Layer",
+            ));
         }
     };
     let dst_bitmap_id = scene
         .layer(dst_id)
         .and_then(|layer| layer.bitmap)
-        .ok_or_else(|| "Layer.perspectiveCopy: this layer has no main image".to_string())?;
+        .ok_or_else(|| engine_error("Layer.perspectiveCopy: this layer has no main image"))?;
     // The images may still be decoding: the pixels are not there yet, and
     // every path that reads or writes them waits for the decode.
     scene.resolve_bitmap(src_bitmap_id);
@@ -348,12 +341,12 @@ pub(super) fn perspective_copy(
     let source = scene
         .bitmap(src_bitmap_id)
         .cloned()
-        .ok_or_else(|| "Layer.perspectiveCopy: the source bitmap does not exist".to_string())?;
+        .ok_or_else(|| engine_error("Layer.perspectiveCopy: the source bitmap does not exist"))?;
     {
         let dest = scene.bitmap_mut(dst_bitmap_id).ok_or_else(|| {
-            "Layer.perspectiveCopy: the destination bitmap does not exist".to_string()
+            engine_error("Layer.perspectiveCopy: the destination bitmap does not exist")
         })?;
-        perspective_blit(dest, &source, src_pts, dst_pts)?;
+        perspective_blit(dest, &source, src_pts, dst_pts).map_err(engine_error)?;
     }
     if let Some(layer) = scene.layer_mut(dst_id) {
         layer.pending_paint = true;
@@ -361,47 +354,41 @@ pub(super) fn perspective_copy(
     Ok(())
 }
 
+/// `Layer.perspectiveCopy(src, sleft, stop, swidth, sheight, x1..y4)`.
+fn perspective_copy_member(
+    engine: *mut c_void,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    perspective_copy(&ctx, resolved.engine(), layer_id, arguments)?;
+    Ok(Variant::Void)
+}
+
+/// Attach `perspectiveCopy` to the `Layer` class.
+pub(super) fn attach(ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
+    };
+    add_member(
+        "perspectiveCopy",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("this layer is not constructed"))?;
+                perspective_copy_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // `Layer` member
 // ---------------------------------------------------------------------------
-
-extern "C" fn layer_perspective_copy(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.perspectiveCopy: compat context is not bound",
-        );
-    };
-    let id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return report_error(
-                out_error,
-                "Layer.perspectiveCopy: the receiver is not a Layer",
-            );
-        }
-        Err(error) => return report_error(out_error, &format!("Layer.perspectiveCopy: {error}")),
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if let Err(error) = perspective_copy(&ctx, resolved.engine(), id, a) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
-}
-
-/// The `Layer`-instance method definitions.
-pub(super) fn layer_method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![NativeObjThisMethodDef {
-        name: "perspectiveCopy",
-        f: layer_perspective_copy,
-    }]
-}

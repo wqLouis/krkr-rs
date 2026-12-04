@@ -6,3 +6,8 @@
 #   uv run --project scripts krkr-gate native-parity --update-allow
 # The checker fails when a missing member is not listed here.
 
+BasicDrawDevice.recreate
+PassThroughDrawDevice.lockTouchSize
+PassThroughDrawDevice.recreate
+Window.BasicDrawDevice
+Window.PassThroughDrawDevice

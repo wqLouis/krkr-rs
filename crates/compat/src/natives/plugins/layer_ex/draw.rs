@@ -1,40 +1,45 @@
 //! `LayerExDraw`: the `Layer.draw*` / transform / record extension.
 //!
-//! Reference: `reference/cpp/plugins/layerex_draw/windows/LayerExDraw.{cpp,hpp}`
-//! and the cross-platform `blend2d` build. The reference attaches a native
-//! `LayerExDraw` instance to every `Layer` with `NCB_ATTACH_CLASS_WITH_HOOK`;
-//! the port attaches the same members to the existing Rust `Layer` class with
-//! [`CompatCtx::register_instance_members`] and keeps the per-layer drawing
-//! state in [`CompatServices::state`](crate::CompatServices::state) keyed by
-//! the layer id (the reference keeps it in the attached instance).
+//! The extension attaches a native `LayerExDraw` instance to every `Layer`
+//! with `NCB_ATTACH_CLASS_WITH_HOOK`, adds the same members to the `Layer`
+//! class table (`registry::add_member`), and keeps the per-layer drawing state
+//! in [`CompatServices::state`](crate::CompatServices::state) keyed by the
+//! layer id.
 //!
 //! All pixel work goes through the L2 `engine_api::layer_ops` blits and the L1
 //! `engine_api::raster` compositor; there is no second GPU path.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::BitmapState;
 use crate::engine_api::layer_ops::{self, RectI};
 use crate::engine_api::raster::{self, blend_pixel};
 use api::fs::FsPath;
-use tjs::{NativeObjThisMethodDef, NativeObjThisPropertyDef, TjsValue, Value};
+use tjs::native_seam::{self, MemberFn, NativeObject};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
 
 use super::appearance::{AppearanceData, AppearanceInst, Paint, paint_color_at};
 use super::font::{TextBitmap, read_font, render_text, tint_coverage};
 use super::image::ImageData;
 use super::path::{PathData, PathInst};
 use super::{
-    argb_to_rgba, bound, ensure_layer_image, layer_clip, layer_from_objthis, mark_layer_paint,
-    new_rectf, read_instance, read_points, read_rects, scene_mut, set_real, set_retained_out,
-    value_as_f64, value_as_usize,
+    argb_to_rgba, argument_id, bound, engine_error, ensure_layer_image, layer_clip, loose_integer,
+    loose_real, mark_layer_paint, new_rectf, object_of, object_result, scene_mut, truthy,
+    value_text,
 };
-use crate::CompatCtx;
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
-use crate::natives::system::{value_as_bool, value_as_i64};
+use crate::native_util::services;
+use crate::natives::system::EngineBinding;
+use crate::natives::visual::LayerInst;
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
+use crate::{CompatCtx, CompatError};
 
 use super::record::{RecordOp, decode_record, encode_record, replay_record};
 
@@ -187,6 +192,161 @@ pub(super) struct DrawState {
 fn draw_state(ctx: &CompatCtx) -> std::cell::RefMut<'_, DrawState> {
     // SAFETY: `ctx` was resolved from the installed binding.
     unsafe { ctx.services() }.state::<DrawState>()
+}
+
+// ---------------------------------------------------------------------------
+// Member marshalling
+// ---------------------------------------------------------------------------
+
+/// The scene id of the receiving layer.
+fn layer_id(payload: &LayerInst) -> Result<u32, ObjectError> {
+    payload
+        .scene_id()
+        .ok_or_else(|| engine_error("this layer is not constructed"))
+}
+
+/// The bound engine and its dispatch context, or the failure a member raises.
+fn context(engine: *mut c_void, member: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
+    bound(engine).map_err(|error| engine_error(format!("{member}: {error}")))
+}
+
+/// A non-negative index argument.
+fn index(value: &Variant) -> Option<usize> {
+    match value {
+        Variant::Integer(number) if *number >= 0 => usize::try_from(*number).ok(),
+        Variant::Real(number) if *number >= 0.0 => usize::try_from(*number as i64).ok(),
+        _ => None,
+    }
+}
+
+/// Read one number off a script object.
+fn number_member(object: &dyn Dispatch, name: &str, what: &str) -> Result<f64, ObjectError> {
+    match object.prop_get(&TjsString::from(name), MemberFlags::NONE, Some(object)) {
+        Ok(Variant::Integer(number)) => Ok(number as f64),
+        Ok(Variant::Real(number)) => Ok(number),
+        Ok(Variant::String(number)) => number
+            .to_string()
+            .parse()
+            .map_err(|_| engine_error(format!("{what}: the member {name} is not numeric"))),
+        Ok(_) => Err(engine_error(format!(
+            "{what}: the member {name} is not numeric"
+        ))),
+        Err(error) => Err(engine_error(format!(
+            "{what}: cannot read the member {name}: {error}"
+        ))),
+    }
+}
+
+/// Whether a script object carries an index-ordered list of at least `least`
+/// entries (a TJS array).
+fn is_array_of(object: &dyn Dispatch, least: i64) -> bool {
+    matches!(
+        object.prop_get(
+            &TjsString::from("count"),
+            MemberFlags::NONE,
+            Some(object)
+        ),
+        Ok(Variant::Integer(count)) if count >= least
+    )
+}
+
+/// Read one point: either an index-ordered pair or an `x`/`y` pair.
+fn point_object(object: &dyn Dispatch, what: &str) -> Result<(f64, f64), ObjectError> {
+    if is_array_of(object, 2) {
+        return Ok((
+            number_member(object, "0", what)?,
+            number_member(object, "1", what)?,
+        ));
+    }
+    let not_a_point = |_: ObjectError| engine_error(format!("{what}: the object is not a point"));
+    Ok((
+        number_member(object, "x", what).map_err(not_a_point)?,
+        number_member(object, "y", what).map_err(not_a_point)?,
+    ))
+}
+
+/// Read one rectangle: either an index-ordered list of four edges or an
+/// `x`/`y`/`width`/`height` object.
+fn rect_object(object: &dyn Dispatch, what: &str) -> Result<(f64, f64, f64, f64), ObjectError> {
+    if is_array_of(object, 4) {
+        return Ok((
+            number_member(object, "0", what)?,
+            number_member(object, "1", what)?,
+            number_member(object, "2", what)?,
+            number_member(object, "3", what)?,
+        ));
+    }
+    let not_a_rectangle =
+        |_: ObjectError| engine_error(format!("{what}: the object is not a rectangle"));
+    Ok((
+        number_member(object, "x", what).map_err(not_a_rectangle)?,
+        number_member(object, "y", what).map_err(not_a_rectangle)?,
+        number_member(object, "width", what).map_err(not_a_rectangle)?,
+        number_member(object, "height", what).map_err(not_a_rectangle)?,
+    ))
+}
+
+/// The entries of an index-ordered argument.
+fn array_entries(value: &Variant, what: &str) -> Result<(Rc<dyn Dispatch>, usize), ObjectError> {
+    let object = Rc::clone(object_of(value, what)?);
+    let count = match object.prop_get(&TjsString::from("count"), MemberFlags::NONE, Some(&*object))
+    {
+        Ok(Variant::Integer(count)) if count >= 0 => usize::try_from(count)
+            .map_err(|_| engine_error(format!("{what}: the array is too long")))?,
+        Ok(Variant::Real(count)) if count >= 0.0 => usize::try_from(count as i64)
+            .map_err(|_| engine_error(format!("{what}: the array is too long")))?,
+        Ok(_) => {
+            return Err(engine_error(format!(
+                "{what}: the argument is not an array"
+            )));
+        }
+        Err(error) => {
+            return Err(engine_error(format!(
+                "{what}: the argument is not an array: {error}"
+            )));
+        }
+    };
+    Ok((object, count))
+}
+
+/// An array argument as a list of points.
+fn read_points(value: &Variant, what: &str) -> Result<Vec<(f64, f64)>, ObjectError> {
+    let (object, count) = array_entries(value, what)?;
+    let mut points = Vec::with_capacity(count.min(1 << 16));
+    for index in 0..count {
+        let entry = object
+            .prop_get(
+                &TjsString::from(index.to_string()),
+                MemberFlags::NONE,
+                Some(&*object),
+            )
+            .map_err(|error| {
+                engine_error(format!("{what}: cannot read the entry {index}: {error}"))
+            })?;
+        let entry = object_of(&entry, what)?;
+        points.push(point_object(entry.as_ref(), what)?);
+    }
+    Ok(points)
+}
+
+/// An array argument as a list of rectangles.
+fn read_rects(value: &Variant, what: &str) -> Result<Vec<(f64, f64, f64, f64)>, ObjectError> {
+    let (object, count) = array_entries(value, what)?;
+    let mut rects = Vec::with_capacity(count.min(1 << 16));
+    for index in 0..count {
+        let entry = object
+            .prop_get(
+                &TjsString::from(index.to_string()),
+                MemberFlags::NONE,
+                Some(&*object),
+            )
+            .map_err(|error| {
+                engine_error(format!("{what}: cannot read the entry {index}: {error}"))
+            })?;
+        let entry = object_of(&entry, what)?;
+        rects.push(rect_object(entry.as_ref(), what)?);
+    }
+    Ok(rects)
 }
 
 /// Drop the per-layer drawing state of `id`.
@@ -666,26 +826,25 @@ fn check_pixels(bitmap: &BitmapState, operation: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve the receiving `Layer` id and its current draw state, then run `f`
-/// with the layer bitmap, the state, the clip rectangle and the combined
-/// transform.
+/// Resolve the receiving layer's draw state, then run `f` with the layer
+/// bitmap, the state, the clip rectangle and the combined transform.
 fn with_layer<R>(
     engine: *mut c_void,
-    objthis: *mut c_void,
+    layer_id: u32,
     method: &str,
     min_size: (u32, u32),
     f: impl FnOnce(&mut BitmapState, &mut LayerDraw, RectI, Mat) -> Result<R, String>,
-) -> Result<R, String> {
-    let (resolved, ctx) = bound(engine)?;
-    let layer_id = layer_from_objthis(resolved.engine(), objthis)?
-        .ok_or_else(|| format!("{method}: the receiver is not a Layer"))?;
+) -> Result<R, ObjectError> {
+    let (_resolved, ctx) = context(engine, method)?;
     // SAFETY: `ctx` is only created for a bound, live engine, so its service pointer is valid for `with_layer`.
     let services = unsafe { ctx.services() };
     let mut state = services.state::<DrawState>();
     let layer_draw = state.layers.entry(layer_id).or_default();
-    let scene = scene_mut(&ctx)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if scene.layer(layer_id).is_none() {
-        return Err(format!("{method}: the layer no longer exists"));
+        return Err(engine_error(format!(
+            "{method}: the layer no longer exists"
+        )));
     }
     if scene.layer(layer_id).and_then(|l| l.bitmap).is_none() {
         ensure_layer_image(scene, layer_id, min_size.0.max(1), min_size.1.max(1));
@@ -693,61 +852,129 @@ fn with_layer<R>(
     let bitmap_id = scene
         .layer(layer_id)
         .and_then(|l| l.bitmap)
-        .ok_or_else(|| format!("{method}: the layer has no main image"))?;
+        .ok_or_else(|| engine_error(format!("{method}: the layer has no main image")))?;
     // The image may still be decoding: the pixels are not there yet, and
     // every path that reads or writes them waits for the decode.
     scene.resolve_bitmap(bitmap_id);
     let clip = layer_clip(scene, layer_id);
     let ctm = layer_draw.calc_transform();
     let update = layer_draw.update_when_draw;
-    let result = {
-        let bitmap = scene
-            .bitmap_mut(bitmap_id)
-            .ok_or_else(|| format!("{method}: the bitmap no longer exists"))?;
-        check_pixels(bitmap, method)?;
-        f(bitmap, layer_draw, clip, ctm)
+    let result = match scene.bitmap_mut(bitmap_id) {
+        Some(bitmap) => match check_pixels(bitmap, method) {
+            Ok(()) => f(bitmap, layer_draw, clip, ctm),
+            Err(error) => Err(error),
+        },
+        None => Err(format!("{method}: the bitmap no longer exists")),
     };
     if update {
         mark_layer_paint(scene, layer_id);
     }
-    result
+    result.map_err(engine_error)
 }
 
-fn set_rectf_result(engine: *mut c_void, out: *mut Value, rect: RectF64) {
-    if out.is_null() {
-        return;
-    }
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        set_void(out);
-        return;
-    };
-    match new_rectf(resolved.engine(), rect.x, rect.y, rect.w, rect.h) {
-        Ok(object) => {
-            set_retained_out(out, object.raw_id());
-            std::mem::forget(object);
-        }
-        Err(_) => set_void(out),
-    }
+/// Build the `RectF` a draw answers with.
+fn rectf_result(engine: *mut c_void, member: &str, rect: RectF64) -> Result<Variant, ObjectError> {
+    let (resolved, _ctx) = context(engine, member)?;
+    let host = resolved.engine();
+    let object = new_rectf(host, rect.x, rect.y, rect.w, rect.h)
+        .map_err(|error| engine_error(format!("{member}: {error}")))?;
+    object_result(host, object)
 }
 
-fn appearance_ref<'a>(
+/// The layer-ex class an argument must be an instance of.
+enum LayerExClass {
+    Appearance,
+    Image,
+    Path,
+}
+
+/// The one instance lookup used by every draw path.
+///
+/// The classes are Rust-owned, so their objects carry their state in a payload
+/// cell rather than in a compiled-VM native instance. The class itself resolves
+/// the argument's object identity to that payload.
+fn seam_instance(
     engine: *mut c_void,
-    value: &Value,
+    value: &Variant,
+    kind: LayerExClass,
     what: &str,
-) -> Result<&'a AppearanceData, String> {
-    let ptr = read_instance(engine, value, "Appearance", what)?;
-    // SAFETY: the VM's native-instance lookup returned the payload of the
-    // live `Appearance` argument, which is alive for the duration of the
-    // callback.
-    let inst = unsafe { &*(ptr as *const AppearanceInst) };
-    Ok(&inst.data)
+) -> Result<Rc<dyn NativeObject>, ObjectError> {
+    let object = object_of(value, what)?;
+    let (_resolved, ctx) = context(engine, what)?;
+    let class = {
+        let classes = super::appearance::layer_ex_classes(&ctx);
+        let weak = match kind {
+            LayerExClass::Appearance => &classes.appearance,
+            LayerExClass::Image => &classes.image,
+            LayerExClass::Path => &classes.path,
+        };
+        weak.as_ref()
+            .and_then(|weak| weak.upgrade())
+            .ok_or_else(|| {
+                engine_error(format!(
+                    "{what}: the {} class is not registered",
+                    kind.name()
+                ))
+            })?
+    };
+    if let Some(instance) = class.instance_for_lookup(Some(object.as_ref())) {
+        return Ok(instance);
+    }
+    // A compiled-VM proxy keeps the class-named member on the Rust receiver it
+    // mirrors; that member carries the receiver the class indexed.
+    if let Ok(Variant::Object(constructor)) = object.prop_get(
+        &TjsString::from(class.name()),
+        MemberFlags::NONE,
+        Some(object.as_ref()),
+    ) && let Some(receiver) = constructor.objthis()
+        && let Some(instance) = class.instance_for_lookup(Some(receiver.as_ref()))
+    {
+        return Ok(instance);
+    }
+    Err(engine_error(format!(
+        "{what}: the argument is not of the {} type",
+        kind.name()
+    )))
 }
 
-fn path_ref<'a>(engine: *mut c_void, value: &Value, what: &str) -> Result<&'a PathData, String> {
-    let ptr = read_instance(engine, value, "Path", what)?;
-    // SAFETY: see `appearance_ref`.
-    let inst = unsafe { &*(ptr as *const PathInst) };
-    Ok(&inst.data)
+impl LayerExClass {
+    /// The script-visible class name.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Image => "Image",
+            Self::Path => "Path",
+        }
+    }
+}
+
+/// The payload cell a seam instance carries.
+fn seam_payload<'a, P: 'static>(
+    instance: &'a dyn NativeObject,
+    what: &str,
+) -> Result<&'a RefCell<P>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<P>>()
+        .ok_or_else(|| engine_error(format!("{what}: the argument has the wrong payload type")))
+}
+
+/// Read an `Appearance` argument's draw list.
+fn appearance_data(
+    engine: *mut c_void,
+    value: &Variant,
+    what: &str,
+) -> Result<AppearanceData, ObjectError> {
+    let instance = seam_instance(engine, value, LayerExClass::Appearance, what)?;
+    let cell = seam_payload::<AppearanceInst>(instance.as_ref(), what)?;
+    Ok(cell.borrow().data.clone())
+}
+
+/// Read a `Path` argument's figures.
+fn path_data(engine: *mut c_void, value: &Variant, what: &str) -> Result<PathData, ObjectError> {
+    let instance = seam_instance(engine, value, LayerExClass::Path, what)?;
+    let cell = seam_payload::<PathInst>(instance.as_ref(), what)?;
+    Ok(cell.borrow().data.clone())
 }
 
 fn path_size(path: &PathData) -> (u32, u32) {
@@ -766,17 +993,15 @@ fn path_size(path: &PathData) -> (u32, u32) {
 /// the update `RectF`.
 fn finish_path(
     engine: *mut c_void,
-    objthis: *mut c_void,
+    layer_id: u32,
     method: &str,
     app: &AppearanceData,
     path: PathData,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let size = path_size(&path);
-    let result = with_layer(
+    let update = with_layer(
         engine,
-        objthis,
+        layer_id,
         method,
         size,
         |bitmap, layer_draw, clip, ctm| {
@@ -789,40 +1014,34 @@ fn finish_path(
             }
             Ok(update)
         },
-    );
-    match result {
-        Ok(update) => {
-            set_rectf_result(engine, out, update);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    )?;
+    rectf_result(engine, method, update)
 }
 
-fn read_matrix(engine: *mut c_void, value: &Value, what: &str) -> Result<Mat, String> {
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        return Err(format!("{what}: compat context is not bound"));
-    };
-    let host = resolved.engine();
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("{what}: the matrix argument is not an object: {error}"))?;
-    let number = |name: &str| -> Result<f64, String> {
-        match host.member(object.raw_id(), name) {
-            Ok(TjsValue::Integer(v)) => Ok(v as f64),
-            Ok(TjsValue::Real(v)) => Ok(v),
-            Ok(_) => Err(format!("{what}: the matrix member {name} is not numeric")),
-            Err(error) => Err(format!("{what}: the matrix member {name}: {error}")),
+/// The matrix an argument names: either six numbers in index order or the six
+/// named members.
+fn read_matrix(value: &Variant, what: &str) -> Result<Mat, ObjectError> {
+    let object = object_of(value, what)?;
+    let number = |name: &str| -> Result<f64, ObjectError> {
+        match object.prop_get(
+            &TjsString::from(name),
+            MemberFlags::NONE,
+            Some(object.as_ref()),
+        ) {
+            Ok(Variant::Integer(number)) => Ok(number as f64),
+            Ok(Variant::Real(number)) => Ok(number),
+            Ok(_) => Err(engine_error(format!(
+                "{what}: the matrix member {name} is not numeric"
+            ))),
+            Err(error) => Err(engine_error(format!(
+                "{what}: the matrix member {name}: {error}"
+            ))),
         }
     };
-    let is_array = matches!(
-        host.member(object.raw_id(), "count"),
-        Ok(TjsValue::Integer(count)) if count >= 6
-    );
-    if is_array {
+    if is_array_of(object.as_ref(), 6) {
         let mut values = [0.0f64; 6];
-        for (i, slot) in values.iter_mut().enumerate() {
-            *slot = number(&i.to_string())?;
+        for (index, slot) in values.iter_mut().enumerate() {
+            *slot = number(&index.to_string())?;
         }
         return Ok(Mat {
             m11: values[0],
@@ -849,29 +1068,22 @@ fn read_matrix(engine: *mut c_void, value: &Value, what: &str) -> Result<Mat, St
 
 macro_rules! path_draw_method {
     ($name:ident, $method:literal, $build:expr) => {
-        extern "C" fn $name(
+        /// Draw one figure with the argument's appearance.
+        fn $name(
             engine: *mut c_void,
-            objthis: *mut c_void,
-            argc: c_int,
-            argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-        ) -> c_int {
-            // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-            let a = unsafe { args(argv, argc) };
-            let Some(app_value) = a.first() else {
-                return report_error(out_error, concat!($method, ": an Appearance is required"));
+            arguments: &[Variant],
+            layer_id: u32,
+        ) -> Result<Variant, ObjectError> {
+            let Some(app_value) = arguments.first() else {
+                return Err(engine_error(concat!(
+                    $method,
+                    ": an Appearance is required"
+                )));
             };
-            let app = match appearance_ref(engine, app_value, $method) {
-                Ok(app) => app,
-                Err(error) => return report_error(out_error, &error),
-            };
-            let build: fn(*mut c_void, &[Value]) -> Result<PathData, String> = $build;
-            let path = match build(engine, a) {
-                Ok(path) => path,
-                Err(error) => return report_error(out_error, &error),
-            };
-            finish_path(engine, objthis, $method, app, path, out, out_error)
+            let app = appearance_data(engine, app_value, $method)?;
+            let build: fn(*mut c_void, &[Variant]) -> Result<PathData, ObjectError> = $build;
+            let path = build(engine, arguments)?;
+            finish_path(engine, layer_id, $method, &app, path)
         }
     };
 }
@@ -886,30 +1098,30 @@ fn figure(points: Vec<(f64, f64)>, closed: bool) -> PathData {
 
 path_draw_method!(draw_arc, "Layer.drawArc", |_engine, a| {
     if a.len() < 7 {
-        return Err("Layer.drawArc requires 7 arguments".to_string());
+        return Err(engine_error("Layer.drawArc requires 7 arguments"));
     }
     let points = raster::flatten_arc(
-        value_as_f64(&a[1]),
-        value_as_f64(&a[2]),
-        value_as_f64(&a[3]),
-        value_as_f64(&a[4]),
-        value_as_f64(&a[5]),
-        value_as_f64(&a[6]),
+        loose_real(&a[1]),
+        loose_real(&a[2]),
+        loose_real(&a[3]),
+        loose_real(&a[4]),
+        loose_real(&a[5]),
+        loose_real(&a[6]),
     );
     Ok(figure(points, false))
 });
 
 path_draw_method!(draw_pie, "Layer.drawPie", |_engine, a| {
     if a.len() < 7 {
-        return Err("Layer.drawPie requires 7 arguments".to_string());
+        return Err(engine_error("Layer.drawPie requires 7 arguments"));
     }
     let (x, y, w, h) = (
-        value_as_f64(&a[1]),
-        value_as_f64(&a[2]),
-        value_as_f64(&a[3]),
-        value_as_f64(&a[4]),
+        loose_real(&a[1]),
+        loose_real(&a[2]),
+        loose_real(&a[3]),
+        loose_real(&a[4]),
     );
-    let mut points = raster::flatten_arc(x, y, w, h, value_as_f64(&a[5]), value_as_f64(&a[6]));
+    let mut points = raster::flatten_arc(x, y, w, h, loose_real(&a[5]), loose_real(&a[6]));
     let center = (x + w / 2.0, y + h / 2.0);
     points.push(center);
     points.push(center);
@@ -918,48 +1130,48 @@ path_draw_method!(draw_pie, "Layer.drawPie", |_engine, a| {
 
 path_draw_method!(draw_bezier, "Layer.drawBezier", |_engine, a| {
     if a.len() < 9 {
-        return Err("Layer.drawBezier requires 9 arguments".to_string());
+        return Err(engine_error("Layer.drawBezier requires 9 arguments"));
     }
-    let p0 = (value_as_f64(&a[1]), value_as_f64(&a[2]));
-    let c1 = (value_as_f64(&a[3]), value_as_f64(&a[4]));
-    let c2 = (value_as_f64(&a[5]), value_as_f64(&a[6]));
-    let p3 = (value_as_f64(&a[7]), value_as_f64(&a[8]));
+    let p0 = (loose_real(&a[1]), loose_real(&a[2]));
+    let c1 = (loose_real(&a[3]), loose_real(&a[4]));
+    let c2 = (loose_real(&a[5]), loose_real(&a[6]));
+    let p3 = (loose_real(&a[7]), loose_real(&a[8]));
     Ok(figure(raster::flatten_cubic(p0, c1, c2, p3, 24), false))
 });
 
-path_draw_method!(draw_beziers, "Layer.drawBeziers", |engine, a| {
+path_draw_method!(draw_beziers, "Layer.drawBeziers", |_engine, a| {
     let Some(value) = a.get(1) else {
-        return Err("Layer.drawBeziers requires a point array".to_string());
+        return Err(engine_error("Layer.drawBeziers requires a point array"));
     };
-    let points = read_points(engine, value, "Layer.drawBeziers")?;
+    let points = read_points(value, "Layer.drawBeziers")?;
     Ok(figure(super::path::beziers(&points), false))
 });
 
-path_draw_method!(draw_lines, "Layer.drawLines", |engine, a| {
+path_draw_method!(draw_lines, "Layer.drawLines", |_engine, a| {
     let Some(value) = a.get(1) else {
-        return Err("Layer.drawLines requires a point array".to_string());
+        return Err(engine_error("Layer.drawLines requires a point array"));
     };
-    let points = read_points(engine, value, "Layer.drawLines")?;
+    let points = read_points(value, "Layer.drawLines")?;
     Ok(figure(points, false))
 });
 
-path_draw_method!(draw_polygon, "Layer.drawPolygon", |engine, a| {
+path_draw_method!(draw_polygon, "Layer.drawPolygon", |_engine, a| {
     let Some(value) = a.get(1) else {
-        return Err("Layer.drawPolygon requires a point array".to_string());
+        return Err(engine_error("Layer.drawPolygon requires a point array"));
     };
-    let points = read_points(engine, value, "Layer.drawPolygon")?;
+    let points = read_points(value, "Layer.drawPolygon")?;
     Ok(figure(points, true))
 });
 
 path_draw_method!(draw_ellipse, "Layer.drawEllipse", |_engine, a| {
     if a.len() < 5 {
-        return Err("Layer.drawEllipse requires 5 arguments".to_string());
+        return Err(engine_error("Layer.drawEllipse requires 5 arguments"));
     }
     let points = raster::flatten_arc(
-        value_as_f64(&a[1]),
-        value_as_f64(&a[2]),
-        value_as_f64(&a[3]),
-        value_as_f64(&a[4]),
+        loose_real(&a[1]),
+        loose_real(&a[2]),
+        loose_real(&a[3]),
+        loose_real(&a[4]),
         0.0,
         360.0,
     );
@@ -968,12 +1180,12 @@ path_draw_method!(draw_ellipse, "Layer.drawEllipse", |_engine, a| {
 
 path_draw_method!(draw_line, "Layer.drawLine", |_engine, a| {
     if a.len() < 5 {
-        return Err("Layer.drawLine requires 5 arguments".to_string());
+        return Err(engine_error("Layer.drawLine requires 5 arguments"));
     }
     Ok(figure(
         vec![
-            (value_as_f64(&a[1]), value_as_f64(&a[2])),
-            (value_as_f64(&a[3]), value_as_f64(&a[4])),
+            (loose_real(&a[1]), loose_real(&a[2])),
+            (loose_real(&a[3]), loose_real(&a[4])),
         ],
         false,
     ))
@@ -981,13 +1193,13 @@ path_draw_method!(draw_line, "Layer.drawLine", |_engine, a| {
 
 path_draw_method!(draw_rectangle, "Layer.drawRectangle", |_engine, a| {
     if a.len() < 5 {
-        return Err("Layer.drawRectangle requires 5 arguments".to_string());
+        return Err(engine_error("Layer.drawRectangle requires 5 arguments"));
     }
     let (x, y, w, h) = (
-        value_as_f64(&a[1]),
-        value_as_f64(&a[2]),
-        value_as_f64(&a[3]),
-        value_as_f64(&a[4]),
+        loose_real(&a[1]),
+        loose_real(&a[2]),
+        loose_real(&a[3]),
+        loose_real(&a[4]),
     );
     Ok(figure(
         vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
@@ -995,11 +1207,13 @@ path_draw_method!(draw_rectangle, "Layer.drawRectangle", |_engine, a| {
     ))
 });
 
-path_draw_method!(draw_rectangles, "Layer.drawRectangles", |engine, a| {
+path_draw_method!(draw_rectangles, "Layer.drawRectangles", |_engine, a| {
     let Some(value) = a.get(1) else {
-        return Err("Layer.drawRectangles requires a rectangle array".to_string());
+        return Err(engine_error(
+            "Layer.drawRectangles requires a rectangle array",
+        ));
     };
-    let rects = read_rects(engine, value, "Layer.drawRectangles")?;
+    let rects = read_rects(value, "Layer.drawRectangles")?;
     let mut data = PathData::default();
     for (x, y, w, h) in rects {
         data.figures.push(super::path::Figure {
@@ -1015,111 +1229,91 @@ fn curve_data(points: &[(f64, f64)], closed: bool, tension: f64) -> PathData {
     figure(curve, closed)
 }
 
-path_draw_method!(draw_curve, "Layer.drawCurve", |engine, a| {
+path_draw_method!(draw_curve, "Layer.drawCurve", |_engine, a| {
     let points = read_points(
-        engine,
-        a.get(1).ok_or("Layer.drawCurve requires points")?,
+        a.get(1)
+            .ok_or_else(|| engine_error("Layer.drawCurve requires points"))?,
         "Layer.drawCurve",
     )?;
     Ok(curve_data(&points, false, 0.5))
 });
 
-path_draw_method!(draw_curve2, "Layer.drawCurve2", |engine, a| {
+path_draw_method!(draw_curve2, "Layer.drawCurve2", |_engine, a| {
     let points = read_points(
-        engine,
-        a.get(1).ok_or("Layer.drawCurve2 requires points")?,
+        a.get(1)
+            .ok_or_else(|| engine_error("Layer.drawCurve2 requires points"))?,
         "Layer.drawCurve2",
     )?;
-    let tension = a.get(2).map(value_as_f64).unwrap_or(0.5);
+    let tension = a.get(2).map(loose_real).unwrap_or(0.5);
     Ok(curve_data(&points, false, tension))
 });
 
-path_draw_method!(draw_curve3, "Layer.drawCurve3", |engine, a| {
+path_draw_method!(draw_curve3, "Layer.drawCurve3", |_engine, a| {
     let points = read_points(
-        engine,
-        a.get(1).ok_or("Layer.drawCurve3 requires points")?,
+        a.get(1)
+            .ok_or_else(|| engine_error("Layer.drawCurve3 requires points"))?,
         "Layer.drawCurve3",
     )?;
-    let offset = a.get(2).and_then(value_as_usize).unwrap_or(0);
-    let segments = a.get(3).and_then(value_as_usize).unwrap_or(0);
-    let tension = a.get(4).map(value_as_f64).unwrap_or(0.5);
+    let offset = a.get(2).and_then(index).unwrap_or(0);
+    let segments = a.get(3).and_then(index).unwrap_or(0);
+    let tension = a.get(4).map(loose_real).unwrap_or(0.5);
     let curve = super::path::cardinal_spline(&points, false, tension, offset, segments);
     Ok(figure(curve, false))
 });
 
-path_draw_method!(draw_closed_curve, "Layer.drawClosedCurve", |engine, a| {
+path_draw_method!(draw_closed_curve, "Layer.drawClosedCurve", |_engine, a| {
     let points = read_points(
-        engine,
-        a.get(1).ok_or("Layer.drawClosedCurve requires points")?,
+        a.get(1)
+            .ok_or_else(|| engine_error("Layer.drawClosedCurve requires points"))?,
         "Layer.drawClosedCurve",
     )?;
     Ok(curve_data(&points, true, 0.5))
 });
 
-path_draw_method!(draw_closed_curve2, "Layer.drawClosedCurve2", |engine, a| {
-    let points = read_points(
-        engine,
-        a.get(1).ok_or("Layer.drawClosedCurve2 requires points")?,
-        "Layer.drawClosedCurve2",
-    )?;
-    let tension = a.get(2).map(value_as_f64).unwrap_or(0.5);
-    Ok(curve_data(&points, true, tension))
-});
+path_draw_method!(
+    draw_closed_curve2,
+    "Layer.drawClosedCurve2",
+    |_engine, a| {
+        let points = read_points(
+            a.get(1)
+                .ok_or_else(|| engine_error("Layer.drawClosedCurve2 requires points"))?,
+            "Layer.drawClosedCurve2",
+        )?;
+        let tension = a.get(2).map(loose_real).unwrap_or(0.5);
+        Ok(curve_data(&points, true, tension))
+    }
+);
 
 /// `drawPath(app, path)`.
-extern "C" fn draw_path(
+fn draw_path(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 2 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "Layer.drawPath requires an Appearance and a Path",
-        );
+        ));
     }
-    let app = match appearance_ref(engine, &a[0], "Layer.drawPath") {
-        Ok(app) => app,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let path = match path_ref(engine, &a[1], "Layer.drawPath") {
-        Ok(path) => path,
-        Err(error) => return report_error(out_error, &error),
-    };
-    finish_path(
-        engine,
-        objthis,
-        "Layer.drawPath",
-        app,
-        path.clone(),
-        out,
-        out_error,
-    )
+    let app = appearance_data(engine, &arguments[0], "Layer.drawPath")?;
+    let path = path_data(engine, &arguments[1], "Layer.drawPath")?;
+    finish_path(engine, layer_id, "Layer.drawPath", &app, path)
 }
 
 // ---------------------------------------------------------------------------
 // clear
 // ---------------------------------------------------------------------------
 
-extern "C" fn clear(
+/// `clear(color)`.
+fn clear(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let color = argb_to_rgba(a.first().map(value_as_i64).unwrap_or(0));
-    let result = with_layer(
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let color = argb_to_rgba(arguments.first().map(loose_integer).unwrap_or(0));
+    let update = with_layer(
         engine,
-        objthis,
+        layer_id,
         "Layer.clear",
         (1, 1),
         |bitmap, layer_draw, _clip, _ctm| {
@@ -1134,14 +1328,8 @@ extern "C" fn clear(
                 h: bitmap.height as f64,
             })
         },
-    );
-    match result {
-        Ok(update) => {
-            set_rectf_result(engine, out, update);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    )?;
+    rectf_result(engine, "Layer.clear", update)
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,87 +1340,71 @@ extern "C" fn clear(
 /// reads. `Ok(None)` is an image with nothing to place.
 fn image_snapshot(
     engine: *mut c_void,
-    value: &Value,
+    value: &Variant,
     what: &str,
-) -> Result<Option<BitmapState>, String> {
-    let (resolved, ctx) = bound(engine)?;
+) -> Result<Option<BitmapState>, ObjectError> {
+    let object = object_of(value, what)?;
+    let (resolved, ctx) = context(engine, what)?;
     let host = resolved.engine();
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("{what}: the image argument is not an object: {error}"))?;
     // An image value carries its own pixels; `None` is an image with no
     // pixels, which has nothing to place.
-    if let Some(payload) = host
-        .native_instance_payload(object.raw_id(), "Image")
-        .map_err(|error| format!("{what}: {error}"))?
-    {
-        // SAFETY: the payload of an `Image` instance is the `ImageData` this
-        // plugin's `create` allocated. The retained argument keeps it alive
-        // for the whole call, and the snapshot copies the pixels out.
-        let image = unsafe { &*(payload.as_ptr() as *const ImageData) };
-        return image
+    let is_image = object
+        .is_instance_of(&TjsString::from("Image"), None)
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    if is_image {
+        let instance = seam_instance(engine, value, LayerExClass::Image, what)?;
+        let cell = seam_payload::<ImageData>(instance.as_ref(), what)?;
+        return cell
+            .borrow()
             .blit_snapshot()
-            .map_err(|error| format!("{what}: {error}"));
+            .map_err(|error| engine_error(format!("{what}: {error}")));
     }
-    let scene = super::scene_mut(&ctx)?;
-    // The reference resolves the image argument with
-    // `NativeInstanceSupport(TJS_NIS_GETINSTANCE, classid)`: a `Layer`
-    // argument contributes its main image, a `Bitmap` argument itself.
-    let (id, from_layer) =
-        match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"]) {
-            Ok(Some(id)) => (id, true),
-            Ok(None) => {
-                match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Bitmap"]) {
-                    Ok(Some(id)) => (id, false),
-                    Ok(None) => {
-                        return Err(format!(
-                            "{what}: the image argument is not a Layer, Bitmap or Image"
-                        ));
-                    }
-                    Err(error) => return Err(format!("{what}: {error}")),
-                }
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    // A `Layer` argument contributes its main image, a `Bitmap` argument
+    // itself.
+    let (id, from_layer) = match argument_id(host, object, &["Layer"], what)? {
+        Some(id) => (id, true),
+        None => match argument_id(host, object, &["Bitmap"], what)? {
+            Some(id) => (id, false),
+            None => {
+                return Err(engine_error(format!(
+                    "{what}: the image argument is not a Layer, Bitmap or Image"
+                )));
             }
-            Err(error) => return Err(format!("{what}: {error}")),
-        };
+        },
+    };
     let bitmap_id = if from_layer {
         scene
             .layer(id)
             .and_then(|layer| layer.bitmap)
-            .ok_or_else(|| format!("{what}: the source layer has no image"))?
+            .ok_or_else(|| engine_error(format!("{what}: the source layer has no image")))?
     } else {
         id
     };
     // The image may still be decoding: the pixels are not there yet, and
     // every path that reads or writes them waits for the decode.
     scene.resolve_bitmap(bitmap_id);
-    let bitmap = scene
-        .bitmap(bitmap_id)
-        .cloned()
-        .ok_or_else(|| format!("{what}: the source image {bitmap_id} does not exist"))?;
-    check_pixels(&bitmap, what)?;
+    let bitmap = scene.bitmap(bitmap_id).cloned().ok_or_else(|| {
+        engine_error(format!(
+            "{what}: the source image {bitmap_id} does not exist"
+        ))
+    })?;
+    check_pixels(&bitmap, what).map_err(engine_error)?;
     Ok(Some(bitmap))
-}
-
-/// The update rectangle a draw returns when the image has no pixels to place.
-fn empty_image_result(engine: *mut c_void, out: *mut Value) -> c_int {
-    set_rectf_result(engine, out, RectF64::default());
-    0
 }
 
 fn finish_image(
     engine: *mut c_void,
-    objthis: *mut c_void,
+    layer_id: u32,
     method: &str,
     placement: ImagePlacement<'_>,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let (p0, p1, p2) = placement.corners.into();
     let src = placement.source.bitmap;
     let src_rect = placement.source.rect;
-    let result = with_layer(
+    let update = with_layer(
         engine,
-        objthis,
+        layer_id,
         method,
         (src_rect.2.max(1) as u32, src_rect.3.max(1) as u32),
         |bitmap, layer_draw, clip, ctm| {
@@ -1258,40 +1430,27 @@ fn finish_image(
             }
             Ok(rect)
         },
-    );
-    match result {
-        Ok(update) => {
-            set_rectf_result(engine, out, update);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    )?;
+    rectf_result(engine, method, update)
 }
 
-extern "C" fn draw_image(
+fn draw_image(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 3 {
-        return report_error(out_error, "Layer.drawImage requires x, y and an image");
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("Layer.drawImage requires x, y and an image"));
     }
-    let src = match image_snapshot(engine, &a[2], "Layer.drawImage") {
-        Ok(Some(src)) => src,
-        Ok(None) => return empty_image_result(engine, out),
-        Err(error) => return report_error(out_error, &error),
+    let Some(src) = image_snapshot(engine, &arguments[2], "Layer.drawImage")? else {
+        return rectf_result(engine, "Layer.drawImage", RectF64::default());
     };
-    let (x, y) = (value_as_f64(&a[0]), value_as_f64(&a[1]));
+    let (x, y) = (loose_real(&arguments[0]), loose_real(&arguments[1]));
     let w = src.width as f64;
     let h = src.height as f64;
     finish_image(
         engine,
-        objthis,
+        layer_id,
         "Layer.drawImage",
         ImagePlacement {
             source: layer_ops::BlitSource {
@@ -1300,38 +1459,28 @@ extern "C" fn draw_image(
             },
             corners: [(x, y), (x + w, y), (x, y + h)],
         },
-        out,
-        out_error,
     )
 }
 
-extern "C" fn draw_image_rect(
+fn draw_image_rect(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 7 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 7 {
+        return Err(engine_error(
             "Layer.drawImageRect requires destination, source and rectangle",
-        );
+        ));
     }
-    let src = match image_snapshot(engine, &a[2], "Layer.drawImageRect") {
-        Ok(Some(src)) => src,
-        Ok(None) => return empty_image_result(engine, out),
-        Err(error) => return report_error(out_error, &error),
+    let Some(src) = image_snapshot(engine, &arguments[2], "Layer.drawImageRect")? else {
+        return rectf_result(engine, "Layer.drawImageRect", RectF64::default());
     };
-    let (dleft, dtop) = (value_as_f64(&a[0]), value_as_f64(&a[1]));
+    let (dleft, dtop) = (loose_real(&arguments[0]), loose_real(&arguments[1]));
     let (sleft, stop, swidth, sheight) = (
-        value_as_f64(&a[3]),
-        value_as_f64(&a[4]),
-        value_as_f64(&a[5]),
-        value_as_f64(&a[6]),
+        loose_real(&arguments[3]),
+        loose_real(&arguments[4]),
+        loose_real(&arguments[5]),
+        loose_real(&arguments[6]),
     );
     let src_rect = (
         sleft.round() as i32,
@@ -1341,7 +1490,7 @@ extern "C" fn draw_image_rect(
     );
     finish_image(
         engine,
-        objthis,
+        layer_id,
         "Layer.drawImageRect",
         ImagePlacement {
             source: layer_ops::BlitSource {
@@ -1354,43 +1503,33 @@ extern "C" fn draw_image_rect(
                 (dleft, dtop + sheight),
             ],
         },
-        out,
-        out_error,
     )
 }
 
-extern "C" fn draw_image_stretch(
+fn draw_image_stretch(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 9 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 9 {
+        return Err(engine_error(
             "Layer.drawImageStretch requires destination, size, image and source",
-        );
+        ));
     }
-    let src = match image_snapshot(engine, &a[4], "Layer.drawImageStretch") {
-        Ok(Some(src)) => src,
-        Ok(None) => return empty_image_result(engine, out),
-        Err(error) => return report_error(out_error, &error),
+    let Some(src) = image_snapshot(engine, &arguments[4], "Layer.drawImageStretch")? else {
+        return rectf_result(engine, "Layer.drawImageStretch", RectF64::default());
     };
     let (dleft, dtop, dwidth, dheight) = (
-        value_as_f64(&a[0]),
-        value_as_f64(&a[1]),
-        value_as_f64(&a[2]),
-        value_as_f64(&a[3]),
+        loose_real(&arguments[0]),
+        loose_real(&arguments[1]),
+        loose_real(&arguments[2]),
+        loose_real(&arguments[3]),
     );
     let (sleft, stop, swidth, sheight) = (
-        value_as_f64(&a[5]),
-        value_as_f64(&a[6]),
-        value_as_f64(&a[7]),
-        value_as_f64(&a[8]),
+        loose_real(&arguments[5]),
+        loose_real(&arguments[6]),
+        loose_real(&arguments[7]),
+        loose_real(&arguments[8]),
     );
     let src_rect = (
         sleft.round() as i32,
@@ -1400,7 +1539,7 @@ extern "C" fn draw_image_stretch(
     );
     finish_image(
         engine,
-        objthis,
+        layer_id,
         "Layer.drawImageStretch",
         ImagePlacement {
             source: layer_ops::BlitSource {
@@ -1413,46 +1552,36 @@ extern "C" fn draw_image_stretch(
                 (dleft, dtop + dheight),
             ],
         },
-        out,
-        out_error,
     )
 }
 
-extern "C" fn draw_image_affine(
+fn draw_image_affine(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 12 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 12 {
+        return Err(engine_error(
             "Layer.drawImageAffine requires source, rectangle, affine flag and six parameters",
-        );
+        ));
     }
-    let src = match image_snapshot(engine, &a[0], "Layer.drawImageAffine") {
-        Ok(Some(src)) => src,
-        Ok(None) => return empty_image_result(engine, out),
-        Err(error) => return report_error(out_error, &error),
+    let Some(src) = image_snapshot(engine, &arguments[0], "Layer.drawImageAffine")? else {
+        return rectf_result(engine, "Layer.drawImageAffine", RectF64::default());
     };
     let (sleft, stop, swidth, sheight) = (
-        value_as_f64(&a[1]),
-        value_as_f64(&a[2]),
-        value_as_f64(&a[3]),
-        value_as_f64(&a[4]),
+        loose_real(&arguments[1]),
+        loose_real(&arguments[2]),
+        loose_real(&arguments[3]),
+        loose_real(&arguments[4]),
     );
-    let affine = value_as_bool(&a[5]);
+    let affine = truthy(&arguments[5]);
     let (a0, b0, c0, d0, e0, f0) = (
-        value_as_f64(&a[6]),
-        value_as_f64(&a[7]),
-        value_as_f64(&a[8]),
-        value_as_f64(&a[9]),
-        value_as_f64(&a[10]),
-        value_as_f64(&a[11]),
+        loose_real(&arguments[6]),
+        loose_real(&arguments[7]),
+        loose_real(&arguments[8]),
+        loose_real(&arguments[9]),
+        loose_real(&arguments[10]),
+        loose_real(&arguments[11]),
     );
     let (p0, p1, p2) = if affine {
         (
@@ -1474,7 +1603,7 @@ extern "C" fn draw_image_affine(
     );
     finish_image(
         engine,
-        objthis,
+        layer_id,
         "Layer.drawImageAffine",
         ImagePlacement {
             source: layer_ops::BlitSource {
@@ -1483,8 +1612,6 @@ extern "C" fn draw_image_affine(
             },
             corners: [p0, p1, p2],
         },
-        out,
-        out_error,
     )
 }
 
@@ -1529,44 +1656,27 @@ fn render_and_blit_text(
     );
 }
 
-extern "C" fn draw_string(
+fn draw_string(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 5 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 5 {
+        return Err(engine_error(
             "Layer.drawString requires a FontInfo, Appearance, x, y and text",
-        );
+        ));
     }
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let font = match read_font(resolved.engine(), &a[0], "Layer.drawString") {
-        Ok(font) => font,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let app = match appearance_ref(engine, &a[1], "Layer.drawString") {
-        Ok(app) => app,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let (x, y) = (value_as_f64(&a[2]), value_as_f64(&a[3]));
-    let text = value_as_string(&a[4]);
-    let paint = text_paint(app);
-    let rendered = match render_text(&ctx, &font, &text, &paint) {
-        Ok(rendered) => rendered,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let result = with_layer(
+    let (_resolved, ctx) = context(engine, "Layer.drawString")?;
+    let font = read_font(&arguments[0], "Layer.drawString").map_err(engine_error)?;
+    let app = appearance_data(engine, &arguments[1], "Layer.drawString")?;
+    let (x, y) = (loose_real(&arguments[2]), loose_real(&arguments[3]));
+    let text = value_text(arguments.get(4));
+    let paint = text_paint(&app);
+    let rendered = render_text(&ctx, &font, &text, &paint)
+        .map_err(|error| engine_error(format!("Layer.drawString: {error}")))?;
+    let update = with_layer(
         engine,
-        objthis,
+        layer_id,
         "Layer.drawString",
         (rendered.bitmap.width, rendered.bitmap.height),
         |bitmap, layer_draw, clip, ctm| {
@@ -1596,54 +1706,31 @@ extern "C" fn draw_string(
             }
             Ok(rect)
         },
-    );
-    match result {
-        Ok(update) => {
-            set_rectf_result(engine, out, update);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    )?;
+    rectf_result(engine, "Layer.drawString", update)
 }
 
-extern "C" fn draw_path_string(
+fn draw_path_string(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 5 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 5 {
+        return Err(engine_error(
             "Layer.drawPathString requires a FontInfo, Appearance, x, y and text",
-        );
+        ));
     }
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let font = match read_font(resolved.engine(), &a[0], "Layer.drawPathString") {
-        Ok(font) => font,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let app = match appearance_ref(engine, &a[1], "Layer.drawPathString") {
-        Ok(app) => app,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let (x, y) = (value_as_f64(&a[2]), value_as_f64(&a[3]));
-    let text = value_as_string(&a[4]);
+    let (_resolved, ctx) = context(engine, "Layer.drawPathString")?;
+    let font = read_font(&arguments[0], "Layer.drawPathString").map_err(engine_error)?;
+    let app = appearance_data(engine, &arguments[1], "Layer.drawPathString")?;
+    let (x, y) = (loose_real(&arguments[2]), loose_real(&arguments[3]));
+    let text = value_text(arguments.get(4));
     // Render the text once per draw info: brushes fill the glyph coverage,
     // pens stroke it with the coverage dilated by half the pen width.
     let mut sources: Vec<(super::appearance::DrawInfo, BitmapState)> = Vec::new();
     for info in &app.infos {
-        let text_bitmap = match render_text(&ctx, &font, &text, &info.paint) {
-            Ok(text_bitmap) => text_bitmap,
-            Err(error) => return report_error(out_error, &error),
-        };
+        let text_bitmap = render_text(&ctx, &font, &text, &info.paint)
+            .map_err(|error| engine_error(format!("Layer.drawPathString: {error}")))?;
         let source = if info.is_pen {
             let radius = (info.width * 0.5).round().max(0.0) as i32;
             let dilated = dilate_coverage(
@@ -1667,9 +1754,9 @@ extern "C" fn draw_path_string(
         .first()
         .map(|(_, bitmap)| (bitmap.width, bitmap.height))
         .unwrap_or((1, 1));
-    let result = with_layer(
+    let update = with_layer(
         engine,
-        objthis,
+        layer_id,
         "Layer.drawPathString",
         size,
         |bitmap, layer_draw, clip, ctm| {
@@ -1707,92 +1794,58 @@ extern "C" fn draw_path_string(
             }
             Ok(update)
         },
-    );
-    match result {
-        Ok(update) => {
-            set_rectf_result(engine, out, update);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    )?;
+    rectf_result(engine, "Layer.drawPathString", update)
 }
 
-extern "C" fn measure_string(
+fn measure_string(
     engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 2 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    _layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "Layer.measureString requires a FontInfo and text",
-        );
+        ));
     }
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let font = match read_font(resolved.engine(), &a[0], "Layer.measureString") {
-        Ok(font) => font,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let text = value_as_string(&a[1]);
-    match render_text(&ctx, &font, &text, &Paint::Solid([0, 0, 0, 0])) {
-        Ok(rendered) => {
-            set_rectf_result(
-                engine,
-                out,
-                RectF64 {
-                    x: 0.0,
-                    y: 0.0,
-                    w: rendered.width,
-                    h: rendered.height,
-                },
-            );
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let (_resolved, ctx) = context(engine, "Layer.measureString")?;
+    let font = read_font(&arguments[0], "Layer.measureString").map_err(engine_error)?;
+    let text = value_text(arguments.get(1));
+    let rendered = render_text(&ctx, &font, &text, &Paint::Solid([0, 0, 0, 0]))
+        .map_err(|error| engine_error(format!("Layer.measureString: {error}")))?;
+    rectf_result(
+        engine,
+        "Layer.measureString",
+        RectF64 {
+            x: 0.0,
+            y: 0.0,
+            w: rendered.width,
+            h: rendered.height,
+        },
+    )
 }
 
-extern "C" fn measure_string_internal(
+fn measure_string_internal(
     engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 2 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+    _layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "Layer.measureStringInternal requires a FontInfo and text",
-        );
+        ));
     }
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let font = match read_font(resolved.engine(), &a[0], "Layer.measureStringInternal") {
-        Ok(font) => font,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let text = value_as_string(&a[1]);
-    match render_text(&ctx, &font, &text, &Paint::Solid([0, 0, 0, 0])) {
-        Ok(rendered) => {
-            let (x, y, w, h) = rendered.ink.unwrap_or((0.0, 0.0, 0.0, 0.0));
-            set_rectf_result(engine, out, RectF64 { x, y, w, h });
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let (_resolved, ctx) = context(engine, "Layer.measureStringInternal")?;
+    let font = read_font(&arguments[0], "Layer.measureStringInternal").map_err(engine_error)?;
+    let text = value_text(arguments.get(1));
+    let rendered = render_text(&ctx, &font, &text, &Paint::Solid([0, 0, 0, 0]))
+        .map_err(|error| engine_error(format!("Layer.measureStringInternal: {error}")))?;
+    let (x, y, w, h) = rendered.ink.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    rectf_result(
+        engine,
+        "Layer.measureStringInternal",
+        RectF64 { x, y, w, h },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1801,265 +1854,142 @@ extern "C" fn measure_string_internal(
 
 fn update_transforms(
     engine: *mut c_void,
-    objthis: *mut c_void,
+    layer_id: u32,
     method: &str,
-    update_view: bool,
     apply: impl FnOnce(&mut LayerDraw),
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let _ = update_view;
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let layer_id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return report_error(out_error, &format!("{method}: the receiver is not a Layer"));
-        }
-        Err(error) => return report_error(out_error, &error),
-    };
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = context(engine, method)?;
     {
         let mut state = draw_state(&ctx);
         let layer_draw = state.layers.entry(layer_id).or_default();
         apply(layer_draw);
     }
-    // The reference re-renders the recording when the transform changes.
-    if let Err(error) = redraw_recording(engine, objthis, method) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
+    // The recording is replayed when the transform changes.
+    redraw_recording(engine, layer_id, method)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn set_transform(
+fn set_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let Some(value) = a.first() else {
-        return report_error(out_error, "Layer.setTransform requires a matrix");
-    };
-    let matrix = match read_matrix(engine, value, "Layer.setTransform") {
-        Ok(matrix) => matrix,
-        Err(error) => return report_error(out_error, &error),
-    };
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.setTransform",
-        false,
-        move |state| state.transform = matrix,
-        out,
-        out_error,
-    )
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let value = arguments
+        .first()
+        .ok_or_else(|| engine_error("Layer.setTransform requires a matrix"))?;
+    let matrix = read_matrix(value, "Layer.setTransform")?;
+    update_transforms(engine, layer_id, "Layer.setTransform", move |state| {
+        state.transform = matrix
+    })
 }
 
-extern "C" fn reset_transform(
+fn reset_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.resetTransform",
-        false,
-        |state| state.transform = Mat::IDENTITY,
-        out,
-        out_error,
-    )
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    update_transforms(engine, layer_id, "Layer.resetTransform", |state| {
+        state.transform = Mat::IDENTITY
+    })
 }
 
-extern "C" fn rotate_transform(
+fn rotate_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let angle = a.first().map(value_as_f64).unwrap_or(0.0);
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.rotateTransform",
-        false,
-        move |state| state.transform = state.transform.mul(&Mat::rotate(angle)),
-        out,
-        out_error,
-    )
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let angle = arguments.first().map(loose_real).unwrap_or(0.0);
+    update_transforms(engine, layer_id, "Layer.rotateTransform", move |state| {
+        state.transform = state.transform.mul(&Mat::rotate(angle))
+    })
 }
 
-extern "C" fn scale_transform(
+fn scale_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let sx = a.first().map(value_as_f64).unwrap_or(1.0);
-    let sy = a.get(1).map(value_as_f64).unwrap_or(sx);
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.scaleTransform",
-        false,
-        move |state| state.transform = state.transform.mul(&Mat::scale(sx, sy)),
-        out,
-        out_error,
-    )
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let sx = arguments.first().map(loose_real).unwrap_or(1.0);
+    let sy = arguments.get(1).map(loose_real).unwrap_or(sx);
+    update_transforms(engine, layer_id, "Layer.scaleTransform", move |state| {
+        state.transform = state.transform.mul(&Mat::scale(sx, sy))
+    })
 }
 
-extern "C" fn translate_transform(
+fn translate_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let dx = a.first().map(value_as_f64).unwrap_or(0.0);
-    let dy = a.get(1).map(value_as_f64).unwrap_or(0.0);
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.translateTransform",
-        false,
-        move |state| state.transform = state.transform.mul(&Mat::translate(dx, dy)),
-        out,
-        out_error,
-    )
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let dx = arguments.first().map(loose_real).unwrap_or(0.0);
+    let dy = arguments.get(1).map(loose_real).unwrap_or(0.0);
+    update_transforms(engine, layer_id, "Layer.translateTransform", move |state| {
+        state.transform = state.transform.mul(&Mat::translate(dx, dy))
+    })
 }
 
-extern "C" fn set_view_transform(
+fn set_view_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let Some(value) = a.first() else {
-        return report_error(out_error, "Layer.setViewTransform requires a matrix");
-    };
-    let matrix = match read_matrix(engine, value, "Layer.setViewTransform") {
-        Ok(matrix) => matrix,
-        Err(error) => return report_error(out_error, &error),
-    };
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.setViewTransform",
-        true,
-        move |state| state.view_transform = matrix,
-        out,
-        out_error,
-    )
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let value = arguments
+        .first()
+        .ok_or_else(|| engine_error("Layer.setViewTransform requires a matrix"))?;
+    let matrix = read_matrix(value, "Layer.setViewTransform")?;
+    update_transforms(engine, layer_id, "Layer.setViewTransform", move |state| {
+        state.view_transform = matrix
+    })
 }
 
-extern "C" fn reset_view_transform(
+fn reset_view_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.resetViewTransform",
-        true,
-        |state| state.view_transform = Mat::IDENTITY,
-        out,
-        out_error,
-    )
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    update_transforms(engine, layer_id, "Layer.resetViewTransform", |state| {
+        state.view_transform = Mat::IDENTITY
+    })
 }
 
-extern "C" fn rotate_view_transform(
+fn rotate_view_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let angle = a.first().map(value_as_f64).unwrap_or(0.0);
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let angle = arguments.first().map(loose_real).unwrap_or(0.0);
     update_transforms(
         engine,
-        objthis,
+        layer_id,
         "Layer.rotateViewTransform",
-        true,
         move |state| state.view_transform = state.view_transform.mul(&Mat::rotate(angle)),
-        out,
-        out_error,
     )
 }
 
-extern "C" fn scale_view_transform(
+fn scale_view_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let sx = a.first().map(value_as_f64).unwrap_or(1.0);
-    let sy = a.get(1).map(value_as_f64).unwrap_or(sx);
-    update_transforms(
-        engine,
-        objthis,
-        "Layer.scaleViewTransform",
-        true,
-        move |state| state.view_transform = state.view_transform.mul(&Mat::scale(sx, sy)),
-        out,
-        out_error,
-    )
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let sx = arguments.first().map(loose_real).unwrap_or(1.0);
+    let sy = arguments.get(1).map(loose_real).unwrap_or(sx);
+    update_transforms(engine, layer_id, "Layer.scaleViewTransform", move |state| {
+        state.view_transform = state.view_transform.mul(&Mat::scale(sx, sy))
+    })
 }
 
-extern "C" fn translate_view_transform(
+fn translate_view_transform(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let dx = a.first().map(value_as_f64).unwrap_or(0.0);
-    let dy = a.get(1).map(value_as_f64).unwrap_or(0.0);
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let dx = arguments.first().map(loose_real).unwrap_or(0.0);
+    let dy = arguments.get(1).map(loose_real).unwrap_or(0.0);
     update_transforms(
         engine,
-        objthis,
+        layer_id,
         "Layer.translateViewTransform",
-        true,
         move |state| state.view_transform = state.view_transform.mul(&Mat::translate(dx, dy)),
-        out,
-        out_error,
     )
 }
 
@@ -2067,24 +1997,12 @@ extern "C" fn translate_view_transform(
 // Record
 // ---------------------------------------------------------------------------
 
-/// Replay the layer's recorded operations into its main image.
-///
-/// `operation` names the member the replay runs for, so a failure names the
-/// call the script made.
-///
-/// # Errors
-///
-/// Returns an error when the binding or the scene is unavailable, when the
-/// receiver is not a Layer, or when the resolved image does not hold the
-/// pixels its size names.
 fn redraw_recording(
     engine: *mut c_void,
-    objthis: *mut c_void,
+    layer_id: u32,
     operation: &str,
-) -> Result<(), String> {
-    let (resolved, ctx) = bound(engine)?;
-    let layer_id = layer_from_objthis(resolved.engine(), objthis)?
-        .ok_or_else(|| format!("{operation}: the receiver is not a Layer"))?;
+) -> Result<(), ObjectError> {
+    let (_resolved, ctx) = context(engine, operation)?;
     let ops = {
         let state = draw_state(&ctx);
         match state
@@ -2096,7 +2014,7 @@ fn redraw_recording(
             _ => return Ok(()),
         }
     };
-    let scene = scene_mut(&ctx)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let Some(bitmap_id) = scene.layer(layer_id).and_then(|layer| layer.bitmap) else {
         return Ok(());
     };
@@ -2112,58 +2030,32 @@ fn redraw_recording(
             .map(LayerDraw::calc_transform)
             .unwrap_or_default()
     };
-    let bitmap = scene
-        .bitmap_mut(bitmap_id)
-        .ok_or_else(|| format!("{operation}: the bitmap {bitmap_id} no longer exists"))?;
-    check_pixels(bitmap, operation)?;
+    let bitmap = scene.bitmap_mut(bitmap_id).ok_or_else(|| {
+        engine_error(format!(
+            "{operation}: the bitmap {bitmap_id} no longer exists"
+        ))
+    })?;
+    check_pixels(bitmap, operation).map_err(engine_error)?;
     raster::fill_rect_replace(bitmap, 0, 0, bitmap.width, bitmap.height, [0, 0, 0, 0]);
     replay_record(bitmap, &ops, ctm, clip);
     mark_layer_paint(scene, layer_id);
     Ok(())
 }
 
-extern "C" fn record_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let layer_id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => return report_error(out_error, "Layer.record: the receiver is not a Layer"),
-        Err(error) => return report_error(out_error, &error),
-    };
+fn record_get(engine: *mut c_void, layer_id: u32) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = context(engine, "Layer.record")?;
     let state = draw_state(&ctx);
     let recording = state
         .layers
         .get(&layer_id)
         .and_then(|layer| layer.recording.as_ref())
         .is_some();
-    set_bool(out, recording);
-    0
+    Ok(Variant::Integer(i64::from(recording)))
 }
 
-extern "C" fn record_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let layer_id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => return report_error(out_error, "Layer.record: the receiver is not a Layer"),
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let enabled = value_as_bool(unsafe { &*value });
+fn record_set(engine: *mut c_void, layer_id: u32, value: &Variant) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = context(engine, "Layer.record")?;
+    let enabled = truthy(value);
     let mut state = draw_state(&ctx);
     let layer_draw = state.layers.entry(layer_id).or_default();
     if enabled {
@@ -2173,48 +2065,30 @@ extern "C" fn record_set(
     } else {
         layer_draw.recording = None;
     }
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn get_record_image(
+fn get_record_image(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = context(engine, "Layer.getRecordImage")?;
     let host = resolved.engine();
-    let layer_id = match layer_from_objthis(host, objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return report_error(
-                out_error,
-                "Layer.getRecordImage: the receiver is not a Layer",
-            );
-        }
-        Err(error) => return report_error(out_error, &error),
-    };
     let (ops, ctm, size) = {
         let state = draw_state(&ctx);
         let Some(layer_draw) = state.layers.get(&layer_id) else {
-            set_void(out);
-            return 0;
+            return Ok(Variant::Void);
         };
         let Some(ops) = layer_draw.recording.clone() else {
-            set_void(out);
-            return 0;
+            return Ok(Variant::Void);
         };
         (ops, layer_draw.calc_transform(), (1u32, 1u32))
     };
     let (width, height) = {
-        let scene = super::scene_ref(&ctx).ok();
+        let scene = super::scene_ref(&ctx).map_err(engine_error)?;
         scene
-            .and_then(|scene| scene.layer(layer_id))
+            .layer(layer_id)
             .map(|layer| (layer.image_width.max(1), layer.image_height.max(1)))
             .unwrap_or(size)
     };
@@ -2226,90 +2100,48 @@ extern "C" fn get_record_image(
     ) {
         Ok(tjs::RetainedValue::Object(object)) => object,
         Ok(tjs::RetainedValue::Value(_)) => {
-            return report_error(
-                out_error,
+            return Err(engine_error(
                 "Layer.getRecordImage: `new Bitmap` returned a scalar",
-            );
+            ));
         }
-        Err(error) => return report_error(out_error, &error.to_string()),
-    };
-    let bitmap_id = match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Bitmap"]) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return report_error(
-                out_error,
-                "Layer.getRecordImage: the bitmap is not a Bitmap",
-            );
+        Err(error) => {
+            return Err(engine_error(format!("Layer.getRecordImage: {error}")));
         }
-        Err(error) => return report_error(out_error, &error),
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let bitmap_id = crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Bitmap"])
+        .map_err(|error| engine_error(format!("Layer.getRecordImage: {error}")))?
+        .ok_or_else(|| engine_error("Layer.getRecordImage: the bitmap is not a Bitmap"))?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let Some(bitmap) = scene.bitmap_mut(bitmap_id) else {
-        return report_error(out_error, "Layer.getRecordImage: the bitmap does not exist");
+        return Err(engine_error(
+            "Layer.getRecordImage: the bitmap does not exist",
+        ));
     };
-    if let Err(error) = check_pixels(bitmap, "Layer.getRecordImage") {
-        return report_error(out_error, &error);
-    }
+    check_pixels(bitmap, "Layer.getRecordImage").map_err(engine_error)?;
     let clip = (0, 0, width as i32, height as i32);
     replay_record(bitmap, &ops, ctm, clip);
-    set_retained_out(out, object.raw_id());
-    std::mem::forget(object);
-    0
+    object_result(host, object)
 }
 
-extern "C" fn redraw_record(
+fn redraw_record(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.redrawRecord: compat context is not bound");
-    };
-    let has_recording = layer_from_objthis(resolved.engine(), objthis)
-        .ok()
-        .flatten()
-        .is_some();
-    if !has_recording {
-        return report_error(out_error, "Layer.redrawRecord: the receiver is not a Layer");
-    }
-    if let Err(error) = redraw_recording(engine, objthis, "Layer.redrawRecord") {
-        return report_error(out_error, &error);
-    }
-    set_bool(out, true);
-    0
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    redraw_recording(engine, layer_id, "Layer.redrawRecord")?;
+    Ok(Variant::Integer(1))
 }
 
-extern "C" fn save_record(
+fn save_record(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let Some(value) = a.first() else {
-        return report_error(out_error, "Layer.saveRecord requires a filename");
-    };
-    let filename = value_as_string(value);
-    // The reference writes the metafile through `TVPCreateIStream(filename, ...)`
-    // (`reference/cpp/plugins/layerex_draw/windows/LayerExDraw.cpp:1856-1875`),
-    // so the media prefix is L3 syntax; the host filesystem takes the bare name.
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let filename = value_text(arguments.first());
+    // The host filesystem takes the bare name: the media prefix is script
+    // syntax, not a path.
     let lookup = strip_file_media(&filename);
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Ok(Some(layer_id)) = layer_from_objthis(resolved.engine(), objthis) else {
-        return report_error(out_error, "Layer.saveRecord: the receiver is not a Layer");
-    };
+    let (_resolved, ctx) = context(engine, "Layer.saveRecord")?;
     let ops = {
         let state = draw_state(&ctx);
         state
@@ -2318,48 +2150,31 @@ extern "C" fn save_record(
             .and_then(|layer| layer.recording.clone())
     };
     let Some(ops) = ops else {
-        set_bool(out, false);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
     let file_system = fs::FileSystem::host("");
     match fs::write(&file_system, &FsPath::host(lookup), &encode_record(&ops)) {
-        Ok(()) => set_bool(out, true),
+        Ok(()) => Ok(Variant::Integer(1)),
         Err(error) => {
             // The recording could not be written: the engine names the reason
             // in the log and answers `false`, so the script sees no
             // exception and the game keeps running.
             log::warn!("compat.layer: Layer.saveRecord: {error}");
-            set_bool(out, false);
+            Ok(Variant::Integer(0))
         }
     }
-    0
 }
 
-extern "C" fn load_record(
+fn load_record(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let Some(value) = a.first() else {
-        return report_error(out_error, "Layer.loadRecord requires a filename");
-    };
-    let filename = value_as_string(value);
-    // The reference reads the metafile through `loadImage(filename)`
-    // (`reference/cpp/plugins/layerex_draw/windows/LayerExDraw.cpp:1890-1897`),
-    // so the media prefix is L3 syntax; the host filesystem takes the bare name.
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let filename = value_text(arguments.first());
+    // The host filesystem takes the bare name: the media prefix is script
+    // syntax, not a path.
     let lookup = strip_file_media(&filename);
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Ok(Some(layer_id)) = layer_from_objthis(resolved.engine(), objthis) else {
-        return report_error(out_error, "Layer.loadRecord: the receiver is not a Layer");
-    };
+    let (_resolved, ctx) = context(engine, "Layer.loadRecord")?;
     let file_system = fs::FileSystem::host("");
     let bytes = match fs::read(&file_system, &FsPath::host(lookup)) {
         Ok(bytes) => bytes,
@@ -2368,8 +2183,7 @@ extern "C" fn load_record(
             // the log and answers `false`, so the script sees no exception
             // and the game keeps running.
             log::warn!("compat.layer: Layer.loadRecord: {error}");
-            set_bool(out, false);
-            return 0;
+            return Ok(Variant::Integer(0));
         }
     };
     let ops = match decode_record(&bytes) {
@@ -2378,19 +2192,15 @@ extern "C" fn load_record(
             // The file holds no recording this engine can read: the engine
             // names the reason in the log and answers `false`.
             log::warn!("compat.layer: Layer.loadRecord: {error}");
-            set_bool(out, false);
-            return 0;
+            return Ok(Variant::Integer(0));
         }
     };
     {
         let mut state = draw_state(&ctx);
         state.layers.entry(layer_id).or_default().recording = Some(ops);
     }
-    if let Err(error) = redraw_recording(engine, objthis, "Layer.loadRecord") {
-        return report_error(out_error, &error);
-    }
-    set_bool(out, true);
-    0
+    redraw_recording(engine, layer_id, "Layer.loadRecord")?;
+    Ok(Variant::Integer(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -2403,48 +2213,30 @@ extern "C" fn load_record(
 
 macro_rules! draw_property {
     ($get:ident, $set:ident, $field:ident, $ty:ty, $default:expr) => {
-        extern "C" fn $get(
-            engine: *mut c_void,
-            objthis: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-        ) -> c_int {
-            let (resolved, ctx) = match bound(engine) {
-                Ok(value) => value,
-                Err(error) => return report_error(out_error, &error),
-            };
-            let Ok(Some(layer_id)) = layer_from_objthis(resolved.engine(), objthis) else {
-                return report_error(out_error, "Layer: the receiver is not a Layer");
-            };
+        /// The member's stored value, or its default when the layer has none.
+        fn $get(engine: *mut c_void, layer_id: u32) -> Result<Variant, ObjectError> {
+            let (_resolved, ctx) = context(engine, "Layer")?;
             let state = draw_state(&ctx);
             let value = state
                 .layers
                 .get(&layer_id)
                 .map(|layer| layer.$field)
                 .unwrap_or($default);
-            set_real(out, value as f64);
-            0
+            Ok(Variant::Real(value as f64))
         }
 
-        extern "C" fn $set(
+        /// Store the written value.
+        fn $set(
             engine: *mut c_void,
-            objthis: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-        ) -> c_int {
-            let (resolved, ctx) = match bound(engine) {
-                Ok(value) => value,
-                Err(error) => return report_error(out_error, &error),
-            };
-            let Ok(Some(layer_id)) = layer_from_objthis(resolved.engine(), objthis) else {
-                return report_error(out_error, "Layer: the receiver is not a Layer");
-            };
-            // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-            let new_value = value_as_f64(unsafe { &*value });
+            layer_id: u32,
+            value: &Variant,
+        ) -> Result<Variant, ObjectError> {
+            let (_resolved, ctx) = context(engine, "Layer")?;
+            let new_value = loose_real(value);
             let mut state = draw_state(&ctx);
             let layer_draw = state.layers.entry(layer_id).or_default();
             layer_draw.$field = new_value as $ty;
-            0
+            Ok(Variant::Void)
         }
     };
 }
@@ -2452,243 +2244,400 @@ macro_rules! draw_property {
 draw_property!(smoothing_get, smoothing_set, smoothing, i32, 4);
 draw_property!(text_hint_get, text_hint_set, text_hint, i32, 4);
 
-extern "C" fn update_when_draw_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Ok(Some(layer_id)) = layer_from_objthis(resolved.engine(), objthis) else {
-        return report_error(
-            out_error,
-            "Layer.updateWhenDraw: the receiver is not a Layer",
-        );
-    };
+/// The layer's `updateWhenDraw` flag.
+fn update_when_draw_get(engine: *mut c_void, layer_id: u32) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = context(engine, "Layer.updateWhenDraw")?;
     let state = draw_state(&ctx);
     let value = state
         .layers
         .get(&layer_id)
         .map(|layer| layer.update_when_draw)
         .unwrap_or(true);
-    set_bool(out, value);
-    0
+    Ok(Variant::Integer(i64::from(value)))
 }
 
-extern "C" fn update_when_draw_set(
+/// Store the written `updateWhenDraw` flag.
+fn update_when_draw_set(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Ok(Some(layer_id)) = layer_from_objthis(resolved.engine(), objthis) else {
-        return report_error(
-            out_error,
-            "Layer.updateWhenDraw: the receiver is not a Layer",
-        );
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let enabled = value_as_bool(unsafe { &*value });
+    layer_id: u32,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = context(engine, "Layer.updateWhenDraw")?;
+    let enabled = truthy(value);
     let mut state = draw_state(&ctx);
     state.layers.entry(layer_id).or_default().update_when_draw = enabled;
-    0
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
 // Registration surface
 // ---------------------------------------------------------------------------
 
-/// The `Layer`-instance method definitions added by `LayerExDraw`.
-pub(super) fn layer_method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "setViewTransform",
-            f: set_view_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "resetViewTransform",
-            f: reset_view_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "rotateViewTransform",
-            f: rotate_view_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "scaleViewTransform",
-            f: scale_view_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "translateViewTransform",
-            f: translate_view_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "setTransform",
-            f: set_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "resetTransform",
-            f: reset_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "rotateTransform",
-            f: rotate_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "scaleTransform",
-            f: scale_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "translateTransform",
-            f: translate_transform,
-        },
-        NativeObjThisMethodDef {
-            name: "clear",
-            f: clear,
-        },
-        NativeObjThisMethodDef {
-            name: "drawPath",
-            f: draw_path,
-        },
-        NativeObjThisMethodDef {
-            name: "drawArc",
-            f: draw_arc,
-        },
-        NativeObjThisMethodDef {
-            name: "drawPie",
-            f: draw_pie,
-        },
-        NativeObjThisMethodDef {
-            name: "drawBezier",
-            f: draw_bezier,
-        },
-        NativeObjThisMethodDef {
-            name: "drawBeziers",
-            f: draw_beziers,
-        },
-        NativeObjThisMethodDef {
-            name: "drawClosedCurve",
-            f: draw_closed_curve,
-        },
-        NativeObjThisMethodDef {
-            name: "drawClosedCurve2",
-            f: draw_closed_curve2,
-        },
-        NativeObjThisMethodDef {
-            name: "drawCurve",
-            f: draw_curve,
-        },
-        NativeObjThisMethodDef {
-            name: "drawCurve2",
-            f: draw_curve2,
-        },
-        NativeObjThisMethodDef {
-            name: "drawCurve3",
-            f: draw_curve3,
-        },
-        NativeObjThisMethodDef {
-            name: "drawEllipse",
-            f: draw_ellipse,
-        },
-        NativeObjThisMethodDef {
-            name: "drawLine",
-            f: draw_line,
-        },
-        NativeObjThisMethodDef {
-            name: "drawLines",
-            f: draw_lines,
-        },
-        NativeObjThisMethodDef {
-            name: "drawPolygon",
-            f: draw_polygon,
-        },
-        NativeObjThisMethodDef {
-            name: "drawRectangle",
-            f: draw_rectangle,
-        },
-        NativeObjThisMethodDef {
-            name: "drawRectangles",
-            f: draw_rectangles,
-        },
-        NativeObjThisMethodDef {
-            name: "drawPathString",
-            f: draw_path_string,
-        },
-        NativeObjThisMethodDef {
-            name: "drawString",
-            f: draw_string,
-        },
-        NativeObjThisMethodDef {
-            name: "measureString",
-            f: measure_string,
-        },
-        NativeObjThisMethodDef {
-            name: "measureStringInternal",
-            f: measure_string_internal,
-        },
-        NativeObjThisMethodDef {
-            name: "drawImage",
-            f: draw_image,
-        },
-        NativeObjThisMethodDef {
-            name: "drawImageRect",
-            f: draw_image_rect,
-        },
-        NativeObjThisMethodDef {
-            name: "drawImageStretch",
-            f: draw_image_stretch,
-        },
-        NativeObjThisMethodDef {
-            name: "drawImageAffine",
-            f: draw_image_affine,
-        },
-        NativeObjThisMethodDef {
-            name: "getRecordImage",
-            f: get_record_image,
-        },
-        NativeObjThisMethodDef {
-            name: "redrawRecord",
-            f: redraw_record,
-        },
-        NativeObjThisMethodDef {
-            name: "saveRecord",
-            f: save_record,
-        },
-        NativeObjThisMethodDef {
-            name: "loadRecord",
-            f: load_record,
-        },
-    ]
-}
-
-/// The `Layer`-instance property definitions added by `LayerExDraw`.
-pub(super) fn layer_property_defs() -> Vec<NativeObjThisPropertyDef> {
-    vec![
-        NativeObjThisPropertyDef {
-            name: "updateWhenDraw",
-            get: Some(update_when_draw_get),
-            set: Some(update_when_draw_set),
-        },
-        NativeObjThisPropertyDef {
-            name: "smoothingMode",
-            get: Some(smoothing_get),
-            set: Some(smoothing_set),
-        },
-        NativeObjThisPropertyDef {
-            name: "textRenderingHint",
-            get: Some(text_hint_get),
-            set: Some(text_hint_set),
-        },
-        NativeObjThisPropertyDef {
-            name: "record",
-            get: Some(record_get),
-            set: Some(record_set),
-        },
-    ]
+/// Attach this extension's members to the `Layer` class.
+///
+/// One table: a member is added by name with the implementation it runs, so
+/// a read, a call and a member walk on the class object and its instances
+/// all reach the same function.
+pub(super) fn attach(ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
+    };
+    add_member(
+        "setViewTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                set_view_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "resetViewTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                reset_view_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "rotateViewTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                rotate_view_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "scaleViewTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                scale_view_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "translateViewTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                translate_view_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "setTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                set_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "resetTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                reset_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "rotateTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                rotate_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "scaleTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                scale_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "translateTransform",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                translate_transform(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "clear",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                clear(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawPath",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_path(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawArc",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_arc(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawPie",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_pie(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawBezier",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_bezier(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawBeziers",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_beziers(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawClosedCurve",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_closed_curve(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawClosedCurve2",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_closed_curve2(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawCurve",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_curve(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawCurve2",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_curve2(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawCurve3",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_curve3(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawEllipse",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_ellipse(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawLine",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_line(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawLines",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_lines(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawPolygon",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_polygon(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawRectangle",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_rectangle(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawRectangles",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_rectangles(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawPathString",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_path_string(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawString",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_string(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "measureString",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                measure_string(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "measureStringInternal",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                measure_string_internal(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawImage",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_image(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawImageRect",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_image_rect(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawImageStretch",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_image_stretch(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "drawImageAffine",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                draw_image_affine(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "getRecordImage",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                get_record_image(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "redrawRecord",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                redraw_record(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "saveRecord",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                save_record(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "loadRecord",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                load_record(engine, arguments, layer_id(payload)?)
+            },
+        ),
+    )?;
+    add_member(
+        "updateWhenDraw",
+        native_seam::property::<LayerInst>(
+            move |payload: &LayerInst| update_when_draw_get(engine, layer_id(payload)?),
+            Some(move |payload: &mut LayerInst, value: &Variant| {
+                update_when_draw_set(engine, layer_id(payload)?, value)
+            }),
+            || ObjectError::CallNotServed,
+        ),
+    )?;
+    add_member(
+        "smoothingMode",
+        native_seam::property::<LayerInst>(
+            move |payload: &LayerInst| smoothing_get(engine, layer_id(payload)?),
+            Some(move |payload: &mut LayerInst, value: &Variant| {
+                smoothing_set(engine, layer_id(payload)?, value)
+            }),
+            || ObjectError::CallNotServed,
+        ),
+    )?;
+    add_member(
+        "textRenderingHint",
+        native_seam::property::<LayerInst>(
+            move |payload: &LayerInst| text_hint_get(engine, layer_id(payload)?),
+            Some(move |payload: &mut LayerInst, value: &Variant| {
+                text_hint_set(engine, layer_id(payload)?, value)
+            }),
+            || ObjectError::CallNotServed,
+        ),
+    )?;
+    add_member(
+        "record",
+        native_seam::property::<LayerInst>(
+            move |payload: &LayerInst| record_get(engine, layer_id(payload)?),
+            Some(move |payload: &mut LayerInst, value: &Variant| {
+                record_set(engine, layer_id(payload)?, value)
+            }),
+            || ObjectError::CallNotServed,
+        ),
+    )?;
+    Ok(())
 }

@@ -24,45 +24,52 @@
 //! replaces the face behind it, so the newest registration of a name wins.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeMethodDef, NativeStaticMembers, Value};
+use tjs::native_seam;
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::engine_api::TextEngine;
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
 use crate::natives::system::resolve;
 use crate::resource::resource_state;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
 /// `System.addFont(fontFileName[, extract])`.
-extern "C" fn system_add_font(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn system_add_font(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.addFont: compat context is not bound");
+        return Err(engine_error("System.addFont: compat context is not bound"));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let Some(name) = arguments.first() else {
-        return report_error(out_error, "System.addFont requires a font file name");
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.addFont requires a font file name"));
     };
-    let name = value_as_string(name);
+    let name = variant_string(first);
     if name.is_empty() {
         // The reference's placed-path lookup yields nothing for an empty
         // name, leaving the result void.
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     }
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let Some(storage) = services.storage() else {
-        return report_error(out_error, "System.addFont: no storage attached");
+        return Err(engine_error("System.addFont: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the binding's
     // lifetime (the `attach_storage` contract).
@@ -73,16 +80,9 @@ extern "C" fn system_add_font(
         Ok(true) => {}
         // The reference resolves the path first; a name that does not resolve
         // leaves the result void.
-        Ok(false) => {
-            set_void(out);
-            return 0;
-        }
-        Err(error) => return report_error(out_error, &format!("System.addFont: {error}")),
+        Ok(false) => return Ok(Variant::Void),
+        Err(error) => return Err(engine_error(format!("System.addFont: {error}"))),
     }
-    // The font files the script looked for are read together: they sit next
-    // to each other in the archive's data area, so one read of the range they
-    // occupy brings them in, and one decode per file, on a worker of its own,
-    // brings them back. The read that follows waits for its own file only.
     let together = {
         let mut state = resource_state(&ctx);
         state.take_font_files_to_read()
@@ -92,25 +92,16 @@ extern "C" fn system_add_font(
     {
         log::debug!("System.addFont: the font files could not be read together: {error}");
     }
-    // The reference runs `TVPEnumFontsProc(filename)` on *every* call
-    // (`reference/cpp/plugins/addFont.cpp:22-28`) — the file is re-read and
-    // re-enumerated, and a source whose contents changed reports the new
-    // face count — so there is deliberately no cached-count shortcut here.
     let bytes = match storage.read(lookup) {
         Ok(bytes) => bytes,
         // The reference returns 0 when the file exists but cannot be opened.
         Err(error) => {
             log::debug!("System.addFont({name:?}): could not read the font file: {error}");
-            set_int(out, 0);
-            return 0;
+            return Ok(Variant::Integer(0));
         }
     };
-    let service = match crate::resource::text_service(&ctx) {
-        Ok(service) => service,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, register_faces(service, &name, &bytes));
-    0
+    let service = crate::resource::text_service(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(register_faces(service, &name, &bytes)))
 }
 
 /// Register every usable face in `bytes` under `source`.
@@ -149,12 +140,19 @@ fn register_faces(service: &mut TextEngine, source: &str, bytes: &[u8]) -> i64 {
 
 /// Register the `System.addFont` static member added by `addFont.dll`.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "System",
-        methods: vec![NativeMethodDef {
-            name: "addFont",
-            f: system_add_font,
-        }],
-        properties: vec![],
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let globals = unsafe { ctx.services() }.script_globals();
+    registry::add_member(
+        &globals,
+        "System",
+        "addFont",
+        native_seam::static_member(move |_class, arguments, _objthis| {
+            system_add_font(raw, arguments)
+        }),
+    )
+    .map_err(|error| {
+        CompatError::Register(format!("addFont: could not add System.addFont: {error}"))
     })
 }

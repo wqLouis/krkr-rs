@@ -50,17 +50,19 @@
 //!   "not consumed".
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue, VAL_OBJECT, VAL_REAL, VAL_RETAINED, VAL_VOID,
-    Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use super::input::{MB_LEFT, MOUSE_BUTTONS, mouse_button, shift_flags, vk_from_index};
-use crate::native_util::{args, report_error, set_bool, set_int, set_null, set_void};
-use crate::natives::system::{resolve, value_as_i64};
+use crate::natives::system::resolve;
 use crate::natives::visual::{clear_layer_focus, focus_layer};
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
@@ -104,7 +106,11 @@ struct TreeOwnerInst {
     /// The primary layer object (`null`/unset = none).
     primary: Option<DetachedValue>,
     /// Lazily created internal render-target bitmap.
-    bitmap: Option<DetachedValue>,
+    bitmap: std::cell::RefCell<Option<DetachedValue>>,
+    /// The owner's own script object, held weakly: the interface property
+    /// answers with it, and a weak handle keeps the payload from keeping its
+    /// own object alive.
+    owner: Weak<NativeInstance<TreeOwnerInst>>,
 }
 
 impl TreeOwnerInst {
@@ -158,22 +164,43 @@ fn input_snapshot(ctx: &CompatCtx) -> Option<InputSnapshot> {
     })
 }
 
+/// The failure a member reports, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// TJS `AsInteger`: numbers pass through, text is read with the integer
+/// grammar, the other kinds are zero.
+fn loose_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => crate::natives::tjsnum::tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// A detached retention as a member result.
+fn retained_result(host: &Tjs2Engine, value: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), value)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
 /// The `i`-th argument as an integer, or `None` for a missing/void slot.
-fn arg_i64(argv: &[Value], index: usize) -> Option<i64> {
+fn arg_i64(argv: &[Variant], index: usize) -> Option<i64> {
     argv.get(index)
-        .filter(|v| v.ty != VAL_VOID)
-        .map(value_as_i64)
+        .filter(|value| !matches!(value, Variant::Void))
+        .map(loose_integer)
 }
 
 /// The `i`-th argument as a real, or `None` for a missing/void slot.
-fn arg_f64(argv: &[Value], index: usize) -> Option<f64> {
-    argv.get(index).filter(|v| v.ty != VAL_VOID).map(|v| {
-        if v.ty == VAL_REAL {
-            v.real
-        } else {
-            value_as_i64(v) as f64
-        }
-    })
+fn arg_f64(argv: &[Variant], index: usize) -> Option<f64> {
+    argv.get(index)
+        .filter(|value| !matches!(value, Variant::Void))
+        .map(|value| match value {
+            Variant::Real(number) => *number,
+            _ => loose_integer(value) as f64,
+        })
 }
 
 /// TJS `operator bool` for a fired event's result: it reports whether the
@@ -187,42 +214,6 @@ fn is_truthy(value: &TjsValue) -> bool {
         TjsValue::String(v) => !v.is_empty(),
         TjsValue::Octet(bytes) => !bytes.is_empty(),
         TjsValue::Object | TjsValue::Retained(_) => true,
-    }
-}
-
-/// Write a retained id into a native output slot (the C++ trampoline consumes
-/// the retention).
-fn write_retained(out: *mut Value, id: Tjs2ValueId) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id.as_ptr() as usize;
-    }
-}
-
-/// Duplicate `id` and write it into `out`.
-fn emit_retained(host: &Tjs2Engine, out: *mut Value, id: Tjs2ValueId) {
-    if out.is_null() {
-        return;
-    }
-    match host.duplicate_retained(id) {
-        Ok(duplicate) => {
-            write_retained(out, duplicate.raw_id());
-            // The C++ conversion consumed the retention.
-            std::mem::forget(duplicate);
-        }
-        Err(error) => {
-            log::warn!("BitmapLayerTreeOwner: could not duplicate a retained object: {error}");
-            set_void(out);
-        }
     }
 }
 
@@ -268,15 +259,11 @@ fn window_size(ctx: &CompatCtx, window: u32) -> Option<(i64, i64)> {
 
 /// The owner's tree bounds: the primary layer's size when one is attached,
 /// otherwise the attached window's inner size.
-fn tree_size(host: &Tjs2Engine, instance: *mut c_void, ctx: &CompatCtx) -> (i64, i64) {
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let (primary, window) = unsafe {
-        let inst = &*(instance as *const TreeOwnerInst);
-        (
-            inst.primary.as_ref().map(DetachedValue::raw_id),
-            inst.window,
-        )
-    };
+fn tree_size(host: &Tjs2Engine, owner: &TreeOwnerInst, ctx: &CompatCtx) -> (i64, i64) {
+    let (primary, window) = (
+        owner.primary.as_ref().map(DetachedValue::raw_id),
+        owner.window,
+    );
     if let Some(raw) = primary
         && let Ok(object) = host.duplicate_retained(raw)
     {
@@ -302,14 +289,11 @@ fn tree_size(host: &Tjs2Engine, instance: *mut c_void, ctx: &CompatCtx) -> (i64,
 /// owner (e.g. clears `focusedLayer`) cannot invalidate the object mid-call.
 fn dispatch_event(
     host: &Tjs2Engine,
-    instance: *mut c_void,
+    owner: &TreeOwnerInst,
     handler: &str,
     args: &[TjsValue],
 ) -> bool {
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let target = unsafe { &*(instance as *const TreeOwnerInst) }
-        .target()
-        .map(DetachedValue::raw_id);
+    let target = owner.target().map(DetachedValue::raw_id);
     let Some(target) = target else {
         return false;
     };
@@ -323,14 +307,13 @@ fn dispatch_event(
 }
 
 /// Invoke an owner hook on the LTO script object (side-effect only).
-fn notify_owner(host: &Tjs2Engine, objthis: *mut c_void, handler: &str) -> bool {
-    if objthis.is_null() {
-        return false;
-    }
-    let Ok(owner) = host.retain_object_detached(objthis) else {
+fn notify_owner(owner: Option<&dyn Dispatch>, handler: &str) -> bool {
+    let Some(owner) = owner else {
         return false;
     };
-    host.call_member(owner.raw_id(), handler, &[]).is_ok()
+    owner
+        .func_call(&TjsString::from(handler), Some(&[]), Some(owner))
+        .is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -345,14 +328,14 @@ fn pointer_y(snapshot: Option<&InputSnapshot>) -> i64 {
     snapshot.map_or(0, |s| s.pointer.1.round() as i64)
 }
 
-fn payload_xy(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_xy(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     vec![
         TjsValue::Integer(arg_i64(argv, 0).unwrap_or_else(|| pointer_x(snapshot))),
         TjsValue::Integer(arg_i64(argv, 1).unwrap_or_else(|| pointer_y(snapshot))),
     ]
 }
 
-fn payload_mouse(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_mouse(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     let button = arg_i64(argv, 2)
         .or_else(|| snapshot.map(|s| s.button))
         .unwrap_or(MB_LEFT as i64);
@@ -367,7 +350,7 @@ fn payload_mouse(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsVal
     ]
 }
 
-fn payload_move(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_move(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     let flags = arg_i64(argv, 2)
         .or_else(|| snapshot.map(|s| s.flags))
         .unwrap_or(0);
@@ -378,7 +361,7 @@ fn payload_move(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValu
     ]
 }
 
-fn payload_wheel(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_wheel(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     let shift = arg_i64(argv, 0)
         .or_else(|| snapshot.map(|s| s.flags))
         .unwrap_or(0);
@@ -393,11 +376,11 @@ fn payload_wheel(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsVal
     ]
 }
 
-fn payload_empty(_argv: &[Value], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_empty(_argv: &[Variant], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     Vec::new()
 }
 
-fn payload_touch(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_touch(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     let x = arg_f64(argv, 0).unwrap_or_else(|| snapshot.map_or(0.0, |s| s.pointer.0));
     let y = arg_f64(argv, 1).unwrap_or_else(|| snapshot.map_or(0.0, |s| s.pointer.1));
     vec![
@@ -409,7 +392,7 @@ fn payload_touch(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsVal
     ]
 }
 
-fn payload_touch_scaling(argv: &[Value], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_touch_scaling(argv: &[Variant], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     vec![
         TjsValue::Real(arg_f64(argv, 0).unwrap_or(0.0)),
         TjsValue::Real(arg_f64(argv, 1).unwrap_or(0.0)),
@@ -419,7 +402,7 @@ fn payload_touch_scaling(argv: &[Value], _snapshot: Option<&InputSnapshot>) -> V
     ]
 }
 
-fn payload_touch_rotate(argv: &[Value], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_touch_rotate(argv: &[Variant], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     vec![
         TjsValue::Real(arg_f64(argv, 0).unwrap_or(0.0)),
         TjsValue::Real(arg_f64(argv, 1).unwrap_or(0.0)),
@@ -430,7 +413,7 @@ fn payload_touch_rotate(argv: &[Value], _snapshot: Option<&InputSnapshot>) -> Ve
     ]
 }
 
-fn payload_key2(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_key2(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     let key = arg_i64(argv, 0)
         .or_else(|| snapshot.map(|s| s.last_key))
         .unwrap_or(0);
@@ -440,14 +423,14 @@ fn payload_key2(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValu
     vec![TjsValue::Integer(key), TjsValue::Integer(shift)]
 }
 
-fn payload_key1(argv: &[Value], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_key1(argv: &[Variant], snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     let key = arg_i64(argv, 0)
         .or_else(|| snapshot.and_then(|s| s.text.chars().next().map(|c| i64::from(u32::from(c)))))
         .unwrap_or(0);
     vec![TjsValue::Integer(key)]
 }
 
-fn payload_display(argv: &[Value], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
+fn payload_display(argv: &[Variant], _snapshot: Option<&InputSnapshot>) -> Vec<TjsValue> {
     (0..5)
         .map(|index| TjsValue::Integer(arg_i64(argv, index).unwrap_or(0)))
         .collect()
@@ -457,253 +440,163 @@ fn payload_display(argv: &[Value], _snapshot: Option<&InputSnapshot>) -> Vec<Tjs
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-extern "C" fn tree_owner_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(TreeOwnerInst::default())) as *mut c_void
-}
-
-extern "C" fn tree_owner_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `tree_owner_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut TreeOwnerInst) });
-}
-
-/// `new BitmapLayerTreeOwner()` — bind the owner to the scene's first window.
-extern "C" fn tree_owner_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    let window = {
-        // SAFETY: a `CompatCtx` is only created for a bound, live engine and
-        // the host keeps the attached scene alive for the binding's lifetime.
-        let ptr = unsafe { ctx.services() }.scene();
-        // SAFETY: see above.
-        ptr.and_then(|ptr| unsafe { &*ptr }.windows.first().map(|w| w.id))
-    };
-    // SAFETY: `instance` is the live payload the VM passed to the constructor.
-    unsafe { &mut *(instance as *mut TreeOwnerInst) }.window = window;
-    set_void(out);
-    0
-}
-
 // ---------------------------------------------------------------------------
 // Owner hooks (`on*` assignable no-op methods)
 // ---------------------------------------------------------------------------
-
-/// The default implementation of every owner hook: a callable no-op.
-///
-/// A script override (`owner.onSetMouseCursor = function …`) shadows the
-/// method on the instance; a host dispatches it by name. This mirrors how the
-/// reference declares the `On*` notifications and how the port's `Layer`
-/// event handlers are registered.
-extern "C" fn hook_noop(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
-}
 
 // ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
 
-/// `bitmap` — the lazily created internal render target (`new Bitmap(0, 0)`).
-extern "C" fn bitmap_get(
+// ---------------------------------------------------------------------------
+// `fire*` events
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Member bodies
+// ---------------------------------------------------------------------------
+
+/// Dispatch one `fire*` event and answer whether the handler consumed it.
+fn fire(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.bitmap: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let stored = unsafe { &*(instance as *const TreeOwnerInst) }
-        .bitmap
-        .as_ref()
-        .map(DetachedValue::raw_id);
-    if let Some(id) = stored {
-        emit_retained(resolved.engine(), out, id);
-        return 0;
+    owner: &TreeOwnerInst,
+    handler: &str,
+    payload: fn(&[Variant], Option<&InputSnapshot>) -> Vec<TjsValue>,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| {
+        engine_error(format!(
+            "BitmapLayerTreeOwner.{handler}: compat context is not bound"
+        ))
+    })?;
+    let snapshot = input_snapshot(&resolved.ctx());
+    let values = payload(arguments, snapshot.as_ref());
+    let consumed = dispatch_event(resolved.engine(), owner, handler, &values);
+    Ok(Variant::Integer(i64::from(consumed)))
+}
+
+/// `fireReleaseCapture()`: dispatch `onReleaseCapture` on the focused layer
+/// and notify the owner's `onReleaseMouseCapture` hook.
+fn fire_release_capture(
+    engine: *mut c_void,
+    owner: &TreeOwnerInst,
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| {
+        engine_error("BitmapLayerTreeOwner.fireReleaseCapture: compat context is not bound")
+    })?;
+    let consumed = dispatch_event(resolved.engine(), owner, "onReleaseCapture", &[]);
+    notify_owner(objthis, "onReleaseMouseCapture");
+    Ok(Variant::Integer(i64::from(consumed)))
+}
+
+/// `bitmap` — the lazily created internal render target.
+fn bitmap_get(engine: *mut c_void, owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error("BitmapLayerTreeOwner.bitmap: compat context is not bound"))?;
+    let host = resolved.engine();
+    if let Some(id) = owner.bitmap.borrow().as_ref().map(DetachedValue::raw_id) {
+        let duplicate = host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("BitmapLayerTreeOwner.bitmap: {error}")))?;
+        return retained_result(host, duplicate);
     }
     let ctx = resolved.ctx();
-    let Some(created) = eval_object(&ctx, "new Bitmap(0, 0)", "BitmapLayerTreeOwner.bitmap") else {
-        set_void(out);
-        return 0;
+    let created = eval_object(&ctx, "new Bitmap(0, 0)", "BitmapLayerTreeOwner.bitmap")
+        .ok_or_else(|| engine_error("BitmapLayerTreeOwner.bitmap: cannot create the bitmap"))?;
+    let mut slot = owner.bitmap.borrow_mut();
+    if slot.is_none() {
+        *slot = Some(created);
+    }
+    let Some(id) = slot.as_ref().map(DetachedValue::raw_id) else {
+        return Err(engine_error("BitmapLayerTreeOwner.bitmap: no bitmap"));
     };
-    {
-        // SAFETY: `instance` is the live payload the VM passed to the callback.
-        let inst = unsafe { &mut *(instance as *mut TreeOwnerInst) };
-        if inst.bitmap.is_none() {
-            inst.bitmap = Some(created);
-        }
-    }
-    // SAFETY: see above.
-    let stored = unsafe { &*(instance as *const TreeOwnerInst) }
-        .bitmap
-        .as_ref()
-        .map(DetachedValue::raw_id);
-    match stored {
-        Some(id) => emit_retained(resolved.engine(), out, id),
-        None => set_void(out),
-    }
-    0
+    let duplicate = host
+        .duplicate_retained(id)
+        .map_err(|error| engine_error(format!("BitmapLayerTreeOwner.bitmap: {error}")))?;
+    retained_result(host, duplicate)
 }
 
 /// `width` — the tree bounds' width.
-extern "C" fn width_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.width: compat context is not bound",
-        );
-    };
-    let (width, _) = tree_size(resolved.engine(), instance, &resolved.ctx());
-    set_int(out, width);
-    0
+fn width_get(engine: *mut c_void, owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error("BitmapLayerTreeOwner.width: compat context is not bound"))?;
+    let (width, _) = tree_size(resolved.engine(), owner, &resolved.ctx());
+    Ok(Variant::Integer(width))
 }
 
 /// `height` — the tree bounds' height.
-extern "C" fn height_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.height: compat context is not bound",
-        );
-    };
-    let (_, height) = tree_size(resolved.engine(), instance, &resolved.ctx());
-    set_int(out, height);
-    0
+fn height_get(engine: *mut c_void, owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error("BitmapLayerTreeOwner.height: compat context is not bound"))?;
+    let (_, height) = tree_size(resolved.engine(), owner, &resolved.ctx());
+    Ok(Variant::Integer(height))
 }
 
 /// `focusedLayer` getter — the focused layer object, or `null`.
-extern "C" fn focused_layer_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.focusedLayer: compat context is not bound",
-        );
+fn focused_layer_get(engine: *mut c_void, owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| {
+        engine_error("BitmapLayerTreeOwner.focusedLayer: compat context is not bound")
+    })?;
+    let Some(id) = owner.focused.as_ref().map(DetachedValue::raw_id) else {
+        return Ok(Variant::Object(Closure::null()));
     };
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let stored = unsafe { &*(instance as *const TreeOwnerInst) }
-        .focused
-        .as_ref()
-        .map(DetachedValue::raw_id);
-    match stored {
-        Some(id) => emit_retained(resolved.engine(), out, id),
-        None => set_null(out),
-    }
-    0
+    let duplicate = resolved
+        .engine()
+        .duplicate_retained(id)
+        .map_err(|error| engine_error(format!("BitmapLayerTreeOwner.focusedLayer: {error}")))?;
+    retained_result(resolved.engine(), duplicate)
 }
 
 /// `focusedLayer = layer` — retain the layer and mirror the id into the L2
 /// scene focus (`null`/void clears it).
-extern "C" fn focused_layer_set(
+fn focused_layer_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.focusedLayer: compat context is not bound",
-        );
-    };
-    if value.is_null() {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.focusedLayer: missing value",
-        );
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    let value = unsafe { &*value };
+    owner: &mut TreeOwnerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| {
+        engine_error("BitmapLayerTreeOwner.focusedLayer: compat context is not bound")
+    })?;
     let host = resolved.engine();
-    let (retained, scene_id) = if value.ty == VAL_VOID {
-        (None, None)
-    } else if value.ty == VAL_OBJECT && !value.object_handle().is_null() {
-        let object = match host.retain_object_arg(value) {
-            Ok(object) => object,
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("BitmapLayerTreeOwner.focusedLayer: {error}"),
-                );
-            }
-        };
-        let scene_id = match scene_id_of(host, object.raw_id()) {
-            Ok(Some(id)) => Some(id),
-            Ok(None) => {
-                return report_error(
-                    out_error,
-                    "BitmapLayerTreeOwner.focusedLayer: the value is not a Layer",
-                );
-            }
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("BitmapLayerTreeOwner.focusedLayer: {error}"),
-                );
-            }
-        };
-        (Some(object), scene_id)
-    } else {
-        (None, None)
+    let (retained, scene_id) = match value {
+        Variant::Void => (None, None),
+        Variant::Object(closure) if !closure.is_null() => {
+            let object = closure.object().ok_or_else(|| {
+                engine_error("BitmapLayerTreeOwner.focusedLayer: the value is not an object")
+            })?;
+            let retained = host
+                .retain_rust_object(Rc::clone(object))
+                .map_err(|error| {
+                    engine_error(format!("BitmapLayerTreeOwner.focusedLayer: {error}"))
+                })?;
+            let RetainedValue::Object(retained) = retained else {
+                return Err(engine_error(
+                    "BitmapLayerTreeOwner.focusedLayer: the value is not an object",
+                ));
+            };
+            let scene_id = scene_id_of(host, retained.raw_id())
+                .map_err(|error| {
+                    engine_error(format!("BitmapLayerTreeOwner.focusedLayer: {error}"))
+                })?
+                .ok_or_else(|| {
+                    engine_error("BitmapLayerTreeOwner.focusedLayer: the value is not a Layer")
+                })?;
+            (Some(retained), Some(scene_id))
+        }
+        Variant::Object(_) => (None, None),
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Octet(_) => {
+            (None, None)
+        }
     };
     // `SetFocusedLayer` = `SetFocusTo(layer, false)`, so the focusability
-    // guard and the focus events apply exactly as for any focus transition
-    // (`reference/cpp/core/visual/impl/BitmapLayerTreeOwner.cpp:579-615`,
-    // `reference/cpp/core/visual/impl/LayerManager.h:488-490`).
+    // guard and the focus events apply exactly as for any focus transition.
     if let Some(id) = scene_id {
         let ctx = resolved.ctx();
         focus_layer(&ctx, id, false);
     } else {
         // Clearing: blur the layer that had focus in its own window.
-        // SAFETY: `instance` is the live payload the VM passed to the callback.
-        let previous = unsafe { &*(instance as *const TreeOwnerInst) }.focused_id;
-        if let Some(previous) = previous {
+        if let Some(previous) = owner.focused_id {
             let ctx = resolved.ctx();
             // SAFETY: the host keeps the attached scene alive for the binding's
             // lifetime and the VM is single-threaded.
@@ -715,344 +608,248 @@ extern "C" fn focused_layer_set(
             }
         }
     }
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let inst = unsafe { &mut *(instance as *mut TreeOwnerInst) };
-    inst.focused = retained;
-    inst.focused_id = scene_id;
-    0
+    owner.focused = retained;
+    owner.focused_id = scene_id;
+    Ok(Variant::Void)
 }
 
 /// `primaryLayer` getter — the primary layer object.
 ///
-/// Raises when no primary layer has been attached; the reference returns
-/// `null` only when the primary layer has no owner object.
-extern "C" fn primary_layer_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.primaryLayer: compat context is not bound",
-        );
+/// Raises when no primary layer has been attached; `null` is answered only
+/// when the primary layer has no owner object.
+fn primary_layer_get(engine: *mut c_void, owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| {
+        engine_error("BitmapLayerTreeOwner.primaryLayer: compat context is not bound")
+    })?;
+    let id = owner.primary.as_ref().map(DetachedValue::raw_id);
+    let Some(id) = id else {
+        return Err(engine_error("Not have primary layer"));
     };
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let stored = unsafe { &*(instance as *const TreeOwnerInst) }
-        .primary
-        .as_ref()
-        .map(DetachedValue::raw_id);
-    let Some(id) = stored else {
-        return report_error(out_error, "Not have primary layer");
-    };
-    emit_retained(resolved.engine(), out, id);
-    0
+    let duplicate = resolved
+        .engine()
+        .duplicate_retained(id)
+        .map_err(|error| engine_error(format!("BitmapLayerTreeOwner.primaryLayer: {error}")))?;
+    retained_result(resolved.engine(), duplicate)
 }
 
 /// `layerTreeOwnerInterface` — the owner script object itself.
-extern "C" fn layer_tree_owner_interface_get(
+fn layer_tree_owner_interface_get(owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
+    let object = owner.owner.upgrade().ok_or(ObjectError::InvalidObject)?;
+    Ok(Variant::Object(Closure::bound(object)))
+}
+
+/// The failure a property write on the class object answers, which it never
+/// serves.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// A `fire*` member: the handler it dispatches and the payload it builds.
+macro_rules! fire_member {
+    ($engine:ident, $handler:literal, $payload:ident) => {
+        native_seam::refused_instance::<TreeOwnerInst>(
+            move |owner: &mut TreeOwnerInst, arguments, _objthis| {
+                fire($engine, owner, $handler, $payload, arguments)
+            },
+        )
+    };
+}
+
+/// One owner hook's assignable no-op default.
+macro_rules! hook_member {
+    () => {
+        native_seam::refused_instance::<TreeOwnerInst>(|_owner, _arguments, _objthis| {
+            Ok(Variant::Void)
+        })
+    };
+}
+
+/// One property of the owner, read through the table's own getter.
+macro_rules! owner_property {
+    ($engine:ident, $get:ident) => {
+        native_seam::property::<TreeOwnerInst>(
+            move |owner: &TreeOwnerInst| $get($engine, owner),
+            None::<fn(&mut TreeOwnerInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        )
+    };
+}
+
+/// The one class object and member table this class publishes.
+fn tree_owner_class(engine: *mut c_void) -> Rc<tjs::vm::runtime::natives::seam::NativeClass> {
+    use tjs::vm::runtime::natives::seam::NativeClass;
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("fireClick", fire_member!(engine, "onClick", payload_xy)),
+        (
+            "fireDoubleClick",
+            fire_member!(engine, "onDoubleClick", payload_xy),
+        ),
+        (
+            "fireMouseDown",
+            fire_member!(engine, "onMouseDown", payload_mouse),
+        ),
+        (
+            "fireMouseUp",
+            fire_member!(engine, "onMouseUp", payload_mouse),
+        ),
+        (
+            "fireMouseMove",
+            fire_member!(engine, "onMouseMove", payload_move),
+        ),
+        (
+            "fireMouseWheel",
+            fire_member!(engine, "onMouseWheel", payload_wheel),
+        ),
+        (
+            "fireMouseOutOfWindow",
+            fire_member!(engine, "onMouseLeave", payload_empty),
+        ),
+        (
+            "fireTouchDown",
+            fire_member!(engine, "onTouchDown", payload_touch),
+        ),
+        (
+            "fireTouchUp",
+            fire_member!(engine, "onTouchUp", payload_touch),
+        ),
+        (
+            "fireTouchMove",
+            fire_member!(engine, "onTouchMove", payload_touch),
+        ),
+        (
+            "fireTouchScaling",
+            fire_member!(engine, "onTouchScaling", payload_touch_scaling),
+        ),
+        (
+            "fireTouchRotate",
+            fire_member!(engine, "onTouchRotate", payload_touch_rotate),
+        ),
+        (
+            "fireMultiTouch",
+            fire_member!(engine, "onMultiTouch", payload_empty),
+        ),
+        (
+            "fireKeyDown",
+            fire_member!(engine, "onKeyDown", payload_key2),
+        ),
+        ("fireKeyUp", fire_member!(engine, "onKeyUp", payload_key2)),
+        (
+            "fireKeyPress",
+            fire_member!(engine, "onKeyPress", payload_key1),
+        ),
+        (
+            "fireDisplayRotate",
+            fire_member!(engine, "onDisplayRotate", payload_display),
+        ),
+        (
+            "fireRecheckInputState",
+            fire_member!(engine, "onRecheckInputState", payload_empty),
+        ),
+        (
+            "fireReleaseCapture",
+            native_seam::refused_instance::<TreeOwnerInst>(
+                move |owner: &mut TreeOwnerInst, _arguments, objthis| {
+                    fire_release_capture(engine, owner, objthis)
+                },
+            ),
+        ),
+        ("onChangeLayerImage", hook_member!()),
+        ("onDisableAttentionPoint", hook_member!()),
+        ("onGetCursorPos", hook_member!()),
+        ("onReleaseMouseCapture", hook_member!()),
+        ("onResetImeMode", hook_member!()),
+        ("onResizeLayer", hook_member!()),
+        ("onSetAttentionPoint", hook_member!()),
+        ("onSetCursorPos", hook_member!()),
+        ("onSetHintText", hook_member!()),
+        ("onSetImeMode", hook_member!()),
+        ("onSetMouseCursor", hook_member!()),
+        ("bitmap", owner_property!(engine, bitmap_get)),
+        ("width", owner_property!(engine, width_get)),
+        ("height", owner_property!(engine, height_get)),
+        (
+            "focusedLayer",
+            native_seam::property::<TreeOwnerInst>(
+                move |owner: &TreeOwnerInst| focused_layer_get(engine, owner),
+                Some(move |owner: &mut TreeOwnerInst, value: &Variant| {
+                    focused_layer_set(engine, owner, value)
+                }),
+                class_only,
+            ),
+        ),
+        ("primaryLayer", owner_property!(engine, primary_layer_get)),
+        (
+            "layerTreeOwnerInterface",
+            native_seam::property::<TreeOwnerInst>(
+                |owner: &TreeOwnerInst| layer_tree_owner_interface_get(owner),
+                None::<fn(&mut TreeOwnerInst, &Variant) -> Result<Variant, ObjectError>>,
+                class_only,
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "BitmapLayerTreeOwner",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, _arguments| {
+            let instance =
+                NativeInstance::new(class, "BitmapLayerTreeOwner", TreeOwnerInst::default());
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            attach_owner(class, &instance, &receiver, engine)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::new(class, "BitmapLayerTreeOwner", TreeOwnerInst::default());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        attach_owner(class, &instance, receiver, engine)?;
+        Ok(Some(instance))
+    });
+    class
+}
+
+/// Bind a fresh owner to the scene's first window and remember its own
+/// script object.
+fn attach_owner(
+    class: &Rc<tjs::vm::runtime::natives::seam::NativeClass>,
+    instance: &Rc<NativeInstance<TreeOwnerInst>>,
+    receiver: &Rc<dyn Dispatch>,
     engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if objthis.is_null() {
-        set_void(out);
-        return 0;
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.layerTreeOwnerInterface: compat context is not bound",
-        );
-    };
-    match resolved.engine().retain_object_detached(objthis) {
-        Ok(owner) => {
-            write_retained(out, owner.raw_id());
-            // The C++ conversion consumed the retention.
-            std::mem::forget(owner);
-        }
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("BitmapLayerTreeOwner.layerTreeOwnerInterface: {error}"),
-            );
+) -> Result<(), ObjectError> {
+    let payload = instance
+        .payload()
+        .downcast_ref::<RefCell<TreeOwnerInst>>()
+        .ok_or(ObjectError::InvalidObject)?;
+    {
+        let mut owner = payload.borrow_mut();
+        owner.owner = Rc::downgrade(instance);
+        if let Some(resolved) = resolve(engine) {
+            let ctx = resolved.ctx();
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine
+            // and the host keeps the attached scene alive for the binding's
+            // lifetime.
+            let ptr = unsafe { ctx.services() }.scene();
+            // SAFETY: see above.
+            owner.window = ptr.and_then(|ptr| unsafe { &*ptr }.windows.first().map(|w| w.id));
         }
     }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// `fire*` events
-// ---------------------------------------------------------------------------
-
-/// Declare a `fire*` method that builds its payload and dispatches it.
-macro_rules! fire_method {
-    ($name:ident, $handler:literal, $payload:ident) => {
-        extern "C" fn $name(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            argc: c_int,
-            argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let Some(resolved) = resolve(engine) else {
-                return report_error(
-                    out_error,
-                    concat!(
-                        "BitmapLayerTreeOwner.",
-                        $handler,
-                        ": compat context is not bound"
-                    ),
-                );
-            };
-            // SAFETY: the trampoline guarantees `argc` valid values.
-            let argv = unsafe { args(argv, argc) };
-            let snapshot = input_snapshot(&resolved.ctx());
-            let payload = $payload(argv, snapshot.as_ref());
-            set_bool(
-                out,
-                dispatch_event(resolved.engine(), instance, $handler, &payload),
-            );
-            0
-        }
-    };
-}
-
-fire_method!(fire_click, "onClick", payload_xy);
-fire_method!(fire_double_click, "onDoubleClick", payload_xy);
-fire_method!(fire_mouse_down, "onMouseDown", payload_mouse);
-fire_method!(fire_mouse_up, "onMouseUp", payload_mouse);
-fire_method!(fire_mouse_move, "onMouseMove", payload_move);
-fire_method!(fire_mouse_wheel, "onMouseWheel", payload_wheel);
-fire_method!(fire_touch_down, "onTouchDown", payload_touch);
-fire_method!(fire_touch_up, "onTouchUp", payload_touch);
-fire_method!(fire_touch_move, "onTouchMove", payload_touch);
-fire_method!(fire_touch_scaling, "onTouchScaling", payload_touch_scaling);
-fire_method!(fire_touch_rotate, "onTouchRotate", payload_touch_rotate);
-fire_method!(fire_multi_touch, "onMultiTouch", payload_empty);
-fire_method!(fire_key_down, "onKeyDown", payload_key2);
-fire_method!(fire_key_up, "onKeyUp", payload_key2);
-fire_method!(fire_key_press, "onKeyPress", payload_key1);
-fire_method!(fire_display_rotate, "onDisplayRotate", payload_display);
-fire_method!(
-    fire_recheck_input_state,
-    "onRecheckInputState",
-    payload_empty
-);
-fire_method!(fire_mouse_out_of_window, "onMouseLeave", payload_empty);
-
-/// `fireReleaseCapture()` — dispatch `onReleaseCapture` on the focused layer
-/// and notify the owner's `onReleaseMouseCapture` hook (the reference release
-/// path).
-extern "C" fn fire_release_capture(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "BitmapLayerTreeOwner.fireReleaseCapture: compat context is not bound",
-        );
-    };
-    let consumed = dispatch_event(resolved.engine(), instance, "onReleaseCapture", &[]);
-    notify_owner(resolved.engine(), objthis, "onReleaseMouseCapture");
-    set_bool(out, consumed);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
-
-fn tree_owner_methods() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        NativeInstanceMethodDef {
-            name: "BitmapLayerTreeOwner",
-            f: tree_owner_ctor,
-        },
-        NativeInstanceMethodDef {
-            name: "fireClick",
-            f: fire_click,
-        },
-        NativeInstanceMethodDef {
-            name: "fireDoubleClick",
-            f: fire_double_click,
-        },
-        NativeInstanceMethodDef {
-            name: "fireMouseDown",
-            f: fire_mouse_down,
-        },
-        NativeInstanceMethodDef {
-            name: "fireMouseUp",
-            f: fire_mouse_up,
-        },
-        NativeInstanceMethodDef {
-            name: "fireMouseMove",
-            f: fire_mouse_move,
-        },
-        NativeInstanceMethodDef {
-            name: "fireMouseWheel",
-            f: fire_mouse_wheel,
-        },
-        NativeInstanceMethodDef {
-            name: "fireMouseOutOfWindow",
-            f: fire_mouse_out_of_window,
-        },
-        NativeInstanceMethodDef {
-            name: "fireReleaseCapture",
-            f: fire_release_capture,
-        },
-        NativeInstanceMethodDef {
-            name: "fireTouchDown",
-            f: fire_touch_down,
-        },
-        NativeInstanceMethodDef {
-            name: "fireTouchUp",
-            f: fire_touch_up,
-        },
-        NativeInstanceMethodDef {
-            name: "fireTouchMove",
-            f: fire_touch_move,
-        },
-        NativeInstanceMethodDef {
-            name: "fireTouchScaling",
-            f: fire_touch_scaling,
-        },
-        NativeInstanceMethodDef {
-            name: "fireTouchRotate",
-            f: fire_touch_rotate,
-        },
-        NativeInstanceMethodDef {
-            name: "fireMultiTouch",
-            f: fire_multi_touch,
-        },
-        NativeInstanceMethodDef {
-            name: "fireKeyDown",
-            f: fire_key_down,
-        },
-        NativeInstanceMethodDef {
-            name: "fireKeyUp",
-            f: fire_key_up,
-        },
-        NativeInstanceMethodDef {
-            name: "fireKeyPress",
-            f: fire_key_press,
-        },
-        NativeInstanceMethodDef {
-            name: "fireDisplayRotate",
-            f: fire_display_rotate,
-        },
-        NativeInstanceMethodDef {
-            name: "fireRecheckInputState",
-            f: fire_recheck_input_state,
-        },
-        // The owner hooks are assignable no-op methods: a script override
-        // shadows them, and `fire*`/`notify_owner` resolve them by name at
-        // dispatch time. Listed explicitly so the native-parity checker sees
-        // every registered member.
-        NativeInstanceMethodDef {
-            name: "onChangeLayerImage",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onDisableAttentionPoint",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onGetCursorPos",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onReleaseMouseCapture",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onResetImeMode",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onResizeLayer",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onSetAttentionPoint",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onSetCursorPos",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onSetHintText",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onSetImeMode",
-            f: hook_noop,
-        },
-        NativeInstanceMethodDef {
-            name: "onSetMouseCursor",
-            f: hook_noop,
-        },
-    ]
-}
-
-fn tree_owner_properties() -> Vec<NativeInstancePropertyDef> {
-    vec![
-        NativeInstancePropertyDef {
-            name: "bitmap",
-            get: Some(bitmap_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "width",
-            get: Some(width_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "height",
-            get: Some(height_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "focusedLayer",
-            get: Some(focused_layer_get),
-            set: Some(focused_layer_set),
-        },
-        NativeInstancePropertyDef {
-            name: "primaryLayer",
-            get: Some(primary_layer_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "layerTreeOwnerInterface",
-            get: Some(layer_tree_owner_interface_get),
-            set: None,
-        },
-    ]
-}
-
-/// Register the `BitmapLayerTreeOwner` native class on the VM.
-pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "BitmapLayerTreeOwner",
-        create: tree_owner_create,
-        destroy: tree_owner_destroy,
-        invalidate: None,
-        methods: tree_owner_methods(),
-        properties: tree_owner_properties(),
+    class.install_named_constructor(receiver, |_arguments, instance| {
+        let payload = instance
+            .payload()
+            .downcast_ref::<RefCell<TreeOwnerInst>>()
+            .ok_or(ObjectError::InvalidObject)?;
+        payload.borrow_mut().window = None;
+        Ok(Variant::Void)
     })
+}
+
+/// Register the `BitmapLayerTreeOwner` class on the VM.
+pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(tree_owner_class(engine))
 }
 
 #[cfg(test)]
@@ -1111,7 +908,7 @@ mod tests {
             text: String::new(),
             button: 0,
         };
-        let argv = [ffi_value(7), ffi_value(9)];
+        let argv = [test_integer(7), test_integer(9)];
         assert_eq!(
             payload_xy(&argv, Some(&snapshot)),
             vec![TjsValue::Integer(7), TjsValue::Integer(9)]
@@ -1136,16 +933,8 @@ mod tests {
         assert_eq!(HOOK_NAMES[10], "onSetMouseCursor");
     }
 
-    /// A minimal integer [`Value`] for the payload unit tests.
-    fn ffi_value(integer: i64) -> Value {
-        Value {
-            ty: tjs::VAL_INTEGER,
-            integer,
-            real: 0.0,
-            string: std::ptr::null(),
-            array: std::ptr::null(),
-            array_count: 0,
-            retained: 0,
-        }
+    /// A minimal integer argument for the payload unit tests.
+    fn test_integer(integer: i64) -> Variant {
+        Variant::Integer(integer)
     }
 }

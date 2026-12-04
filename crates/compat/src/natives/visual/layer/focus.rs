@@ -24,12 +24,14 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::engine_api::Scene;
-use tjs::{NativeInstanceMethodDef, Tjs2Engine, TjsValue, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{Tjs2Engine, TjsValue, Value};
 
-use super::super::common::{ObjectKind, duplicate_object, scene_mut, scene_ref, set_object_out};
+use super::super::common::{ObjectKind, duplicate_object, scene_mut, scene_ref};
 use super::order::remove_tree_modal_state;
 use super::util::input_mut;
-use super::{LayerExtras, LayerInst, bound};
+use super::{LayerExtras, LayerInst, bound, engine_error, layer_id, object_variant};
 use crate::CompatCtx;
 use crate::native_util::{args, report_error, set_void};
 use crate::natives::system::value_as_i64;
@@ -412,51 +414,27 @@ fn first_focusable(scene: &Scene, window: u32, domain: u32) -> Option<u32> {
     })
 }
 
-/// Shared body of `focusNext` / `focusPrev`.
-fn focus_neighbor(
+/// `focusNext()` / `focusPrev()` → the newly focused layer object (or
+/// `void`).
+///
+/// The search starts from the focus domain's focused layer — never from the
+/// receiver — and when nothing is focused it starts from the first focusable
+/// layer of the domain, so the whole search stays inside the receiver's
+/// domain.
+pub(super) fn focus_neighbor(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    method: &str,
+    payload: &LayerInst,
     forward: bool,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `focus_neighbor`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            &format!("Layer.{method}: this layer is not constructed"),
-        );
-    };
-    let Ok((host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            &format!("Layer.{method}: compat context is not bound"),
-        );
-    };
+) -> Result<Variant, ObjectError> {
+    let id = layer_id(payload, if forward { "focusNext" } else { "focusPrev" })?;
+    let (host, ctx) = bound(engine).map_err(engine_error)?;
     let target = {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
+        let scene = scene_ref(&ctx).map_err(engine_error)?;
         let Some(layer) = scene.layer(id) else {
-            return report_error(
-                out_error,
-                &format!("Layer.{method}: this layer no longer exists"),
-            );
+            return Err(engine_error("Layer: this layer no longer exists"));
         };
         let window = layer.window;
         let domain = layer.domain;
-        // Reference `tTVPLayerManager::FocusNext` / `FocusPrev`
-        // (`reference/cpp/core/visual/LayerManager.cpp:723-747`): the
-        // search starts from the *domain manager's* focused layer — never
-        // from the receiver — and when nothing is focused it starts from
-        // the first focusable layer of the domain's primary chain
-        // (`SearchFirstFocusable`, `LayerManager.cpp:749-757`), which the
-        // receiver-independent path below reproduces. The whole search
-        // stays inside the receiver's domain: the neighbor walk uses the
-        // manager's node list (`LayerIntf.cpp:1260-1283`).
         let focused = scene.focused_in(window, domain);
         match focused {
             Some(focused) if scene.layer(focused).is_some() => {
@@ -470,47 +448,18 @@ fn focus_neighbor(
         }
     };
     if let Some(target) = target {
-        // `SetFocusTo(l, forward)`: `focusNext` is direction `true`,
-        // `focusPrev` `false` (`reference/cpp/core/visual/LayerManager.cpp:723-747`).
-        // The move fires `onBlur`/`onFocus` synchronously; the search
-        // above already yields a node-focusable layer, so the
-        // `SetFocusTo` guard passes.
+        // The move fires `onBlur`/`onFocus` synchronously; the search above
+        // already yields a node-focusable layer, so the guard passes.
         focus_layer(&ctx, target, forward);
     }
-    let object =
-        target.and_then(|target| duplicate_object(&ctx, host.engine(), ObjectKind::Layer, target));
-    set_object_out(host.engine(), out, object.as_ref());
-    0
-}
-
-/// `focusNext()` → the newly focused `Layer` object (or `null`).
-extern "C" fn layer_focus_next(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    focus_neighbor(engine, instance, out, out_error, "focusNext", true)
-}
-
-/// `focusPrev()` → the newly focused `Layer` object (or `null`).
-extern "C" fn layer_focus_prev(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    focus_neighbor(engine, instance, out, out_error, "focusPrev", false)
+    match target {
+        Some(target) => object_variant(&ctx, host.engine(), ObjectKind::Layer, target),
+        None => Ok(Variant::Void),
+    }
 }
 
 /// `setAttentionPos(left, top)`.
-extern "C" fn layer_set_attention_pos(
+pub(super) extern "C" fn layer_set_attention_pos(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -559,7 +508,7 @@ extern "C" fn layer_set_attention_pos(
 /// **layer-local**; the layer's and every *parented* ancestor's offset is
 /// accumulated up the parent chain (the chain's root contributes nothing),
 /// and only the resulting window coordinate is handed to the manager.
-extern "C" fn layer_set_cursor_pos(
+pub(super) extern "C" fn layer_set_cursor_pos(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -621,7 +570,7 @@ extern "C" fn layer_set_cursor_pos(
 /// (`reference/cpp/core/visual/LayerIntf.cpp:3467-3472`): the manager
 /// releases the mouse capture globally, ignoring which layer captured. The
 /// port queues one request on the mouse queue (`LayerExtras::release_capture`).
-extern "C" fn layer_release_capture(
+pub(super) extern "C" fn layer_release_capture(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -664,7 +613,7 @@ extern "C" fn layer_release_capture(
 /// argument the id is `static_cast<tjs_uint32>(param[0]->AsInteger())` — a
 /// present but `void` argument therefore selects contact `0`, and the value
 /// truncates to 32 bits. `None` in the queue models "all contacts".
-extern "C" fn layer_release_touch_capture(
+pub(super) extern "C" fn layer_release_touch_capture(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -715,20 +664,4 @@ pub fn take_capture_releases(ctx: &CompatCtx) -> (Vec<u32>, Vec<(u32, Option<u64
         std::mem::take(&mut state.release_capture),
         std::mem::take(&mut state.release_touch_capture),
     )
-}
-
-fn d(name: &'static str, f: tjs::NativeInstanceMethodFn) -> NativeInstanceMethodDef {
-    NativeInstanceMethodDef { name, f }
-}
-
-/// Every group-4 member as a `NativeInstanceMethodDef`.
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        d("focusNext", layer_focus_next),
-        d("focusPrev", layer_focus_prev),
-        d("setAttentionPos", layer_set_attention_pos),
-        d("setCursorPos", layer_set_cursor_pos),
-        d("releaseCapture", layer_release_capture),
-        d("releaseTouchCapture", layer_release_touch_capture),
-    ]
 }

@@ -1,9 +1,11 @@
 //! The visual `Bitmap` native class.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::any::Any;
+use std::cell::RefCell;
+use std::ffi::c_void;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,20 +15,22 @@ use crate::engine_api::{
 };
 use api::geometry::PixelRegion;
 use api::media::{DecodedImage, ImageInfo};
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    NativeMethodDef, NativeStaticMembers, Tjs2Engine, TjsValue, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Tjs2Engine, TjsValue};
 
 use super::common::{
-    actual_color_bytes, bound, decode_pool_mut, resolve_object_id, rgba_to_pixel_word, scene_mut,
-    scene_ref, set_retained_out,
+    actual_color_bytes, decode_pool_mut, register_seam_class, rgba_to_pixel_word, scene_mut,
+    scene_ref,
 };
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
+use crate::native_util::services;
 use crate::natives::construct;
 use crate::natives::storages::extract_storage_ext;
-use crate::natives::system::value_as_i64;
+use crate::natives::system::{EngineBinding, resolve, tjs_string_to_integer};
 use crate::resource::{ResourceResolver, await_pending_write, resource_state};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -44,6 +48,11 @@ struct BitmapInst {
 pub(super) fn bitmap_payload_id(payload: *mut c_void) -> Option<u32> {
     // SAFETY: `native_instance_payload("Bitmap")` only hands out Bitmap payloads.
     unsafe { &*(payload as *const BitmapInst) }.id
+}
+
+/// The scene id in the payload of a `Bitmap` instance held by the runtime.
+pub(super) fn bitmap_seam_payload_id(payload: &dyn Any) -> Option<u32> {
+    payload.downcast_ref::<RefCell<BitmapInst>>()?.borrow().id
 }
 
 /// The image extensions a request that carries none is probed with.
@@ -1266,309 +1275,94 @@ fn decoded_size_bytes(width: u32, height: u32) -> Option<u64> {
 // Bitmap
 // ---------------------------------------------------------------------------
 
-extern "C" fn bitmap_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(BitmapInst::default())) as *mut c_void
+/// The failure a script sees for a member that got bad input.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-/// Release the scene image this `Bitmap` owns. A layer still referencing the
-/// image keeps it alive (`Scene::release_script_bitmap`). Idempotent, so it
-/// is safe to run from both the invalidate and the destroy hook.
-extern "C" fn bitmap_release_image(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The integer form a member uses for a script value: numbers pass through,
+/// text is read with the TJS number grammar, the other kinds are zero.
+fn loose_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
     }
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live here.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
+}
+
+/// The text form a member uses for a script value.
+fn loose_string(value: Option<&Variant>) -> String {
+    match value {
+        Some(Variant::String(text)) => text.to_string(),
+        Some(Variant::Integer(number)) => number.to_string(),
+        Some(Variant::Real(number)) => number.to_string(),
+        Some(Variant::Void | Variant::Octet(_) | Variant::Object(_)) | None => String::new(),
+    }
+}
+
+/// A non-negative dimension that fits the scene's 32-bit sizes.
+fn dimension(value: &Variant, member: &str) -> Result<u32, ObjectError> {
+    let number = loose_integer(value);
+    if number < 0 {
+        return Err(engine_error(format!(
+            "Bitmap.{member}: the size is negative"
+        )));
+    }
+    u32::try_from(number)
+        .map_err(|_| engine_error(format!("Bitmap.{member}: the requested size is too large")))
+}
+
+/// The scene id of a constructed bitmap.
+fn bitmap_id(payload: &BitmapInst, member: &str) -> Result<u32, ObjectError> {
+    payload
+        .id
+        .ok_or_else(|| engine_error(format!("Bitmap.{member}: this bitmap has no image")))
+}
+
+/// The bound engine and context a member call runs on.
+fn bind(engine: *mut c_void, member: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error(format!("Bitmap.{member}: compat context is not bound")))?;
+    let ctx = resolved.ctx();
+    Ok((resolved, ctx))
+}
+
+/// A dictionary the script can hold, as a member result.
+fn detached_variant(host: &Tjs2Engine, value: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), value)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// A `{ width, height, bpp }` member result.
+fn metainfo_variant(
+    host: &Tjs2Engine,
+    width: u32,
+    height: u32,
+    bpp: u32,
+) -> Result<Variant, ObjectError> {
+    let object = metainfo_object(host, width, height, bpp).map_err(engine_error)?;
+    detached_variant(host, object)
+}
+
+/// Release the scene image this bitmap owns. A layer still referencing the
+/// image keeps it alive. Idempotent, so a finalizer and the payload's drop can
+/// both run it.
+fn release_image(engine: *mut c_void, payload: &BitmapInst) {
+    let Some(id) = payload.id else {
         return;
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
+    let Ok((_resolved, ctx)) = bind(engine, "finalize") else {
         return;
     };
     if let Ok(scene) = scene_mut(&ctx) {
         scene.release_script_bitmap(id);
     }
-}
-
-extern "C" fn bitmap_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    bitmap_release_image(engine, instance);
-    // SAFETY: instance came from `bitmap_create`'s `Box::into_raw` and is
-    // freed exactly once by the VM.
-    drop(unsafe { Box::from_raw(instance as *mut BitmapInst) });
-}
-
-/// `Bitmap(name[, colorkey])` / `Bitmap(width, height[, bpp])` — the reference
-/// `tTJSNI_Bitmap::Construct`: a string first argument loads a storage image,
-/// two or more numeric arguments size a new image, no argument makes the
-/// reference's 32x32 transparent white initial bitmap, and a lone non-string
-/// argument leaves the bitmap null until `load` fills it.
-extern "C" fn bitmap_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; `bitmap_ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut BitmapInst) };
-    if inst.id.is_some() {
-        return report_error(out_error, "Bitmap: this bitmap is already constructed");
-    }
-    let id = if a.first().is_some_and(|value| value.ty == tjs::VAL_STRING) {
-        let name = value_as_string(&a[0]);
-        if name.is_empty() {
-            return report_error(out_error, "Bitmap: the storage name is empty");
-        }
-        let colorkey = a
-            .get(1)
-            .filter(|value| value.ty != VAL_VOID)
-            .map_or(COLOR_KEY_NONE, |value| value_as_i64(value) as u32);
-        match load_into_bitmap(&ctx, None, &name, colorkey, true) {
-            Ok((id, _width, _height)) => id,
-            Err(error) => return report_error(out_error, &error.message_with("Bitmap: ")),
-        }
-    } else if a.len() > 1 {
-        let Some(width) = bitmap_dimension(&a[0]) else {
-            return report_error(out_error, "Bitmap: the requested size is too large");
-        };
-        let Some(height) = bitmap_dimension(&a[1]) else {
-            return report_error(out_error, "Bitmap: the requested size is too large");
-        };
-        // A zero dimension is a one-pixel image: the image is never empty.
-        let width = width.max(1);
-        let height = height.max(1);
-        let Some(pixels) = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|count| count.checked_mul(4))
-        else {
-            return report_error(out_error, "Bitmap: the requested size is too large");
-        };
-        let mut rgba = Vec::new();
-        if rgba.try_reserve_exact(pixels).is_err() {
-            return report_error(out_error, "Bitmap: the requested size is too large");
-        }
-        rgba.resize(pixels, 0);
-        let scene = match scene_mut(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        let id = scene.add_bitmap(width, height, rgba);
-        if let Some(bitmap) = scene.bitmap_mut(id) {
-            bitmap.script_owned = true;
-        }
-        id
-    } else if argc == 0 {
-        // The reference's initial bitmap: a 32x32 transparent white rectangle
-        // (`TVPGetInitialBitmap`, LayerIntf.cpp:104-110).
-        const SIZE: u32 = 32;
-        let scene = match scene_mut(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        let id = scene.add_bitmap(
-            SIZE,
-            SIZE,
-            [255u8, 255, 255, 0].repeat((SIZE * SIZE) as usize),
-        );
-        if let Some(bitmap) = scene.bitmap_mut(id) {
-            bitmap.script_owned = true;
-        }
-        id
-    } else {
-        // A single non-string argument leaves `Bitmap` null: constructed, no image.
-        set_int(out, 0);
-        return 0;
-    };
-    inst.id = Some(id);
-    set_int(out, i64::from(id));
-    0
-}
-
-/// `Bitmap.getPixel(x, y)` → the pixel's packed colour word: the red in the
-/// low byte, the green in the second, the blue in the third.
-extern "C" fn bitmap_get_pixel(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Bitmap.getPixel requires 2 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_get_pixel`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap.getPixel: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.getPixel: compat context is not bound");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The image may still be decoding: the pixel is the decoded one.
-    scene.resolve_bitmap(id);
-    // The pose the layer shows lives on the backend, so the pixel is read
-    // back when a script asks for it: one pixel, borrowed, not copied.
-    let word = match scene.read_pixel(id, x, y) {
-        Ok(Some(pixel)) => rgba_to_pixel_word(pixel),
-        Ok(None) => read_bitmap_pixel(scene, id, x, y),
-        Err(error) => {
-            return report_error(out_error, &format!("Bitmap.getPixel: {error}"));
-        }
-    };
-    set_int(out, word & 0x00ff_ffff);
-    0
-}
-
-/// `Bitmap.setPixel(x, y, color)` → the red, green and blue planes of the
-/// named colour; the mask plane is held.
-extern "C" fn bitmap_set_pixel(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 3 {
-        return report_error(out_error, "Bitmap.setPixel requires 3 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let color = actual_color_bytes(value_as_i64(&a[2]));
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_set_pixel`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap.setPixel: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.setPixel: compat context is not bound");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The image may still be decoding: the pixel is the decoded one.
-    scene.resolve_bitmap(id);
-    write_bitmap_pixel(scene, id, x, y, color);
-    set_void(out);
-    0
-}
-
-/// `Bitmap.getMaskPixel(x, y)` → alpha.
-extern "C" fn bitmap_get_mask_pixel(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Bitmap.getMaskPixel requires 2 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_get_mask_pixel`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap.getMaskPixel: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Bitmap.getMaskPixel: compat context is not bound",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The image may still be decoding: the pixel is the decoded one.
-    scene.resolve_bitmap(id);
-    // The pose the layer shows lives on the backend, so the pixel is read
-    // back when a script asks for it: one pixel, borrowed, not copied.
-    let word = match scene.read_pixel(id, x, y) {
-        Ok(Some(pixel)) => rgba_to_pixel_word(pixel),
-        Ok(None) => read_bitmap_pixel(scene, id, x, y),
-        Err(error) => {
-            return report_error(out_error, &format!("Bitmap.getMaskPixel: {error}"));
-        }
-    };
-    set_int(out, (word >> 24) & 0xff);
-    0
-}
-
-/// `Bitmap.setMaskPixel(x, y, alpha)`.
-extern "C" fn bitmap_set_mask_pixel(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 3 {
-        return report_error(out_error, "Bitmap.setMaskPixel requires 3 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let alpha = value_as_i64(&a[2]).clamp(0, 255) as u8;
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_set_mask_pixel`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap.setMaskPixel: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Bitmap.setMaskPixel: compat context is not bound",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The image may still be decoding: the pixel is the decoded one.
-    scene.resolve_bitmap(id);
-    if let Some(bitmap) = scene.bitmap_mut(id)
-        && let Some(range) = pixel_range(bitmap, x, y)
-    {
-        bitmap.rgba[range.start + 3] = alpha;
-        // The write touched one pixel, so the upload needs that pixel and
-        // not the whole image.
-        bitmap.mark_dirty_rect(PixelRegion::new(x as u32, y as u32, 1, 1));
-    }
-    set_void(out);
-    0
 }
 
 /// The byte length of a `width` x `height` straight-alpha RGBA8 image.
@@ -1588,19 +1382,6 @@ fn image_bytes(width: u32, height: u32) -> Option<usize> {
 /// image that is not there.
 fn holds_addressable_pixels(bitmap: &BitmapState) -> bool {
     image_bytes(bitmap.width, bitmap.height) == Some(bitmap.rgba.len()) && !bitmap.rgba.is_empty()
-}
-
-/// A `Bitmap` constructor dimension: a non-negative integer that fits in
-/// `u32`.
-///
-/// A negative dimension names no image: it is refused here rather than
-/// wrapping into a size that asks the allocator for gigabytes of pixels.
-fn bitmap_dimension(value: &Value) -> Option<u32> {
-    let requested = value_as_i64(value);
-    if requested < 0 {
-        return None;
-    }
-    u32::try_from(requested).ok()
 }
 
 /// The byte range of one RGBA pixel inside a bitmap's buffer.
@@ -1662,108 +1443,141 @@ fn write_bitmap_pixel(scene: &mut Scene, id: u32, x: i32, y: i32, rgb: [u8; 3]) 
     bitmap.mark_dirty_rect(PixelRegion::new(x as u32, y as u32, 1, 1));
 }
 
-/// `Bitmap.setSize(width, height)`.
-extern "C" fn bitmap_set_size(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Bitmap.setSize requires 2 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let width = value_as_i64(&a[0]).max(0) as u32;
-    let height = value_as_i64(&a[1]).max(0) as u32;
-    if width == 0 || height == 0 {
-        return report_error(out_error, "Bitmap.setSize: cannot create empty layer image");
-    }
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_set_size`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap.setSize: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.setSize: compat context is not bound");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    scene.resize_bitmap(id, width, height, [0, 0, 0, 0]);
-    set_void(out);
-    0
+/// The payload cell of one instance.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<BitmapInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<BitmapInst>>()
+        .ok_or(ObjectError::InvalidObject)
 }
 
-/// `Bitmap.copyFrom(bitmap)` — copy the source pixels into this bitmap.
-extern "C" fn bitmap_copy_from(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Bitmap.copyFrom requires a Bitmap argument");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.copyFrom: compat context is not bound");
-    };
-    let source_id = match resolve_object_id(
-        resolved.engine(),
-        // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-        &unsafe { args(argv, argc) }[0],
-        &["Bitmap"],
-    ) {
-        Ok(id) if id >= 0 => id as u32,
-        _ => return report_error(out_error, "Bitmap.copyFrom: not a Bitmap object"),
-    };
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_copy_from`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap.copyFrom: this bitmap has no image");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The source may still be decoding: the copy reads its pixels.
-    scene.resolve_bitmap(source_id);
-    let Some((width, height, rgba)) = scene
-        .bitmap(source_id)
-        .map(|b| (b.width, b.height, b.rgba.clone()))
-    else {
-        return report_error(
-            out_error,
-            "Bitmap.copyFrom: the source bitmap does not exist",
-        );
-    };
-    // A source that declares its size and holds no pixels has nothing to
-    // copy: copying its empty buffer would give this bitmap the same
-    // inconsistent state.
-    if image_bytes(width, height) != Some(rgba.len()) {
-        return report_error(
-            out_error,
-            "Bitmap.copyFrom: the source image does not hold its pixels",
-        );
-    }
-    scene.replace_bitmap_image(id, width, height, rgba);
-    set_void(out);
-    0
+/// A weak handle to the class, for a member that resolves another instance.
+type ClassHandle = Rc<RefCell<Option<Weak<NativeClass>>>>;
+
+fn class_from(handle: &ClassHandle) -> Result<Rc<NativeClass>, ObjectError> {
+    handle
+        .borrow()
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .ok_or(ObjectError::InvalidObject)
 }
 
-/// Fold the `meta.bpp` save option into the encoder's type hint. The
-/// reference `TVPSaveAsBMP` reads the meta dictionary's `bpp` member
-/// (`GraphicsLoaderIntf.cpp`); the L1 encoder only takes options through its
-/// hint, so only the BMP bit depth is translated. Every other option is
-/// accepted and ignored here.
-fn apply_save_meta(host: &Tjs2Engine, value: &Value, type_name: &str) -> Result<String, String> {
+/// Make an instance whose payload releases its image when the object dies.
+fn make_instance(class: &Rc<NativeClass>, engine: *mut c_void) -> Rc<NativeInstance<BitmapInst>> {
+    let cleanup: DropHook<BitmapInst> = Rc::new(move |payload| release_image(engine, payload));
+    NativeInstance::with_drop(class, "Bitmap", BitmapInst::default(), Some(cleanup))
+}
+
+/// Install the class-named constructor on an instance.
+fn install_constructor(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    engine: *mut c_void,
+) -> Result<(), ObjectError> {
+    let constructor_engine = engine;
+    class.install_named_constructor(receiver, move |arguments, instance| {
+        let cell = payload_cell(instance.as_ref())?;
+        construct_payload(constructor_engine, arguments, &mut cell.borrow_mut())?;
+        Ok(Variant::Void)
+    })
+}
+
+/// `Bitmap(name[, colorkey])` / `Bitmap(width, height[, bpp])`: a string first
+/// argument loads a storage image, numeric arguments size a new image, no
+/// argument makes the 32x32 transparent white initial image, and a lone
+/// non-string argument leaves the bitmap without an image until `load` fills
+/// it.
+fn construct_payload(
+    engine: *mut c_void,
+    arguments: &[Variant],
+    payload: &mut BitmapInst,
+) -> Result<(), ObjectError> {
+    if payload.id.is_some() {
+        return Err(engine_error("Bitmap: this bitmap is already constructed"));
+    }
+    let id = if matches!(arguments.first(), Some(Variant::String(_))) {
+        let name = loose_string(arguments.first());
+        if name.is_empty() {
+            return Err(engine_error("Bitmap: the storage name is empty"));
+        }
+        let colorkey = arguments
+            .get(1)
+            .filter(|value| !matches!(value, Variant::Void))
+            .map_or(COLOR_KEY_NONE, |value| loose_integer(value) as u32);
+        let (_resolved, ctx) = bind(engine, "Bitmap")?;
+        let (id, _width, _height) = load_into_bitmap(&ctx, None, &name, colorkey, true)
+            .map_err(|error| engine_error(error.message_with("Bitmap: ")))?;
+        id
+    } else if arguments.len() > 1 {
+        let width = dimension(&arguments[0], "Bitmap")?.max(1);
+        let height = dimension(&arguments[1], "Bitmap")?.max(1);
+        let pixels = usize::try_from(width)
+            .ok()
+            .and_then(|width| usize::try_from(height).ok().map(|height| (width, height)))
+            .and_then(|(width, height)| width.checked_mul(height))
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| engine_error("Bitmap: the requested size is too large"))?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(pixels)
+            .map_err(|_| engine_error("Bitmap: the requested size is too large"))?;
+        rgba.resize(pixels, 0);
+        let (_resolved, ctx) = bind(engine, "Bitmap")?;
+        let scene = scene_mut(&ctx).map_err(engine_error)?;
+        let id = scene.add_bitmap(width, height, rgba);
+        if let Some(bitmap) = scene.bitmap_mut(id) {
+            bitmap.script_owned = true;
+        }
+        id
+    } else if arguments.is_empty() {
+        const SIZE: u32 = 32;
+        let (_resolved, ctx) = bind(engine, "Bitmap")?;
+        let scene = scene_mut(&ctx).map_err(engine_error)?;
+        let id = scene.add_bitmap(
+            SIZE,
+            SIZE,
+            [255u8, 255, 255, 0].repeat((SIZE * SIZE) as usize),
+        );
+        if let Some(bitmap) = scene.bitmap_mut(id) {
+            bitmap.script_owned = true;
+        }
+        id
+    } else {
+        return Ok(());
+    };
+    payload.id = Some(id);
+    Ok(())
+}
+
+/// The scene id of a bitmap argument: a scene id passes through, and an
+/// object resolves through this class's instance index.
+fn bitmap_argument_id(
+    class: &Rc<NativeClass>,
+    value: &Variant,
+    member: &str,
+) -> Result<u32, ObjectError> {
+    match value {
+        Variant::Integer(id) if *id >= 0 => u32::try_from(*id)
+            .map_err(|_| engine_error(format!("Bitmap.{member}: the id is out of range"))),
+        Variant::Real(id) if *id >= 0.0 => u32::try_from(*id as i64)
+            .map_err(|_| engine_error(format!("Bitmap.{member}: the id is out of range"))),
+        Variant::Object(closure) => {
+            let object = closure
+                .object()
+                .ok_or_else(|| engine_error(format!("Bitmap.{member}: not a Bitmap object")))?;
+            let instance = class
+                .instance_for_lookup(Some(object.as_ref()))
+                .ok_or_else(|| engine_error(format!("Bitmap.{member}: not a Bitmap object")))?;
+            let cell = payload_cell(instance.as_ref())?;
+            bitmap_id(&cell.borrow(), member)
+        }
+        _ => Err(engine_error(format!(
+            "Bitmap.{member}: not a Bitmap object"
+        ))),
+    }
+}
+
+/// Fold the meta dictionary's BMP `bpp` option into the encoder's type hint.
+fn apply_save_meta(meta: &Variant, type_name: &str) -> Result<String, ObjectError> {
     let lower = type_name.to_ascii_lowercase();
     let is_bmp = lower.starts_with("bmp")
         || lower.ends_with(".bmp")
@@ -1773,18 +1587,17 @@ fn apply_save_meta(host: &Tjs2Engine, value: &Value, type_name: &str) -> Result<
     if !is_bmp {
         return Ok(type_name.to_string());
     }
-    let object = host.retain_object_arg(value)?;
-    // The reference checks `TJS_SUCCEEDED(PropGet(...))`, so a missing `bpp`
-    // is simply "use the handler default".
-    let bpp = match host.member(object.raw_id(), "bpp") {
-        Ok(TjsValue::Integer(bpp)) => bpp,
-        Ok(TjsValue::Real(bpp)) => bpp as i64,
+    let Variant::Object(closure) = meta else {
+        return Ok(type_name.to_string());
+    };
+    let object = closure
+        .object()
+        .ok_or_else(|| engine_error("Bitmap.save: the meta argument is null"))?;
+    let bpp = match object.prop_get(&TjsString::from("bpp"), MemberFlags::NONE, None) {
+        Ok(Variant::Integer(bpp)) => bpp,
+        Ok(Variant::Real(bpp)) => bpp as i64,
         Ok(_) | Err(_) => return Ok(type_name.to_string()),
     };
-    // `TVPSaveTextureAsBMP` switches on `meta.bpp` as an **index**: 0 selects
-    // 4 bytes per pixel, 1 selects 3 and 2 selects 1, and an index outside
-    // that range leaves the mode's own default in place
-    // (`reference/cpp/core/visual/GraphicsLoaderIntf.cpp:740-770`).
     Ok(match bpp {
         0 => "bmp".to_string(),
         1 => "bmp24".to_string(),
@@ -1793,700 +1606,546 @@ fn apply_save_meta(host: &Tjs2Engine, value: &Value, type_name: &str) -> Result<
     })
 }
 
-/// `Bitmap.save(name[, type[, meta]])` — encode this bitmap and write it
-/// through the installed host saver. The L2 [`Storage`] API is read-only, so
-/// the host owns the write; without an installed encoder the member raises a
-/// typed error.
-extern "C" fn bitmap_save(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Bitmap.save requires a storage name");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.save: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = value_as_string(&a[0]);
-    if name.is_empty() {
-        return report_error(out_error, "Bitmap.save: the storage name is empty");
-    }
-    let type_name = match a.get(1) {
-        // Reference `Bitmap.save`: a present, non-void argument is used
-        // verbatim, including the empty string (`BitmapIntf.cpp:330-333`);
-        // only an absent/void argument falls back to `"bmp"`.
-        Some(value) if value.ty != VAL_VOID => value_as_string(value),
-        _ => "bmp".to_string(),
-    };
-    // The meta dictionary drives the save options (`BitmapIntf.cpp:334-336`,
-    // `TVPSaveImage`). The L1 encoder only accepts options through its type
-    // hint, so the BMP `bpp` option is folded into it; the argument is read
-    // and validated even when no option applies.
-    let type_name = match a.get(2) {
-        Some(value) if value.ty == tjs::VAL_OBJECT => {
-            match apply_save_meta(resolved.engine(), value, &type_name) {
-                Ok(type_name) => type_name,
-                Err(error) => return report_error(out_error, &format!("Bitmap.save: {error}")),
+/// The one class object and member table this class publishes.
+fn bitmap_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let handle: ClassHandle = Rc::new(RefCell::new(None));
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+
+    table.push((
+        "width",
+        native_seam::property::<BitmapInst>(
+            move |payload| {
+                let id = bitmap_id(payload, "width")?;
+                let (_resolved, ctx) = bind(engine, "width")?;
+                let scene = scene_ref(&ctx).map_err(engine_error)?;
+                let bitmap = scene
+                    .bitmap(id)
+                    .ok_or_else(|| engine_error("Bitmap: bitmap no longer exists"))?;
+                Ok(Variant::Integer(i64::from(bitmap.width)))
+            },
+            Some(move |payload: &mut BitmapInst, value: &Variant| {
+                let id = bitmap_id(payload, "width")?;
+                let width = dimension(value, "width")?;
+                let (_resolved, ctx) = bind(engine, "width")?;
+                let scene = scene_mut(&ctx).map_err(engine_error)?;
+                let height = scene
+                    .bitmap(id)
+                    .map(|bitmap| bitmap.height)
+                    .ok_or_else(|| engine_error("Bitmap: bitmap no longer exists"))?;
+                scene.resize_bitmap(id, width, height, [0, 0, 0, 0]);
+                Ok(Variant::Void)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "height",
+        native_seam::property::<BitmapInst>(
+            move |payload| {
+                let id = bitmap_id(payload, "height")?;
+                let (_resolved, ctx) = bind(engine, "height")?;
+                let scene = scene_ref(&ctx).map_err(engine_error)?;
+                let bitmap = scene
+                    .bitmap(id)
+                    .ok_or_else(|| engine_error("Bitmap: bitmap no longer exists"))?;
+                Ok(Variant::Integer(i64::from(bitmap.height)))
+            },
+            Some(move |payload: &mut BitmapInst, value: &Variant| {
+                let id = bitmap_id(payload, "height")?;
+                let height = dimension(value, "height")?;
+                let (_resolved, ctx) = bind(engine, "height")?;
+                let scene = scene_mut(&ctx).map_err(engine_error)?;
+                let width = scene
+                    .bitmap(id)
+                    .map(|bitmap| bitmap.width)
+                    .ok_or_else(|| engine_error("Bitmap: bitmap no longer exists"))?;
+                scene.resize_bitmap(id, width, height, [0, 0, 0, 0]);
+                Ok(Variant::Void)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "buffer",
+        native_seam::property::<BitmapInst>(
+            move |payload| {
+                let Some(id) = payload.id else {
+                    return Ok(Variant::Integer(0));
+                };
+                let (_resolved, ctx) = bind(engine, "buffer")?;
+                let scene = scene_mut(&ctx).map_err(engine_error)?;
+                scene.resolve_bitmap(id);
+                let address = scene.bitmap(id).map_or(0, |bitmap| {
+                    if holds_addressable_pixels(bitmap) {
+                        bitmap.rgba.as_ptr() as i64
+                    } else {
+                        0
+                    }
+                });
+                Ok(Variant::Integer(address))
+            },
+            None::<fn(&mut BitmapInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "bufferForWrite",
+        native_seam::property::<BitmapInst>(
+            move |payload| {
+                let Some(id) = payload.id else {
+                    return Ok(Variant::Integer(0));
+                };
+                let (_resolved, ctx) = bind(engine, "bufferForWrite")?;
+                let scene = scene_mut(&ctx).map_err(engine_error)?;
+                scene.resolve_bitmap(id);
+                let address = match scene.bitmap_mut(id) {
+                    Some(bitmap) if holds_addressable_pixels(bitmap) => {
+                        bitmap.mark_dirty();
+                        bitmap.rgba.as_mut_ptr() as i64
+                    }
+                    _ => 0,
+                };
+                Ok(Variant::Integer(address))
+            },
+            None::<fn(&mut BitmapInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "bufferPitch",
+        native_seam::property::<BitmapInst>(
+            move |payload| {
+                let Some(id) = payload.id else {
+                    return Ok(Variant::Integer(0));
+                };
+                let (_resolved, ctx) = bind(engine, "bufferPitch")?;
+                let scene = scene_ref(&ctx).map_err(engine_error)?;
+                let pitch = scene
+                    .bitmap(id)
+                    .map_or(0, |bitmap| i64::from(bitmap.width.saturating_mul(4)));
+                Ok(Variant::Integer(pitch))
+            },
+            None::<fn(&mut BitmapInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "loading",
+        native_seam::property::<BitmapInst>(
+            |payload| Ok(Variant::Integer(i64::from(payload.loading))),
+            None::<fn(&mut BitmapInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+
+    table.push((
+        "getPixel",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.len() < 2 {
+                return Err(engine_error("Bitmap.getPixel requires 2 arguments"));
             }
-        }
-        Some(value) if value.ty != VAL_VOID && value.ty != tjs::VAL_NULL => {
-            return report_error(out_error, "Bitmap.save: the meta argument is not an object");
-        }
-        _ => type_name,
-    };
-    let (id, loading) = {
-        // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_save`.
-        let inst = unsafe { &*(instance as *const BitmapInst) };
-        (inst.id, inst.loading)
-    };
-    if loading {
-        return report_error(out_error, "Bitmap.save: currently async load bitmap");
-    }
-    let Some(id) = id else {
-        return report_error(out_error, "Bitmap.save: this bitmap has no image");
-    };
-    // SAFETY: `ctx` is only created for a bound, live engine, so its service pointer is valid for `bitmap_save`.
-    let services = unsafe { ctx.services() };
-    let mut resolver = services.state::<ResourceResolver>();
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &format!("Bitmap.save: {error}")),
-    };
-    // The image may still be decoding: the saved pixels are the decoded ones.
-    scene.resolve_bitmap(id);
-    let Some(bitmap) = scene.bitmap(id) else {
-        return report_error(out_error, "Bitmap.save: this bitmap no longer exists");
-    };
-    let (width, height, rgba) = (bitmap.width, bitmap.height, Arc::new(bitmap.rgba.clone()));
-    // A bitmap that declares its size and holds no pixels has nothing to
-    // encode: handing the encoder an empty buffer would write a truncated
-    // image.
-    if image_bytes(width, height) != Some(rgba.len()) {
-        return report_error(
-            out_error,
-            "Bitmap.save: this image does not hold its pixels",
-        );
-    }
-    // The write is submitted to the job pool: the frame thread does not
-    // encode the image and does not write the file.
-    let pool = decode_pool_mut(&ctx);
-    match resolver.submit_save(pool, &name, &type_name, width, height, rgba) {
-        Ok(()) => {
-            // The write puts a file into the directory the storage has
-            // listed: the listing is dropped, so the next probe of the name
-            // finds the file. A deferred write lands after this call; the
-            // reader of the name waits for it and drops the listing again.
+            let x = loose_integer(&arguments[0]) as i32;
+            let y = loose_integer(&arguments[1]) as i32;
+            let id = bitmap_id(payload, "getPixel")?;
+            let (_resolved, ctx) = bind(engine, "getPixel")?;
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resolve_bitmap(id);
+            let word = match scene.read_pixel(id, x, y) {
+                Ok(Some(pixel)) => rgba_to_pixel_word(pixel),
+                Ok(None) => read_bitmap_pixel(scene, id, x, y),
+                Err(error) => return Err(engine_error(format!("Bitmap.getPixel: {error}"))),
+            };
+            Ok(Variant::Integer(word & 0x00ff_ffff))
+        }),
+    ));
+    table.push((
+        "setPixel",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.len() < 3 {
+                return Err(engine_error("Bitmap.setPixel requires 3 arguments"));
+            }
+            let x = loose_integer(&arguments[0]) as i32;
+            let y = loose_integer(&arguments[1]) as i32;
+            let color = actual_color_bytes(loose_integer(&arguments[2]));
+            let id = bitmap_id(payload, "setPixel")?;
+            let (_resolved, ctx) = bind(engine, "setPixel")?;
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resolve_bitmap(id);
+            write_bitmap_pixel(scene, id, x, y, color);
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "getMaskPixel",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.len() < 2 {
+                return Err(engine_error("Bitmap.getMaskPixel requires 2 arguments"));
+            }
+            let x = loose_integer(&arguments[0]) as i32;
+            let y = loose_integer(&arguments[1]) as i32;
+            let id = bitmap_id(payload, "getMaskPixel")?;
+            let (_resolved, ctx) = bind(engine, "getMaskPixel")?;
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resolve_bitmap(id);
+            let word = match scene.read_pixel(id, x, y) {
+                Ok(Some(pixel)) => rgba_to_pixel_word(pixel),
+                Ok(None) => read_bitmap_pixel(scene, id, x, y),
+                Err(error) => return Err(engine_error(format!("Bitmap.getMaskPixel: {error}"))),
+            };
+            Ok(Variant::Integer((word >> 24) & 0xff))
+        }),
+    ));
+    table.push((
+        "setMaskPixel",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.len() < 3 {
+                return Err(engine_error("Bitmap.setMaskPixel requires 3 arguments"));
+            }
+            let x = loose_integer(&arguments[0]) as i32;
+            let y = loose_integer(&arguments[1]) as i32;
+            let alpha = loose_integer(&arguments[2]).clamp(0, 255) as u8;
+            let id = bitmap_id(payload, "setMaskPixel")?;
+            let (_resolved, ctx) = bind(engine, "setMaskPixel")?;
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resolve_bitmap(id);
+            if let Some(bitmap) = scene.bitmap_mut(id)
+                && let Some(range) = pixel_range(bitmap, x, y)
+            {
+                bitmap.rgba[range.start + 3] = alpha;
+                bitmap.mark_dirty_rect(PixelRegion::new(x as u32, y as u32, 1, 1));
+            }
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "independ",
+        native_seam::refused_instance(|_payload: &mut BitmapInst, _arguments, _objthis| {
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "setSize",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.len() < 2 {
+                return Err(engine_error("Bitmap.setSize requires 2 arguments"));
+            }
+            let width = dimension(&arguments[0], "setSize")?;
+            let height = dimension(&arguments[1], "setSize")?;
+            if width == 0 || height == 0 {
+                return Err(engine_error(
+                    "Bitmap.setSize: cannot create empty layer image",
+                ));
+            }
+            let id = bitmap_id(payload, "setSize")?;
+            let (_resolved, ctx) = bind(engine, "setSize")?;
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resize_bitmap(id, width, height, [0, 0, 0, 0]);
+            Ok(Variant::Void)
+        }),
+    ));
+    let copy_class = Rc::clone(&handle);
+    table.push((
+        "copyFrom",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            let value = arguments
+                .first()
+                .ok_or_else(|| engine_error("Bitmap.copyFrom requires a Bitmap argument"))?;
+            let source_id = bitmap_argument_id(&class_from(&copy_class)?, value, "copyFrom")?;
+            let id = bitmap_id(payload, "copyFrom")?;
+            let (_resolved, ctx) = bind(engine, "copyFrom")?;
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resolve_bitmap(source_id);
+            let source = scene
+                .bitmap(source_id)
+                .map(|bitmap| (bitmap.width, bitmap.height, bitmap.rgba.clone()))
+                .ok_or_else(|| engine_error("Bitmap.copyFrom: the source bitmap does not exist"))?;
+            if image_bytes(source.0, source.1) != Some(source.2.len()) {
+                return Err(engine_error(
+                    "Bitmap.copyFrom: the source image does not hold its pixels",
+                ));
+            }
+            scene.replace_bitmap_image(id, source.0, source.1, source.2);
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "save",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.is_empty() {
+                return Err(engine_error("Bitmap.save requires a storage name"));
+            }
+            let name = loose_string(arguments.first());
+            if name.is_empty() {
+                return Err(engine_error("Bitmap.save: the storage name is empty"));
+            }
+            let type_name = match arguments.get(1) {
+                Some(Variant::Void) | None => "bmp".to_string(),
+                Some(value) => loose_string(Some(value)),
+            };
+            let type_name = match arguments.get(2) {
+                Some(meta @ Variant::Object(closure)) if !closure.is_null() => {
+                    apply_save_meta(meta, &type_name)?
+                }
+                Some(Variant::Object(_)) | Some(Variant::Void) | None => type_name,
+                Some(_) => {
+                    return Err(engine_error(
+                        "Bitmap.save: the meta argument is not an object",
+                    ));
+                }
+            };
+            if payload.loading {
+                return Err(engine_error("Bitmap.save: currently async load bitmap"));
+            }
+            let id = bitmap_id(payload, "save")?;
+            let (_resolved, ctx) = bind(engine, "save")?;
+            let services = services(&ctx);
+            let mut resolver = services.state::<ResourceResolver>();
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            scene.resolve_bitmap(id);
+            let bitmap = scene
+                .bitmap(id)
+                .ok_or_else(|| engine_error("Bitmap.save: this bitmap no longer exists"))?;
+            let (width, height, rgba) =
+                (bitmap.width, bitmap.height, Arc::new(bitmap.rgba.clone()));
+            if image_bytes(width, height) != Some(rgba.len()) {
+                return Err(engine_error(
+                    "Bitmap.save: this image does not hold its pixels",
+                ));
+            }
+            let pool = decode_pool_mut(&ctx);
+            resolver
+                .submit_save(pool, &name, &type_name, width, height, rgba)
+                .map_err(|error| engine_error(format!("Bitmap.save: {error}")))?;
             if let Some(storage) = services.storage() {
                 // SAFETY: the host keeps the attached storage alive for the
-                // lifetime of the binding, and this is the storage the VM
-                // reads its names through.
+                // binding's lifetime, which covers this call.
                 unsafe { &*storage }.invalidate_disk_listings();
             }
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Bitmap.save: {error}")),
-    }
-}
-
-/// `Bitmap.load(name[, colorkey])` — synchronously load `name` from storage
-/// into this bitmap and return the metainfo dictionary.
-extern "C" fn bitmap_load(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Bitmap.load requires a storage name");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.load: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = value_as_string(&a[0]);
-    if name.is_empty() {
-        return report_error(out_error, "Bitmap.load: the storage name is empty");
-    }
-    let colorkey = a
-        .get(1)
-        .filter(|value| value.ty != VAL_VOID)
-        .map_or(COLOR_KEY_NONE, |value| value_as_i64(value) as u32);
-    let (id, loading) = {
-        // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_load`.
-        let inst = unsafe { &*(instance as *const BitmapInst) };
-        (inst.id, inst.loading)
-    };
-    if loading {
-        return report_error(out_error, "Bitmap.load: currently async load bitmap");
-    }
-    let had_image = id.is_some();
-    let (id, width, height) = match load_into_bitmap(&ctx, id, &name, colorkey, true) {
-        Ok(size) => size,
-        Err(error) => return report_error(out_error, &error.message_with("Bitmap.load: ")),
-    };
-    if !had_image {
-        // SAFETY: the payload is owned by the VM for the duration of the call.
-        unsafe { (*(instance as *mut BitmapInst)).id = Some(id) };
-    }
-    let host = resolved.engine();
-    match metainfo_object(host, width, height, 32) {
-        Ok(object) => {
-            set_retained_out(host, out, object.raw_id());
-            std::mem::forget(object);
-        }
-        Err(error) => {
-            log::warn!("Bitmap.load: {error}");
-            set_void(out);
-        }
-    }
-    0
-}
-
-/// `Bitmap.loadAsync(name)` — L2 exposes no async worker, so the load runs
-/// synchronously and `onLoaded(meta, async, error, message)` is dispatched
-/// immediately (the reference's synchronous cache-hit path).
-extern "C" fn bitmap_load_async(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Bitmap.loadAsync requires a storage name");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.loadAsync: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = value_as_string(&a[0]);
-    if name.is_empty() {
-        return report_error(out_error, "Bitmap.loadAsync: the storage name is empty");
-    }
-    let (id, had_image) = {
-        // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; `bitmap_load_async` is its only live accessor.
-        let inst = unsafe { &mut *(instance as *mut BitmapInst) };
-        if inst.loading {
-            return report_error(out_error, "Bitmap.loadAsync: currently async load bitmap");
-        }
-        let id = inst.id;
-        inst.loading = true;
-        (id, id.is_some())
-    };
-    // `loadAsync` reports the load's result to the script, so its decode
-    // runs here rather than on the pool.
-    let result = load_into_bitmap(&ctx, id, &name, COLOR_KEY_NONE, false);
-    // SAFETY: the payload outlives the call and no other reference is live.
-    unsafe { (*(instance as *mut BitmapInst)).loading = false };
-    if let Ok((new_id, _width, _height)) = &result
-        && !had_image
-    {
-        // SAFETY: the payload is owned by the VM for the duration of the call.
-        unsafe { (*(instance as *mut BitmapInst)).id = Some(*new_id) };
-    }
-    let host = resolved.engine();
-    let (meta, error_flag, message) = match result {
-        Ok((_id, width, height)) => match metainfo_object(host, width, height, 32) {
-            Ok(object) => (Some(object), 0, String::new()),
-            Err(error) => (None, 1, error),
-        },
-        Err(error) => (None, 1, error.message()),
-    };
-    if let Ok(owner) = host.retain_object_detached(objthis) {
-        let meta_arg = match meta {
-            Some(object) => {
-                let raw = object.raw_id();
-                std::mem::forget(object);
-                TjsValue::Retained(raw.as_ptr() as usize as u64)
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "load",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, _objthis| {
+            if arguments.is_empty() {
+                return Err(engine_error("Bitmap.load requires a storage name"));
             }
-            None => TjsValue::Void,
-        };
-        let call_args = [
-            meta_arg,
-            TjsValue::Integer(0),
-            TjsValue::Integer(error_flag),
-            TjsValue::String(message),
-        ];
-        if let Err(error) = host.call_member(owner.raw_id(), "onLoaded", &call_args) {
-            log::warn!("Bitmap.loadAsync: onLoaded dispatch failed: {error}");
-        }
-    }
-    set_void(out);
-    0
-}
+            let name = loose_string(arguments.first());
+            if name.is_empty() {
+                return Err(engine_error("Bitmap.load: the storage name is empty"));
+            }
+            let colorkey = arguments
+                .get(1)
+                .filter(|value| !matches!(value, Variant::Void))
+                .map_or(COLOR_KEY_NONE, |value| loose_integer(value) as u32);
+            if payload.loading {
+                return Err(engine_error("Bitmap.load: currently async load bitmap"));
+            }
+            let id = payload.id;
+            let had_image = id.is_some();
+            let (resolved, ctx) = bind(engine, "load")?;
+            let (id, width, height) = load_into_bitmap(&ctx, id, &name, colorkey, true)
+                .map_err(|error| engine_error(error.message_with("Bitmap.load: ")))?;
+            if !had_image {
+                payload.id = Some(id);
+            }
+            match metainfo_variant(resolved.engine(), width, height, 32) {
+                Ok(object) => Ok(object),
+                Err(error) => {
+                    log::warn!("compat.image: Bitmap.load: {error:?}");
+                    Ok(Variant::Void)
+                }
+            }
+        }),
+    ));
+    table.push((
+        "loadAsync",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, arguments, objthis| {
+            if arguments.is_empty() {
+                return Err(engine_error("Bitmap.loadAsync requires a storage name"));
+            }
+            let name = loose_string(arguments.first());
+            if name.is_empty() {
+                return Err(engine_error("Bitmap.loadAsync: the storage name is empty"));
+            }
+            if payload.loading {
+                return Err(engine_error(
+                    "Bitmap.loadAsync: currently async load bitmap",
+                ));
+            }
+            let (resolved, ctx) = bind(engine, "loadAsync")?;
+            let id = payload.id;
+            let had_image = id.is_some();
+            payload.loading = true;
+            let result = load_into_bitmap(&ctx, id, &name, COLOR_KEY_NONE, false);
+            payload.loading = false;
+            if let Ok((new_id, _width, _height)) = &result
+                && !had_image
+            {
+                payload.id = Some(*new_id);
+            }
+            let (meta, error_flag, message) = match result {
+                Ok((_id, width, height)) => {
+                    match metainfo_variant(resolved.engine(), width, height, 32) {
+                        Ok(object) => (Some(object), 0, String::new()),
+                        Err(error) => (None, 1, format!("{error:?}")),
+                    }
+                }
+                Err(error) => (None, 1, error.message()),
+            };
+            if let Some(owner) = objthis {
+                let meta_arg = match meta {
+                    Some(object) => object,
+                    None => Variant::Void,
+                };
+                let name = TjsString::from("onLoaded");
+                let call_arguments = [
+                    meta_arg,
+                    Variant::Integer(0),
+                    Variant::Integer(error_flag),
+                    Variant::String(TjsString::from(message)),
+                ];
+                if let Err(error) = owner.func_call(&name, Some(&call_arguments), Some(owner)) {
+                    log::warn!(
+                        "compat.image: Bitmap.loadAsync: onLoaded dispatch failed: {error:?}"
+                    );
+                }
+            }
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "onLoaded",
+        native_seam::refused_instance(|_payload: &mut BitmapInst, _arguments, _objthis| {
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "loadHeader",
+        native_seam::static_member(move |_class, arguments, _objthis| {
+            if arguments.is_empty() {
+                return Err(engine_error("Bitmap.loadHeader requires a storage name"));
+            }
+            let name = loose_string(arguments.first());
+            if name.is_empty() {
+                return Err(engine_error("Bitmap.loadHeader: the storage name is empty"));
+            }
+            let (resolved, ctx) = bind(engine, "loadHeader")?;
+            let services = services(&ctx);
+            let Some(storage) = services.storage() else {
+                return Err(engine_error("Bitmap.loadHeader: no storage attached"));
+            };
+            // SAFETY: the host keeps the attached storage alive for the
+            // binding's lifetime, which covers this call.
+            let (resolved_name, bytes) = read_image_from_storage(&ctx, unsafe { &*storage }, &name)
+                .map_err(|error| engine_error(error.message_with("Bitmap.loadHeader: ")))?;
+            let info = match probe_image(services, &resolved_name, &bytes) {
+                Ok(info) => info,
+                Err(error) => {
+                    log::warn!("Bitmap.loadHeader: no header handler accepted {name:?}: {error}");
+                    return Ok(Variant::Void);
+                }
+            };
+            let bpp = if info.has_alpha { 32 } else { 24 };
+            metainfo_variant(resolved.engine(), info.width, info.height, bpp)
+        }),
+    ));
+    table.push((
+        "getSaveOption",
+        native_seam::static_member(move |_class, arguments, _objthis| {
+            if arguments.is_empty() {
+                return Err(engine_error("Bitmap.getSaveOption requires a type"));
+            }
+            let type_name = loose_string(arguments.first());
+            let (resolved, _ctx) = bind(engine, "getSaveOption")?;
+            match save_option_object(resolved.engine(), &type_name) {
+                Some(Ok(object)) => detached_variant(resolved.engine(), object),
+                Some(Err(error)) => Err(engine_error(format!(
+                    "Bitmap.getSaveOption: could not build the option object: {error}"
+                ))),
+                None => Ok(Variant::Void),
+            }
+        }),
+    ));
+    table.push((
+        "finalize",
+        native_seam::refused_instance(move |payload: &mut BitmapInst, _arguments, objthis| {
+            release_image(engine, payload);
+            if let Some(receiver) = objthis {
+                receiver.invalidate();
+            }
+            Ok(Variant::Void)
+        }),
+    ));
 
-/// `Bitmap.loadHeader(name)` — probe the image header through the installed
-/// host prober and return a `{ width, height, bpp }` dictionary. Registered
-/// as a static class member (the reference `TVP_END_NATIVE_STATIC_METHOD_DECL`).
-extern "C" fn bitmap_load_header(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Bitmap.loadHeader requires a storage name");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.loadHeader: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let name = value_as_string(&unsafe { args(argv, argc) }[0]);
-    if name.is_empty() {
-        return report_error(out_error, "Bitmap.loadHeader: the storage name is empty");
-    }
-    // SAFETY: `ctx` is only created for a bound, live engine, so its service pointer is valid for `bitmap_load_header`.
-    let services = unsafe { ctx.services() };
-    let Some(storage) = services.storage() else {
-        return report_error(out_error, "Bitmap.loadHeader: no storage attached");
-    };
-    // SAFETY: `storage` is the attached L2 storage the host keeps alive for the VM lifetime.
-    let (resolved_name, bytes) = match read_image_from_storage(&ctx, unsafe { &*storage }, &name) {
-        Ok(found) => found,
-        Err(error) => {
-            return report_error(out_error, &error.message_with("Bitmap.loadHeader: "));
-        }
-    };
-    let info = match probe_image(services, &resolved_name, &bytes) {
-        Ok(info) => info,
-        Err(error) => {
-            // The reference header router leaves the result void when no
-            // handler accepts the data; it does not raise
-            // (`BitmapIntf.cpp:378-401`). Log the reason and yield void.
-            log::warn!("Bitmap.loadHeader: no header handler accepted {name:?}: {error}");
-            set_void(out);
-            return 0;
-        }
-    };
-    let bpp = if info.has_alpha { 32 } else { 24 };
-    let host = resolved.engine();
-    match metainfo_object(host, info.width, info.height, bpp) {
-        Ok(object) => {
-            set_retained_out(host, out, object.raw_id());
-            std::mem::forget(object);
-        }
-        Err(error) => return report_error(out_error, &format!("Bitmap.loadHeader: {error}")),
-    }
-    0
-}
-
-/// `Bitmap.getSaveOption(type)` — the reference `TVPGetSaveOption` dictionary
-/// for an accepted save type, or `void` when no handler accepts it. Registered
-/// as a static class member.
-extern "C" fn bitmap_get_save_option(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Bitmap.getSaveOption requires a type");
-    }
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Bitmap.getSaveOption: compat context is not bound",
-        );
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let type_name = value_as_string(&unsafe { args(argv, argc) }[0]);
-    let host = resolved.engine();
-    match save_option_object(host, &type_name) {
-        Some(Ok(object)) => {
-            set_retained_out(host, out, object.raw_id());
-            std::mem::forget(object);
-        }
-        Some(Err(error)) => {
-            return report_error(
-                out_error,
-                &format!("Bitmap.getSaveOption: could not build the option object: {error}"),
-            );
-        }
-        None => set_void(out),
-    }
-    0
-}
-
-/// `Bitmap.independ()` — ensure the bitmap owns its pixels. Each `Bitmap`
-/// object already has a private scene bitmap, so this is a no-op.
-extern "C" fn bitmap_independ(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
-}
-
-// --- Bitmap properties -----------------------------------------------------
-
-/// `bitmap.width`.
-extern "C" fn bitmap_width_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    bitmap_dimension_get(engine, instance, out, out_error, true)
-}
-
-/// `bitmap.height`.
-extern "C" fn bitmap_height_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    bitmap_dimension_get(engine, instance, out, out_error, false)
-}
-
-/// `bitmap.width = n` — resize (preserving the overlapping region).
-extern "C" fn bitmap_width_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    bitmap_dimension_set(engine, instance, value, out_error, true)
-}
-
-/// `bitmap.height = n` — resize (preserving the overlapping region).
-extern "C" fn bitmap_height_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    bitmap_dimension_set(engine, instance, value, out_error, false)
-}
-
-fn bitmap_dimension_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    width: bool,
-) -> c_int {
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_dimension_get`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap: compat context is not bound");
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Some(bitmap) = scene.bitmap(id) else {
-        return report_error(out_error, "Bitmap: bitmap no longer exists");
-    };
-    set_int(
-        out,
-        i64::from(if width { bitmap.width } else { bitmap.height }),
+    let class = NativeClass::new(
+        "Bitmap",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = make_instance(class, engine);
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            {
+                let cell = payload_cell(instance.as_ref())?;
+                construct_payload(engine, arguments, &mut cell.borrow_mut())?;
+            }
+            install_constructor(class, &receiver, engine)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
     );
-    0
-}
+    *handle.borrow_mut() = Some(Rc::downgrade(&class));
 
-fn bitmap_dimension_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    width: bool,
-) -> c_int {
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_dimension_set`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Bitmap: this bitmap has no image");
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap: compat context is not bound");
-    };
-    // SAFETY: `value` is the valid `Value` the caller holds for this call.
-    let requested = value_as_i64(unsafe { &*value }).max(0) as u32;
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Some((current_width, current_height)) = scene.bitmap(id).map(|b| (b.width, b.height))
-    else {
-        return report_error(out_error, "Bitmap: bitmap no longer exists");
-    };
-    let (new_width, new_height) = if width {
-        (requested, current_height)
-    } else {
-        (current_width, requested)
-    };
-    scene.resize_bitmap(id, new_width, new_height, [0, 0, 0, 0]);
-    0
-}
-
-/// `bitmap.buffer` — the pixel buffer address (0 when absent).
-extern "C" fn bitmap_buffer_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_buffer_get`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.buffer: compat context is not bound");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The image may still be decoding: the address is the decoded buffer's.
-    scene.resolve_bitmap(id);
-    let address = scene.bitmap(id).map_or(0, |bitmap| {
-        if holds_addressable_pixels(bitmap) {
-            bitmap.rgba.as_ptr() as i64
-        } else {
-            0
-        }
+    class.set_base_constructor(move |class, receiver| {
+        let instance = make_instance(class, engine);
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        install_constructor(class, receiver, engine)?;
+        Ok(Some(instance))
     });
-    set_int(out, address);
-    0
-}
-
-/// `bitmap.bufferForWrite` — the pixel buffer address, marking the bitmap
-/// dirty.
-extern "C" fn bitmap_buffer_for_write_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_buffer_for_write_get`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Bitmap.bufferForWrite: compat context is not bound",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The image may still be decoding: the address is the decoded buffer's.
-    scene.resolve_bitmap(id);
-    let address = match scene.bitmap_mut(id) {
-        Some(bitmap) if holds_addressable_pixels(bitmap) => {
-            bitmap.mark_dirty();
-            bitmap.rgba.as_mut_ptr() as i64
-        }
-        _ => 0,
-    };
-    set_int(out, address);
-    0
-}
-
-/// `bitmap.bufferPitch` — the row pitch in bytes.
-extern "C" fn bitmap_buffer_pitch_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_buffer_pitch_get`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
-    };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Bitmap.bufferPitch: compat context is not bound");
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(
-        out,
-        scene
-            .bitmap(id)
-            .map_or(0, |b| i64::from(b.width.saturating_mul(4))),
-    );
-    0
-}
-
-/// `bitmap.loading`.
-extern "C" fn bitmap_loading_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `BitmapInst` payload the VM allocated for this script object; no `&mut` to it is live in `bitmap_loading_get`.
-    let inst = unsafe { &*(instance as *const BitmapInst) };
-    set_bool(out, inst.loading);
-    0
-}
-
-/// `Bitmap.onLoaded()` — the (unused) async load completion hook.
-extern "C" fn bitmap_on_loaded(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
+    class
 }
 
 pub(super) fn register_bitmap_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Bitmap",
-        create: bitmap_create,
-        destroy: bitmap_destroy,
-        invalidate: Some(bitmap_release_image),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Bitmap",
-                f: bitmap_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "getPixel",
-                f: bitmap_get_pixel,
-            },
-            NativeInstanceMethodDef {
-                name: "setPixel",
-                f: bitmap_set_pixel,
-            },
-            NativeInstanceMethodDef {
-                name: "getMaskPixel",
-                f: bitmap_get_mask_pixel,
-            },
-            NativeInstanceMethodDef {
-                name: "setMaskPixel",
-                f: bitmap_set_mask_pixel,
-            },
-            NativeInstanceMethodDef {
-                name: "independ",
-                f: bitmap_independ,
-            },
-            NativeInstanceMethodDef {
-                name: "setSize",
-                f: bitmap_set_size,
-            },
-            NativeInstanceMethodDef {
-                name: "copyFrom",
-                f: bitmap_copy_from,
-            },
-            NativeInstanceMethodDef {
-                name: "save",
-                f: bitmap_save,
-            },
-            NativeInstanceMethodDef {
-                name: "load",
-                f: bitmap_load,
-            },
-            NativeInstanceMethodDef {
-                name: "loadAsync",
-                f: bitmap_load_async,
-            },
-            NativeInstanceMethodDef {
-                name: "onLoaded",
-                f: bitmap_on_loaded,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "width",
-                get: Some(bitmap_width_get),
-                set: Some(bitmap_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "height",
-                get: Some(bitmap_height_get),
-                set: Some(bitmap_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "buffer",
-                get: Some(bitmap_buffer_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "bufferForWrite",
-                get: Some(bitmap_buffer_for_write_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "bufferPitch",
-                get: Some(bitmap_buffer_pitch_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "loading",
-                get: Some(bitmap_loading_get),
-                set: None,
-            },
-        ],
-    })?;
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Bitmap",
-        methods: vec![
-            NativeMethodDef {
-                name: "loadHeader",
-                f: bitmap_load_header,
-            },
-            NativeMethodDef {
-                name: "getSaveOption",
-                f: bitmap_get_save_option,
-            },
-        ],
-        properties: vec![],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    register_seam_class(ctx, bitmap_class(engine.raw() as *mut c_void))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    // reference/krkr2/cpp/core/visual/BitmapIntf.cpp:241-533
+    #[test]
+    fn one_member_table_publishes_the_bitmap_surface() {
+        let class = bitmap_class(std::ptr::null_mut());
+        for name in [
+            "getPixel",
+            "setPixel",
+            "getMaskPixel",
+            "setMaskPixel",
+            "independ",
+            "setSize",
+            "copyFrom",
+            "save",
+            "load",
+            "loadAsync",
+            "loadHeader",
+            "getSaveOption",
+            "onLoaded",
+            "width",
+            "height",
+            "buffer",
+            "bufferForWrite",
+            "bufferPitch",
+            "loading",
+            "finalize",
+        ] {
+            let key = TjsString::from(name);
+            assert!(class.member(&key).is_some(), "{name} is published");
+        }
+    }
 
     /// A load below the threshold is never reported, a load above it is
     /// reported once, and the next one is held back until the interval has

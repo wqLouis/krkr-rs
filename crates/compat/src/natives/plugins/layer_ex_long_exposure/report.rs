@@ -5,22 +5,19 @@
 //! accumulation back into the layer's own image, stretched by the ranges the
 //! argument carries.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, MemberRead, NativeObjThisMethodDef, Tjs2Engine, Tjs2ValueId, TjsValue,
-    VAL_OBJECT, VAL_VOID, Value,
-};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::variant::Variant;
+use tjs::{MemberRead, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use crate::CompatCtx;
-use crate::native_util::{callback_args, report_error, set_void};
 use crate::natives::construct;
+use crate::natives::plugins::layer_ex::{engine_error, object_result};
 use crate::natives::system::tjs_string_to_integer;
 
-use super::{
-    NOT_A_LAYER, Ranges, bound, exposure_state, image_size, receiver_id, release_gone, scene_mut,
-    scene_ref,
-};
+use super::{Ranges, bound, exposure_state, image_size, release_gone, scene_mut, scene_ref};
 
 /// The message the statistics raise when the layer carries no accumulation.
 const STAT_NOT_INITIALIZED: &str = "LongExposure.stat: not initialized";
@@ -78,13 +75,19 @@ fn member_integer(host: &Tjs2Engine, id: Tjs2ValueId, name: &str) -> Result<i64,
 ///
 /// Every one of the eight members is read as an integer; a member the object
 /// does not carry reads as zero.
-fn ranges_from_object(host: &Tjs2Engine, object: &DetachedValue) -> Result<Ranges, String> {
+fn ranges_from_object(host: &Tjs2Engine, object: &Rc<dyn Dispatch>) -> Result<Ranges, String> {
+    let retained = host
+        .retain_rust_object(Rc::clone(object))
+        .map_err(|error| format!("LongExposure.stat: {error}"))?;
+    let RetainedValue::Object(retained) = retained else {
+        return Err("LongExposure.stat: the ranges argument is not an object".to_string());
+    };
     let mut ranges = Ranges {
         lo: [0; 4],
         hi: [0; 4],
     };
     for (name, channel, is_lower) in MEMBERS {
-        let value = member_integer(host, object.raw_id(), name)?;
+        let value = member_integer(host, retained.raw_id(), name)?;
         // The value is used as an unsigned 32-bit number: a negative value
         // wraps to its two's complement and a larger one keeps its low 32
         // bits.
@@ -117,7 +120,7 @@ fn copy_exposure(
     ctx: &CompatCtx,
     host: &Tjs2Engine,
     id: u32,
-    argument: &Value,
+    argument: &Variant,
 ) -> Result<(), String> {
     release_gone(ctx, id);
     {
@@ -177,21 +180,23 @@ fn copy_exposure(
     // carries the eight members, and anything else leaves the built-in pair
     // — a lower bound above the upper one, so every channel is written as
     // 255.
-    let ranges = match argument.ty {
-        VAL_VOID => {
+    let ranges = match argument {
+        Variant::Void => {
             let state = exposure_state(ctx);
             let Some(accumulation) = state.layers.get(&id) else {
                 return Err(COPY_NOT_INITIALIZED.to_string());
             };
             accumulation.extremes()
         }
-        VAL_OBJECT => {
-            let object = host
-                .retain_object_arg(argument)
-                .map_err(|error| format!("LongExposure.copy: {error}"))?;
-            ranges_from_object(host, &object)?
+        Variant::Object(closure) => {
+            let object = closure
+                .object()
+                .ok_or_else(|| "LongExposure.copy: the argument is not an object".to_string())?;
+            ranges_from_object(host, object)?
         }
-        _ => Ranges::default(),
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Octet(_) => {
+            Ranges::default()
+        }
     };
     // The write itself: every pixel of the main image takes the normalised
     // value of its four counters.
@@ -224,27 +229,16 @@ fn copy_exposure(
 // The `Layer` members
 // ---------------------------------------------------------------------------
 
-extern "C" fn layer_stat_exposure(
+/// `Layer.statExposure()`.
+pub(super) fn stat_exposure_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(binding) => binding,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let id = match receiver_id(resolved.engine(), objthis, NOT_A_LAYER) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let ranges = match stat_exposure(&ctx, id) {
-        Ok(ranges) => ranges,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let dictionary = match construct::dictionary_of(
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let _ = arguments;
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let ranges = stat_exposure(&ctx, layer_id).map_err(engine_error)?;
+    let dictionary = construct::dictionary_of(
         resolved.engine(),
         &[
             ("min_r", TjsValue::Integer(i64::from(ranges.lo[0]))),
@@ -256,76 +250,23 @@ extern "C" fn layer_stat_exposure(
             ("max_b", TjsValue::Integer(i64::from(ranges.hi[2]))),
             ("max_a", TjsValue::Integer(i64::from(ranges.hi[3]))),
         ],
-    ) {
-        Ok(dictionary) => dictionary,
-        Err(error) => return report_error(out_error, &format!("LongExposure.stat: {error}")),
-    };
-    set_object_out(out, dictionary);
-    0
+    )
+    .map_err(|error| engine_error(format!("LongExposure.stat: {error}")))?;
+    object_result(resolved.engine(), dictionary)
 }
 
-extern "C" fn layer_copy_exposure(
+/// `Layer.copyExposure(ranges)`.
+pub(super) fn copy_exposure_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let arguments = callback_args(argv, argc);
-    if arguments.is_empty() {
-        // The member takes one argument, and the call is refused before the
-        // member runs.
-        return report_error(out_error, "Invalid argument count");
-    }
-    let (resolved, ctx) = match bound(engine) {
-        Ok(binding) => binding,
-        Err(error) => return report_error(out_error, &error),
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    // The member takes one argument, and the call is refused before the
+    // member runs.
+    let Some(argument) = arguments.first() else {
+        return Err(engine_error("Invalid argument count"));
     };
-    let id = match receiver_id(resolved.engine(), objthis, NOT_A_LAYER) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match copy_exposure(&ctx, resolved.engine(), id, &arguments[0]) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
-/// Write a retained object into the out slot; the conversion consumes the
-/// retention.
-fn set_object_out(out: *mut Value, object: DetachedValue) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = object.raw_id().as_ptr() as usize;
-    }
-    // The out slot owns the object now: the conversion copies the value and
-    // releases the retention, so the handle must not release it as well.
-    std::mem::forget(object);
-}
-
-/// The `Layer`-instance method definitions.
-pub(super) fn method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "statExposure",
-            f: layer_stat_exposure,
-        },
-        NativeObjThisMethodDef {
-            name: "copyExposure",
-            f: layer_copy_exposure,
-        },
-    ]
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    copy_exposure(&ctx, resolved.engine(), layer_id, argument).map_err(engine_error)?;
+    Ok(Variant::Void)
 }

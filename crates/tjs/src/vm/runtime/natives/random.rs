@@ -37,6 +37,9 @@
 
 use std::rc::Rc;
 
+use super::registry::object_value;
+use super::seam::{self, MemberFn, NativeClass, NativeInstance, class_named_constructor};
+
 use crate::vm::runtime::dictionary::Dictionary;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
@@ -434,6 +437,15 @@ fn serialize_value(state: SerializedState) -> Result<Variant, RandomError> {
     Ok(Variant::Object(Closure::bound(object)))
 }
 
+/// Maps a generator failure onto the dispatch surface.
+pub(crate) fn object_error(error: RandomError) -> ObjectError {
+    match error {
+        RandomError::Member(error) => error,
+        RandomError::Convert(error) => super::conversion_error(error),
+        error => ObjectError::Engine(TjsString::from(error.to_string())),
+    }
+}
+
 /// The failure of a generator operation.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -667,6 +679,70 @@ fn hex_digit(unit: u16) -> Result<u32, RandomError> {
         0x61..=0x66 => Ok(u32::from(unit - 0x61) + 10),
         _ => Err(RandomError::NotReconstructive),
     }
+}
+
+/// The name the generator class is published under.
+pub const CLASS_NAME: &str = "RandomGenerator";
+
+/// The clock word a call uses when it gives no seed.
+pub(crate) fn fresh_seed() -> Seed {
+    Seed::Time({
+        let seconds = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => i128::from(elapsed.as_secs()),
+            Err(error) => -i128::from(error.duration().as_secs()),
+        };
+        let modulus: i128 = 1 << 32;
+        u32::try_from(seconds.rem_euclid(modulus)).expect("a value below 2^32 fits in a u32")
+    })
+}
+
+/// The class this module publishes, with its member table in Rust.
+pub(crate) fn class() -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+    for &member in RandomGeneratorMember::ALL {
+        let function = if member == RandomGeneratorMember::Finalize {
+            seam::finalizer()
+        } else {
+            seam::refused_instance(
+                move |generator: &mut RandomGenerator, arguments, _objthis| {
+                    member
+                        .call(generator, arguments, fresh_seed())
+                        .map_err(object_error)
+                },
+            )
+        };
+        table.push((member.name(), function));
+    }
+    let class = NativeClass::new(
+        CLASS_NAME,
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, arguments| {
+            let generator = RandomGenerator::new(arguments, fresh_seed()).map_err(object_error)?;
+            let instance: Rc<dyn Dispatch> = NativeInstance::new(class, CLASS_NAME, generator);
+            class_named_constructor(class, &instance, |arguments| {
+                RandomGenerator::new(arguments, fresh_seed()).map_err(object_error)
+            })?;
+            Ok(object_value(instance))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let generator = RandomGenerator::new(&[], fresh_seed()).map_err(object_error)?;
+        let instance = NativeInstance::new(class, CLASS_NAME, generator);
+        let native: Rc<dyn crate::vm::runtime::natives::seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |arguments, instance| {
+            let payload = instance
+                .payload()
+                .downcast_ref::<std::cell::RefCell<RandomGenerator>>()
+                .ok_or(ObjectError::InvalidObject)?;
+            *payload.borrow_mut() =
+                RandomGenerator::new(arguments, fresh_seed()).map_err(object_error)?;
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 #[cfg(test)]

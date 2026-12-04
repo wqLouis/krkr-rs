@@ -62,23 +62,27 @@
 //! [`SystemState`], not a process global.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::RefCell;
+use std::ffi::{c_char, c_void};
 use std::path::Path;
+use std::rc::Rc;
 
 use api::config::CacheLimit;
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{
-    DetachedValue, Engine, NativeClassBuilder, NativeMethodDef, NativePropertyDef, RetainedValue,
-    Tjs2Engine, TjsValue, VAL_ARRAY, VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_OCTET, VAL_REAL,
-    VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
+    DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_REAL,
+    VAL_STRING, VAL_VOID, Value,
 };
 
 use crate::binding;
 use crate::collections::Set;
 use crate::engine_api::{DecodedImageKey, DecodedImageMode};
 use crate::host::host_desktop_rect;
-use crate::native_util::{
-    args, host_ref, report_error, services, set_bool, set_int, set_void, value_as_string,
-};
+use crate::native_util::{host_ref, services, value_as_string};
 use crate::natives::input::vk_pressed;
 use crate::natives::visual::{
     COLOR_KEY_NONE, PendingLoad, load_cached_storage_image, resolve_pending_load,
@@ -444,20 +448,6 @@ pub(crate) fn value_as_i64(v: &Value) -> i64 {
     }
 }
 
-/// [`value_as_i64`] with the reference's error behaviour: `AsInteger` on an
-/// object, `null` or an octet raises `TJSThrowVariantConvertError`
-/// (`tjs2/tjsVariant.h:865-866`, `874`), so a strict call site turns those
-/// into a typed callback error instead of a silent `0`.
-pub(crate) fn try_value_as_i64(v: &Value) -> Result<i64, String> {
-    match v.ty {
-        VAL_INTEGER | VAL_REAL | VAL_STRING | VAL_VOID => Ok(value_as_i64(v)),
-        VAL_NULL => Err("value is null, not an integer".into()),
-        VAL_OBJECT | VAL_ARRAY => Err("value is an object, not an integer".into()),
-        VAL_OCTET => Err("value is an octet, not an integer".into()),
-        _ => Err("value cannot be converted to an integer".into()),
-    }
-}
-
 // `tjs_string_to_integer` lives in the standalone `tjsnum` module so the
 // KAG attribute walk can include it without the rest of `system`.
 pub(crate) use crate::natives::tjsnum::tjs_string_to_integer;
@@ -573,23 +563,6 @@ fn parse_decimal_real(s: &str) -> f64 {
     }
 }
 
-/// Write a real result into a native callback's out slot.
-fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
-
 /// Write a string result into a native callback's out slot.
 ///
 /// The bytes live in [`StringScratch`] inside the per-engine services, so the
@@ -614,44 +587,6 @@ pub(crate) fn set_string_out(ctx: &CompatCtx, out: *mut Value, s: &str) {
         (*out).array_count = 0;
         (*out).retained = 0;
     }
-}
-
-/// Hand a retained evaluation result to the C++ side. Scalars are copied;
-/// object results keep their retention (consumed by the return slot).
-fn set_retained_value_out(
-    ctx: &CompatCtx,
-    out: *mut Value,
-    value: RetainedValue,
-) -> Result<(), String> {
-    match value {
-        RetainedValue::Value(TjsValue::Void) => set_void(out),
-        RetainedValue::Value(TjsValue::Integer(i)) => set_int(out, i),
-        RetainedValue::Value(TjsValue::Real(r)) => set_real(out, r),
-        RetainedValue::Value(TjsValue::String(s)) => set_string_out(ctx, out, &s),
-        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => set_void(out),
-        RetainedValue::Value(TjsValue::Octet(bytes)) => {
-            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-            let services = unsafe { ctx.services() };
-            return crate::native_util::set_octet(out, services, &bytes);
-        }
-        RetainedValue::Object(dv) => {
-            if !out.is_null() {
-                // SAFETY: the trampoline passes a valid out slot for the call.
-                unsafe {
-                    (*out).ty = VAL_RETAINED;
-                    (*out).integer = 0;
-                    (*out).real = 0.0;
-                    (*out).string = std::ptr::null();
-                    (*out).array = std::ptr::null();
-                    (*out).array_count = 0;
-                    (*out).retained = dv.raw_id().as_ptr() as usize;
-                }
-            }
-            // The C++ side consumes the retention while copying the result.
-            std::mem::forget(dv);
-        }
-    }
-    Ok(())
 }
 
 /// The script's tick count in milliseconds: the clock source, read now.
@@ -798,6 +733,70 @@ fn screen_size(ctx: &CompatCtx) -> (u32, u32) {
 // System methods
 // ---------------------------------------------------------------------------
 
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) if closure.is_null() => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
+    }
+}
+
+fn variant_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
+}
+
+fn string_variant(text: impl Into<String>) -> Variant {
+    Variant::String(TjsString::from(text.into()))
+}
+
+fn retained_to_variant(host: &Tjs2Engine, value: RetainedValue) -> Result<Variant, ObjectError> {
+    match value {
+        RetainedValue::Value(TjsValue::Void) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Integer(i)) => Ok(Variant::Integer(i)),
+        RetainedValue::Value(TjsValue::Real(r)) => Ok(Variant::Real(r)),
+        RetainedValue::Value(TjsValue::String(s)) => Ok(Variant::String(TjsString::from(s))),
+        RetainedValue::Value(TjsValue::Octet(bytes)) => {
+            Ok(Variant::Octet(tjs::vm::runtime::octet::Octet::from(bytes)))
+        }
+        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => Ok(Variant::Void),
+        RetainedValue::Object(dv) => {
+            let handle = CHandle::new(Rc::new(host.share()), dv)?;
+            Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+        }
+    }
+}
+
+fn object_identity(object: &Rc<dyn Dispatch>) -> usize {
+    match object.engine_id() {
+        Some(id) => id.as_ptr() as usize,
+        None => match object.object_id() {
+            Some(id) => id as usize,
+            None => 0,
+        },
+    }
+}
+
 /// `System.inform(text [, caption [, buttons]])`
 ///
 /// The reference shows a modal message box and returns the clicked button's
@@ -805,102 +804,84 @@ fn screen_size(ctx: &CompatCtx) -> (u32, u32) {
 /// `SystemImpl.cpp:570-620`). krkr-rs has no GUI, so the text is logged at
 /// `info!` and the left/first button is emulated unless the button set is one
 /// the reference dialog cannot render.
-extern "C" fn native_inform(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.inform requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let text = value_as_string(&a[0]);
-    let caption = if argc >= 2 && a[1].ty != VAL_VOID {
-        value_as_string(&a[1])
-    } else {
-        "Information".to_string()
+fn native_inform(_engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.inform requires 1 argument"));
+    };
+    let text = variant_string(first);
+    let caption = match arguments.get(1) {
+        Some(value) if !matches!(value, Variant::Void) => variant_string(value),
+        _ => "Information".to_string(),
     };
     log::info!("System.inform [{caption}]: {text}");
-    if argc >= 3 && a[2].ty != VAL_VOID {
-        let count = match inform_button_count(engine, &a[2]) {
-            Ok(count) => count,
-            Err(error) => return report_error(out_error, &format!("System.inform: {error}")),
-        };
+    if let Some(buttons) = arguments.get(2)
+        && !matches!(buttons, Variant::Void)
+    {
+        let count = inform_button_count(buttons)
+            .map_err(|error| engine_error(format!("System.inform: {error}")))?;
         // The reference's GTK dialog returns 0 for one or two buttons (the
         // first is "OK"/"Yes") and -1 when the button set has no dialog
         // (`environ/linux/Platform.cpp:140-183`).
-        set_int(out, if (1..=2).contains(&count) { 0 } else { -1 });
+        Ok(Variant::Integer(if (1..=2).contains(&count) {
+            0
+        } else {
+            -1
+        }))
     } else {
-        set_void(out);
+        Ok(Variant::Void)
     }
-    0
 }
 
 /// The button count of `System.inform`'s third argument: an array's `count`,
 /// or the literal integer button count. A non-numeric object has no buttons.
-fn inform_button_count(engine: *mut c_void, value: &Value) -> Result<i64, String> {
-    if value.ty == VAL_OBJECT {
-        let Some(resolved) = resolve(engine) else {
-            return Err("compat context is not bound".to_string());
-        };
-        let object = resolved.engine().retain_object_arg(value)?;
-        return match resolved.engine().member(object.raw_id(), "count") {
-            Ok(TjsValue::Integer(count)) => Ok(count),
-            Ok(TjsValue::Real(count)) => Ok(count as i64),
+fn inform_button_count(value: &Variant) -> Result<i64, String> {
+    if let Variant::Object(closure) = value
+        && let Some(object) = closure.object()
+    {
+        return match object.prop_get(
+            &TjsString::from("count"),
+            tjs::vm::runtime::object::MemberFlags::default(),
+            Some(object.as_ref()),
+        ) {
+            Ok(Variant::Integer(count)) => Ok(count),
+            Ok(Variant::Real(count)) => Ok(count as i64),
             Ok(_) => Ok(0),
-            Err(error) => Err(error),
+            Err(error) => Err(error.to_string()),
         };
     }
-    try_value_as_i64(value)
+    value.to_integer().map_err(|error| error.to_string())
 }
 
 /// `System.getTickCount()` → the frame clock's tick count in milliseconds.
-extern "C" fn native_get_tick_count(
+fn native_get_tick_count(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getTickCount: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    let tick = match tick_count_ms(services) {
-        Ok(tick) => tick,
-        Err(message) => return report_error(out_error, &message),
-    };
-    set_int(out, tick);
-    0
+    let tick = tick_count_ms(services).map_err(engine_error)?;
+    Ok(Variant::Integer(tick))
 }
 
 /// `System.getArgument(name)`
 ///
 /// Returns the stored value, or void when the name is missing. Extra
 /// arguments are ignored; there is no default parameter.
-extern "C" fn native_get_argument(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.getArgument requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = value_as_string(&a[0]);
+fn native_get_argument(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.getArgument requires 1 argument"));
+    };
+    let name = variant_string(first);
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.getArgument: compat context is not bound");
+        return Err(engine_error(
+            "System.getArgument: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
@@ -908,232 +889,148 @@ extern "C" fn native_get_argument(
     // result on a miss (`SystemImpl.cpp:709-726`) — there is no default
     // parameter; any second argument is ignored.
     match get_command_line(unsafe { ctx.services() }, &name) {
-        Some(value) => {
-            set_string_out(&ctx, out, &value);
-            0
-        }
-        None => {
-            set_void(out);
-            0
-        }
+        Some(value) => Ok(string_variant(value)),
+        None => Ok(Variant::Void),
     }
 }
 
 /// `System.setArgument(name, value)`
-extern "C" fn native_set_argument(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "System.setArgument requires 2 arguments");
+fn native_set_argument(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("System.setArgument requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = value_as_string(&a[0]);
-    let value = value_as_string(&a[1]);
+    let name = variant_string(&arguments[0]);
+    let value = variant_string(&arguments[1]);
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.setArgument: compat context is not bound");
+        return Err(engine_error(
+            "System.setArgument: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     set_command_line(unsafe { ctx.services() }, &name, &value);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `System.createAppLock(lockname)` → bool
 ///
 /// A single-process emulator always wins the lock; returns true.
-extern "C" fn native_create_app_lock(
+fn native_create_app_lock(
     _engine: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.createAppLock requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("System.createAppLock requires 1 argument"));
     }
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// Record the exit request shared by `System.exit`/`System.terminate`.
-fn record_exit(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-) -> Option<String> {
-    let code = if argc >= 1 {
+fn record_exit(engine: *mut c_void, arguments: &[Variant]) -> Result<(), String> {
+    let code = if let Some(first) = arguments.first() {
         // `numparams > 0 ? param[0]->AsInteger() : 0` (`SystemIntf.cpp:111`,
         // `123`) — the strict conversion raises on objects.
-        // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-        match try_value_as_i64(&unsafe { args(argv, argc) }[0]) {
-            Ok(code) => code,
-            Err(error) => return Some(error),
-        }
+        first.to_integer().map_err(|error| error.to_string())?
     } else {
         0
     };
     let Some(resolved) = resolve(engine) else {
-        return Some("compat context is not bound".to_string());
+        return Err("compat context is not bound".to_string());
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
         .state::<SystemState>()
         .exit_request = Some(code as i32);
-    set_void(out);
-    None
+    Ok(())
 }
 
 /// `System.exit(code)` — record the exit code for the host to consume.
-extern "C" fn native_exit(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    match record_exit(engine, argc, argv, out) {
-        Some(e) => report_error(out_error, &format!("System.exit: {e}")),
-        None => {
-            log::info!("System.exit: emulator termination requested");
-            0
-        }
-    }
+fn native_exit(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    record_exit(engine, arguments).map_err(|e| engine_error(format!("System.exit: {e}")))?;
+    log::info!("System.exit: emulator termination requested");
+    Ok(Variant::Void)
 }
 
 /// `System.terminate([code])` — record the exit code for the host to consume.
-extern "C" fn native_terminate(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    match record_exit(engine, argc, argv, out) {
-        Some(e) => report_error(out_error, &format!("System.terminate: {e}")),
-        None => {
-            log::info!("System.terminate: emulator termination requested");
-            0
-        }
-    }
+fn native_terminate(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    record_exit(engine, arguments).map_err(|e| engine_error(format!("System.terminate: {e}")))?;
+    log::info!("System.terminate: emulator termination requested");
+    Ok(Variant::Void)
 }
 
 /// `System.dumpHeap()` → void (a no-op in the reference too).
-extern "C" fn native_dump_heap(
-    _engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
-    set_void(out);
-    0
+fn native_dump_heap(_engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    Ok(Variant::Void)
 }
 
 /// `System.nullpo()` → void
 ///
 /// The reference deliberately crashes; krkr-rs logs an error and continues.
-extern "C" fn native_nullpo(
-    _engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
+fn native_nullpo(_engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     log::error!(
         "System.nullpo() called: the reference implementation crashes the process; \
          krkr-rs logs instead and continues"
     );
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `System.showVersion()` → void
-extern "C" fn native_show_version(
+fn native_show_version(
     _engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     log::info!("KiriKiri (krkr-rs) {}", env!("CARGO_PKG_VERSION"));
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `System.inputString(caption, prompt, initial)` → string
 ///
 /// The reference shows a modal input box; the headless path logs the prompt
 /// and returns the initial value (the "OK" path). Requires three arguments.
-extern "C" fn native_input_string(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 3 {
-        return report_error(out_error, "System.inputString requires 3 arguments");
+fn native_input_string(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("System.inputString requires 3 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let caption = value_as_string(&a[0]);
-    let prompt = value_as_string(&a[1]);
-    let initial = value_as_string(&a[2]);
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.inputString: compat context is not bound");
+    let caption = variant_string(&arguments[0]);
+    let prompt = variant_string(&arguments[1]);
+    let initial = variant_string(&arguments[2]);
+    let Some(_resolved) = resolve(engine) else {
+        return Err(engine_error(
+            "System.inputString: compat context is not bound",
+        ));
     };
-    let ctx = resolved.ctx();
     log::info!("System.inputString [{caption}]: {prompt} (returning initial value)");
-    set_string_out(&ctx, out, &initial);
-    0
+    Ok(string_variant(initial))
 }
 
 /// `System.toActualColor(color)` → int
-extern "C" fn native_to_actual_color(
+fn native_to_actual_color(
     _engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.toActualColor requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let color = value_as_i64(&unsafe { args(argv, argc) }[0]) as u32;
-    set_int(out, i64::from(to_actual_color(color)));
-    0
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.toActualColor requires 1 argument"));
+    };
+    let color = variant_i64(first) as u32;
+    Ok(Variant::Integer(i64::from(to_actual_color(color))))
 }
 
 /// `System.createUUID()` → string (RFC-4122 v4)
-extern "C" fn native_create_uuid(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn native_create_uuid(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     // The reference `createUUID` body has no `numparams` check
     // (`SystemIntf.cpp:259-286`) — extra arguments are ignored.
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.createUUID: compat context is not bound");
+        return Err(engine_error(
+            "System.createUUID: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let uuid = {
         let mut state = services(&ctx).state::<SystemState>();
         make_uuid(&mut state)
     };
-    set_string_out(&ctx, out, &uuid);
-    0
+    Ok(string_variant(uuid))
 }
 
 /// `System.assignMessage(id, message)` → bool
@@ -1141,33 +1038,25 @@ extern "C" fn native_create_uuid(
 /// Replaces the text of the registered TJS message `id` and returns whether a
 /// message by that name exists (reference `SystemIntf.cpp:288-304`,
 /// `TJS::TJSAssignMessage`). The VM's message registry is the override map.
-extern "C" fn native_assign_message(
+fn native_assign_message(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "System.assignMessage requires 2 arguments");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("System.assignMessage requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let id = value_as_string(&a[0]);
-    let message = value_as_string(&a[1]);
+    let id = variant_string(&arguments[0]);
+    let message = variant_string(&arguments[1]);
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.assignMessage: compat context is not bound",
-        );
+        ));
     };
-    match resolved.engine().assign_message(&id, &message) {
-        Ok(assigned) => {
-            set_bool(out, assigned);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("System.assignMessage: {error}")),
-    }
+    let assigned = resolved
+        .engine()
+        .assign_message(&id, &message)
+        .map_err(|error| engine_error(format!("System.assignMessage: {error}")))?;
+    Ok(Variant::Integer(i64::from(assigned)))
 }
 
 /// `System.touchImages(storages[, limit[, timeout]])` → void
@@ -1188,63 +1077,52 @@ extern "C" fn native_assign_message(
 /// negative limit that leaves no room ends the call without loading
 /// anything, and every other limit is not consulted. The `timeout` is
 /// converted but never consulted: the pre-load never waits.
-extern "C" fn native_touch_images(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.touchImages requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
+fn native_touch_images(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.touchImages requires 1 argument"));
+    };
     // The list must be an object: the walk reads its members by index, and a
     // non-object raises the conversion error.
-    if a[0].ty != VAL_OBJECT {
-        return report_error(
-            out_error,
+    let Variant::Object(closure) = first else {
+        return Err(engine_error(
             "System.touchImages: the first argument must be an array",
-        );
-    }
+        ));
+    };
+    let Some(list) = closure.object() else {
+        return Err(engine_error(
+            "System.touchImages: the first argument must be an array",
+        ));
+    };
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.touchImages: compat context is not bound");
+        return Err(engine_error(
+            "System.touchImages: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
-    let host = resolved.engine();
     // The list is walked before the optional arguments are converted.
-    let names = match collect_storage_names(host, &a[0]) {
-        Ok(names) => names,
-        Err(error) => return report_error(out_error, &format!("System.touchImages: {error}")),
-    };
+    let names = collect_storage_names(list)
+        .map_err(|error| engine_error(format!("System.touchImages: {error}")))?;
     let mut limit = 0i64;
     for (index, name) in [(1, "limit"), (2, "timeout")] {
-        if let Some(value) = a.get(index)
-            && value.ty != VAL_VOID
+        if let Some(value) = arguments.get(index)
+            && !matches!(value, Variant::Void)
         {
             // The optional arguments convert with the strict integer
             // conversion, which raises on objects.
-            match try_value_as_i64(value) {
-                Ok(number) => {
-                    // Only the limit is consulted: the timeout is converted
-                    // but never used, because the pre-load never waits for
-                    // the decodes it queues.
-                    if index == 1 {
-                        limit = number;
-                    }
-                }
-                Err(error) => {
-                    return report_error(out_error, &format!("System.touchImages {name}: {error}"));
-                }
+            let number = value
+                .to_integer()
+                .map_err(|error| engine_error(format!("System.touchImages {name}: {error}")))?;
+            // Only the limit is consulted: the timeout is converted
+            // but never used, because the pre-load never waits for
+            // the decodes it queues.
+            if index == 1 {
+                limit = number;
             }
         }
     }
-    if let Err(error) = touch_images(&ctx, &names, limit) {
-        return report_error(out_error, &format!("System.touchImages: {error}"));
-    }
-    set_void(out);
-    0
+    touch_images(&ctx, &names, limit)
+        .map_err(|error| engine_error(format!("System.touchImages: {error}")))?;
+    Ok(Variant::Void)
 }
 
 /// The name an object element of the list takes.
@@ -1258,15 +1136,16 @@ const OBJECT_ELEMENT_NAME: &str = "(object)";
 /// The list is walked by index: the walk ends at the first element that is
 /// void and at the first member the list does not hold. Every element is
 /// converted to a string; an octet element raises the conversion error.
-fn collect_storage_names(host: &Tjs2Engine, list: &Value) -> Result<Vec<String>, String> {
-    let retained = host
-        .retain_object_arg(list)
-        .map_err(|error| format!("the list could not be read: {error}"))?;
+fn collect_storage_names(list: &Rc<dyn Dispatch>) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     let mut index = 0usize;
     loop {
-        let member = index.to_string();
-        let element = match host.member(retained.raw_id(), &member) {
+        let member = TjsString::from(index.to_string());
+        let element = match list.prop_get(
+            &member,
+            tjs::vm::runtime::object::MemberFlags::default(),
+            Some(list.as_ref()),
+        ) {
             Ok(element) => element,
             Err(error) => {
                 // A member the list does not hold ends the walk.
@@ -1275,14 +1154,14 @@ fn collect_storage_names(host: &Tjs2Engine, list: &Value) -> Result<Vec<String>,
             }
         };
         match element {
-            TjsValue::Void => break,
-            TjsValue::String(text) => names.push(text),
-            TjsValue::Integer(number) => names.push(number.to_string()),
-            TjsValue::Real(number) => names.push(number.to_string()),
-            TjsValue::Octet(_) => {
+            Variant::Void => break,
+            Variant::String(text) => names.push(text.to_string()),
+            Variant::Integer(number) => names.push(number.to_string()),
+            Variant::Real(number) => names.push(number.to_string()),
+            Variant::Octet(_) => {
                 return Err(format!("the storage name at index {index} is an octet"));
             }
-            TjsValue::Object | TjsValue::Retained(_) => {
+            Variant::Object(_) => {
                 // An object element becomes a name that names no storage.
                 names.push(OBJECT_ELEMENT_NAME.to_string());
             }
@@ -1426,27 +1305,21 @@ fn scene_ptr(ctx: &CompatCtx) -> Result<*mut crate::engine_api::Scene, String> {
 /// the TJS garbage collector from `clIdle` (5) up; a level at or above
 /// `TVP_COMPACT_LEVEL_MINIMIZE` (15) also clears the graphic cache
 /// (`reference/cpp/core/visual/GraphicsLoaderIntf.cpp:1463-1470`).
-extern "C" fn native_do_compact(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let level = match unsafe { args(argv, argc) }.first() {
+fn native_do_compact(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let level = match arguments.first() {
         // `if(numparams >= 1 && param[0]->Type() != tvtVoid) level =
         // (tjs_int)*param[0]` (`SystemIntf.cpp:306-311`): absent/void keeps
         // `TVP_COMPACT_LEVEL_MAX` (100), the strict conversion raises on
         // objects.
-        Some(value) if value.ty != VAL_VOID => match try_value_as_i64(value) {
-            Ok(level) => level,
-            Err(error) => return report_error(out_error, &error),
-        },
+        Some(value) if !matches!(value, Variant::Void) => value
+            .to_integer()
+            .map_err(|error| engine_error(error.to_string()))?,
         _ => 100,
     };
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.doCompact: compat context is not bound");
+        return Err(engine_error(
+            "System.doCompact: compat context is not bound",
+        ));
     };
     if level >= 5
         && let Err(e) = resolved.engine().do_gc()
@@ -1463,8 +1336,7 @@ extern "C" fn native_do_compact(
         let services = unsafe { ctx.services() };
         clear_graphic_cache(services);
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `System.readRegValue(key)` → value
@@ -1473,133 +1345,114 @@ extern "C" fn native_do_compact(
 /// expression and walks it by the `/`- or `\`-separated key. The port resolves
 /// `RegisterData.tjs` through the attached L2 storage and evaluates the walk
 /// in-script, so a miss yields void.
-extern "C" fn native_read_reg_value(
+fn native_read_reg_value(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.readRegValue requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let key = value_as_string(&unsafe { args(argv, argc) }[0]);
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.readRegValue requires 1 argument"));
+    };
+    let key = variant_string(first);
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.readRegValue: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     match read_register_value(&ctx, &key) {
-        Ok(Some(value)) => match set_retained_value_out(&ctx, out, value) {
-            Ok(()) => 0,
-            Err(error) => report_error(out_error, &format!("System.readRegValue: {error}")),
-        },
-        Ok(None) => {
-            set_void(out);
-            0
-        }
-        Err(e) => report_error(out_error, &format!("System.readRegValue: {e}")),
+        Ok(Some(value)) => retained_to_variant(resolved.engine(), value),
+        Ok(None) => Ok(Variant::Void),
+        Err(e) => Err(engine_error(format!("System.readRegValue: {e}"))),
     }
 }
 
 /// `System.addContinuousHandler(fn)` — register a per-frame callback.
-extern "C" fn native_add_continuous_handler(
+fn native_add_continuous_handler(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.is_empty() {
-        return report_error(out_error, "System.addContinuousHandler requires 1 argument");
-    }
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
+            "System.addContinuousHandler requires 1 argument",
+        ));
+    };
     // Reference `param[0]->AsObjectClosureNoAddRef()`
     // (`SystemIntf.cpp:167-180`): TJS `null` stores an empty closure that the
     // delivery loop skips (`EventIntf.cpp:816`) — a silent success — while
     // any other non-object raises the conversion error.
-    if a[0].ty == VAL_NULL {
-        set_void(out);
-        return 0;
-    }
+    let Variant::Object(closure) = first else {
+        return Err(engine_error(
+            "System.addContinuousHandler: argument is not an object",
+        ));
+    };
+    let Some(object) = closure.object() else {
+        return Ok(Variant::Void);
+    };
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.addContinuousHandler: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
-    let value = match resolved.engine().retain_object_arg(&a[0]) {
-        Ok(value) => value,
-        Err(e) => {
-            return report_error(
-                out_error,
-                &format!("System.addContinuousHandler: cannot retain the handler: {e}"),
-            );
-        }
-    };
-    let key = (
-        a[0].object_handle() as usize,
-        a[0].object_objthis() as usize,
-    );
+    let host = resolved.engine();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
+    let value = match object.engine_id() {
+        Some(id) => host.duplicate_retained(id).map_err(|e| {
+            engine_error(format!(
+                "System.addContinuousHandler: cannot retain the handler: {e}"
+            ))
+        })?,
+        None => retain_host_object(host, object, &services.script_globals()).map_err(|e| {
+            engine_error(format!(
+                "System.addContinuousHandler: cannot retain the handler: {e}"
+            ))
+        })?,
+    };
+    let key = (
+        object_identity(object),
+        closure.objthis().map(object_identity).unwrap_or(0),
+    );
     let mut state = services.state::<SystemState>();
     // The reference ignores a handler that is already registered (identity).
     if state.continuous.iter().flatten().any(|h| h.key == key) {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     }
     state
         .continuous
         .push(Some(ContinuousHandler { value, key }));
-    drop(state);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `System.removeContinuousHandler(fn)` — unregister a per-frame callback.
-extern "C" fn native_remove_continuous_handler(
+fn native_remove_continuous_handler(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.is_empty() {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
             "System.removeContinuousHandler requires 1 argument",
-        );
-    }
+        ));
+    };
     // Same conversion contract as `addContinuousHandler`
     // (`SystemIntf.cpp:183-197`): `null` matches an empty slot and no-ops.
-    if a[0].ty == VAL_NULL {
-        set_void(out);
-        return 0;
-    }
-    if a[0].ty != VAL_OBJECT {
-        return report_error(
-            out_error,
+    let Variant::Object(closure) = first else {
+        return Err(engine_error(
             "System.removeContinuousHandler: argument is not an object",
-        );
-    }
+        ));
+    };
+    let Some(object) = closure.object() else {
+        return Ok(Variant::Void);
+    };
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.removeContinuousHandler: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     let key = (
-        a[0].object_handle() as usize,
-        a[0].object_objthis() as usize,
+        object_identity(object),
+        closure.objthis().map(object_identity).unwrap_or(0),
     );
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
@@ -1614,9 +1467,7 @@ extern "C" fn native_remove_continuous_handler(
             }
         }
     }
-    drop(state);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// Reference `tTVPTouchDevice` capability bits (`SystemImpl.cpp:424-434`).
@@ -1647,41 +1498,40 @@ fn clear_graphic_cache(services: &CompatServices) -> usize {
 /// reports whether the key is currently held; with false it reports whether
 /// the key went down since the previous query for the same code. Both forms
 /// consume the pending edge, mirroring the reference scancode bit handling.
-extern "C" fn native_get_key_state(
+fn native_get_key_state(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.getKeyState requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // `(tjs_int)*param[0]` raises on objects (`SystemImpl.cpp:639-642`).
-    let code = match try_value_as_i64(&a[0]) {
-        Ok(code) => code as u32,
-        Err(error) => return report_error(out_error, &error),
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.getKeyState requires 1 argument"));
     };
-    let getcurrent = if argc >= 2 {
-        // `0 != (tjs_int)*param[1]` (`SystemImpl.cpp:644-646`) — void is 0
-        // (false), objects raise.
-        match try_value_as_i64(&a[1]) {
-            Ok(value) => value != 0,
-            Err(error) => return report_error(out_error, &error),
+    // `(tjs_int)*param[0]` raises on objects (`SystemImpl.cpp:639-642`).
+    let code = first
+        .to_integer()
+        .map_err(|error| engine_error(error.to_string()))? as u32;
+    let getcurrent = match arguments.get(1) {
+        Some(second) => {
+            // `0 != (tjs_int)*param[1]` (`SystemImpl.cpp:644-646`) — void is 0
+            // (false), objects raise.
+            second
+                .to_integer()
+                .map_err(|error| engine_error(error.to_string()))?
+                != 0
         }
-    } else {
-        true
+        None => true,
     };
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.getKeyState: compat context is not bound");
+        return Err(engine_error(
+            "System.getKeyState: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     let Some(input_ptr) = services.input() else {
-        return report_error(out_error, "System.getKeyState: input state is not attached");
+        return Err(engine_error(
+            "System.getKeyState: input state is not attached",
+        ));
     };
     // SAFETY: `attach_input` guarantees the pointer stays valid while the
     // binding is installed, and the VM is single-threaded.
@@ -1696,8 +1546,11 @@ extern "C" fn native_get_key_state(
             false
         }
     };
-    set_bool(out, if getcurrent { held } else { newly });
-    0
+    Ok(Variant::Integer(i64::from(if getcurrent {
+        held
+    } else {
+        newly
+    })))
 }
 
 /// `System.shellExecute(target [, param])` → bool
@@ -1705,27 +1558,21 @@ extern "C" fn native_get_key_state(
 /// The reference `TVPShellExecute` returns `true` without launching anything
 /// (the `ShellExecute` call is disabled, `SystemImpl.cpp:77-88`); the port
 /// reproduces that inert value rather than raising.
-extern "C" fn native_shell_execute(
+fn native_shell_execute(
     _engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.shellExecute requires 1 argument");
-    }
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.shellExecute requires 1 argument"));
+    };
     // The reference converts both arguments (`ttstr`), so a conversion error
     // still propagates, but then discards them.
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let _target = value_as_string(&a[0]);
-    if argc >= 2 {
-        let _param = value_as_string(&a[1]);
+    let _target = variant_string(first);
+    if let Some(second) = arguments.get(1) {
+        let _param = variant_string(second);
     }
     log::warn!("System.shellExecute: no shell is available; returning true without launching");
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// `System.system(target)` → int
@@ -1735,28 +1582,20 @@ extern "C" fn native_shell_execute(
 /// (`SystemImpl.cpp:674-691`). The port releases the L2 scene's unreferenced
 /// bitmaps and returns `0`; it never runs a command, so it logs a warning
 /// instead of raising.
-extern "C" fn native_system(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.system requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let _target = value_as_string(&unsafe { args(argv, argc) }[0]);
+fn native_system(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("System.system requires 1 argument"));
+    };
+    let _target = variant_string(first);
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.system: compat context is not bound");
+        return Err(engine_error("System.system: compat context is not bound"));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     clear_graphic_cache(services);
     log::warn!("System.system: no command is run; returning 0");
-    set_int(out, 0);
-    0
+    Ok(Variant::Integer(0))
 }
 
 /// `System.clearGraphicCache()` → void
@@ -1765,39 +1604,30 @@ extern "C" fn native_system(
 /// every bitmap it no longer references — the L2 counterpart of the
 /// reference's `TVPClearGraphicCache`. With no scene attached there is no
 /// cache, so the call is a no-op.
-extern "C" fn native_clear_graphic_cache(
+fn native_clear_graphic_cache(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.clearGraphicCache: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     let freed = clear_graphic_cache(services);
     log::debug!("System.clearGraphicCache: released {freed} unused bitmap(s)");
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
 // System properties
 // ---------------------------------------------------------------------------
 
-extern "C" fn prop_exe_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_exe_path(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.exePath: compat context is not bound");
+        return Err(engine_error("System.exePath: compat context is not bound"));
     };
     let ctx = resolved.ctx();
     // `System.exePath` is `TVPGetAppPath()`
@@ -1805,21 +1635,14 @@ extern "C" fn prop_exe_path(
     // `TVPExtractStoragePath(TVPProjectDir)`
     // (`reference/cpp/core/base/impl/StorageImpl.cpp:504-507`).
     match project_dir(&ctx) {
-        Some(dir) => {
-            set_string_out(&ctx, out, &normalized_app_path(&dir));
-            0
-        }
-        None => report_error(out_error, "System.exePath: storage is not attached"),
+        Some(dir) => Ok(string_variant(normalized_app_path(&dir))),
+        None => Err(engine_error("System.exePath: storage is not attached")),
     }
 }
 
-extern "C" fn prop_data_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_data_path(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.dataPath: compat context is not bound");
+        return Err(engine_error("System.dataPath: compat context is not bound"));
     };
     let ctx = resolved.ctx();
     // `System.dataPath` is `TVPDataPath`
@@ -1827,15 +1650,11 @@ extern "C" fn prop_data_path(
     // directory plus `savedata/`
     // (`reference/cpp/core/environ/impl/ApplicationSpecialPath.h:13-19`).
     match project_dir(&ctx) {
-        Some(dir) => {
-            set_string_out(
-                &ctx,
-                out,
-                &format!("{}savedata/", normalized_app_path(&dir)),
-            );
-            0
-        }
-        None => report_error(out_error, "System.dataPath: storage is not attached"),
+        Some(dir) => Ok(string_variant(format!(
+            "{}savedata/",
+            normalized_app_path(&dir)
+        ))),
+        None => Err(engine_error("System.dataPath: storage is not attached")),
     }
 }
 
@@ -1844,45 +1663,27 @@ extern "C" fn prop_data_path(
 /// `TVPGetPersonalPath()` and `TVPGetSavedGamesPath()` both return
 /// `TVPGetAppPath()` (`reference/cpp/core/base/impl/SystemImpl.cpp:341-359`,
 /// `:387-397`); only `TVPDataPath` names `savedata/`.
-fn app_path_prop(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    name: &str,
-) -> c_int {
+fn app_path_prop(engine: *mut c_void, name: &str) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            &format!("System.{name}: compat context is not bound"),
-        );
+        return Err(engine_error(format!(
+            "System.{name}: compat context is not bound"
+        )));
     };
     let ctx = resolved.ctx();
     match project_dir(&ctx) {
-        Some(dir) => {
-            set_string_out(&ctx, out, &normalized_app_path(&dir));
-            0
-        }
-        None => report_error(
-            out_error,
-            &format!("System.{name}: storage is not attached"),
-        ),
+        Some(dir) => Ok(string_variant(normalized_app_path(&dir))),
+        None => Err(engine_error(format!(
+            "System.{name}: storage is not attached"
+        ))),
     }
 }
 
-extern "C" fn prop_personal_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    app_path_prop(engine, out, out_error, "personalPath")
+fn prop_personal_path(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    app_path_prop(engine, "personalPath")
 }
 
-extern "C" fn prop_saved_games_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    app_path_prop(engine, out, out_error, "savedGamesPath")
+fn prop_saved_games_path(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    app_path_prop(engine, "savedGamesPath")
 }
 
 /// The synthetic app directory reported when no L2 storage is attached.
@@ -1898,13 +1699,9 @@ const FALLBACK_EXE_NAME: &str = "krkr-rs/";
 /// storage is attached the app path is unknown, so the getter reports the
 /// normalized working directory instead of raising: a Windows application
 /// always has an executable path.
-extern "C" fn prop_exe_name(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_exe_name(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.exeName: compat context is not bound");
+        return Err(engine_error("System.exeName: compat context is not bound"));
     };
     let ctx = resolved.ctx();
     let name = match project_dir(&ctx) {
@@ -1914,17 +1711,12 @@ extern "C" fn prop_exe_name(
             Err(_) => FALLBACK_EXE_NAME.to_string(),
         },
     };
-    set_string_out(&ctx, out, &name);
-    0
+    Ok(string_variant(name))
 }
 
-extern "C" fn prop_title_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_title_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.title: compat context is not bound");
+        return Err(engine_error("System.title: compat context is not bound"));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
@@ -1937,102 +1729,69 @@ extern "C" fn prop_title_get(
     } else {
         title
     };
-    set_string_out(&ctx, out, &title);
-    0
+    Ok(string_variant(title))
 }
 
-extern "C" fn prop_title_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_title_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.title: compat context is not bound");
+        return Err(engine_error("System.title: compat context is not bound"));
     };
-    if value.is_null() {
-        return report_error(out_error, "System.title: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    let title = value_as_string(unsafe { &*value });
+    let title = variant_string(value);
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }.state::<SystemState>().title = title;
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn prop_event_disabled_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_event_disabled_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.eventDisabled: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let flag = unsafe { ctx.services() }
         .state::<SystemState>()
         .event_disabled;
-    set_bool(out, flag);
-    0
+    Ok(Variant::Integer(i64::from(flag)))
 }
 
-extern "C" fn prop_event_disabled_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_event_disabled_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.eventDisabled: compat context is not bound",
-        );
+        ));
     };
-    if value.is_null() {
-        return report_error(out_error, "System.eventDisabled: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    let flag = value_as_bool(unsafe { &*value });
+    let flag = variant_bool(value);
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
         .state::<SystemState>()
         .event_disabled = flag;
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn prop_screen_width(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_screen_width(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.screenWidth: compat context is not bound");
+        return Err(engine_error(
+            "System.screenWidth: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
     let (width, _) = screen_size(&ctx);
-    set_int(out, i64::from(width));
-    0
+    Ok(Variant::Integer(i64::from(width)))
 }
 
-extern "C" fn prop_screen_height(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_screen_height(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.screenHeight: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     let (_, height) = screen_size(&ctx);
-    set_int(out, i64::from(height));
-    0
+    Ok(Variant::Integer(i64::from(height)))
 }
 
 /// The four components `TVPGetVersion` sets statically: major, minor,
@@ -2046,34 +1805,21 @@ fn kirikiri_version_string() -> String {
     format!("{major}.{minor}.{release}.{build}")
 }
 
-extern "C" fn prop_version_string(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+fn prop_version_string(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let Some(_resolved) = resolve(engine) else {
+        return Err(engine_error(
             "System.versionString: compat context is not bound",
-        );
+        ));
     };
-    let ctx = resolved.ctx();
-    set_string_out(&ctx, out, &kirikiri_version_string());
-    0
+    Ok(string_variant(kirikiri_version_string()))
 }
 
-extern "C" fn prop_version_information(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_version_information(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.versionInformation: compat context is not bound",
-        );
+        ));
     };
-    let ctx = resolved.ctx();
     // Reference `TVPGetVersionInformation` (`base/MsgIntf.cpp:158-171`) with
     // the default `TVPVersionInformation` template (`base/MsgIntfInc.h:5-9`):
     // `%1` is the KiriKiri version, `%2` the TJS2 version, and `%DATE%`/
@@ -2088,8 +1834,7 @@ extern "C" fn prop_version_information(
         "Kirikiri 2 Executable core /{version} (Compiled on {date} {time}) \
          TJS2/{tjs_version} Copyright (C) 1997-2013 W.Dee and contributors All rights reserved."
     );
-    set_string_out(&ctx, out, &information);
-    0
+    Ok(string_variant(information))
 }
 
 /// The reference `TVPGetPlatformName` / `TVPGetOSName` value for this host.
@@ -2103,90 +1848,60 @@ fn platform_name() -> &'static str {
     }
 }
 
-extern "C" fn prop_platform_name(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+fn prop_platform_name(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let Some(_resolved) = resolve(engine) else {
+        return Err(engine_error(
             "System.platformName: compat context is not bound",
-        );
+        ));
     };
-    let ctx = resolved.ctx();
-    set_string_out(&ctx, out, platform_name());
-    0
+    Ok(string_variant(platform_name()))
 }
 
-extern "C" fn prop_os_name(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_os_name(engine: *mut c_void) -> Result<Variant, ObjectError> {
     // In this fork `TVPGetOSName` returns `TVPGetPlatformName`.
-    prop_platform_name(engine, out, out_error)
+    let Some(_resolved) = resolve(engine) else {
+        return Err(engine_error("System.osName: compat context is not bound"));
+    };
+    Ok(string_variant(platform_name()))
 }
 
-extern "C" fn prop_processor_num(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+fn prop_processor_num(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let Some(_resolved) = resolve(engine) else {
+        return Err(engine_error(
             "System.processorNum: compat context is not bound",
-        );
+        ));
     };
-    let _ = resolved;
     let n = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    set_int(out, n as i64);
-    0
+    Ok(Variant::Integer(n as i64))
 }
 
 /// `System.exeBits` answers the bitness of the engine this surface emulates,
 /// and that engine is a 32-bit build: the titles it runs are 32-bit and ship
 /// 32-bit plugin modules, and a game reads the bitness to pick the plugin
 /// directory it searches. The host process width is `System.osBits`.
-extern "C" fn prop_exe_bits(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_exe_bits(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(_resolved) = resolve(engine) else {
-        return report_error(out_error, "System.exeBits: compat context is not bound");
+        return Err(engine_error("System.exeBits: compat context is not bound"));
     };
-    set_int(out, 32);
-    0
+    Ok(Variant::Integer(32))
 }
 
 /// `System.osBits` answers the bitness of the host operating system the
 /// engine runs on, not the width of the emulated engine.
-extern "C" fn prop_os_bits(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_os_bits(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(_resolved) = resolve(engine) else {
-        return report_error(out_error, "System.osBits: compat context is not bound");
+        return Err(engine_error("System.osBits: compat context is not bound"));
     };
-    set_int(out, (std::mem::size_of::<usize>() * 8) as i64);
-    0
+    Ok(Variant::Integer((std::mem::size_of::<usize>() * 8) as i64))
 }
 
-extern "C" fn prop_graphic_cache_limit_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_graphic_cache_limit_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.graphicCacheLimit: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
@@ -2200,32 +1915,24 @@ extern "C" fn prop_graphic_cache_limit_get(
         Some(ptr) => i64::from(unsafe { &*ptr }.graphic_cache_limit() as i32),
         None => 0,
     };
-    set_int(out, limit);
-    0
+    Ok(Variant::Integer(limit))
 }
 
-extern "C" fn prop_graphic_cache_limit_set(
+fn prop_graphic_cache_limit_set(
     engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.graphicCacheLimit: compat context is not bound",
-        );
+        ));
     };
-    if value.is_null() {
-        return report_error(out_error, "System.graphicCacheLimit: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
     // The strict conversion raises on objects, and the write immediately
     // evicts the decoded-image cache down to the new limit
     // (`reference/cpp/core/visual/GraphicsLoaderIntf.cpp:2423-2441`).
-    let limit = match try_value_as_i64(unsafe { &*value }) {
-        Ok(limit) => limit,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let limit = value
+        .to_integer()
+        .map_err(|error| engine_error(error.to_string()))?;
     // The reference passes `(tjs_int)*param` to `TVPSetGraphicCacheLimit`
     // (`reference/cpp/core/base/SystemIntf.cpp:365`), i.e. the variant cast
     // `(tjs_int)AsInteger()` (`reference/cpp/core/tjs2/tjsVariant.h:933-935`):
@@ -2240,234 +1947,159 @@ extern "C" fn prop_graphic_cache_limit_set(
         // lifetime and the VM is single-threaded.
         unsafe { &mut *ptr }.set_graphic_cache_limit(limit);
     }
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn prop_exit_on_window_close_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_exit_on_window_close_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.exitOnWindowClose: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let flag = unsafe { ctx.services() }
         .state::<SystemState>()
         .exit_on_window_close;
-    set_bool(out, flag);
-    0
+    Ok(Variant::Integer(i64::from(flag)))
 }
 
-extern "C" fn prop_exit_on_window_close_set(
+fn prop_exit_on_window_close_set(
     engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.exitOnWindowClose: compat context is not bound",
-        );
+        ));
     };
-    if value.is_null() {
-        return report_error(out_error, "System.exitOnWindowClose: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
     // `0 != (tjs_int)*param` (`SystemIntf.cpp:399-402`) — the strict
     // conversion raises on objects.
-    let flag = match try_value_as_i64(unsafe { &*value }) {
-        Ok(value) => value != 0,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let flag = value
+        .to_integer()
+        .map_err(|error| engine_error(error.to_string()))?
+        != 0;
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
         .state::<SystemState>()
         .exit_on_window_close = flag;
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn prop_exit_on_no_window_startup_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_exit_on_no_window_startup_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.exitOnNoWindowStartup: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let flag = unsafe { ctx.services() }
         .state::<SystemState>()
         .exit_on_no_window_startup;
-    set_bool(out, flag);
-    0
+    Ok(Variant::Integer(i64::from(flag)))
 }
 
-extern "C" fn prop_exit_on_no_window_startup_set(
+fn prop_exit_on_no_window_startup_set(
     engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.exitOnNoWindowStartup: compat context is not bound",
-        );
+        ));
     };
-    if value.is_null() {
-        return report_error(out_error, "System.exitOnNoWindowStartup: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
     // `0 != (tjs_int)*param` (`SystemIntf.cpp:457-460`).
-    let flag = match try_value_as_i64(unsafe { &*value }) {
-        Ok(value) => value != 0,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let flag = value
+        .to_integer()
+        .map_err(|error| engine_error(error.to_string()))?
+        != 0;
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
         .state::<SystemState>()
         .exit_on_no_window_startup = flag;
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn prop_draw_thread_num_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_draw_thread_num_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.drawThreadNum: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let value = unsafe { ctx.services() }
         .state::<SystemState>()
         .draw_thread_num;
-    set_int(out, value);
-    0
+    Ok(Variant::Integer(value))
 }
 
-extern "C" fn prop_draw_thread_num_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_draw_thread_num_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.drawThreadNum: compat context is not bound",
-        );
+        ));
     };
-    if value.is_null() {
-        return report_error(out_error, "System.drawThreadNum: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
     // `TVPDrawThreadNum = (tjs_int)*param` (`SystemIntf.cpp:413-416`).
-    let n = match try_value_as_i64(unsafe { &*value }) {
-        Ok(n) => n,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let n = value
+        .to_integer()
+        .map_err(|error| engine_error(error.to_string()))?;
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
         .state::<SystemState>()
         .draw_thread_num = n;
-    0
+    Ok(Variant::Void)
 }
 
 /// Report one field of the `System.desktop*` host rectangle.
 fn host_desktop_property(
     engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
     member: &str,
     pick: impl FnOnce((i32, i32, u32, u32)) -> i64,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            &format!("System.{member}: compat context is not bound"),
-        );
+        return Err(engine_error(format!(
+            "System.{member}: compat context is not bound"
+        )));
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     match host_desktop_rect(services) {
-        Some(Ok(rect)) => {
-            set_int(out, pick(rect));
-            0
-        }
-        Some(Err(error)) => report_error(out_error, &format!("System.{member}: {error}")),
-        None => report_error(
-            out_error,
-            &format!("System.{member}: the host fact is not installed"),
-        ),
+        Some(Ok(rect)) => Ok(Variant::Integer(pick(rect))),
+        Some(Err(error)) => Err(engine_error(format!("System.{member}: {error}"))),
+        None => Err(engine_error(format!(
+            "System.{member}: the host fact is not installed"
+        ))),
     }
 }
 
-extern "C" fn prop_app_data_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn prop_app_data_path(engine: *mut c_void) -> Result<Variant, ObjectError> {
     // `System.appDataPath` is `TVPGetAppDataPath()`, which returns
     // `TVPGetAppPath()` unconditionally — the OS-specific branch is disabled
     // (`reference/cpp/core/base/impl/SystemImpl.cpp:366-380`, getter at
     // `:819`) — so it equals `System.exePath`.
-    app_path_prop(engine, out, out_error, "appDataPath")
+    app_path_prop(engine, "appDataPath")
 }
 
-extern "C" fn prop_desktop_left(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopLeft", |rect| {
-        i64::from(rect.0)
-    })
+fn prop_desktop_left(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    host_desktop_property(engine, "desktopLeft", |rect| i64::from(rect.0))
 }
 
-extern "C" fn prop_desktop_top(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopTop", |rect| {
-        i64::from(rect.1)
-    })
+fn prop_desktop_top(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    host_desktop_property(engine, "desktopTop", |rect| i64::from(rect.1))
 }
 
-extern "C" fn prop_desktop_width(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopWidth", |rect| {
-        i64::from(rect.2)
-    })
+fn prop_desktop_width(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    host_desktop_property(engine, "desktopWidth", |rect| i64::from(rect.2))
 }
 
-extern "C" fn prop_desktop_height(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopHeight", |rect| {
-        i64::from(rect.3)
-    })
+fn prop_desktop_height(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    host_desktop_property(engine, "desktopHeight", |rect| i64::from(rect.3))
 }
 
 /// `System.touchDevice` → the reference `tTVPTouchDevice` bitfield.
@@ -2475,13 +2107,8 @@ extern "C" fn prop_desktop_height(
 /// The reference `TVPGetSupportTouchDevice` returns `tdMouse | tdMouseWheel`
 /// unconditionally: the `GetSystemMetrics` probes are disabled, so the field
 /// never varies (`SystemImpl.cpp:439-456`, `938-945`).
-extern "C" fn prop_touch_device(
-    _engine: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
-    set_int(out, i64::from(TD_MOUSE | TD_MOUSE_WHEEL));
-    0
+fn prop_touch_device(_engine: *mut c_void) -> Result<Variant, ObjectError> {
+    Ok(Variant::Integer(i64::from(TD_MOUSE | TD_MOUSE_WHEEL)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2696,267 +2323,201 @@ fn read_register_value(ctx: &CompatCtx, key: &str) -> Result<Option<RetainedValu
 // Registration
 // ---------------------------------------------------------------------------
 
+fn static_method(
+    f: fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::static_member(move |_class, arguments, _objthis| f(engine, arguments))
+}
+
+fn readonly_class_property(
+    f: fn(*mut c_void) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::class_property(
+        move || f(engine),
+        None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+    )
+}
+
+fn writable_class_property(
+    get: fn(*mut c_void) -> Result<Variant, ObjectError>,
+    set: fn(*mut c_void, &Variant) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::class_property(
+        move || get(engine),
+        Some(move |value: &Variant| set(engine, value)),
+    )
+}
+
+fn mutable_null_slot() -> MemberFn {
+    let slot = Rc::new(RefCell::new(Variant::Object(Closure::null())));
+    let read_slot = Rc::clone(&slot);
+    native_seam::class_property(
+        move || Ok(read_slot.borrow().clone()),
+        Some(move |value: &Variant| {
+            *slot.borrow_mut() = value.clone();
+            Ok(Variant::Void)
+        }),
+    )
+}
+
+fn system_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("inform", static_method(native_inform, engine)),
+        ("getTickCount", static_method(native_get_tick_count, engine)),
+        ("getArgument", static_method(native_get_argument, engine)),
+        ("setArgument", static_method(native_set_argument, engine)),
+        (
+            "createAppLock",
+            static_method(native_create_app_lock, engine),
+        ),
+        ("exit", static_method(native_exit, engine)),
+        ("terminate", static_method(native_terminate, engine)),
+        ("dumpHeap", static_method(native_dump_heap, engine)),
+        ("nullpo", static_method(native_nullpo, engine)),
+        ("showVersion", static_method(native_show_version, engine)),
+        ("inputString", static_method(native_input_string, engine)),
+        (
+            "toActualColor",
+            static_method(native_to_actual_color, engine),
+        ),
+        ("createUUID", static_method(native_create_uuid, engine)),
+        (
+            "assignMessage",
+            static_method(native_assign_message, engine),
+        ),
+        ("doCompact", static_method(native_do_compact, engine)),
+        ("readRegValue", static_method(native_read_reg_value, engine)),
+        ("touchImages", static_method(native_touch_images, engine)),
+        (
+            "addContinuousHandler",
+            static_method(native_add_continuous_handler, engine),
+        ),
+        (
+            "removeContinuousHandler",
+            static_method(native_remove_continuous_handler, engine),
+        ),
+        ("getKeyState", static_method(native_get_key_state, engine)),
+        ("shellExecute", static_method(native_shell_execute, engine)),
+        ("system", static_method(native_system, engine)),
+        (
+            "clearGraphicCache",
+            static_method(native_clear_graphic_cache, engine),
+        ),
+        ("exePath", readonly_class_property(prop_exe_path, engine)),
+        ("dataPath", readonly_class_property(prop_data_path, engine)),
+        (
+            "personalPath",
+            readonly_class_property(prop_personal_path, engine),
+        ),
+        (
+            "savedGamesPath",
+            readonly_class_property(prop_saved_games_path, engine),
+        ),
+        ("exeName", readonly_class_property(prop_exe_name, engine)),
+        (
+            "title",
+            writable_class_property(prop_title_get, prop_title_set, engine),
+        ),
+        (
+            "eventDisabled",
+            writable_class_property(prop_event_disabled_get, prop_event_disabled_set, engine),
+        ),
+        (
+            "screenWidth",
+            readonly_class_property(prop_screen_width, engine),
+        ),
+        (
+            "screenHeight",
+            readonly_class_property(prop_screen_height, engine),
+        ),
+        (
+            "versionString",
+            readonly_class_property(prop_version_string, engine),
+        ),
+        (
+            "versionInformation",
+            readonly_class_property(prop_version_information, engine),
+        ),
+        (
+            "platformName",
+            readonly_class_property(prop_platform_name, engine),
+        ),
+        ("osName", readonly_class_property(prop_os_name, engine)),
+        (
+            "processorNum",
+            readonly_class_property(prop_processor_num, engine),
+        ),
+        ("exeBits", readonly_class_property(prop_exe_bits, engine)),
+        ("osBits", readonly_class_property(prop_os_bits, engine)),
+        (
+            "graphicCacheLimit",
+            writable_class_property(
+                prop_graphic_cache_limit_get,
+                prop_graphic_cache_limit_set,
+                engine,
+            ),
+        ),
+        (
+            "exitOnWindowClose",
+            writable_class_property(
+                prop_exit_on_window_close_get,
+                prop_exit_on_window_close_set,
+                engine,
+            ),
+        ),
+        (
+            "exitOnNoWindowStartup",
+            writable_class_property(
+                prop_exit_on_no_window_startup_get,
+                prop_exit_on_no_window_startup_set,
+                engine,
+            ),
+        ),
+        (
+            "drawThreadNum",
+            writable_class_property(prop_draw_thread_num_get, prop_draw_thread_num_set, engine),
+        ),
+        (
+            "appDataPath",
+            readonly_class_property(prop_app_data_path, engine),
+        ),
+        (
+            "desktopLeft",
+            readonly_class_property(prop_desktop_left, engine),
+        ),
+        (
+            "desktopTop",
+            readonly_class_property(prop_desktop_top, engine),
+        ),
+        (
+            "desktopWidth",
+            readonly_class_property(prop_desktop_width, engine),
+        ),
+        (
+            "desktopHeight",
+            readonly_class_property(prop_desktop_height, engine),
+        ),
+        (
+            "touchDevice",
+            readonly_class_property(prop_touch_device, engine),
+        ),
+        // Default data members initialized to `null` so `System.onActivate` etc.
+        // read as `null` before a script assigns one.
+        ("exceptionHandler", mutable_null_slot()),
+        ("onActivate", mutable_null_slot()),
+        ("onDeactivate", mutable_null_slot()),
+    ];
+    NativeClass::new("System", Rc::new(()), table, None)
+}
+
 /// Register the `System` native class.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_class(&NativeClassBuilder {
-        name: "System",
-        methods: vec![
-            NativeMethodDef {
-                name: "inform",
-                f: native_inform,
-            },
-            NativeMethodDef {
-                name: "getTickCount",
-                f: native_get_tick_count,
-            },
-            NativeMethodDef {
-                name: "getArgument",
-                f: native_get_argument,
-            },
-            NativeMethodDef {
-                name: "setArgument",
-                f: native_set_argument,
-            },
-            NativeMethodDef {
-                name: "createAppLock",
-                f: native_create_app_lock,
-            },
-            NativeMethodDef {
-                name: "exit",
-                f: native_exit,
-            },
-            NativeMethodDef {
-                name: "terminate",
-                f: native_terminate,
-            },
-            NativeMethodDef {
-                name: "dumpHeap",
-                f: native_dump_heap,
-            },
-            NativeMethodDef {
-                name: "nullpo",
-                f: native_nullpo,
-            },
-            NativeMethodDef {
-                name: "showVersion",
-                f: native_show_version,
-            },
-            NativeMethodDef {
-                name: "inputString",
-                f: native_input_string,
-            },
-            NativeMethodDef {
-                name: "toActualColor",
-                f: native_to_actual_color,
-            },
-            NativeMethodDef {
-                name: "createUUID",
-                f: native_create_uuid,
-            },
-            NativeMethodDef {
-                name: "assignMessage",
-                f: native_assign_message,
-            },
-            NativeMethodDef {
-                name: "doCompact",
-                f: native_do_compact,
-            },
-            NativeMethodDef {
-                name: "readRegValue",
-                f: native_read_reg_value,
-            },
-            NativeMethodDef {
-                name: "touchImages",
-                f: native_touch_images,
-            },
-            NativeMethodDef {
-                name: "addContinuousHandler",
-                f: native_add_continuous_handler,
-            },
-            NativeMethodDef {
-                name: "removeContinuousHandler",
-                f: native_remove_continuous_handler,
-            },
-            NativeMethodDef {
-                name: "getKeyState",
-                f: native_get_key_state,
-            },
-            NativeMethodDef {
-                name: "shellExecute",
-                f: native_shell_execute,
-            },
-            NativeMethodDef {
-                name: "system",
-                f: native_system,
-            },
-            NativeMethodDef {
-                name: "clearGraphicCache",
-                f: native_clear_graphic_cache,
-            },
-        ],
-        properties: vec![
-            NativePropertyDef {
-                name: "exePath",
-                get: Some(prop_exe_path),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "dataPath",
-                get: Some(prop_data_path),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "personalPath",
-                get: Some(prop_personal_path),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "savedGamesPath",
-                get: Some(prop_saved_games_path),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "exeName",
-                get: Some(prop_exe_name),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "title",
-                get: Some(prop_title_get),
-                set: Some(prop_title_set),
-            },
-            NativePropertyDef {
-                name: "eventDisabled",
-                get: Some(prop_event_disabled_get),
-                set: Some(prop_event_disabled_set),
-            },
-            NativePropertyDef {
-                name: "screenWidth",
-                get: Some(prop_screen_width),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "screenHeight",
-                get: Some(prop_screen_height),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "versionString",
-                get: Some(prop_version_string),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "versionInformation",
-                get: Some(prop_version_information),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "platformName",
-                get: Some(prop_platform_name),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "osName",
-                get: Some(prop_os_name),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "processorNum",
-                get: Some(prop_processor_num),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "exeBits",
-                get: Some(prop_exe_bits),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "osBits",
-                get: Some(prop_os_bits),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "graphicCacheLimit",
-                get: Some(prop_graphic_cache_limit_get),
-                set: Some(prop_graphic_cache_limit_set),
-            },
-            NativePropertyDef {
-                name: "exitOnWindowClose",
-                get: Some(prop_exit_on_window_close_get),
-                set: Some(prop_exit_on_window_close_set),
-            },
-            NativePropertyDef {
-                name: "exitOnNoWindowStartup",
-                get: Some(prop_exit_on_no_window_startup_get),
-                set: Some(prop_exit_on_no_window_startup_set),
-            },
-            NativePropertyDef {
-                name: "drawThreadNum",
-                get: Some(prop_draw_thread_num_get),
-                set: Some(prop_draw_thread_num_set),
-            },
-            NativePropertyDef {
-                name: "appDataPath",
-                get: Some(prop_app_data_path),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "desktopLeft",
-                get: Some(prop_desktop_left),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "desktopTop",
-                get: Some(prop_desktop_top),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "desktopWidth",
-                get: Some(prop_desktop_width),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "desktopHeight",
-                get: Some(prop_desktop_height),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "touchDevice",
-                get: Some(prop_touch_device),
-                set: None,
-            },
-        ],
-    })?;
-    // The `System` class object carries default *data* members
-    // `exceptionHandler`, `onActivate` and `onDeactivate`, all `null`, so
-    // `System.onActivate` reads as `null` before a script assigns one and the
-    // `MEMBERMUSTEXIST` lookups succeed.
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let host = unsafe { ctx.engine() };
-    let scripts = ScriptScope::new(host, ctx);
-    if let (Ok(RetainedValue::Object(class)), Ok(null)) = (
-        scripts.evaluate("System", "System.defaults", ScriptOptions::default()),
-        host.retain_null(),
-    ) {
-        for name in ["exceptionHandler", "onActivate", "onDeactivate"] {
-            match host.duplicate_retained(null.raw_id()) {
-                Ok(value) => {
-                    let id = value.raw_id().as_ptr() as u64;
-                    if let Err(error) =
-                        host.set_member(class.raw_id(), name, &TjsValue::Retained(id))
-                    {
-                        log::warn!("System: default member {name}: {error}");
-                    }
-                    drop(value);
-                }
-                Err(error) => {
-                    log::warn!("System: default member {name}: {error}");
-                    break;
-                }
-            }
-        }
-    }
-    Ok(())
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(system_class(raw))
 }
 
 #[cfg(test)]

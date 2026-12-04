@@ -1,0 +1,9 @@
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:200-203
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:133-146
+// A later field set reads the instant the caught error left behind, including
+// the seconds that followed the stored -1 second.
+var d = new Date(0);
+d.setTime(1);
+try { d.setSeconds(-1); } catch (e) { }
+try { d.setDate(2147483648); } catch (e) { }
+out = "" + d.getTime() + ":" + d.getSeconds() + ":" + d.getMinutes() + ":" + d.getHours();

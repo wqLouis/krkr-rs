@@ -285,7 +285,7 @@ struct Member {
     /// not invoked.
     value: Variant,
     /// The property's calls, when the member is a property.
-    property: Option<Property>,
+    property: Option<Box<Property>>,
     /// The flags the member surface reports for the member, in the bits it
     /// reports them in.
     flags: u32,
@@ -429,7 +429,9 @@ pub trait Dispatch {
     ///
     /// The default reads the member and then writes it. A store that owns its
     /// members answers both from the one member it found, which is what keeps a
-    /// write to a member of a plain object to one lookup.
+    /// write to a member of a plain object to one lookup. A surface that does
+    /// not answer the name as a value has no property to write through, so the
+    /// write goes to the surface itself.
     fn prop_set_through(
         &self,
         name: &TjsString,
@@ -444,7 +446,12 @@ pub trait Dispatch {
                         return Ok(Some(property.clone()));
                     }
                 }
-                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(
+                    ObjectError::MemberNotFound
+                    | ObjectError::MemberMustExist
+                    | ObjectError::CallNotServed
+                    | ObjectError::NotImplemented,
+                ) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -538,6 +545,24 @@ pub trait Dispatch {
         None
     }
 
+    /// The generation of this object's callable member bindings, when a call
+    /// site can validate a cached binding with a single generation check.
+    fn call_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Resolves a direct static native member call on a class object when the
+    /// member is not shadowed by script members and requires no instance.
+    fn static_native_call(
+        &self,
+        _name: &TjsString,
+    ) -> Option<(
+        Rc<crate::vm::runtime::natives::seam::NativeClass>,
+        Rc<crate::vm::runtime::natives::seam::StaticFn>,
+    )> {
+        None
+    }
+
     /// The members whose values changed since `generation`, and the
     /// generation after those changes.
     ///
@@ -601,6 +626,55 @@ pub trait Dispatch {
     /// reach the code the engine cannot store.
     fn rust_member(&self, _name: &TjsString) -> Option<Variant> {
         None
+    }
+
+    /// Records a call to run once the receiver's payload borrow is released.
+    ///
+    /// A native member whose payload is borrowed mutably can queue a script
+    /// delivery here instead of running it inside the borrow. A surface with
+    /// no deferred queue refuses the request.
+    fn defer(
+        &self,
+        _call: Box<dyn FnOnce() -> Result<Variant, ObjectError>>,
+    ) -> Result<(), ObjectError> {
+        Err(ObjectError::CallNotServed)
+    }
+
+    /// An owned handle to this object, when the surface has one to share.
+    ///
+    /// A caller that must keep the object as a receiver past the call asks
+    /// here. A borrowed surface with no handle of its own answers nothing.
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        None
+    }
+
+    /// The accessors of a native property this surface declares under `name`.
+    ///
+    /// A base class copies its members onto a subclass receiver and needs the
+    /// accessors rather than the value a single read answered.
+    fn property_pair(
+        &self,
+        _name: &TjsString,
+    ) -> Option<(Rc<dyn PropertyCall>, Rc<dyn PropertyCall>)> {
+        None
+    }
+
+    /// Installs a native property this surface declares, when it declares one
+    /// under `name`.
+    ///
+    /// A base class copies its members onto a subclass receiver; a property
+    /// must be copied as its accessors, not as the value one read happened to
+    /// answer.
+    fn define_native_property(
+        &self,
+        name: &TjsString,
+        value: Variant,
+        getter: Rc<dyn PropertyCall>,
+        setter: Rc<dyn PropertyCall>,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        let _ = (name, value, getter, setter);
+        Err(ObjectError::CallNotServed)
     }
 
     /// Whether the object is still usable.
@@ -1050,6 +1124,8 @@ pub struct CustomObject {
     /// The engine object this one falls through to for a name it does not
     /// hold.
     fallback: RefCell<Option<Rc<dyn Dispatch>>>,
+    /// Whether `fallback` is populated, cached for cheap inline checks.
+    has_fallback: Cell<bool>,
     /// Whether the object has been invalidated.
     invalid: Cell<bool>,
     /// The id a member site remembers this object by, and a bridge names it by.
@@ -1146,10 +1222,18 @@ impl CustomObject {
             members: RefCell::new(MemberMap::new()),
             class_names: RefCell::new(class_names.into_iter().collect()),
             fallback: RefCell::new(None),
+            has_fallback: Cell::new(false),
             invalid: Cell::new(false),
             id: next_object_id(),
             mirror_generation: Cell::new(0),
         }
+    }
+
+    /// Advances the member generation so cached bindings observe removals or
+    /// invalidations.
+    pub(crate) fn bump_generation(&self) {
+        let generation = self.mirror_generation.get().wrapping_add(1);
+        self.mirror_generation.set(generation);
     }
 
     /// Records that `member` holds a new value, so a mirror of this object can
@@ -1175,7 +1259,7 @@ impl CustomObject {
         self.check_valid()?;
         let member = Member {
             value,
-            property: Some(Property::new(getter, setter)),
+            property: Some(Box::new(Property::new(getter, setter))),
             flags: MemberFlags::NONE.bits(),
             changed: 0,
         };
@@ -1214,14 +1298,16 @@ impl CustomObject {
     /// entry is recorded inside the borrow that read the generation, so the two
     /// cannot straddle a change to the map, and the getter runs after the borrow
     /// is gone, so a property may reach this object again.
+    /// Reads `name` from this object's own member map without invoking fallback
+    /// or creation paths. Returns `Ok(None)` when the map does not hold `name`.
     #[inline(always)]
-    fn read(
+    pub(crate) fn read_own(
         &self,
         name: &TjsString,
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
         site: Option<&MemberSite>,
-    ) -> Result<Variant, ObjectError> {
+    ) -> Result<Option<Variant>, ObjectError> {
         self.check_valid()?;
         let members = self.members.borrow();
         let hash = name.member_hash();
@@ -1241,8 +1327,7 @@ impl CustomObject {
             Some(member) => member,
             None => {
                 let Some((location, member)) = members.locate(hash, name) else {
-                    drop(members);
-                    return self.prop_get_miss(name, flags, objthis);
+                    return Ok(None);
                 };
                 if let Some(site) = site {
                     site.record(self.id, generation, location);
@@ -1250,19 +1335,30 @@ impl CustomObject {
                 member
             }
         };
-        // The value and the property are cloned out so the borrow is gone before
-        // the getter runs, and the getter may reach this object again.
-        let property = match &member.property {
-            Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
-                Some(property.clone())
-            }
-            _ => None,
-        };
-        let value = member.value.clone();
-        drop(members);
-        match property {
-            Some(property) => property.read(value, objthis),
-            None => Ok(value),
+        // Fast path for plain value members: clone the value and return without
+        // cloning or dropping an `Option<Property>`.
+        if let Some(property) = &member.property
+            && !flags.contains(MemberFlags::IGNORE_PROPERTY)
+        {
+            let property = property.clone();
+            let value = member.value.clone();
+            drop(members);
+            return property.read(value, objthis).map(Some);
+        }
+        Ok(Some(member.value.clone()))
+    }
+
+    #[inline(always)]
+    fn read(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+        site: Option<&MemberSite>,
+    ) -> Result<Variant, ObjectError> {
+        match self.read_own(name, flags, objthis, site)? {
+            Some(value) => Ok(value),
+            None => self.prop_get_miss(name, flags, objthis),
         }
     }
 
@@ -1409,36 +1505,47 @@ impl CustomObject {
         }
         // Only a setter takes the write off this guard; a property with no
         // setter stores the value like a plain member.
-        let property = match &member.property {
-            Some(property)
-                if !flags.contains(MemberFlags::IGNORE_PROPERTY) && property.setter.is_some() =>
-            {
-                Some(property.clone())
+        if let Some(property) = &member.property
+            && !flags.contains(MemberFlags::IGNORE_PROPERTY)
+            && property.setter.is_some()
+        {
+            let property = property.clone();
+            // The setter runs with the map borrow gone: it may reach this object
+            // again, and the value reaches it without a copy.
+            drop(members);
+            if property.write(value, objthis)? {
+                return Ok(None);
             }
-            _ => None,
-        };
-        let Some(property) = property else {
-            member.value = value.clone();
+            // The setter declined, and may have changed the members while it ran:
+            // the member is looked up again to take the value.
+            let mut members = self.members.borrow_mut();
+            let member = members.get_mut(name).ok_or(ObjectError::MemberNotFound)?;
+            member.value.replace(value.clone());
             self.record_change(member);
             return Ok(None);
-        };
-        // The setter runs with the map borrow gone: it may reach this object
-        // again, and the value reaches it without a copy.
-        drop(members);
-        if property.write(value, objthis)? {
-            return Ok(None);
         }
-        // The setter declined, and may have changed the members while it ran:
-        // the member is looked up again to take the value.
-        let mut members = self.members.borrow_mut();
-        let member = members.get_mut(name).ok_or(ObjectError::MemberNotFound)?;
-        member.value = value.clone();
+        match (&mut member.value, value) {
+            (Variant::Integer(dst), Variant::Integer(src)) => *dst = *src,
+            (Variant::Real(dst), Variant::Real(src)) => *dst = *src,
+            _ => member.value.replace(value.clone()),
+        }
         self.record_change(member);
         Ok(None)
     }
 }
 
 impl Dispatch for CustomObject {
+    fn define_native_property(
+        &self,
+        name: &TjsString,
+        value: Variant,
+        getter: Rc<dyn PropertyCall>,
+        setter: Rc<dyn PropertyCall>,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.define_property(name.clone(), value, Some(getter), Some(setter))
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -1523,6 +1630,7 @@ impl Dispatch for CustomObject {
     ) -> Result<(), ObjectError> {
         self.check_valid()?;
         if self.members.borrow_mut().remove(name) {
+            self.bump_generation();
             return Ok(());
         }
         Err(ObjectError::MemberNotFound)
@@ -1580,6 +1688,14 @@ impl Dispatch for CustomObject {
         Some(self.mirror_generation.get())
     }
 
+    #[inline]
+    fn call_generation(&self) -> Option<u64> {
+        if self.has_fallback.get() || self.invalid.get() {
+            return None;
+        }
+        Some(self.mirror_generation.get())
+    }
+
     fn mirror_changes(
         &self,
         generation: u64,
@@ -1608,6 +1724,7 @@ impl Dispatch for CustomObject {
     }
 
     fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
+        self.has_fallback.set(fallback.is_some());
         *self.fallback.borrow_mut() = fallback;
     }
 
@@ -1689,6 +1806,7 @@ impl Dispatch for CustomObject {
         }
         self.invalid.set(true);
         self.members.borrow_mut().clear();
+        self.bump_generation();
         true
     }
 

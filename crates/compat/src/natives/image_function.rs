@@ -27,10 +27,10 @@
 //!
 //! # Rectangle arguments and results
 //!
-//! [`read_rect`] accepts a native `Rect` instance and reads its four edges
-//! directly from the engine-owned payload; a non-object or `null` argument is
-//! the default `None`, and any other object raises instead of being read by
-//! member name. The rectangle convention is half-open
+//! [`read_rect`] accepts a `Rect` instance and reads its four edges through
+//! the members that class publishes; a non-object or `null` argument is the
+//! default `None`, and any other object raises instead of being read by member
+//! name. The rectangle convention is half-open
 //! `[left, right) x [top, bottom)`.
 //!
 //! # Text drawing
@@ -40,24 +40,22 @@
 //! text and draws it with the resolver's default face.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::layer_ops::{self, GammaAdjust, RectI};
 use crate::engine_api::{BitmapState, DestAlpha, Scene, raster};
 use api::geometry::PixelRegion;
-use tjs::{
-    NativeInstanceBuilder, NativeInstanceMethodDef, NativeMethodDef, NativeStaticMembers,
-    RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_REAL, VAL_STRING,
-    VAL_VOID, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::scope_global;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use crate::native_util::{args, report_error, set_void, value_as_string};
-use crate::natives::system::{
-    EngineBinding, actual_color_bytes, resolve, try_value_as_i64, value_as_bool,
-};
+use crate::natives::system::{EngineBinding, actual_color_bytes, resolve, tjs_string_to_integer};
+use crate::natives::visual::common::seam_dispatch_id;
 use crate::natives::visual::swap_red_blue;
-use crate::resource::{TextDrawParams, draw_text_into_bitmap, glyph_text, resource_state};
-use crate::script::{ScriptOptions, ScriptScope};
+use crate::resource::{TextDrawParams, draw_text_into_bitmap, resource_state};
 use crate::{CompatCtx, CompatError};
 
 // ---------------------------------------------------------------------------
@@ -105,91 +103,70 @@ fn scene_mut<'a>(ctx: &CompatCtx) -> Result<&'a mut Scene, String> {
     Ok(unsafe { &mut *ptr })
 }
 
-/// Drive one static `ImageFunction` method: resolve the binding and its
-/// context, evaluate `f`, and marshal the updated region (if any) into a
-/// fresh `Rect`.
-fn run(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    f: impl FnOnce(&EngineBinding, &CompatCtx, &[Value]) -> Result<Option<RectI>, String>,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "ImageFunction: compat context is not bound");
-    };
-    // SAFETY: the trampoline passes `argc` valid entries for this call.
-    let a = unsafe { args(argv, argc) };
-    match f(&resolved, &ctx, a) {
-        Ok(region) => {
-            set_region_out(&ScriptScope::new(resolved.engine(), &ctx), out, region);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
 }
 
-/// Write a retained object id into `out` (the C++ conversion consumes the
-/// retention).
-fn set_retained_out(out: *mut Value, id: tjs::Tjs2ValueId) {
-    if out.is_null() {
-        return;
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) if closure.is_null() => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
     }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id.as_ptr() as usize;
-    }
+}
+
+fn run(
+    engine: *mut c_void,
+    f: impl FnOnce(&EngineBinding, &CompatCtx) -> Result<Option<RectI>, String>,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let region = f(&resolved, &ctx).map_err(engine_error)?;
+    region_variant(&ctx, region)
 }
 
 /// Marshal an updated region into a fresh `Rect`, or TJS `void` when the
 /// operation touched nothing (the reference `result->Clear()`).
-fn set_region_out(scripts: &ScriptScope<'_>, out: *mut Value, region: Option<RectI>) {
-    if out.is_null() {
-        return;
-    }
+fn region_variant(ctx: &CompatCtx, region: Option<RectI>) -> Result<Variant, ObjectError> {
     let Some((left, top, right, bottom)) = region else {
-        set_void(out);
-        return;
+        return Ok(Variant::Void);
     };
-    let object =
-        match scripts.evaluate("new Rect()", "ImageFunction.rect", ScriptOptions::default()) {
-            Ok(RetainedValue::Object(object)) => object,
-            Ok(RetainedValue::Value(_)) => {
-                log::warn!("ImageFunction: `new Rect()` did not return an object");
-                set_void(out);
-                return;
-            }
-            Err(error) => {
-                log::warn!("ImageFunction: cannot create the result Rect: {error}");
-                set_void(out);
-                return;
-            }
-        };
-    for (name, value) in [
-        ("left", left),
-        ("top", top),
-        ("right", right),
-        ("bottom", bottom),
-    ] {
-        if let Err(error) =
-            scripts
-                .engine()
-                .set_member(object.raw_id(), name, &TjsValue::Integer(i64::from(value)))
-        {
-            log::warn!("ImageFunction: cannot set the result Rect.{name}: {error}");
-            set_void(out);
-            return;
-        }
-    }
-    set_retained_out(out, object.raw_id());
-    std::mem::forget(object);
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let globals = unsafe { ctx.services() }.script_globals();
+    let scope = scope_global(&globals)
+        .ok_or_else(|| engine_error("ImageFunction: script scope is not installed"))?;
+    let Variant::Object(rect_class) = scope.prop_get(
+        &TjsString::from("Rect"),
+        tjs::vm::runtime::object::MemberFlags::default(),
+        None,
+    )?
+    else {
+        return Err(engine_error("ImageFunction: Rect is not a class"));
+    };
+    let Some(rect_obj) = rect_class.object() else {
+        return Err(engine_error("ImageFunction: Rect is null"));
+    };
+    rect_obj.create_new(
+        &TjsString::new(),
+        Some(&[
+            Variant::Integer(i64::from(left)),
+            Variant::Integer(i64::from(top)),
+            Variant::Integer(i64::from(right)),
+            Variant::Integer(i64::from(bottom)),
+        ]),
+        Some(rect_obj.as_ref()),
+    )
 }
 
 /// The script's `0xAARRGGBB` colour as straight-alpha `[r, g, b, a]`: the
@@ -204,121 +181,128 @@ fn argb_to_rgba(color: i64) -> [u8; 4] {
     ]
 }
 
-/// TJS `AsInteger` coercion with the reference's `tvtVoid` default — the
-/// optional arguments convert with `(tjs_int)*param[i]`
-/// (`ImageFunction.cpp:244-264` etc.), which raises on objects.
-fn opt_i64(a: &[Value], index: usize, default: i64) -> Result<i64, String> {
+fn try_variant_i64(value: &Variant) -> Result<i64, String> {
+    value.to_integer().map_err(|error| error.to_string())
+}
+
+fn try_variant_f64(value: &Variant) -> Result<f64, String> {
+    value.to_real().map_err(|error| error.to_string())
+}
+
+/// TJS `AsInteger` coercion with a `tvtVoid` default.
+fn opt_i64(a: &[Variant], index: usize, default: i64) -> Result<i64, String> {
     match a.get(index) {
-        Some(v) if v.ty != VAL_VOID => try_value_as_i64(v),
+        Some(v) if !matches!(v, Variant::Void) => try_variant_i64(v),
         _ => Ok(default),
     }
 }
 
 /// TJS `operator bool` coercion with the reference's `tvtVoid` default.
-fn opt_bool(a: &[Value], index: usize, default: bool) -> bool {
+fn opt_bool(a: &[Variant], index: usize, default: bool) -> bool {
     match a.get(index) {
-        Some(v) if v.ty != VAL_VOID => value_as_bool(v),
+        Some(v) if !matches!(v, Variant::Void) => variant_bool(v),
         _ => default,
     }
 }
 
-/// TJS real coercion with the reference's `tvtVoid` default — `AsReal`
-/// raises on objects (`tjsVariant.h:891-901`).
-fn opt_f64(a: &[Value], index: usize, default: f64) -> Result<f64, String> {
+/// TJS real coercion with a `tvtVoid` default.
+fn opt_f64(a: &[Variant], index: usize, default: f64) -> Result<f64, String> {
     match a.get(index) {
-        Some(v) if v.ty != VAL_VOID => match v.ty {
-            VAL_REAL => Ok(v.real),
-            VAL_INTEGER => Ok(v.integer as f64),
-            VAL_STRING => Ok(crate::natives::system::tjs_string_to_real(
-                &value_as_string(v),
-            )),
-            _ => Err(format!("ImageFunction: argument {index} is not a number")),
-        },
+        Some(v) if !matches!(v, Variant::Void) => try_variant_f64(v),
         _ => Ok(default),
     }
 }
 
-/// TJS real coercion for the required affine-matrix arguments — the reference
-/// assigns the variants to the `tjs_real` matrix fields
-/// (`mat.a = *param[2]`, `ImageFunction.cpp:273-278`), whose `AsReal`
-/// raises on objects (`tjsVariant.h:891-901`).
-fn try_value_as_f64(v: &Value) -> Result<f64, String> {
-    match v.ty {
-        VAL_INTEGER => Ok(v.integer as f64),
-        VAL_REAL => Ok(v.real),
-        VAL_STRING => Ok(crate::natives::system::tjs_string_to_real(
-            &value_as_string(v),
-        )),
-        _ => Err("ImageFunction: argument is not a number".to_string()),
-    }
-}
-
-/// Resolve a script value (a `Bitmap` object, or a raw id) to a scene bitmap
-/// id. `Ok(None)` means the value is not a native `Bitmap`.
-fn resolve_bitmap_id(host: &Tjs2Engine, value: &Value) -> Result<Option<u32>, String> {
-    match value.ty {
-        VAL_INTEGER if value.integer >= 0 => Ok(Some(value.integer as u32)),
-        VAL_REAL if value.real >= 0.0 => Ok(Some(value.real as u32)),
-        VAL_OBJECT if !value.object_handle().is_null() => {
-            let object = host.retain_object_arg(value)?;
-            CompatCtx::native_instance_id(host, object.raw_id(), &["Bitmap"])
-        }
-        _ => Ok(None),
-    }
-}
-
 /// Resolve a required `Bitmap` argument.
-fn bitmap_arg(host: &Tjs2Engine, value: &Value, method: &str) -> Result<u32, String> {
-    // Reference: `param[0]->AsObjectClosureNoAddRef()` raises for a
-    // non-object and `if(!dst) return TJS_E_INVALIDPARAM` rejects `null`
-    // (`ImageFunction.cpp:533-548` and each method's identical preamble) —
-    // raw integer ids are not accepted.
-    if value.ty != VAL_OBJECT || value.object_handle().is_null() {
+fn bitmap_arg(
+    ctx: &CompatCtx,
+    host: &tjs::Tjs2Engine,
+    value: &Variant,
+    method: &str,
+) -> Result<u32, String> {
+    let Variant::Object(closure) = value else {
         return Err(format!(
             "ImageFunction.{method}: the argument is not a Bitmap object"
         ));
-    }
-    resolve_bitmap_id(host, value)?
+    };
+    let Some(object) = closure.object() else {
+        return Err(format!(
+            "ImageFunction.{method}: the argument is not a Bitmap object"
+        ));
+    };
+    seam_dispatch_id(ctx, host, object, &["Bitmap"])?
         .ok_or_else(|| format!("ImageFunction.{method}: the argument is not a Bitmap object"))
 }
 
-/// Read an optional `Rect` argument as a half-open `RectI`. `None` is the
-/// reference default: a non-object argument is skipped by the
-/// `param[i]->Type() == tvtObject` guards and `null` by `if(clo.Object)`
-/// (`ImageFunction.cpp:216-235`); an object that is not a native `Rect` is
-/// the reference's `TJS_E_INVALIDPARAM` (`ImageFunction.cpp:220-224`).
-fn read_rect(host: &Tjs2Engine, value: Option<&Value>) -> Result<Option<RectI>, String> {
-    let Some(value) = value else {
-        return Ok(None);
+/// Resolve a required `Font` argument to its scene font id.
+fn font_arg(
+    ctx: &CompatCtx,
+    host: &tjs::Tjs2Engine,
+    value: &Variant,
+    method: &str,
+) -> Result<u32, String> {
+    let Variant::Object(closure) = value else {
+        return Err(format!(
+            "ImageFunction.{method}: the argument is not a Font object"
+        ));
     };
-    if value.ty == VAL_NULL || value.ty != VAL_OBJECT || value.object_handle().is_null() {
-        return Ok(None);
-    }
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("ImageFunction: the Rect argument is invalid: {error}"))?;
-    let Some(payload) = host
-        .native_instance_payload(object.raw_id(), "Rect")
-        .map_err(|error| format!("ImageFunction: the Rect argument is invalid: {error}"))?
-    else {
-        return Err("ImageFunction: the Rect argument is not a Rect object".to_string());
+    let Some(object) = closure.object() else {
+        return Err(format!(
+            "ImageFunction.{method}: the argument is not a Font object"
+        ));
     };
-    // SAFETY: the payload is the engine-owned `RectData` allocated by the
-    // `Rect` class's create callback; it stays valid while `object` holds the
-    // retained id and the single-threaded VM runs.
-    let rect = unsafe { *(payload.as_ptr() as *const RectPayload) };
-    Ok(Some((rect.left, rect.top, rect.right, rect.bottom)))
+    seam_dispatch_id(ctx, host, object, &["Font"])?
+        .ok_or_else(|| format!("ImageFunction.{method}: the argument is not a Font object"))
 }
 
-/// The engine-owned `Rect` payload layout (the `Rect` native instance from
-/// `natives::rect.rs`, four `tjs_int` edges).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RectPayload {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+/// Read an optional `Rect` argument as a half-open `RectI`.
+fn read_rect(value: Option<&Variant>) -> Result<Option<RectI>, String> {
+    let Some(Variant::Object(closure)) = value else {
+        return Ok(None);
+    };
+    let Some(object) = closure.object() else {
+        return Ok(None);
+    };
+    let rect_name = TjsString::from("Rect");
+    if !object.class_names().iter().any(|name| name == &rect_name) {
+        return Err("ImageFunction: the Rect argument is not a Rect object".to_string());
+    }
+    let mut edges = [0_i32; 4];
+    for (name, index) in [("left", 0), ("top", 1), ("right", 2), ("bottom", 3)] {
+        let edge = object
+            .prop_get(
+                &TjsString::from(name),
+                tjs::vm::runtime::object::MemberFlags::default(),
+                Some(object.as_ref()),
+            )
+            .map_err(|error| format!("ImageFunction: cannot read Rect.{name}: {error}"))?;
+        let Variant::Integer(edge) = edge else {
+            return Err(format!("ImageFunction: Rect.{name} is not an integer"));
+        };
+        edges[index] = i32::try_from(edge)
+            .map_err(|_| format!("ImageFunction: Rect.{name} is out of range"))?;
+    }
+    Ok(Some((edges[0], edges[1], edges[2], edges[3])))
+}
+
+fn glyph_text_variant(value: &Variant) -> Option<String> {
+    match value {
+        Variant::String(text) => Some(text.to_string()),
+        Variant::Object(closure) => {
+            let object = closure.object()?;
+            for name in ["text", "char", "character"] {
+                if let Ok(Variant::String(text)) = object.prop_get(
+                    &TjsString::from(name),
+                    tjs::vm::runtime::object::MemberFlags::default(),
+                    Some(object.as_ref()),
+                ) {
+                    return Some(text.to_string());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// The whole bitmap as a half-open `RectI`.
@@ -633,24 +617,18 @@ fn clamp_to_bitmap(bitmap: &BitmapState, rect: RectI) -> Option<RectI> {
 
 /// `ImageFunction.operateRect(dst, dleft, dtop, src, srect, cliprect, mode,
 /// face, opa, hda)`.
-extern "C" fn image_operate_rect(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_operate_rect(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 6 {
             return Err("ImageFunction.operateRect requires 6 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "operateRect")?;
-        let dx = try_value_as_i64(&a[1])? as i32;
-        let dy = try_value_as_i64(&a[2])? as i32;
-        let src_id = bitmap_arg(host, &a[3], "operateRect")?;
-        let src_rect = read_rect(host, a.get(4))?;
-        let clip = read_rect(host, a.get(5))?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "operateRect")?;
+        let dx = try_variant_i64(&a[1])? as i32;
+        let dy = try_variant_i64(&a[2])? as i32;
+        let src_id = bitmap_arg(ctx, host, &a[3], "operateRect")?;
+        let src_rect = read_rect(a.get(4))?;
+        let clip = read_rect(a.get(5))?;
         let mode = opt_i64(a, 6, OM_ALPHA)?;
         let face = opt_i64(a, 7, DF_ALPHA)?;
         let opa = opt_i64(a, 8, 255)?.clamp(0, 255) as u8;
@@ -700,8 +678,6 @@ extern "C" fn image_operate_rect(
             dx.saturating_add(src_rect.2 - src_rect.0),
             dy.saturating_add(src_rect.3 - src_rect.1),
         );
-        // `operate_rect` clips to the destination bitmap; the reported region
-        // must too (the reference's `Blt` cannot update outside the image).
         let Some(result) = layer_ops::intersect_rect(dst_full, result) else {
             return Ok(None);
         };
@@ -711,30 +687,22 @@ extern "C" fn image_operate_rect(
 
 /// `ImageFunction.operateStretch(dst, src, dstrect, srcrect, cliprect, mode,
 /// face, opa, type, hda, typeopt)`.
-extern "C" fn image_operate_stretch(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_operate_stretch(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 2 {
             return Err("ImageFunction.operateStretch requires 2 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "operateStretch")?;
-        let src_id = bitmap_arg(host, &a[1], "operateStretch")?;
-        let dst_rect = read_rect(host, a.get(2))?;
-        let src_rect = read_rect(host, a.get(3))?;
-        let clip = read_rect(host, a.get(4))?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "operateStretch")?;
+        let src_id = bitmap_arg(ctx, host, &a[1], "operateStretch")?;
+        let dst_rect = read_rect(a.get(2))?;
+        let src_rect = read_rect(a.get(3))?;
+        let clip = read_rect(a.get(4))?;
         let mode = opt_i64(a, 5, OM_ALPHA)?;
         let face = opt_i64(a, 6, DF_ALPHA)?;
         let opa = opt_i64(a, 7, 255)?.clamp(0, 255) as u8;
         let stretch_type = opt_i64(a, 8, 0)?;
         let hda = opt_bool(a, 9, false);
-        // `typeopt` (index 10) only selects the cubic sub-kernel in the
-        // reference; the L2 resampler picks it from `stretch_type`.
 
         let scene = scene_mut(ctx)?;
         let (dst_full, src_full) = {
@@ -752,7 +720,6 @@ extern "C" fn image_operate_stretch(
         let Some(dest) = layer_ops::intersect_rect(dst_rect, clip) else {
             return Ok(None);
         };
-        // The resampler clips to the bitmap; report the same region.
         let Some(dest) = layer_ops::intersect_rect(dst_full, dest) else {
             return Ok(None);
         };
@@ -786,30 +753,24 @@ extern "C" fn image_operate_stretch(
 
 /// `ImageFunction.operateAffine(dst, src, a, b, c, d, tx, ty, srcrect,
 /// cliprect, affine, mode, face, opa, type, hda)`.
-extern "C" fn image_operate_affine(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_operate_affine(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 11 {
             return Err("ImageFunction.operateAffine requires 11 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "operateAffine")?;
-        let src_id = bitmap_arg(host, &a[1], "operateAffine")?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "operateAffine")?;
+        let src_id = bitmap_arg(ctx, host, &a[1], "operateAffine")?;
         let coords = [
-            try_value_as_f64(&a[2])?,
-            try_value_as_f64(&a[3])?,
-            try_value_as_f64(&a[4])?,
-            try_value_as_f64(&a[5])?,
-            try_value_as_f64(&a[6])?,
-            try_value_as_f64(&a[7])?,
+            try_variant_f64(&a[2])?,
+            try_variant_f64(&a[3])?,
+            try_variant_f64(&a[4])?,
+            try_variant_f64(&a[5])?,
+            try_variant_f64(&a[6])?,
+            try_variant_f64(&a[7])?,
         ];
-        let src_rect = read_rect(host, a.get(8))?;
-        let clip = read_rect(host, a.get(9))?;
+        let src_rect = read_rect(a.get(8))?;
+        let clip = read_rect(a.get(9))?;
         let affine = opt_bool(a, 10, true);
         let mode = opt_i64(a, 11, OM_ALPHA)?;
         let face = opt_i64(a, 12, DF_ALPHA)?;
@@ -834,10 +795,6 @@ extern "C" fn image_operate_affine(
         };
 
         let (p0, p1, p2) = if affine {
-            // Reference `AffineBlt(matrix)`: the matrix maps the source rect's
-            // top-left pixel centre (-0.5, -0.5) and the top-right/bottom-left
-            // centres; `t2DAffineMatrix` is `x' = a*x + c*y + tx`,
-            // `y' = b*x + d*y + ty`.
             let [a_m, b_m, c_m, d_m, tx, ty] = coords;
             let width = f64::from(src_rect.2 - src_rect.0);
             let height = f64::from(src_rect.3 - src_rect.1);
@@ -848,8 +805,6 @@ extern "C" fn image_operate_affine(
                 map(-0.5, height - 0.5),
             )
         } else {
-            // Reference points mode: three destination points for the source
-            // rect's LT/RT/LB corners.
             (
                 (coords[0], coords[1]),
                 (coords[2], coords[3]),
@@ -884,29 +839,20 @@ extern "C" fn image_operate_affine(
                 clip,
             );
         })?;
-        // The reference `AffineBlt` reports the *clamped clip* as the update
-        // rectangle whenever the operation is drawable.
         Ok(Some(result))
     })
 }
 
 /// `ImageFunction.flipLR(dst, rect)`.
-extern "C" fn image_flip_lr(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_flip_lr(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.is_empty() {
             return Err("ImageFunction.flipLR requires 1 argument".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "flipLR")?;
-        let rect = read_rect(host, a.get(1))?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "flipLR")?;
+        let rect = read_rect(a.get(1))?;
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -922,22 +868,15 @@ extern "C" fn image_flip_lr(
 }
 
 /// `ImageFunction.flipUD(dst, rect)`.
-extern "C" fn image_flip_ud(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_flip_ud(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.is_empty() {
             return Err("ImageFunction.flipUD requires 1 argument".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "flipUD")?;
-        let rect = read_rect(host, a.get(1))?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "flipUD")?;
+        let rect = read_rect(a.get(1))?;
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -965,21 +904,14 @@ fn rect_in_bounds(bitmap: &BitmapState, rect: RectI) -> bool {
 
 /// `ImageFunction.adjustGamma(bmp, rgamma, rfloor, rceil, ggamma, gfloor,
 /// gceil, bgamma, bfloor, bceil, cliprect, isaddalpha)`.
-extern "C" fn image_adjust_gamma(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_adjust_gamma(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.is_empty() {
             return Err("ImageFunction.adjustGamma requires 1 argument".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "adjustGamma")?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "adjustGamma")?;
         if a.len() == 1 {
-            // Reference: a bare bitmap is accepted and does nothing.
             return Ok(None);
         }
         let data = GammaAdjust {
@@ -993,11 +925,10 @@ extern "C" fn image_adjust_gamma(
             b_floor: opt_i64(a, 8, 0)? as i32,
             b_ceil: opt_i64(a, 9, 255)? as i32,
         };
-        let clip = read_rect(host, a.get(10))?;
+        let clip = read_rect(a.get(10))?;
         let isaddalpha = opt_bool(a, 11, false);
 
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -1005,9 +936,6 @@ extern "C" fn image_adjust_gamma(
         ensure_pixels(dst, "destination")?;
         let clip = clip.unwrap_or_else(|| full_rect(dst));
         if isaddalpha {
-            // No dedicated additive-alpha gamma table is exposed through L2;
-            // normalise to straight alpha, run the gamma ramp, then restore
-            // the additive representation.
             layer_ops::convert_add_alpha_to_alpha(dst, clip);
             layer_ops::adjust_gamma(dst, clip, data);
             layer_ops::convert_alpha_to_add_alpha(dst, clip);
@@ -1019,26 +947,19 @@ extern "C" fn image_adjust_gamma(
 }
 
 /// `ImageFunction.doBoxBlur(bmp, xblur, yblur, clipRect, isalpha)`.
-extern "C" fn image_do_box_blur(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_do_box_blur(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.is_empty() {
             return Err("ImageFunction.doBoxBlur requires 1 argument".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "doBoxBlur")?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "doBoxBlur")?;
         let xblur = opt_i64(a, 1, 1)? as i32;
         let yblur = opt_i64(a, 2, 1)? as i32;
-        let clip = read_rect(host, a.get(3))?;
+        let clip = read_rect(a.get(3))?;
         let isalpha = opt_bool(a, 4, true);
 
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -1053,8 +974,6 @@ extern "C" fn image_do_box_blur(
         };
         let mut scratch = extract_region(dst, region);
         if !isalpha {
-            // `DoBoxBlur` (RGB only) holds the alpha plane; the L2 blur runs
-            // over all four channels, so restore the saved alpha.
             restore_region_alpha(dst, &mut scratch, region);
         }
         layer_ops::blur_bitmap_in_place(&mut scratch, xblur.unsigned_abs(), yblur.unsigned_abs());
@@ -1072,22 +991,15 @@ extern "C" fn image_do_box_blur(
 }
 
 /// `ImageFunction.doGrayScale(bmp, clipRect)`.
-extern "C" fn image_do_gray_scale(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_do_gray_scale(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.is_empty() {
             return Err("ImageFunction.doGrayScale requires 1 argument".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "doGrayScale")?;
-        let clip = read_rect(host, a.get(1))?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "doGrayScale")?;
+        let clip = read_rect(a.get(1))?;
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -1100,27 +1012,20 @@ extern "C" fn image_do_gray_scale(
 }
 
 /// `ImageFunction.fillRect(bmp, value, rect, isalpha, cliprect)`.
-extern "C" fn image_fill_rect(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_fill_rect(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 2 {
             return Err("ImageFunction.fillRect requires 2 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "fillRect")?;
-        let script_color = try_value_as_i64(&a[1])?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "fillRect")?;
+        let script_color = try_variant_i64(&a[1])?;
         let color = argb_to_rgba(script_color);
-        let rect = read_rect(host, a.get(2))?;
+        let rect = read_rect(a.get(2))?;
         let isalpha = opt_bool(a, 3, true);
-        let clip = read_rect(host, a.get(4))?;
+        let clip = read_rect(a.get(4))?;
 
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -1135,8 +1040,6 @@ extern "C" fn image_fill_rect(
             return Ok(None);
         };
         if isalpha {
-            // The colour is copied as it is, alpha included: the high byte is
-            // the alpha and the low 24 bits are the colour.
             raster::fill_rect_replace(
                 dst,
                 dest.0,
@@ -1146,8 +1049,6 @@ extern "C" fn image_fill_rect(
                 color,
             );
         } else {
-            // The colour goes through the system-colour table first, then the
-            // RGB replaces the pixel's and the destination alpha is held.
             let rgb = actual_color_bytes(script_color);
             layer_ops::fill_color_hold_alpha(dst, dest, [rgb[0], rgb[1], rgb[2], 0], 255);
         }
@@ -1156,33 +1057,23 @@ extern "C" fn image_fill_rect(
 }
 
 /// `ImageFunction.colorRect(bmp, value, opa, rect, face, cliprect)`.
-extern "C" fn image_color_rect(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_color_rect(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 2 {
             return Err("ImageFunction.colorRect requires 2 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "colorRect")?;
-        let script_color = try_value_as_i64(&a[1])?;
+        let dst_id = bitmap_arg(ctx, host, &a[0], "colorRect")?;
+        let script_color = try_variant_i64(&a[1])?;
         let color = argb_to_rgba(script_color);
-        // The faces that paint the colour take it through the system-colour
-        // table first, so an identifier names its table entry and the red and
-        // blue bytes are swapped. The resolved colour names no alpha.
         let rgb = actual_color_bytes(script_color);
         let resolved_color = [rgb[0], rgb[1], rgb[2], 0];
         let opa = opt_i64(a, 2, 255)? as i32;
-        let rect = read_rect(host, a.get(3))?;
+        let rect = read_rect(a.get(3))?;
         let face = normalize_color_face(opt_i64(a, 4, DF_ALPHA)?);
-        let clip = read_rect(host, a.get(5))?;
+        let clip = read_rect(a.get(5))?;
 
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the operation reads its pixels.
         scene.resolve_bitmap(dst_id);
         let dst = scene
             .bitmap_mut(dst_id)
@@ -1228,42 +1119,21 @@ extern "C" fn image_color_rect(
     })
 }
 
-/// Resolve a required `Font` argument to its scene font id.
-fn font_arg(host: &Tjs2Engine, value: &Value, method: &str) -> Result<u32, String> {
-    if value.ty != VAL_OBJECT || value.object_handle().is_null() {
-        return Err(format!(
-            "ImageFunction.{method}: the argument is not a Font object"
-        ));
-    }
-    let object = host.retain_object_arg(value)?;
-    CompatCtx::native_instance_id(host, object.raw_id(), &["Font"])?
-        .ok_or_else(|| format!("ImageFunction.{method}: the argument is not a Font object"))
-}
-
 /// `ImageFunction.drawText(bmp, font, x, y, text, color, ...)`.
-extern "C" fn image_draw_text(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_draw_text(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 6 {
             return Err("ImageFunction.drawText requires 6 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "drawText")?;
-        let font_id = font_arg(host, &a[1], "drawText")?;
-        let x = try_value_as_i64(&a[2])? as i32;
-        let y = try_value_as_i64(&a[3])? as i32;
-        let text = value_as_string(&a[4]);
-        // The main colour goes through the system-colour table; the shadow
-        // colour is taken as it is.
-        let rgb = actual_color_bytes(try_value_as_i64(&a[5])?);
+        let dst_id = bitmap_arg(ctx, host, &a[0], "drawText")?;
+        let font_id = font_arg(ctx, host, &a[1], "drawText")?;
+        let x = try_variant_i64(&a[2])? as i32;
+        let y = try_variant_i64(&a[3])? as i32;
+        let text = variant_string(&a[4]);
+        let rgb = actual_color_bytes(try_variant_i64(&a[5])?);
         let draw_face = opt_i64(a, 8, DF_ALPHA)?;
         let opacity = opt_i64(a, 6, 255)? as i32;
-        // The add-alpha face cannot take a negative opacity.
         if draw_face == DF_ADD_ALPHA && opacity < 0 {
             return Err(
                 "ImageFunction.drawText: negative opacity is not supported on the add-alpha face"
@@ -1275,13 +1145,11 @@ extern "C" fn image_draw_text(
         let shadow_level = opt_i64(a, 9, 0)? as i32;
         let mut shadow_rgba = argb_to_rgba(opt_i64(a, 10, 0)?);
         shadow_rgba[3] = 255;
-        // The text path hands the colour to the bitmap as it is, so the
-        // drawn colour names the red and the blue the other way round.
         let color = swap_red_blue([rgb[0], rgb[1], rgb[2], 255]);
         let shadow_color = swap_red_blue(shadow_rgba);
         let shadow_width = opt_i64(a, 11, 0)? as i32;
         let shadow_offset = (opt_i64(a, 12, 0)? as i32, opt_i64(a, 13, 0)? as i32);
-        let clip = read_rect(host, a.get(15))?;
+        let clip = read_rect(a.get(15))?;
 
         let (face, size_px, bold, italic, angle) = {
             let scene = scene_mut(ctx)?;
@@ -1310,7 +1178,6 @@ extern "C" fn image_draw_text(
         };
         let mut resolver = resource_state(ctx);
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the text is drawn into it.
         scene.resolve_bitmap(dst_id);
         let Some(bitmap) = scene.bitmap_mut(dst_id) else {
             return Err(format!("ImageFunction.drawText: no bitmap {dst_id}"));
@@ -1342,33 +1209,24 @@ extern "C" fn image_draw_text(
 }
 
 /// `ImageFunction.drawGlyph(bmp, x, y, glyph, color, ...)`.
-extern "C" fn image_draw_glyph(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    run(engine, argc, argv, out, out_error, |resolved, ctx, a| {
+fn image_draw_glyph(engine: *mut c_void, a: &[Variant]) -> Result<Variant, ObjectError> {
+    run(engine, |resolved, ctx| {
         if a.len() < 5 {
             return Err("ImageFunction.drawGlyph requires 5 arguments".into());
         }
         let host = resolved.engine();
-        let dst_id = bitmap_arg(host, &a[0], "drawGlyph")?;
-        let Some(text) = glyph_text(host, &a[3]) else {
+        let dst_id = bitmap_arg(ctx, host, &a[0], "drawGlyph")?;
+        let Some(text) = glyph_text_variant(&a[3]) else {
             return Err("ImageFunction.drawGlyph: unsupported glyph argument".into());
         };
         if text.is_empty() {
             return Ok(None);
         }
-        let x = try_value_as_i64(&a[1])? as i32;
-        let y = try_value_as_i64(&a[2])? as i32;
-        // The main colour goes through the system-colour table; the shadow
-        // colour is taken as it is.
-        let rgb = actual_color_bytes(try_value_as_i64(&a[4])?);
+        let x = try_variant_i64(&a[1])? as i32;
+        let y = try_variant_i64(&a[2])? as i32;
+        let rgb = actual_color_bytes(try_variant_i64(&a[4])?);
         let draw_face = opt_i64(a, 7, DF_ALPHA)?;
         let opacity = opt_i64(a, 5, 255)? as i32;
-        // The add-alpha face cannot take a negative opacity.
         if draw_face == DF_ADD_ALPHA && opacity < 0 {
             return Err(
                 "ImageFunction.drawGlyph: negative opacity is not supported on the add-alpha face"
@@ -1380,13 +1238,11 @@ extern "C" fn image_draw_glyph(
         let shadow_level = opt_i64(a, 8, 0)? as i32;
         let mut shadow_rgba = argb_to_rgba(opt_i64(a, 9, 0)?);
         shadow_rgba[3] = 255;
-        // The glyph path hands the colour to the bitmap as it is, so the
-        // drawn colour names the red and the blue the other way round.
         let color = swap_red_blue([rgb[0], rgb[1], rgb[2], 255]);
         let shadow_color = swap_red_blue(shadow_rgba);
         let shadow_width = opt_i64(a, 10, 0)? as i32;
         let shadow_offset = (opt_i64(a, 11, 0)? as i32, opt_i64(a, 12, 0)? as i32);
-        let clip = read_rect(host, a.get(14))?;
+        let clip = read_rect(a.get(14))?;
 
         let mut resolver = resource_state(ctx);
         let face = resolver.default_face_name(ctx);
@@ -1406,7 +1262,6 @@ extern "C" fn image_draw_glyph(
             shadow_offset,
         };
         let scene = scene_mut(ctx)?;
-        // The image may still be decoding: the text is drawn into it.
         scene.resolve_bitmap(dst_id);
         let Some(bitmap) = scene.bitmap_mut(dst_id) else {
             return Err(format!("ImageFunction.drawGlyph: no bitmap {dst_id}"));
@@ -1437,105 +1292,60 @@ extern "C" fn image_draw_glyph(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Instance class (the stateless `new ImageFunction()` constructor)
-// ---------------------------------------------------------------------------
-
-/// Allocate the empty `ImageFunction` payload. The VM always calls this for
-/// `new ImageFunction()`; the instance carries no state.
-extern "C" fn image_function_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(0u8)) as *mut c_void
+fn static_method(
+    f: fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::static_member(move |_class, arguments, _objthis| f(engine, arguments))
 }
 
-/// Free a payload created by [`image_function_create`].
-extern "C" fn image_function_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if !instance.is_null() {
-        // SAFETY: `instance` came from `image_function_create` and is freed
-        // exactly once by the VM.
-        drop(unsafe { Box::from_raw(instance as *mut u8) });
-    }
-}
-
-/// `new ImageFunction()` — the reference constructor is empty.
-extern "C" fn image_function_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
+fn image_function_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "ImageFunction",
+            native_seam::instance::<()>(|_payload, _arguments, _objthis| Ok(Variant::Void)),
+        ),
+        ("operateAffine", static_method(image_operate_affine, engine)),
+        ("operateRect", static_method(image_operate_rect, engine)),
+        (
+            "operateStretch",
+            static_method(image_operate_stretch, engine),
+        ),
+        ("flipLR", static_method(image_flip_lr, engine)),
+        ("flipUD", static_method(image_flip_ud, engine)),
+        ("adjustGamma", static_method(image_adjust_gamma, engine)),
+        ("doBoxBlur", static_method(image_do_box_blur, engine)),
+        ("doGrayScale", static_method(image_do_gray_scale, engine)),
+        ("fillRect", static_method(image_fill_rect, engine)),
+        ("colorRect", static_method(image_color_rect, engine)),
+        ("drawText", static_method(image_draw_text, engine)),
+        ("drawGlyph", static_method(image_draw_glyph, engine)),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "ImageFunction",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, _arguments| {
+            let instance = NativeInstance::new(class, "ImageFunction", ());
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            native_seam::class_named_constructor(class, &receiver, |_arguments| Ok(()))?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::new(class, "ImageFunction", ());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 /// Register the `ImageFunction` class and its static members.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "ImageFunction",
-        create: image_function_create,
-        destroy: image_function_destroy,
-        invalidate: None,
-        methods: vec![NativeInstanceMethodDef {
-            name: "ImageFunction",
-            f: image_function_ctor,
-        }],
-        properties: vec![],
-    })?;
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "ImageFunction",
-        methods: vec![
-            NativeMethodDef {
-                name: "operateAffine",
-                f: image_operate_affine,
-            },
-            NativeMethodDef {
-                name: "operateRect",
-                f: image_operate_rect,
-            },
-            NativeMethodDef {
-                name: "operateStretch",
-                f: image_operate_stretch,
-            },
-            NativeMethodDef {
-                name: "flipLR",
-                f: image_flip_lr,
-            },
-            NativeMethodDef {
-                name: "flipUD",
-                f: image_flip_ud,
-            },
-            NativeMethodDef {
-                name: "adjustGamma",
-                f: image_adjust_gamma,
-            },
-            NativeMethodDef {
-                name: "doBoxBlur",
-                f: image_do_box_blur,
-            },
-            NativeMethodDef {
-                name: "doGrayScale",
-                f: image_do_gray_scale,
-            },
-            NativeMethodDef {
-                name: "fillRect",
-                f: image_fill_rect,
-            },
-            NativeMethodDef {
-                name: "colorRect",
-                f: image_color_rect,
-            },
-            NativeMethodDef {
-                name: "drawText",
-                f: image_draw_text,
-            },
-            NativeMethodDef {
-                name: "drawGlyph",
-                f: image_draw_glyph,
-            },
-        ],
-        properties: vec![],
-    })?;
-    Ok(())
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(image_function_class(engine))
 }

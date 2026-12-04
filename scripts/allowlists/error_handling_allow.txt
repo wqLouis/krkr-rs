@@ -71,13 +71,10 @@ crates/compat/src/natives/sound.rs:172:#[non_exhaustive] — SliError is a pub(c
 crates/compat/src/resource.rs:673:#[non_exhaustive] — PrerenderedFontError is a pub(crate) thiserror error enum, not a discriminant
 
 # --- reference-ignored writes / cleanup -----------------------------------
-crates/compat/src/natives/plugins/layer_ex/gdiplus.rs:324:let _ = ctx.delete_member(global_id, internal); — the class globals exist only because the registration ABI publishes one; the absent-member error means an earlier install already removed it
 crates/compat/src/natives/plugins/layer_ex/movie.rs:239:let _ = slot.overlay.stop(); — the reference stopMovie stops and releases the overlay unconditionally (layerExMovie.cpp:214-227); stop() only fails with NotOpen during teardown
 crates/compat/src/natives/plugins/layer_ex/movie.rs:366:let _ = slot.overlay.stop(); — the reference onEnded posts stopMovie, which stops and releases the overlay (layerExMovie.cpp:281-289); stop() only fails with NotOpen during teardown
-crates/compat/src/natives/plugins/motion_player/resource.rs:174:let _ = engine_ref.set_member(window.raw_id(), name, &TjsValue::Retained(id)); — the reference ignores the PropSet result when pre-defining the pad-key dictionaries (ResourceManager.cpp:88-100)
 
 # --- Option/`Vec` returns the guard's method-name heuristic flags ----------
-crates/compat/src/natives/sound.rs:1297:let _ = object.buffer.poll(channel); — SoundBuffer::poll returns Vec<SoundEvent>, not a Result; the transitional event is deliberately discarded
 
 # --- Path::strip_prefix's error means "not under the prefix", and the rename
 #     filter intentionally skips those keys (audit §3.3) --------------------
@@ -104,9 +101,7 @@ crates/compat/src/natives/visual/layer/mod.rs:2227:scene.main_image_pixel_buffer
 crates/compat/src/natives/visual/layer/mod.rs:2256:scene.main_image_pixel_buffer_for_write(id) as i64 — `Layer.mainImageBufferForWrite`; the reference MainImage address, opaque
 crates/compat/src/natives/visual/layer/mod.rs:2312:scene.province_image_pixel_buffer(id) as i64 — `Layer.provinceImageBuffer`; the reference ProvinceImage address (LayerIntf.cpp:3027), opaque
 crates/compat/src/natives/visual/layer/mod.rs:2341:scene.province_image_pixel_buffer_for_write(id) as i64 — `Layer.provinceImageBufferForWrite`; the reference ProvinceImage address, opaque
-crates/compat/src/natives/rect.rs:702:instance as usize as i64 — `Rect.nativeArray`; the reference `tTVPRect::array` address, opaque to the script
-crates/compat/src/natives/visual/draw_device.rs:218:instance as i64 — `DrawDevice.interface`; the reference `reinterpret_cast<tjs_int64>(GetDevice())` (BasicDrawDevice.cpp:886-896), opaque
-crates/compat/src/natives/plugins/steam/mod.rs:509:instance as i64 — `DrawDeviceForSteam.interface`; the reference draw-device address (DrawDeviceForSteam.cpp:21-24), opaque
+crates/compat/src/natives/visual/draw_device.rs:120:std::ptr::from_ref(inst) as usize as i64 — `DrawDevice.interface`; the reference `reinterpret_cast<tjs_int64>(GetDevice())` (BasicDrawDevice.cpp:886-896), opaque
 crates/compat/src/natives/sound/phase_vocoder.rs:137:instance as usize as i64 — `PhaseVocoder.interface`; an opaque token resolved in-tree bit-exactly via `as usize` with no sign test (sound.rs:772-773)
 
 # The receiver is a pointer but the cast is on a numeric value read through
@@ -120,8 +115,6 @@ crates/compat/src/natives/system.rs:1744:&*ptr }.graphic_cache_limit() as i32 �
 # holds a numeric id/index, or that a match binding shadows; each is a false
 # positive, not a sign test or a narrowing of a real address.
 crates/compat/src/binding.rs:104:binding.engine_raw == engine as usize — the process binding compares the raw engine pointer it stored at install; an opaque identity check with no sign test or narrowing, valid on every target (audit §4 rank 3)
-crates/compat/src/natives/menu_item.rs:404:&& handle != 0 — `handle` is `node.self_handle`, a numeric id, not an address; an id compared to 0 is platform-independent
-crates/compat/src/natives/system.rs:1828:Ok(value) => value != 0, — this `value` is the script integer from try_value_as_i64; it shadows the `*const Value` parameter, so the pointer taint does not apply
 crates/compat/src/resource.rs:921:if ptr >= self.image.len() { — `ptr` is the byte cursor `item.offset as usize` into the image, not an address
 crates/compat/src/resource.rs:928:if out.is_empty() || ptr >= self.image.len() { — `ptr` is the byte cursor `item.offset as usize` into the image, not an address
 crates/tjs/src/lib.rs:1923:if out.ty != VAL_RETAINED || out.retained == 0 { — `retained` is the ABI retained-object index, an opaque token the reference also compares to 0
@@ -134,28 +127,19 @@ crates/tjs/src/lib.rs:1923:if out.ty != VAL_RETAINED || out.retained == 0 { — 
 #     reports.  Arms that also log or cite the reference are exempt by the rule
 #     itself. ------------------------------------------------------------------
 crates/app/src/window_ex.rs:87:Err(_) => { — env-var expansion keeps `%name` literal when the variable is missing or non-Unicode
-crates/compat/src/natives/cdda_midi.rs:235:Err(_) => (TjsValue::Void, None), — a non-retainable argument is the reference's void argument
 crates/compat/src/natives/kag/mod.rs:374:Err(_) => true, — a failed KAG callback is treated as satisfied, matching the reference's onLabel/onScript guard
-crates/compat/src/natives/plugins/csv_parser/mod.rs:321:Ok(TjsValue::Void) | Err(_) => return Ok(()), — an absent `doLine` member is not a callback (reference/cpp/plugins/csvParser.cpp:98-101,323)
 crates/compat/src/natives/plugins/fstat/mod.rs:170:Ok(Some(Location::Archive(..))) | Ok(None) | Err(_) => None, — `TVPGetPlacedPath` yields no local path for an archive-only or failed lookup
 crates/compat/src/natives/plugins/fstat/mod.rs:361:Err(_) => DiskInfo { — the reference ignores `TVP_stat`'s result and reports a failed stat as a zero file
 crates/compat/src/natives/plugins/fstat/mod.rs:1075:Err(_) => return Ok(()), — the reference `_dirtree` returns void on an unreadable directory
-crates/compat/src/natives/plugins/layer_ex/appearance.rs:177:Err(_) => None, — a missing angle member is absent, not a default the reference fabricates
-crates/compat/src/natives/plugins/layer_ex/appearance.rs:442:Err(_) => 1.0, — the reference's `AsReal` default for a non-numeric width
-crates/compat/src/natives/plugins/layer_ex/draw.rs:722:Err(_) => set_void(out), — a failed RectF construction returns void to the script, as the reference draw does
-crates/compat/src/natives/plugins/layer_ex/font.rs:616:Err(_) => break, — a non-zero-index load failure ends the candidate loop; index 0 already raised above
+crates/compat/src/natives/plugins/layer_ex/font.rs:495:Err(_) => break, — a non-zero-index load failure ends the candidate loop; index 0 already raised above
 crates/compat/src/natives/plugins/motion_player/mod.rs:254:Err(_) => false, — a `typeof` evaluation failure means the global is not defined
 crates/compat/src/natives/plugins/scripts_ex/mod.rs:718:Err(_) => Ok(Owned::Object(object)), — a missing `clone` is one of the error codes the reference compares away
 crates/compat/src/natives/plugins/text_render/state.rs:222:Ok(TjsValue::Void) | Err(_) => None, — a missing dictionary member and TJS void are the reference `getprop` absence
 crates/compat/src/natives/plugins/window_ex/system.rs:83:Err(_) => (false, None), — a failed `System.metrics` read is the "absent" case
 crates/compat/src/natives/plugins/window_ex/system.rs:309:Ok(_) | Err(_) => 0, — the `getIntValue` default for a missing/non-numeric member
-crates/compat/src/natives/plugins/window_ex/util.rs:163:Err(_) => Ok(0), — `getIntValue` returns its default for a missing member
-crates/compat/src/natives/plugins/window_ex/util.rs:286:Err(_) => return false, — a non-retainable or class-less object argument has no matching class (both occurrences)
-crates/compat/src/natives/sound.rs:1968:Err(_) => (TjsValue::Void, None), — a non-retainable argument is the reference's void argument
 crates/compat/src/natives/system.rs:1467:Err(_) => FALLBACK_EXE_NAME.to_string(), — `System.exeName` falls back to the emulated executable name (D18)
 crates/compat/src/natives/system.rs:2210:Err(_) => return Ok(None), — a missing `RegisterData.tjs` clears the result, matching the reference
 crates/compat/src/natives/tree_owner.rs:332:Err(_) => false, — a failed handler call is a false callback result, as the reference treats a missing handler
-crates/compat/src/natives/video.rs:2414:Err(_) => set_null(out), — a non-duplicable video object yields the reference's null (both occurrences)
 crates/compat/src/natives/visual/bitmap.rs:722:Ok(_) | Err(_) => return Ok(type_name.to_string()), — a missing `bpp` uses the handler default, as a failed `PropGet` does in the reference
 crates/compat/src/natives/visual/layer/focus.rs:200:Err(_) => false, — a scene that cannot be borrowed has no live layer, so no focus event fires
 crates/compat/src/text.rs:373:Err(_) => dropped += 1, — an unpaired UTF-16 surrogate is counted as dropped; a representation limit, not a reference path
@@ -164,16 +148,18 @@ crates/platform/media/src/tlg.rs:78:Err(_) => return false, — `bytes[11..15]` 
 crates/platform/render/src/vulkan/device.rs:278:Err(_) => false, — a failed extension-property query means the extension is unavailable
 crates/platform/fs/src/xp3.rs:1001:.unwrap_or(char::REPLACEMENT_CHARACTER) — an unpaired surrogate in an entry name decodes to the replacement character: the lossy decode the name normalizer performs
 # --- the interpreter's register-access proof (exec/frame.rs) ----------------
-crates/tjs/src/vm/runtime/exec/frame.rs:736:debug-assert — release correctness is the decoder's typed fault: `Stream::decode` refuses a slot outside its context's window and `Frame::new` refuses a block whose length is not that window's, so the release path never relies on the assertion; it repeats the proof in debug builds only
-crates/tjs/src/vm/runtime/exec/frame.rs:752:debug-assert — the same proof on the mutable access; the release path is the decode-time refusal
-crates/tjs/src/vm/runtime/exec/frame.rs:1034:debug-assert — the same decode-time proof again, at the frame's own register accessor; the refusal is the decoder's typed fault and the assertion only repeats it in debug builds
+crates/tjs/src/vm/runtime/exec/frame.rs:738:debug-assert — release correctness is the decoder's typed fault: `Stream::decode` refuses a slot outside its context's window and `Frame::new` refuses a block whose length is not that window's, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/frame.rs:754:debug-assert — the same proof on the mutable access; the release path is the decode-time refusal
+crates/tjs/src/vm/runtime/exec/frame.rs:1023:debug-assert — the same decode-time proof again, at the frame's own register accessor; the refusal is the decoder's typed fault and the assertion only repeats it in debug builds
 # --- engine->Rust callable: null and identity guards the ABI permits --------
-crates/tjs/src/vm/runtime/bridge/host_function.rs:145:pointer-flow — `receiver` is the raw object the native side passes for a plain function call; null and the object itself are both legal there, and the arm builds the call's receiver from it with no sign test and no narrowing
 crates/tjs/src/vm/runtime/bridge/host_function.rs:275:pointer-flow — an identity check that the callback's engine is the one the function was made on; both sides are opaque pointers from the same install
 
 # --- a thrown value that carries no readable message ------------------------
-crates/tjs/src/vm/runtime/engine.rs:213:error-swallow — a thrown value may carry no readable message at all, and the text of such a value is the plain one, so the refusal IS the answer and nothing is dropped
-crates/tjs/src/vm/runtime/engine.rs:215:error-swallow — the same rule on the second shape; failing to read a message is what makes the value carry none
+crates/tjs/src/vm/runtime/engine.rs:214:error-swallow — a thrown value may carry no readable message at all, and the text of such a value is the plain one, so the refusal IS the answer and nothing is dropped
+crates/tjs/src/vm/runtime/engine.rs:216:error-swallow — the same rule on the second shape; failing to read a message is what makes the value carry none
 
 # --- the interpreter's operand-read proof (exec/mod.rs) --------------------
-crates/tjs/src/vm/runtime/exec/mod.rs:328:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/mod.rs:331:debug-assert — release correctness is the decoder's typed refusal: `Stream::decode` validates every constant index against `code.data.len()`, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/mod.rs:393:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/mod.rs:725:debug-assert — release correctness is the decoder's typed refusal: `Stream::write` appends `tag::END_STREAM` after the last instruction and validates every jump target against instruction starts, so `at` always indexes inside the stream; the assertion repeats the proof in debug builds only
+crates/tjs/src/lib.rs:944:pointer-flow — the value tested here is a tagged table id, not a pointer: the high bit says which table owns the value, so a zero tag means "the compiled table", and no pointer is dereferenced or compared against null

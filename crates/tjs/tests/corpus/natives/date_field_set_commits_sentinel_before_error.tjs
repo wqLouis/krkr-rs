@@ -1,0 +1,8 @@
+// reference/krkr2/cpp/core/tjs2/tjsDate.cpp:200-203
+// The field set stores the -1 second it computed before it raises, so a caught
+// error leaves that instant in the object.
+var d = new Date(0);
+d.setTime(0);
+var message = "";
+try { d.setSeconds(-1); } catch (e) { message = e.message; }
+out = message + ":" + d.getTime() + ":" + d.getSeconds() + ":" + d.getMinutes();

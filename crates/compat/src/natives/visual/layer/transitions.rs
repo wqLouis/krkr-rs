@@ -25,17 +25,19 @@ use crate::engine_api::Scene;
 use crate::engine_api::{
     DecodedImageMode, EffectDraw, RuleMask, ScrollFrom, ScrollStay, Trans, TransError, TransKind,
 };
-use tjs::{DetachedValue, NativeInstanceMethodDef, TjsValue, VAL_OBJECT, VAL_VOID, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{DetachedValue, TjsValue, Value};
 
 use super::super::bitmap::{COLOR_KEY_NONE, load_cached_storage_image};
-use super::super::common::{
-    ObjectHandle, ObjectKind, VisualState, duplicate_object, resolve_object_id, scene_mut,
-    scene_ref,
+use super::super::common::{ObjectKind, duplicate_object, scene_mut, scene_ref};
+use super::{
+    LayerExtras, LayerInst, LayerTransition, bound, engine_error, layer_id, object_argument_id,
+    option_object, variant_text, variant_truthy,
 };
-use super::{LayerExtras, LayerInst, LayerTransition, bound};
 use crate::collections::Map;
-use crate::native_util::{args, report_error, services, set_void, value_as_string};
-use crate::natives::system::{frame_clock_ms, tjs_string_to_real, value_as_bool};
+use crate::native_util::{report_error, services, set_void};
+use crate::natives::system::{frame_clock_ms, tjs_string_to_real};
 use crate::natives::tjsnum::tjs_string_to_integer;
 
 /// Per-transition state that is not part of the parent's `LayerTransition`:
@@ -56,18 +58,16 @@ struct TransitionRuntime {
     skipped_reported: bool,
 }
 
-/// `beginTransition(name [, withchildren [, transwith [, options]]])`.
+/// `Layer.beginTransition(name [, withchildren [, transwith [, options]]])`.
 ///
-/// Mirrors the native member (`LayerIntf.cpp:9815-9848`) and
-/// `StartTransition` (`LayerIntf.cpp:7770`), in the reference's order of
-/// error precedence:
+/// The order of error precedence:
 ///
 /// 1. the transition source is required and must be a `Layer`
-///    (`TVPSpecifyLayer`, `LayerIntf.cpp:9828-9841`);
+///    (`TVPSpecifyLayer`);
 /// 2. a layer already inside a transition is rejected
-///    (`TVPCurrentTransitionMustBeStopping`, `LayerIntf.cpp:7776-7778`);
+///    (`TVPCurrentTransitionMustBeStopping`);
 /// 3. a source that is itself transitioning *from this* layer is rejected
-///    (`TVPTransitionMutualSource`, `LayerIntf.cpp:7779-7781`);
+///    (`TVPTransitionMutualSource`);
 /// 4. the provider checks the source sizes and then parses and validates its
 ///    options while the script is inside the call; `time` is required and a
 ///    missing or non-numeric value raises;
@@ -76,66 +76,46 @@ struct TransitionRuntime {
 /// The options object's `selfupdate` and `callback` members are captured
 /// before the transition is registered.
 ///
-/// `withchildren` (default `true`, `LayerIntf.cpp:9819-9821`) selects the
-/// whole layer tree: caching is enabled for both layers
-/// (`LayerIntf.cpp:7869-7876`) and each frame blends the fully rendered
-/// subtrees. Without it the reference requires the main images and blends
-/// those.
-extern "C" fn layer_begin_transition(
+/// `withchildren` defaults to `true` and selects the whole layer tree:
+/// caching is enabled for both layers and each frame blends the fully
+/// rendered subtrees. Without it the main images are blended.
+pub(super) fn begin_transition(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Layer.beginTransition requires a name");
+    payload: &LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Layer.beginTransition requires a name"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_begin_transition`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Layer.beginTransition: this layer is not constructed",
-        );
-    };
-    let Ok((host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.beginTransition: compat context is not bound",
-        );
-    };
+    let id = layer_id(payload, "beginTransition")?;
+    let (host, ctx) = bound(engine).map_err(engine_error)?;
     let result: Result<(), String> = (|| {
-        let name = value_as_string(&a[0]);
+        let name = variant_text(&arguments[0]);
         // `withchildren` defaults to true; a `void` argument keeps the
-        // default (`LayerIntf.cpp:9819-9821`).
-        let with_children = match a.get(1) {
-            Some(value) if value.ty != VAL_VOID => value_as_bool(value),
+        // default.
+        let with_children = match arguments.get(1) {
+            Some(value) if !matches!(value, Variant::Void) => variant_truthy(value),
             _ => true,
         };
         // The transition source is required by the reference
-        // (`TVPSpecifyLayer`, LayerIntf.cpp:9828-9841).
-        let source = match a.get(2) {
-            Some(value) if value.ty == VAL_OBJECT => {
-                // The object → native-instance lookup (`Layer` only); an
-                // object of another class or an unresolvable one is
-                // `TVPSpecifyLayer` (`LayerIntf.cpp:9828-9841`). A resolution
-                // error is this same rejection, not a raw member error.
-                let id = resolve_object_id(host.engine(), value, &["Layer"])
-                    .ok()
-                    .filter(|&id| id >= 0)
-                    .ok_or_else(|| "Layer.beginTransition: transwith is not a Layer".to_string())?;
-                id as u32
-            }
+        // (`TVPSpecifyLayer`); an object of another class or an unresolvable
+        // one is the same rejection.
+        let source = match arguments.get(2) {
+            Some(value) if matches!(value, Variant::Object(_)) => object_argument_id(
+                host.engine(),
+                value,
+                &["Layer"],
+                "Layer.beginTransition: transwith is not a Layer",
+            )
+            .ok()
+            .flatten()
+            .ok_or_else(|| "Layer.beginTransition: transwith is not a Layer".to_string())?,
             _ => return Err("Layer.beginTransition: transwith is required".into()),
         };
-        // `StartTransition` rejects a second transition on the same layer
-        // up front (LayerIntf.cpp:7776-7778), then the mutual-source cycle
-        // (LayerIntf.cpp:7779-7781).
+        // The options object is retained once for every reader below.
+        let options = option_object(host.engine(), arguments.get(3))?;
+        // `StartTransition` rejects a second transition on the same layer up
+        // front, then the mutual-source cycle.
         {
             let extras = services(&ctx).state::<LayerExtras>();
             if extras.transitions.contains_key(&id) {
@@ -164,9 +144,8 @@ extern "C" fn layer_begin_transition(
         let source_layer = scene
             .layer(source)
             .ok_or_else(|| "Layer.beginTransition: transwith is not a Layer".to_string())?;
-        // The provider receives `src1`/`src2` sizes: the layer rects when
-        // the whole subtree is transitioned, the MainImage sizes otherwise
-        // (`LayerIntf.cpp:7837-7851`).
+        // The provider receives the source sizes: the layer rects when the
+        // whole subtree is transitioned, the MainImage sizes otherwise.
         let (dest_size, source_size) = if with_children {
             (
                 Some((dest_layer.rect.w, dest_layer.rect.h)),
@@ -175,8 +154,7 @@ extern "C" fn layer_begin_transition(
         } else {
             (main_image_size(scene, id), main_image_size(scene, source))
         };
-        // The provider's up-front `src1`/`src2` size check runs before it
-        // parses options (`wave.cpp:319-320`, `TransIntf.cpp:493-497`).
+        // The provider's up-front size check runs before it parses options.
         if let (Some(dest_size), Some(source_size)) = (dest_size, source_size)
             && dest_size != source_size
         {
@@ -187,7 +165,7 @@ extern "C" fn layer_begin_transition(
             ));
         }
         let has_images = dest_layer.bitmap.is_some() && source_layer.bitmap.is_some();
-        let mut trans = build_transition(&ctx, host.engine(), &name, a.get(3), dest_size)?;
+        let mut trans = build_transition(&ctx, host.engine(), &name, options.as_ref(), dest_size)?;
         // The mix the transition runs is the one the destination's own alpha
         // handling selects, and the destination's type decides that. The type
         // is read once, when the transition starts, and holds for the whole
@@ -208,12 +186,12 @@ extern "C" fn layer_begin_transition(
                 "Layer.beginTransition: Transition source and destination must have image".into(),
             );
         }
-        let (self_update, callback) = transition_options(host.engine(), a.get(3))?;
-        // Caching is enabled for both layers while a whole-subtree
-        // transition runs (`LayerIntf.cpp:7869-7876`); the frame step
-        // renders each subtree into its cache. Without children the frame
-        // step blends the two main images into the destination's self image,
-        // which the layer keeps drawing beside its live children.
+        let (self_update, callback) = transition_options(host.engine(), options.as_ref())?;
+        // Caching is enabled for both layers while a whole-subtree transition
+        // runs; the frame step renders each subtree into its cache. Without
+        // children the frame step blends the two main images into the
+        // destination's self image, which the layer keeps drawing beside its
+        // live children.
         if with_children {
             let scene = scene_mut(&ctx)?;
             scene.inc_cache_enabled_count(id);
@@ -242,13 +220,8 @@ extern "C" fn layer_begin_transition(
         );
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    result.map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `stopTransition()`.
@@ -260,7 +233,7 @@ extern "C" fn layer_begin_transition(
 /// this forwards to [`end_transition`], which does both. The event is
 /// gated by the source being alive (`transsrcalive`, `:7997-8004`), so a
 /// transition whose source was invalidated completes silently.
-extern "C" fn layer_stop_transition(
+pub(super) extern "C" fn layer_stop_transition(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -350,7 +323,7 @@ fn build_transition(
     ctx: &crate::CompatCtx,
     host: &tjs::Tjs2Engine,
     name: &str,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
     dest_size: Option<(u32, u32)>,
 ) -> Result<Trans, String> {
     let time = || options_duration(host, options);
@@ -538,7 +511,7 @@ fn build_transition(
 fn rule_mask(
     ctx: &crate::CompatCtx,
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
 ) -> Result<RuleMask, String> {
     let name = options_text(host, options, "rule").ok_or_else(|| {
         "Layer.beginTransition: this transition requires a `rule` image \
@@ -555,7 +528,7 @@ fn rule_mask(
 /// An integer option (`tjs_int` in the reference).
 fn option_int(
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
     names: &[&str],
 ) -> Result<Option<i32>, String> {
     Ok(options_number(host, options, names)?.map(|value| value as i32))
@@ -564,7 +537,7 @@ fn option_int(
 /// A real option (`double` in the reference).
 fn option_float(
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
     names: &[&str],
 ) -> Result<Option<f64>, String> {
     options_number(host, options, names)
@@ -573,7 +546,7 @@ fn option_float(
 /// A colour option (`tjs_uint32` in the reference, `0xAARRGGBB`).
 fn option_color(
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
     names: &[&str],
 ) -> Result<Option<i64>, String> {
     Ok(options_number(host, options, names)?.map(|value| value as i64))
@@ -589,7 +562,7 @@ fn option_color(
 /// the same image centre.
 fn rotation_center(
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
     dest_size: Option<(u32, u32)>,
 ) -> Result<Option<(i32, i32)>, String> {
     let x = option_int(host, options, &["centerx"])?;
@@ -613,7 +586,10 @@ fn rotation_center(
 
 /// The `from` option of `scroll`: a number (`tTVPScrollTransFrom`,
 /// `TransIntf.h:118`) or the port's string alias.
-fn scroll_from(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Result<ScrollFrom, String> {
+fn scroll_from(
+    host: &tjs::Tjs2Engine,
+    options: Option<&DetachedValue>,
+) -> Result<ScrollFrom, String> {
     match options_number(host, options, &["from"])? {
         // The reference casts the number straight to the enum
         // (`TransIntf.cpp:1097-1102`); an out-of-range value has no
@@ -638,7 +614,10 @@ fn scroll_from(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Result<Scroll
 
 /// The `stay` option of `scroll`: a number (`tTVPScrollTransStay`,
 /// `TransIntf.h:119`) or the port's string alias.
-fn scroll_stay(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Result<ScrollStay, String> {
+fn scroll_stay(
+    host: &tjs::Tjs2Engine,
+    options: Option<&DetachedValue>,
+) -> Result<ScrollStay, String> {
     match options_number(host, options, &["stay"])? {
         // Numeric cast like [`scroll_from`] (`TransIntf.cpp:1104-1108`).
         Some(value) => match value as i32 {
@@ -678,7 +657,10 @@ fn scroll_stay_text(value: &str) -> ScrollStay {
 /// A missing or non-numeric member is an error, and values below 2 are
 /// clamped to 2. The cast truncates toward zero before the clamp, so a
 /// fractional time runs for its whole-millisecond part.
-fn options_duration(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Result<f64, String> {
+fn options_duration(
+    host: &tjs::Tjs2Engine,
+    options: Option<&DetachedValue>,
+) -> Result<f64, String> {
     let value = options_time(host, options)
         .ok_or_else(|| "Layer.beginTransition: Specify option time".to_string())?;
     // Non-finite values have no defined `tjs_int64` cast in the reference;
@@ -692,12 +674,8 @@ fn options_duration(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Result<f
 
 /// The numeric `time` member, converted with the engine's integer coercion
 /// (a numeric string is accepted, an absent or `void` member is not).
-fn options_time(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Option<f64> {
-    let value = options?;
-    if value.ty != VAL_OBJECT {
-        return None;
-    }
-    let object = host.retain_object_arg(value).ok()?;
+fn options_time(host: &tjs::Tjs2Engine, options: Option<&DetachedValue>) -> Option<f64> {
+    let object = options?;
     match host.member(object.raw_id(), "time") {
         Ok(TjsValue::Real(number)) => Some(number),
         Ok(TjsValue::Integer(number)) => Some(number as f64),
@@ -715,17 +693,11 @@ fn options_time(host: &tjs::Tjs2Engine, options: Option<&Value>) -> Option<f64> 
 /// `beginTransition`; a null closure is retained and fails at the first tick.
 fn transition_options(
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
 ) -> Result<(bool, Option<DetachedValue>), String> {
-    let Some(value) = options else {
+    let Some(object) = options else {
         return Ok((false, None));
     };
-    if value.ty != VAL_OBJECT {
-        return Ok((false, None));
-    }
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("Layer.beginTransition: cannot read the options: {error}"))?;
     let self_update = match host.member(object.raw_id(), "selfupdate") {
         Ok(TjsValue::Void) => false,
         Ok(value) => match value {
@@ -783,18 +755,12 @@ fn transition_tick(host: &tjs::Tjs2Engine, callback: &DetachedValue) -> Result<f
 
 fn options_number(
     host: &tjs::Tjs2Engine,
-    options: Option<&Value>,
+    options: Option<&DetachedValue>,
     names: &[&str],
 ) -> Result<Option<f64>, String> {
-    let Some(value) = options else {
+    let Some(object) = options else {
         return Ok(None);
     };
-    if value.ty != VAL_OBJECT {
-        return Ok(None);
-    }
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("Layer.beginTransition: cannot read the options: {error}"))?;
     for name in names {
         match host.member(object.raw_id(), name) {
             Ok(TjsValue::Void) => {}
@@ -839,12 +805,12 @@ fn numeric_string(text: &str) -> Option<f64> {
     }
 }
 
-fn options_text(host: &tjs::Tjs2Engine, options: Option<&Value>, name: &str) -> Option<String> {
-    let value = options?;
-    if value.ty != VAL_OBJECT {
-        return None;
-    }
-    let object = host.retain_object_arg(value).ok()?;
+fn options_text(
+    host: &tjs::Tjs2Engine,
+    options: Option<&DetachedValue>,
+    name: &str,
+) -> Option<String> {
+    let object = options?;
     match host.member(object.raw_id(), name) {
         Ok(TjsValue::String(text)) => Some(text),
         _ => None,
@@ -856,39 +822,28 @@ fn options_text(host: &tjs::Tjs2Engine, options: Option<&Value>, name: &str) -> 
 ///
 /// The registry entry outlives `invalidate obj;` — the `Layer`/`Window`
 /// classes release it only at destroy — so the registration alone does not
-/// prove the object is usable. The VM's native-instance lookup returns the
-/// payload only while the instance is valid and is empty once it has been
-/// invalidated (`GetNativePtr`, `tjs2_abi.cpp`), which is the reference's
-/// `tTJSNI_BaseLayer::Shutdown` flag (`LayerIntf.cpp:517-521`) that gates
-/// both the event and the peer teardown in `InternalStopTransition`
-/// (`:7997-8004`).
+/// prove the object is usable. The validity read separates the two: an
+/// invalidated object still resolves through the registry and answers that it
+/// is no longer valid, which is the shut-down flag that gates both the event
+/// and the peer teardown.
 fn object_alive(ctx: &crate::CompatCtx, kind: ObjectKind, id: u32) -> bool {
-    let class = match kind {
-        ObjectKind::Layer => "Layer",
-        ObjectKind::Window => "Window",
-    };
-    let raw = {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let state = unsafe { ctx.services() }.state::<VisualState>();
-        let registry = match kind {
-            ObjectKind::Window => &state.objects.windows,
-            ObjectKind::Layer => &state.objects.layers,
-        };
-        registry.get(&id).map(ObjectHandle::as_ptr)
-    };
-    let Some(raw) = raw else {
+    // SAFETY: the caller resolved `ctx` from the installed binding.
+    let host = unsafe { ctx.engine() };
+    // The registry entry outlives `invalidate obj;`, so the object is still
+    // found after it was invalidated; the validity read is what separates a
+    // usable object from a shut-down one.
+    let Some(object) = duplicate_object(ctx, host, kind, id) else {
         return false;
     };
-    // SAFETY: `ctx` was resolved from the installed binding, so the engine is
-    // live; the raw object is alive while its registry entry is present.
-    // Retain it for the lookup, then release it.
-    let Ok(retained) = (unsafe { ctx.engine() }).retain_object_detached(raw) else {
-        return false;
-    };
-    // SAFETY: see above.
-    unsafe { ctx.engine() }
-        .native_instance_payload(retained.raw_id(), class)
-        .is_ok_and(|payload| payload.is_some())
+    match host.is_valid(object.raw_id()) {
+        Ok(valid) => valid,
+        Err(error) => {
+            log::warn!(
+                "compat.layer: transition cannot read the target object {id}'s validity: {error}"
+            );
+            false
+        }
+    }
 }
 
 /// Whether the draw report contains transition `dest` or its source: a drawn
@@ -1679,17 +1634,4 @@ fn transition_sources_self(
         .and_then(|layer| layer.bitmap)
         .ok_or_else(|| "the transition source has no image".to_string())?;
     Ok((dest_bitmap, source_bitmap, w, h))
-}
-
-fn d(name: &'static str, f: tjs::NativeInstanceMethodFn) -> NativeInstanceMethodDef {
-    NativeInstanceMethodDef { name, f }
-}
-
-/// Every group-3 member as a `NativeInstanceMethodDef` (`onTransitionCompleted`
-/// and `onBeforeFocus` live in [`super::events`]).
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        d("beginTransition", layer_begin_transition),
-        d("stopTransition", layer_stop_transition),
-    ]
 }

@@ -71,20 +71,38 @@ pub(crate) fn blend_pixel_raw(
 /// This is the per-pixel core of [`blend_pixel`], without the bitmap bounds
 /// check: the caller owns the pixel, so the operation can run on a row slice
 /// of a destination bitmap.
+#[inline]
 pub(crate) fn blend_pixel_at(pixel: &mut [u8; 4], color: [u8; 4], coverage: u8, opa: u8) {
-    let alpha = (u32::from(color[3]) * u32::from(coverage) * u32::from(opa) / (255 * 255)) as u8;
+    let alpha = if coverage == 255 && opa == 255 {
+        color[3]
+    } else {
+        (u32::from(color[3]) * u32::from(coverage) * u32::from(opa) / (255 * 255)) as u8
+    };
     if alpha == 0 {
         return;
     }
     // An opaque source replaces the destination exactly; the general
     // straight-alpha source-over below evaluates to this same pixel.
     if alpha == 255 {
-        *pixel = color;
+        *pixel = [color[0], color[1], color[2], 255];
         return;
     }
-    let inv = 255u32 - u32::from(alpha);
     let old_a = u32::from(pixel[3]);
-    let out_a = u32::from(alpha) + old_a * inv / 255;
+    if old_a == 0 {
+        *pixel = [color[0], color[1], color[2], alpha];
+        return;
+    }
+    let a = u32::from(alpha);
+    let inv = 255u32 - a;
+    if old_a == 255 {
+        for (channel, &src_color) in color[..3].iter().enumerate() {
+            let s = u32::from(src_color) * a + u32::from(pixel[channel]) * inv + 127;
+            pixel[channel] = ((s + 1 + (s >> 8)) >> 8).min(255) as u8;
+        }
+        pixel[3] = 255;
+        return;
+    }
+    let out_a = a + old_a * inv / 255;
     // The alpha blend mixes with the *new* alpha, `d.a = s.a + d.a - s.a * d.a`,
     // so a channel is the convex combination
     // `(s*s.a*255 + d*d.a*(255-s.a)) / (s.a*255 + d.a*(255-s.a))`.
@@ -92,18 +110,21 @@ pub(crate) fn blend_pixel_at(pixel: &mut [u8; 4], color: [u8; 4], coverage: u8, 
     // alpha byte carries: truncating it first can push the quotient past
     // 255 and wrap the channel around instead of holding it at the
     // source's value.
-    let denominator = u32::from(alpha) * 255 + old_a * inv;
+    let denominator = a * 255 + old_a * inv;
+    let a255 = a * 255;
+    let old_a_inv = old_a * inv;
+    let half_den = denominator / 2;
     for (channel, &src_color) in color[..3].iter().enumerate() {
         let src = u32::from(src_color);
         let dst = u32::from(pixel[channel]);
         // Keep the scene buffer straight-alpha. This matters for antialiased
         // edges over transparent pixels: RGB must remain the requested color,
         // not color multiplied by coverage.
-        let numerator = src * u32::from(alpha) * 255 + dst * old_a * inv;
+        let numerator = src * a255 + dst * old_a_inv;
         // The blend renders into an 8-bit target, which rounds to the nearest
         // value; the quotient is a convex combination, so the clamp only
         // guards the rounding.
-        pixel[channel] = ((numerator + denominator / 2) / denominator).min(255) as u8;
+        pixel[channel] = ((numerator + half_den) / denominator).min(255) as u8;
     }
     pixel[3] = out_a as u8;
 }

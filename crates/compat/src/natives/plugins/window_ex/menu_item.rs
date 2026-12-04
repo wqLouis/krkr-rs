@@ -1,41 +1,37 @@
 //! `MenuItem` members added by `windowEx.dll` (`struct MenuItemEx`).
 //!
-//! The reference attaches the `bi*` class constants, the
-//! `rightJustify`/`bmpItem`/`bmpChecked`/`bmpUnchecked` properties and the
-//! `popupEx` function to `MenuItem`. Our ABI has no per-object native payload
-//! for an existing class, so the small flag set is kept per-object in
-//! [`MenuItemExState`] keyed by the `objthis` pointer.
+//! The plugin attaches ten class constants, four per-item properties and one
+//! function to the `MenuItem` class. The class is built from a Rust member
+//! table, so every one of those members is added to that same table through
+//! the scope's native registry. The item flags live beside the member table
+//! and are keyed by the identity of each instance's Rust payload.
 //!
-//! `popupEx` is the reference's empty `TJS_S_OK` stub
-//! (`windowEx.cpp:1185-1188`), so it accepts its arguments and returns void;
-//! the bitmap properties report the reference's `BMT_BMP`/`BMT_SYS` values
-//! (`-1`/`0`).
-#![allow(unsafe_code)]
+//! `popupEx` accepts its arguments and returns void; the bitmap properties
+//! report `-1` for a stored bitmap object and `0` for every other state.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use tjs::{
-    NativeInstanceMembers, NativeObjThisMethodDef, NativeObjThisPropertyDef, NativePropertyDef,
-    NativeStaticMembers, Tjs2Engine, Value,
-};
+use tjs::ObjectError;
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::variant::Variant;
 
-use crate::CompatCtx;
-use crate::CompatError;
 use crate::collections::Map;
-use crate::native_util::{report_error, set_int, set_void};
-
-use super::util::{as_bool, int_property_getter, is_object, resolve};
+use crate::native_util::services;
+use crate::natives::tjsnum::tjs_string_to_integer;
+use crate::{CompatCtx, CompatError};
 
 /// Per-binding `MenuItem` plugin state.
 #[derive(Default)]
-pub(crate) struct MenuItemExState {
-    flags: Map<usize, super::util::Tokened<ItemFlags>>,
-    /// Identity-token counter; see [`super::util::sync_object_state`].
-    next_token: i64,
+struct MenuItemExState {
+    /// One flags set per live instance payload.
+    flags: Map<usize, ItemFlags>,
 }
 
-/// The per-item flags `MenuItemEx` caches. `bmp_*` is `true` when the
-/// reference stored a bitmap object (`BMT_BMP`, read back as `-1`).
+/// The per-item flags `MenuItemEx` caches. `bmp_*` is `true` when a bitmap
+/// object was stored, which reads back as `-1`.
 #[derive(Default, Clone, Copy)]
 struct ItemFlags {
     right_justify: bool,
@@ -44,361 +40,142 @@ struct ItemFlags {
     bmp_unchecked: bool,
 }
 
-/// Borrow the flags that belong to `objthis`, syncing the per-object
-/// identity token first so a reused address starts from the constructor
-/// defaults (see [`super::util::sync_object_state`]).
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(message.into()))
+}
+
+/// A write to an instance property on the class object has no payload.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The address of the instance payload: one stable identity per item.
+fn key_of(payload: &dyn Any) -> usize {
+    payload as *const dyn Any as *const () as usize
+}
+
 fn with_flags<T>(
-    services: &crate::CompatServices,
-    engine: &Tjs2Engine,
-    objthis: *mut c_void,
+    state: &Rc<RefCell<MenuItemExState>>,
+    payload: &dyn Any,
     f: impl FnOnce(&mut ItemFlags) -> T,
-) -> Result<T, String> {
-    let key = objthis as usize;
-    let mut state = services.state::<MenuItemExState>();
-    let state = &mut *state;
-    super::util::sync_object_state(&mut state.flags, &mut state.next_token, engine, objthis)?;
-    let entry = state.flags.entry(key).or_default();
-    Ok(f(&mut entry.value))
+) -> T {
+    let key = key_of(payload);
+    let mut state = state.borrow_mut();
+    let flags = state.flags.entry(key).or_default();
+    f(flags)
 }
 
-// ---------------------------------------------------------------------------
-// popupEx
-// ---------------------------------------------------------------------------
-
-/// `MenuItem.popupEx(flags, x?, y?, hwnd?, rect?, menulist?)` — the reference
-/// body is an empty `TJS_S_OK` stub (`reference/cpp/plugins/windowEx.cpp:1185-1188`).
-/// Accept any arguments and return void.
-extern "C" fn menu_popup_ex(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "MenuItem.popupEx: compat context is not bound");
-    }
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// properties
-// ---------------------------------------------------------------------------
-
-extern "C" fn menu_right_justify_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "MenuItem.rightJustify: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let value = match with_flags(services, resolved.engine(), objthis, |flags| {
-        flags.right_justify
-    }) {
-        Ok(value) => value,
-        Err(error) => {
-            return report_error(out_error, &format!("MenuItem.rightJustify: {error}"));
+/// `!!value.AsInteger()`: reals truncate, strings parse a leading number,
+/// objects and octets raise the variant conversion error.
+fn as_bool(value: &Variant) -> Result<bool, ObjectError> {
+    let integer = match value {
+        Variant::Void => 0,
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Object(_) | Variant::Octet(_) => {
+            return Err(engine_error("cannot convert this value to an integer"));
         }
     };
-    set_int(out, i64::from(value));
-    0
+    Ok(integer != 0)
 }
 
-extern "C" fn menu_right_justify_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "MenuItem.rightJustify: compat context is not bound",
-        );
-    };
-    let truthy = if value.is_null() {
-        false
-    } else {
-        // `rj = !!v.AsInteger();` (`reference/cpp/plugins/windowEx.cpp:1084-1088`)
-        // with the `AsInteger` coercion rules of
-        // `reference/cpp/core/tjs2/tjsVariant.h:862-878`.
-        // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-        match as_bool(unsafe { &*value }) {
-            Ok(truthy) => truthy,
-            Err(error) => {
-                return report_error(out_error, &format!("MenuItem.rightJustify: {error}"));
-            }
-        }
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    if let Err(error) = with_flags(services, resolved.engine(), objthis, |flags| {
-        flags.right_justify = truthy
-    }) {
-        return report_error(out_error, &format!("MenuItem.rightJustify: {error}"));
+/// Every object-typed value, including `null`, selects a bitmap; the other
+/// value kinds select the system image.
+fn as_bitmap(value: &Variant) -> Result<bool, ObjectError> {
+    Ok(matches!(value, Variant::Object(_)))
+}
+
+/// One instance value member backed by a flag in the plugin's state.
+fn flag_property(
+    state: Rc<RefCell<MenuItemExState>>,
+    read: fn(&ItemFlags) -> bool,
+    write: fn(&mut ItemFlags, bool),
+    convert: fn(&Variant) -> Result<bool, ObjectError>,
+    render: fn(bool) -> i64,
+) -> MemberFn {
+    let get_state = Rc::clone(&state);
+    MemberFn::InstanceProperty {
+        get: Rc::new(move |payload: &dyn Any| {
+            let value = with_flags(&get_state, payload, |flags| read(flags));
+            Ok(Variant::Integer(render(value)))
+        }),
+        set: Some(Rc::new(move |payload: &mut dyn Any, value: &Variant| {
+            let value = convert(value)?;
+            with_flags(&state, payload, |flags| write(flags, value));
+            Ok(Variant::Void)
+        })),
+        write: class_only,
     }
-    0
 }
 
-extern "C" fn menu_bmp_item_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    bmp_get(engine, objthis, out, out_error, "bmpItem", |flags| {
-        flags.bmp_item
-    })
-}
-
-extern "C" fn menu_bmp_item_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    bmp_set(
-        engine,
-        objthis,
-        value,
-        out_error,
-        "bmpItem",
-        |flags, is_bitmap| flags.bmp_item = is_bitmap,
-    )
-}
-
-extern "C" fn menu_bmp_checked_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    bmp_get(engine, objthis, out, out_error, "bmpChecked", |flags| {
-        flags.bmp_checked
-    })
-}
-
-extern "C" fn menu_bmp_checked_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    bmp_set(
-        engine,
-        objthis,
-        value,
-        out_error,
-        "bmpChecked",
-        |flags, is_bitmap| flags.bmp_checked = is_bitmap,
-    )
-}
-
-extern "C" fn menu_bmp_unchecked_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    bmp_get(engine, objthis, out, out_error, "bmpUnchecked", |flags| {
-        flags.bmp_unchecked
-    })
-}
-
-extern "C" fn menu_bmp_unchecked_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    bmp_set(
-        engine,
-        objthis,
-        value,
-        out_error,
-        "bmpUnchecked",
-        |flags, is_bitmap| flags.bmp_unchecked = is_bitmap,
-    )
-}
-
-fn bmp_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    what: &str,
-    select: impl FnOnce(&ItemFlags) -> bool,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            &format!("MenuItem.{what}: compat context is not bound"),
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let is_bitmap = match with_flags(services, resolved.engine(), objthis, |flags| select(flags)) {
-        Ok(is_bitmap) => is_bitmap,
-        Err(error) => {
-            return report_error(out_error, &format!("MenuItem.{what}: {error}"));
-        }
-    };
-    // `BMT_BMP` reads back as -1, every other state as 0.
-    set_int(out, if is_bitmap { -1 } else { 0 });
-    0
-}
-
-fn bmp_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    what: &str,
-    select: impl FnOnce(&mut ItemFlags, bool),
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            &format!("MenuItem.{what}: compat context is not bound"),
-        );
-    };
-    let is_bitmap = if value.is_null() {
-        false
-    } else {
-        // SAFETY: the trampoline passes a valid value slot for the call.
-        let value = unsafe { &*value };
-        // `setBmpSelect` stores `BMT_BMP` for every object-typed value —
-        // including `null` (`tvtObject` with a null pointer,
-        // `reference/cpp/core/tjs2/tjsVariant.h:552-557`) — and `BMT_SYS`
-        // for void/integer/string (which read back as 0); reals fall
-        // through the switch and also read back as 0
-        // (`reference/cpp/plugins/windowEx.cpp:1113-1127`).
-        is_object(value) || value.ty == tjs::VAL_NULL
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    if let Err(error) = with_flags(services, resolved.engine(), objthis, |flags| {
-        select(flags, is_bitmap)
-    }) {
-        return report_error(out_error, &format!("MenuItem.{what}: {error}"));
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// static constants
-// ---------------------------------------------------------------------------
-
-int_property_getter!(bi_system_get, 1);
-int_property_getter!(bi_restore_get, 2);
-int_property_getter!(bi_minimize_get, 3);
-int_property_getter!(bi_close_get, 5);
-int_property_getter!(bi_close_disabled_get, 6);
-int_property_getter!(bi_minimize_disabled_get, 7);
-int_property_getter!(bi_popup_close_get, 8);
-int_property_getter!(bi_popup_restore_get, 9);
-int_property_getter!(bi_popup_maximize_get, 10);
-int_property_getter!(bi_popup_minimize_get, 11);
+/// Bitmap-menu constants, read from the class object.
+const BITMAP_CONSTANTS: &[(&str, i64)] = &[
+    ("biSystem", 1),
+    ("biRestore", 2),
+    ("biMinimize", 3),
+    ("biClose", 5),
+    ("biCloseDisabled", 6),
+    ("biMinimizeDisabled", 7),
+    ("biPopupClose", 8),
+    ("biPopupRestore", 9),
+    ("biPopupMaximize", 10),
+    ("biPopupMinimize", 11),
+];
 
 /// Register the `MenuItem` members added by `windowEx.dll`.
 pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "MenuItem",
-        methods: vec![NativeObjThisMethodDef {
-            name: "popupEx",
-            f: menu_popup_ex,
-        }],
-        properties: vec![
-            NativeObjThisPropertyDef {
-                name: "rightJustify",
-                get: Some(menu_right_justify_get),
-                set: Some(menu_right_justify_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "bmpItem",
-                get: Some(menu_bmp_item_get),
-                set: Some(menu_bmp_item_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "bmpChecked",
-                get: Some(menu_bmp_checked_get),
-                set: Some(menu_bmp_checked_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "bmpUnchecked",
-                get: Some(menu_bmp_unchecked_get),
-                set: Some(menu_bmp_unchecked_set),
-            },
-        ],
-    })?;
+    let globals = services(ctx).script_globals();
+    let state = Rc::new(RefCell::new(MenuItemExState::default()));
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "MenuItem", name, function).map_err(|error| {
+            CompatError::Register(format!("windowEx: could not add MenuItem.{name}: {error}"))
+        })
+    };
 
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "MenuItem",
-        methods: vec![],
-        properties: vec![
-            NativePropertyDef {
-                name: "biSystem",
-                get: Some(bi_system_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biRestore",
-                get: Some(bi_restore_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biMinimize",
-                get: Some(bi_minimize_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biClose",
-                get: Some(bi_close_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biCloseDisabled",
-                get: Some(bi_close_disabled_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biMinimizeDisabled",
-                get: Some(bi_minimize_disabled_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biPopupClose",
-                get: Some(bi_popup_close_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biPopupRestore",
-                get: Some(bi_popup_restore_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biPopupMaximize",
-                get: Some(bi_popup_maximize_get),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "biPopupMinimize",
-                get: Some(bi_popup_minimize_get),
-                set: None,
-            },
-        ],
-    })
+    add_member(
+        "popupEx",
+        native_seam::hidden_member(|_class, _arguments, _objthis| Ok(Variant::Void)),
+    )?;
+    add_member(
+        "rightJustify",
+        flag_property(
+            Rc::clone(&state),
+            |flags| flags.right_justify,
+            |flags, value| flags.right_justify = value,
+            as_bool,
+            i64::from,
+        ),
+    )?;
+    for (name, read, write) in [
+        (
+            "bmpItem",
+            (|flags: &ItemFlags| flags.bmp_item) as fn(&ItemFlags) -> bool,
+            (|flags: &mut ItemFlags, value| flags.bmp_item = value) as fn(&mut ItemFlags, bool),
+        ),
+        (
+            "bmpChecked",
+            |flags: &ItemFlags| flags.bmp_checked,
+            |flags: &mut ItemFlags, value| flags.bmp_checked = value,
+        ),
+        (
+            "bmpUnchecked",
+            |flags: &ItemFlags| flags.bmp_unchecked,
+            |flags: &mut ItemFlags, value| flags.bmp_unchecked = value,
+        ),
+    ] {
+        add_member(
+            name,
+            flag_property(Rc::clone(&state), read, write, as_bitmap, |value| {
+                if value { -1 } else { 0 }
+            }),
+        )?;
+    }
+    for &(name, value) in BITMAP_CONSTANTS {
+        add_member(
+            name,
+            native_seam::value(move |_class| Variant::Integer(value)),
+        )?;
+    }
+    Ok(())
 }

@@ -12,17 +12,15 @@
 
 #![deny(unsafe_code)]
 
-use std::rc::Rc;
-
 use crate::vm::codegen::context::ContextType;
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::codegen::{CodegenError, Generator};
 use crate::vm::parser::Commands;
 
 /// The generator is the commands the parser drives.
 impl Commands for Generator {
     /// The code of an expression that stands on its own.
-    fn create_expr_code(&mut self, node: &Rc<Node>) -> Result<(), CodegenError> {
+    fn create_expr_code(&mut self, node: NodeRef<'_>) -> Result<(), CodegenError> {
         Generator::create_expr_code(self, node)
     }
 
@@ -32,7 +30,7 @@ impl Commands for Generator {
     }
 
     /// A local variable of the context, with its first value.
-    fn init_local_variable(&mut self, name: &str, node: &Rc<Node>) -> Result<(), CodegenError> {
+    fn init_local_variable(&mut self, name: &str, node: NodeRef<'_>) -> Result<(), CodegenError> {
         Generator::init_local_variable(self, name, node)
     }
 
@@ -40,7 +38,7 @@ impl Commands for Generator {
     fn add_function_decl_arg(
         &mut self,
         name: &str,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), CodegenError> {
         Generator::add_function_decl_arg(self, name, node)
     }
@@ -56,7 +54,7 @@ impl Commands for Generator {
     }
 
     /// Opens a code context.
-    fn push_context(&mut self, name: Option<&[u16]>, kind: ContextType) -> usize {
+    fn push_context(&mut self, name: Option<&str>, kind: ContextType) -> usize {
         Generator::push_context(self, name, kind)
     }
 
@@ -71,7 +69,7 @@ impl Commands for Generator {
     }
 
     /// The code of the condition of an `if`.
-    fn create_if_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn create_if_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::create_if_expr_code(self, node)
     }
 
@@ -98,7 +96,7 @@ impl Commands for Generator {
     /// The code of the condition of a `while` loop.
     fn create_while_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         do_while: bool,
     ) -> Result<(), CodegenError> {
         Generator::create_while_expr_code(self, node, do_while)
@@ -115,12 +113,12 @@ impl Commands for Generator {
     }
 
     /// The code of the condition of a `for` loop.
-    fn create_for_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn create_for_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::create_for_expr_code(self, node)
     }
 
     /// The code of the third clause of a `for` loop.
-    fn set_for_third_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn set_for_third_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::set_for_third_expr_code(self, node)
     }
 
@@ -130,7 +128,7 @@ impl Commands for Generator {
     }
 
     /// Opens a `switch`.
-    fn enter_switch_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn enter_switch_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::enter_switch_code(self, node)
     }
 
@@ -140,12 +138,12 @@ impl Commands for Generator {
     }
 
     /// The code of a `case` or of a `default`.
-    fn process_case_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn process_case_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::process_case_code(self, node)
     }
 
     /// Opens a `with`.
-    fn enter_with_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn enter_with_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::enter_with_code(self, node)
     }
 
@@ -170,7 +168,7 @@ impl Commands for Generator {
     }
 
     /// The code of a `throw`.
-    fn process_throw_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn process_throw_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::process_throw_code(self, node)
     }
 
@@ -190,14 +188,14 @@ impl Commands for Generator {
     }
 
     /// The code of a `return`.
-    fn return_from_func(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn return_from_func(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         Generator::return_from_func(self, node)
     }
 
     /// The code of the super class of a class.
     fn create_extends_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         hold: bool,
     ) -> Result<(), CodegenError> {
         Generator::create_extends_expr_code(self, node, hold)
@@ -225,7 +223,7 @@ impl Commands for Generator {
 /// through it.
 impl Commands for &mut Generator {
     /// The code of an expression that stands on its own.
-    fn create_expr_code(&mut self, node: &Rc<Node>) -> Result<(), CodegenError> {
+    fn create_expr_code(&mut self, node: NodeRef<'_>) -> Result<(), CodegenError> {
         (**self).create_expr_code(node)
     }
 
@@ -235,7 +233,7 @@ impl Commands for &mut Generator {
     }
 
     /// A local variable of the context, with its first value.
-    fn init_local_variable(&mut self, name: &str, node: &Rc<Node>) -> Result<(), CodegenError> {
+    fn init_local_variable(&mut self, name: &str, node: NodeRef<'_>) -> Result<(), CodegenError> {
         (**self).init_local_variable(name, node)
     }
 
@@ -243,7 +241,7 @@ impl Commands for &mut Generator {
     fn add_function_decl_arg(
         &mut self,
         name: &str,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), CodegenError> {
         (**self).add_function_decl_arg(name, node)
     }
@@ -259,7 +257,7 @@ impl Commands for &mut Generator {
     }
 
     /// Opens a code context.
-    fn push_context(&mut self, name: Option<&[u16]>, kind: ContextType) -> usize {
+    fn push_context(&mut self, name: Option<&str>, kind: ContextType) -> usize {
         (**self).push_context(name, kind)
     }
 
@@ -274,7 +272,7 @@ impl Commands for &mut Generator {
     }
 
     /// The code of the condition of an `if`.
-    fn create_if_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn create_if_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).create_if_expr_code(node)
     }
 
@@ -301,7 +299,7 @@ impl Commands for &mut Generator {
     /// The code of the condition of a `while` loop.
     fn create_while_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         do_while: bool,
     ) -> Result<(), CodegenError> {
         (**self).create_while_expr_code(node, do_while)
@@ -318,12 +316,12 @@ impl Commands for &mut Generator {
     }
 
     /// The code of the condition of a `for` loop.
-    fn create_for_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn create_for_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).create_for_expr_code(node)
     }
 
     /// The code of the third clause of a `for` loop.
-    fn set_for_third_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn set_for_third_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).set_for_third_expr_code(node)
     }
 
@@ -333,7 +331,7 @@ impl Commands for &mut Generator {
     }
 
     /// Opens a `switch`.
-    fn enter_switch_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn enter_switch_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).enter_switch_code(node)
     }
 
@@ -343,12 +341,12 @@ impl Commands for &mut Generator {
     }
 
     /// The code of a `case` or of a `default`.
-    fn process_case_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn process_case_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).process_case_code(node)
     }
 
     /// Opens a `with`.
-    fn enter_with_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn enter_with_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).enter_with_code(node)
     }
 
@@ -373,7 +371,7 @@ impl Commands for &mut Generator {
     }
 
     /// The code of a `throw`.
-    fn process_throw_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn process_throw_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).process_throw_code(node)
     }
 
@@ -393,14 +391,14 @@ impl Commands for &mut Generator {
     }
 
     /// The code of a `return`.
-    fn return_from_func(&mut self, node: Option<&Rc<Node>>) -> Result<(), CodegenError> {
+    fn return_from_func(&mut self, node: Option<NodeRef<'_>>) -> Result<(), CodegenError> {
         (**self).return_from_func(node)
     }
 
     /// The code of the super class of a class.
     fn create_extends_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         hold: bool,
     ) -> Result<(), CodegenError> {
         (**self).create_extends_expr_code(node, hold)

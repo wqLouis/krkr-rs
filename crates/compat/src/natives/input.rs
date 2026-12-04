@@ -53,19 +53,20 @@
 //! the L2 [`InputState`], through `Key`/`System`.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::InputState;
 use platform::{MouseButton, PhysicalKey, PlatformEvent};
-use tjs::{
-    NativeClassBuilder, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    NativeMethodDef, NativePropertyDef, TjsValue, VAL_OBJECT, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use crate::native_util::{args, report_error, set_bool, set_int, set_void};
+use crate::natives::tjsnum::tjs_string_to_integer;
 use crate::{CompatCtx, CompatError};
 
-use super::system::{resolve, set_string_out, value_as_bool, value_as_i64};
+use super::system::resolve;
 
 // ---------------------------------------------------------------------------
 // Mouse button indices (reference `enum tTVPMouseButton`, tvpinputdefs.h)
@@ -448,19 +449,6 @@ pub fn mouse_button(index: usize) -> Option<MouseButton> {
     }
 }
 
-/// Borrow the L2 input state attached to `ctx`'s services.
-///
-/// # Safety
-/// The caller must be inside a native callback for a bound engine whose
-/// services have the input state attached (the
-/// [`CompatServices::attach_input`](crate::CompatServices::attach_input)
-/// contract). The returned borrow is tied to `ctx` and never outlives the
-/// callback.
-unsafe fn input_state(ctx: &CompatCtx) -> Option<&InputState> {
-    // SAFETY: the caller upholds the attach contract.
-    unsafe { ctx.services().input().map(|ptr| &*ptr) }
-}
-
 /// Whether virtual-key `code` is held: mouse-button VKs resolve to the
 /// generic mouse state, [`VK_PADANY`] is true while any pad button is held.
 pub fn vk_pressed(state: &InputState, code: u32) -> bool {
@@ -601,37 +589,13 @@ impl crate::EventAdapter {
 // ---------------------------------------------------------------------------
 
 /// Declare the `Key.kXXX` constant table: `($rname, "kName", value)` where
-/// `$rname` is the property getter name, `"kName"` the TJS name and `value`
-/// the Windows virtual-key code. Generates the table, the [`key_code`]
-/// lookup and the property definitions from one source of truth.
+/// `$rname` names the constant and `value` is the Windows virtual-key code.
+/// Generates the table from one source of truth.
 macro_rules! key_code_table {
     ($(($rname:ident, $tjs:literal, $code:expr)),* $(,)?) => {
         /// The `Key` class key-code constants: TJS constant name → Windows
         /// virtual-key code, in declaration order.
         pub const KEY_CODE_TABLE: &[(&str, u32)] = &[ $(($tjs, $code)),* ];
-
-        /// Property definitions for every constant: get-only properties
-        /// returning the virtual-key code.
-        pub fn key_properties() -> Vec<NativePropertyDef> {
-            let mut props = Vec::with_capacity(KEY_CODE_TABLE.len());
-            $(
-                #[allow(non_snake_case)]
-                extern "C" fn $rname(
-                    _engine: *mut c_void,
-                    out: *mut Value,
-                    _out_error: *mut *mut c_char,
-                ) -> c_int {
-                    set_int(out, $code as i64);
-                    0
-                }
-                props.push(NativePropertyDef {
-                    name: $tjs,
-                    get: Some($rname),
-                    set: None,
-                });
-            )*
-            props
-        }
     };
 }
 
@@ -848,13 +812,13 @@ key_code_table! {
 }
 
 /// Coerce a TJS argument to a key code (negative/out-of-range never match).
-fn key_code_arg(v: &Value) -> u32 {
-    value_as_i64(v) as u32
+fn key_code_arg(v: &Variant) -> u32 {
+    loose_integer(v) as u32
 }
 
 /// Map a TJS argument to a TVP mouse-button index; `None` when out of range.
-fn button_index(v: &Value) -> Option<usize> {
-    let b = value_as_i64(v);
+fn button_index(v: &Variant) -> Option<usize> {
+    let b = loose_integer(v);
     if (0..MOUSE_BUTTONS as i64).contains(&b) {
         Some(b as usize)
     } else {
@@ -862,445 +826,550 @@ fn button_index(v: &Value) -> Option<usize> {
     }
 }
 
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The loose integer coercion the input members have always applied.
+fn loose_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// The loose boolean coercion the input members have always applied.
+fn loose_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) if closure.is_null() => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
+    }
+}
+
+/// The context a bound member call runs on.
+fn bound_ctx(engine: *mut c_void, member: &str) -> Result<CompatCtx, ObjectError> {
+    resolve(engine)
+        .map(|resolved| resolved.ctx())
+        .ok_or_else(|| engine_error(format!("{member}: compat context is not bound")))
+}
+
+/// The input state a bound member call reads.
+fn bound_input(engine: *mut c_void, member: &str) -> Result<&'static InputState, ObjectError> {
+    let ctx = bound_ctx(engine, member)?;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let ptr = unsafe { ctx.services() }
+        .input()
+        .ok_or_else(|| engine_error(format!("{member}: input state is not attached")))?;
+    // SAFETY: `attach_input` guarantees the pointer stays valid while the
+    // binding is installed.
+    Ok(unsafe { &*ptr })
+}
+
+/// The first argument of a member that requires one.
+fn require_argument<'a>(
+    arguments: &'a [Variant],
+    member: &str,
+) -> Result<&'a Variant, ObjectError> {
+    arguments
+        .first()
+        .ok_or_else(|| engine_error(format!("{member} requires 1 argument")))
+}
+
 // ---------------------------------------------------------------------------
 // `Mouse` natives
 // ---------------------------------------------------------------------------
 
-/// `Mouse.getCursorPos([obj])` → `"x,y"` string, or fills `obj.x`/`obj.y`
-/// and returns void.
-extern "C" fn native_get_cursor_pos(
+fn mouse_get_cursor_pos(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getCursorPos: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getCursorPos: input state is not attached");
-    };
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let input = bound_input(engine, "Mouse.getCursorPos")?;
     let (px, py) = input.pointer();
     let (x, y) = (px.round() as i32, py.round() as i32);
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let a = unsafe { args(argv, argc) };
-    if let Some(obj) = a.first().filter(|v| v.ty == VAL_OBJECT) {
-        let host = resolved.engine();
-        let Ok(id) = host.retain_object_arg(obj) else {
-            return report_error(out_error, "Mouse.getCursorPos: cannot retain object");
+    if let Some(Variant::Object(closure)) = arguments.first() {
+        let Some(receiver) = closure.object() else {
+            return Err(engine_error("Mouse.getCursorPos: cannot retain object"));
         };
-        let fill = host
-            .set_member(id.raw_id(), "x", &TjsValue::Integer(i64::from(x)))
-            .and_then(|()| host.set_member(id.raw_id(), "y", &TjsValue::Integer(i64::from(y))));
-        if let Err(e) = fill {
-            return report_error(out_error, &format!("Mouse.getCursorPos: {e}"));
+        for (name, coordinate) in [("x", x), ("y", y)] {
+            let name = TjsString::from(name);
+            receiver
+                .prop_set(
+                    &name,
+                    MemberFlags::ENSURE,
+                    &Variant::Integer(i64::from(coordinate)),
+                    Some(receiver.as_ref()),
+                )
+                .map_err(|error| engine_error(format!("Mouse.getCursorPos: {error}")))?;
         }
-        set_void(out);
+        Ok(Variant::Void)
     } else {
-        set_string_out(&ctx, out, &format!("{x},{y}"));
+        Ok(Variant::String(TjsString::from(format!("{x},{y}"))))
     }
-    0
 }
 
-/// `Mouse.getCursorX()` → int.
-extern "C" fn native_get_cursor_x(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getCursorX: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getCursorX: input state is not attached");
-    };
-    let x = input.pointer().0.round() as i32;
-    set_int(out, i64::from(x));
-    0
+fn mouse_get_cursor_x(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let input = bound_input(engine, "Mouse.getCursorX")?;
+    Ok(Variant::Integer(
+        i64::from(input.pointer().0.round() as i32),
+    ))
 }
 
-/// `Mouse.getCursorY()` → int.
-extern "C" fn native_get_cursor_y(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getCursorY: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getCursorY: input state is not attached");
-    };
-    let y = input.pointer().1.round() as i32;
-    set_int(out, i64::from(y));
-    0
+fn mouse_get_cursor_y(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let input = bound_input(engine, "Mouse.getCursorY")?;
+    Ok(Variant::Integer(
+        i64::from(input.pointer().1.round() as i32),
+    ))
 }
 
-/// `Mouse.setCursorPos(x, y)` → void.
-extern "C" fn native_set_cursor_pos(
+fn mouse_set_cursor_pos(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Mouse.setCursorPos requires 2 arguments");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.setCursorPos: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let read = || engine_error("Mouse.setCursorPos requires 2 arguments");
+    let x = arguments.first().ok_or_else(read)?;
+    let y = arguments.get(1).ok_or_else(read)?;
+    let ctx = bound_ctx(engine, "Mouse.setCursorPos")?;
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(ptr) = (unsafe { ctx.services() }).input() else {
-        return report_error(out_error, "Mouse.setCursorPos: input state is not attached");
-    };
+    let ptr = unsafe { ctx.services() }
+        .input()
+        .ok_or_else(|| engine_error("Mouse.setCursorPos: input state is not attached"))?;
     // SAFETY: `attach_input` guarantees the pointer stays valid for the
     // binding's lifetime.
-    unsafe { &mut *ptr }.warp_pointer(x as f32, y as f32);
-    set_void(out);
-    0
+    let input = unsafe { &mut *ptr };
+    input.warp_pointer(
+        loose_integer(x) as i32 as f32,
+        loose_integer(y) as i32 as f32,
+    );
+    Ok(Variant::Void)
 }
 
-/// `Mouse.getWheelRot()` → int (the classic vertical Y wheel).
-extern "C" fn native_get_wheel_rot(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getWheelRot: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getWheelRot: input state is not attached");
-    };
-    let y = input.wheel().round() as i32;
-    set_int(out, i64::from(y));
-    0
+fn mouse_get_wheel_rot(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let input = bound_input(engine, "Mouse.getWheelRot")?;
+    Ok(Variant::Integer(i64::from(input.wheel().round() as i32)))
 }
 
-/// `Mouse.getWheelRotX()` → int.
-extern "C" fn native_get_wheel_rot_x(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getWheelRotX: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(_input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getWheelRotX: input state is not attached");
-    };
-    // The generic wheel is vertical-only; the X axis is always zero.
-    set_int(out, 0);
-    0
+fn mouse_get_wheel_rot_x(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    bound_input(engine, "Mouse.getWheelRotX")?;
+    Ok(Variant::Integer(0))
 }
 
-/// `Mouse.getWheelRotY()` → int.
-extern "C" fn native_get_wheel_rot_y(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getWheelRotY: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getWheelRotY: input state is not attached");
-    };
-    let y = input.wheel().round() as i32;
-    set_int(out, i64::from(y));
-    0
+fn mouse_get_wheel_rot_y(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let input = bound_input(engine, "Mouse.getWheelRotY")?;
+    Ok(Variant::Integer(i64::from(input.wheel().round() as i32)))
 }
 
-/// `Mouse.getWheelRotZ()` → int.
-extern "C" fn native_get_wheel_rot_z(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getWheelRotZ: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(_input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getWheelRotZ: input state is not attached");
-    };
-    // The generic wheel is vertical-only; the Z axis is always zero.
-    set_int(out, 0);
-    0
+fn mouse_get_wheel_rot_z(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    bound_input(engine, "Mouse.getWheelRotZ")?;
+    Ok(Variant::Integer(0))
 }
 
-/// `Mouse.isVisible()` → bool.
-extern "C" fn native_is_visible(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.isVisible: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.isVisible: input state is not attached");
-    };
-    set_bool(out, input.pointer_visible);
-    0
+fn mouse_is_visible(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let input = bound_input(engine, "Mouse.isVisible")?;
+    Ok(Variant::Integer(i64::from(input.pointer_visible)))
 }
 
-/// `Mouse.setVisible(visible)` → void.
-extern "C" fn native_set_visible(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Mouse.setVisible requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.setVisible: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let visible = value_as_bool(&unsafe { args(argv, argc) }[0]);
+fn mouse_set_visible(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Mouse.setVisible")?;
+    let visible = loose_bool(value);
+    let ctx = bound_ctx(engine, "Mouse.setVisible")?;
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(ptr) = (unsafe { ctx.services() }).input() else {
-        return report_error(out_error, "Mouse.setVisible: input state is not attached");
-    };
+    let ptr = unsafe { ctx.services() }
+        .input()
+        .ok_or_else(|| engine_error("Mouse.setVisible: input state is not attached"))?;
     // SAFETY: `attach_input` guarantees the pointer stays valid.
     unsafe { &mut *ptr }.pointer_visible = visible;
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-/// `Mouse.getPressed(button)` → bool.
-extern "C" fn native_get_pressed(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Mouse.getPressed requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getPressed: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getPressed: input state is not attached");
-    };
-    let pressed = button_index(&a[0])
+fn mouse_get_pressed(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Mouse.getPressed")?;
+    let input = bound_input(engine, "Mouse.getPressed")?;
+    let pressed = button_index(value)
         .and_then(mouse_button)
         .is_some_and(|button| input.is_button_down(button));
-    set_bool(out, pressed);
-    0
+    Ok(Variant::Integer(i64::from(pressed)))
 }
 
-/// `Mouse.getReleased(button)` → bool.
-extern "C" fn native_get_released(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Mouse.getReleased requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getReleased: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getReleased: input state is not attached");
-    };
-    let released = button_index(&a[0])
+fn mouse_get_released(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Mouse.getReleased")?;
+    let input = bound_input(engine, "Mouse.getReleased")?;
+    let released = button_index(value)
         .and_then(mouse_button)
         .is_some_and(|button| input.is_button_released(button));
-    set_bool(out, released);
-    0
+    Ok(Variant::Integer(i64::from(released)))
 }
 
-/// `Mouse.getRepeat(button)` → int.
-extern "C" fn native_get_repeat(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Mouse.getRepeat requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Mouse.getRepeat: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Mouse.getRepeat: input state is not attached");
-    };
-    let repeat = button_index(&a[0])
+fn mouse_get_repeat(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Mouse.getRepeat")?;
+    let input = bound_input(engine, "Mouse.getRepeat")?;
+    let repeat = button_index(value)
         .and_then(mouse_button)
         .map_or(0, |button| input.button_hold_frames(button));
-    set_int(out, i64::from(repeat));
-    0
+    Ok(Variant::Integer(i64::from(repeat)))
 }
 
-/// `Mouse.getClickCount(button)` → int.
-extern "C" fn native_get_click_count(
+fn mouse_get_click_count(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Mouse.getClickCount requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Mouse.getClickCount: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(
-            out_error,
-            "Mouse.getClickCount: input state is not attached",
-        );
-    };
-    let count = button_index(&a[0]).map_or(0, |index| mouse_click_count(input, index));
-    set_int(out, i64::from(count));
-    0
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Mouse.getClickCount")?;
+    let input = bound_input(engine, "Mouse.getClickCount")?;
+    let count = button_index(value).map_or(0, |index| mouse_click_count(input, index));
+    Ok(Variant::Integer(i64::from(count)))
+}
+
+/// The one class object and member table the `Mouse` class publishes.
+fn mouse_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "getCursorPos",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_get_cursor_pos(engine, arguments)
+            }),
+        ),
+        (
+            "getCursorX",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_get_cursor_x(engine)
+            }),
+        ),
+        (
+            "getCursorY",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_get_cursor_y(engine)
+            }),
+        ),
+        (
+            "setCursorPos",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_set_cursor_pos(engine, arguments)
+            }),
+        ),
+        (
+            "getWheelRot",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_get_wheel_rot(engine)
+            }),
+        ),
+        (
+            "getWheelRotX",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_get_wheel_rot_x(engine)
+            }),
+        ),
+        (
+            "getWheelRotY",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_get_wheel_rot_y(engine)
+            }),
+        ),
+        (
+            "getWheelRotZ",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_get_wheel_rot_z(engine)
+            }),
+        ),
+        (
+            "isVisible",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                mouse_is_visible(engine)
+            }),
+        ),
+        (
+            "setVisible",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_set_visible(engine, arguments)
+            }),
+        ),
+        (
+            "getPressed",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_get_pressed(engine, arguments)
+            }),
+        ),
+        (
+            "getReleased",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_get_released(engine, arguments)
+            }),
+        ),
+        (
+            "getRepeat",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_get_repeat(engine, arguments)
+            }),
+        ),
+        (
+            "getClickCount",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                mouse_get_click_count(engine, arguments)
+            }),
+        ),
+    ];
+    NativeClass::new("Mouse", Rc::new(()), table, None)
 }
 
 // ---------------------------------------------------------------------------
 // `Key` natives
 // ---------------------------------------------------------------------------
 
-/// `Key.getPressed(code)` → bool.
-extern "C" fn native_key_get_pressed(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Key.getPressed requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Key.getPressed: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let code = key_code_arg(&unsafe { args(argv, argc) }[0]);
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Key.getPressed: input state is not attached");
-    };
-    set_bool(out, vk_pressed(input, code));
-    0
+fn key_get_pressed(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Key.getPressed")?;
+    let input = bound_input(engine, "Key.getPressed")?;
+    Ok(Variant::Integer(i64::from(vk_pressed(
+        input,
+        key_code_arg(value),
+    ))))
 }
 
-/// `Key.getReleased(code)` → bool.
-extern "C" fn native_key_get_released(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Key.getReleased requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Key.getReleased: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let code = key_code_arg(&unsafe { args(argv, argc) }[0]);
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Key.getReleased: input state is not attached");
-    };
-    set_bool(out, vk_released(input, code));
-    0
+fn key_get_released(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Key.getReleased")?;
+    let input = bound_input(engine, "Key.getReleased")?;
+    Ok(Variant::Integer(i64::from(vk_released(
+        input,
+        key_code_arg(value),
+    ))))
 }
 
-/// `Key.getRepeat(code)` → int.
-extern "C" fn native_key_get_repeat(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Key.getRepeat requires 1 argument");
-    }
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Key.getRepeat: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let code = key_code_arg(&unsafe { args(argv, argc) }[0]);
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let Some(input) = (unsafe { input_state(&ctx) }) else {
-        return report_error(out_error, "Key.getRepeat: input state is not attached");
-    };
-    set_int(out, i64::from(vk_repeat(input, code)));
-    0
+fn key_get_repeat(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let value = require_argument(arguments, "Key.getRepeat")?;
+    let input = bound_input(engine, "Key.getRepeat")?;
+    Ok(Variant::Integer(i64::from(vk_repeat(
+        input,
+        key_code_arg(value),
+    ))))
+}
+
+/// The constant member named by the key-code table.
+fn key_code_member(name: &'static str) -> MemberFn {
+    let (_, code) = KEY_CODE_TABLE
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .expect("the member table names a declared key constant");
+    let code = *code;
+    native_seam::value(move |_class| Variant::Integer(i64::from(code)))
+}
+
+/// The one class object and member table the `Key` class publishes.
+fn key_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("kLButton", key_code_member("kLButton")),
+        ("kRButton", key_code_member("kRButton")),
+        ("kCancel", key_code_member("kCancel")),
+        ("kMButton", key_code_member("kMButton")),
+        ("kXButton1", key_code_member("kXButton1")),
+        ("kXButton2", key_code_member("kXButton2")),
+        ("kBack", key_code_member("kBack")),
+        ("kTab", key_code_member("kTab")),
+        ("kClear", key_code_member("kClear")),
+        ("kReturn", key_code_member("kReturn")),
+        ("kShift", key_code_member("kShift")),
+        ("kControl", key_code_member("kControl")),
+        ("kMenu", key_code_member("kMenu")),
+        ("kPause", key_code_member("kPause")),
+        ("kCapital", key_code_member("kCapital")),
+        ("kKana", key_code_member("kKana")),
+        ("kHangul", key_code_member("kHangul")),
+        ("kJunja", key_code_member("kJunja")),
+        ("kFinal", key_code_member("kFinal")),
+        ("kHanja", key_code_member("kHanja")),
+        ("kKanji", key_code_member("kKanji")),
+        ("kEscape", key_code_member("kEscape")),
+        ("kConvert", key_code_member("kConvert")),
+        ("kNonConvert", key_code_member("kNonConvert")),
+        ("kAccept", key_code_member("kAccept")),
+        ("kModeChange", key_code_member("kModeChange")),
+        ("kSpace", key_code_member("kSpace")),
+        ("kPrior", key_code_member("kPrior")),
+        ("kNext", key_code_member("kNext")),
+        ("kEnd", key_code_member("kEnd")),
+        ("kHome", key_code_member("kHome")),
+        ("kLeft", key_code_member("kLeft")),
+        ("kUp", key_code_member("kUp")),
+        ("kRight", key_code_member("kRight")),
+        ("kDown", key_code_member("kDown")),
+        ("kSelect", key_code_member("kSelect")),
+        ("kPrint", key_code_member("kPrint")),
+        ("kExecute", key_code_member("kExecute")),
+        ("kSnapshot", key_code_member("kSnapshot")),
+        ("kInsert", key_code_member("kInsert")),
+        ("kDelete", key_code_member("kDelete")),
+        ("kHelp", key_code_member("kHelp")),
+        ("k0", key_code_member("k0")),
+        ("k1", key_code_member("k1")),
+        ("k2", key_code_member("k2")),
+        ("k3", key_code_member("k3")),
+        ("k4", key_code_member("k4")),
+        ("k5", key_code_member("k5")),
+        ("k6", key_code_member("k6")),
+        ("k7", key_code_member("k7")),
+        ("k8", key_code_member("k8")),
+        ("k9", key_code_member("k9")),
+        ("kA", key_code_member("kA")),
+        ("kB", key_code_member("kB")),
+        ("kC", key_code_member("kC")),
+        ("kD", key_code_member("kD")),
+        ("kE", key_code_member("kE")),
+        ("kF", key_code_member("kF")),
+        ("kG", key_code_member("kG")),
+        ("kH", key_code_member("kH")),
+        ("kI", key_code_member("kI")),
+        ("kJ", key_code_member("kJ")),
+        ("kK", key_code_member("kK")),
+        ("kL", key_code_member("kL")),
+        ("kM", key_code_member("kM")),
+        ("kN", key_code_member("kN")),
+        ("kO", key_code_member("kO")),
+        ("kP", key_code_member("kP")),
+        ("kQ", key_code_member("kQ")),
+        ("kR", key_code_member("kR")),
+        ("kS", key_code_member("kS")),
+        ("kT", key_code_member("kT")),
+        ("kU", key_code_member("kU")),
+        ("kV", key_code_member("kV")),
+        ("kW", key_code_member("kW")),
+        ("kX", key_code_member("kX")),
+        ("kY", key_code_member("kY")),
+        ("kZ", key_code_member("kZ")),
+        ("kLWin", key_code_member("kLWin")),
+        ("kRWin", key_code_member("kRWin")),
+        ("kApps", key_code_member("kApps")),
+        ("kSleep", key_code_member("kSleep")),
+        ("kNumPad0", key_code_member("kNumPad0")),
+        ("kNumPad1", key_code_member("kNumPad1")),
+        ("kNumPad2", key_code_member("kNumPad2")),
+        ("kNumPad3", key_code_member("kNumPad3")),
+        ("kNumPad4", key_code_member("kNumPad4")),
+        ("kNumPad5", key_code_member("kNumPad5")),
+        ("kNumPad6", key_code_member("kNumPad6")),
+        ("kNumPad7", key_code_member("kNumPad7")),
+        ("kNumPad8", key_code_member("kNumPad8")),
+        ("kNumPad9", key_code_member("kNumPad9")),
+        ("kMultiply", key_code_member("kMultiply")),
+        ("kAdd", key_code_member("kAdd")),
+        ("kSeparator", key_code_member("kSeparator")),
+        ("kSubtract", key_code_member("kSubtract")),
+        ("kDecimal", key_code_member("kDecimal")),
+        ("kDivide", key_code_member("kDivide")),
+        ("kF1", key_code_member("kF1")),
+        ("kF2", key_code_member("kF2")),
+        ("kF3", key_code_member("kF3")),
+        ("kF4", key_code_member("kF4")),
+        ("kF5", key_code_member("kF5")),
+        ("kF6", key_code_member("kF6")),
+        ("kF7", key_code_member("kF7")),
+        ("kF8", key_code_member("kF8")),
+        ("kF9", key_code_member("kF9")),
+        ("kF10", key_code_member("kF10")),
+        ("kF11", key_code_member("kF11")),
+        ("kF12", key_code_member("kF12")),
+        ("kF13", key_code_member("kF13")),
+        ("kF14", key_code_member("kF14")),
+        ("kF15", key_code_member("kF15")),
+        ("kF16", key_code_member("kF16")),
+        ("kF17", key_code_member("kF17")),
+        ("kF18", key_code_member("kF18")),
+        ("kF19", key_code_member("kF19")),
+        ("kF20", key_code_member("kF20")),
+        ("kF21", key_code_member("kF21")),
+        ("kF22", key_code_member("kF22")),
+        ("kF23", key_code_member("kF23")),
+        ("kF24", key_code_member("kF24")),
+        ("kNumLock", key_code_member("kNumLock")),
+        ("kScroll", key_code_member("kScroll")),
+        ("kLShift", key_code_member("kLShift")),
+        ("kRShift", key_code_member("kRShift")),
+        ("kLControl", key_code_member("kLControl")),
+        ("kRControl", key_code_member("kRControl")),
+        ("kLMenu", key_code_member("kLMenu")),
+        ("kRMenu", key_code_member("kRMenu")),
+        ("kBrowserBack", key_code_member("kBrowserBack")),
+        ("kBrowserForward", key_code_member("kBrowserForward")),
+        ("kBrowserRefresh", key_code_member("kBrowserRefresh")),
+        ("kBrowserStop", key_code_member("kBrowserStop")),
+        ("kBrowserSearch", key_code_member("kBrowserSearch")),
+        ("kBrowserFavorites", key_code_member("kBrowserFavorites")),
+        ("kBrowserHome", key_code_member("kBrowserHome")),
+        ("kVolumeMute", key_code_member("kVolumeMute")),
+        ("kVolumeDown", key_code_member("kVolumeDown")),
+        ("kVolumeUp", key_code_member("kVolumeUp")),
+        ("kMediaNextTrack", key_code_member("kMediaNextTrack")),
+        ("kMediaPrevTrack", key_code_member("kMediaPrevTrack")),
+        ("kMediaStop", key_code_member("kMediaStop")),
+        ("kMediaPlayPause", key_code_member("kMediaPlayPause")),
+        ("kLaunchMail", key_code_member("kLaunchMail")),
+        ("kLaunchMediaSelect", key_code_member("kLaunchMediaSelect")),
+        ("kLaunchApp1", key_code_member("kLaunchApp1")),
+        ("kLaunchApp2", key_code_member("kLaunchApp2")),
+        ("kOEM1", key_code_member("kOEM1")),
+        ("kOEMPlus", key_code_member("kOEMPlus")),
+        ("kOEMComma", key_code_member("kOEMComma")),
+        ("kOEMMinus", key_code_member("kOEMMinus")),
+        ("kOEMPeriod", key_code_member("kOEMPeriod")),
+        ("kOEM2", key_code_member("kOEM2")),
+        ("kOEM3", key_code_member("kOEM3")),
+        ("kOEM4", key_code_member("kOEM4")),
+        ("kOEM5", key_code_member("kOEM5")),
+        ("kOEM6", key_code_member("kOEM6")),
+        ("kOEM7", key_code_member("kOEM7")),
+        ("kOEM8", key_code_member("kOEM8")),
+        ("kPadLeft", key_code_member("kPadLeft")),
+        ("kPadUp", key_code_member("kPadUp")),
+        ("kPadRight", key_code_member("kPadRight")),
+        ("kPadDown", key_code_member("kPadDown")),
+        ("kPad1", key_code_member("kPad1")),
+        ("kPad2", key_code_member("kPad2")),
+        ("kPad3", key_code_member("kPad3")),
+        ("kPad4", key_code_member("kPad4")),
+        ("kPad5", key_code_member("kPad5")),
+        ("kPad6", key_code_member("kPad6")),
+        ("kPad7", key_code_member("kPad7")),
+        ("kPad8", key_code_member("kPad8")),
+        ("kPad9", key_code_member("kPad9")),
+        ("kPad10", key_code_member("kPad10")),
+        ("kPadAny", key_code_member("kPadAny")),
+        ("kProcessKey", key_code_member("kProcessKey")),
+        ("kAttn", key_code_member("kAttn")),
+        ("kCrsel", key_code_member("kCrsel")),
+        ("kExsel", key_code_member("kExsel")),
+        ("kEreof", key_code_member("kEreof")),
+        ("kPlay", key_code_member("kPlay")),
+        ("kZoom", key_code_member("kZoom")),
+        ("kNoName", key_code_member("kNoName")),
+        ("kPa1", key_code_member("kPa1")),
+        ("kOEMClear", key_code_member("kOEMClear")),
+        (
+            "getPressed",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                key_get_pressed(engine, arguments)
+            }),
+        ),
+        (
+            "getReleased",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                key_get_released(engine, arguments)
+            }),
+        ),
+        (
+            "getRepeat",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                key_get_repeat(engine, arguments)
+            }),
+        ),
+    ];
+    NativeClass::new("Key", Rc::new(()), table, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,11 +1377,6 @@ extern "C" fn native_key_get_repeat(
 // ---------------------------------------------------------------------------
 
 /// Per-object `Pad` payload: the reference's fixed, read-only values.
-///
-/// The reference `tTJSNI_Pad` delegates to a native editor form; the port owns
-/// the (default) values on the instance so a host editor backend can
-/// replace them without changing the script surface. There is no process
-/// global.
 struct PadState {
     text: String,
     file_name: String,
@@ -1341,7 +1405,7 @@ struct PadState {
 }
 
 impl Default for PadState {
-    /// The reference `Pad` defaults (`PadIntf.cpp`).
+    /// The values a new `Pad` instance starts with.
     fn default() -> Self {
         Self {
             text: String::new(),
@@ -1372,266 +1436,92 @@ impl Default for PadState {
     }
 }
 
-/// Borrow the `Pad` payload for the object a callback was invoked on.
-///
-/// # Safety
-/// `instance` must be the live payload the VM passed to the callback; the
-/// dispatcher only routes `Pad` member access to a `Pad` instance.
-unsafe fn pad_state(instance: *mut c_void) -> &'static PadState {
-    // SAFETY: the caller upholds the live-payload contract.
-    unsafe { &*(instance as *const PadState) }
+/// One member of the `Pad` table.
+type PadMember = (&'static str, MemberFn);
+
+/// The write every `Pad` property accepts and ignores.
+fn ignored_set() -> fn(&mut PadState, &Variant) -> Result<Variant, ObjectError> {
+    |_state, _value| Ok(Variant::Void)
 }
 
-extern "C" fn pad_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(PadState::default())) as *mut c_void
+fn pad_text(field: fn(&PadState) -> &str) -> MemberFn {
+    native_seam::property(
+        move |state: &PadState| Ok(Variant::String(TjsString::from(field(state)))),
+        Some(ignored_set()),
+        class_only,
+    )
 }
 
-extern "C" fn pad_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if !instance.is_null() {
-        // SAFETY: `instance` came from `pad_create` and is released once.
-        drop(unsafe { Box::from_raw(instance as *mut PadState) });
-    }
+fn pad_integer(field: fn(&PadState) -> i64) -> MemberFn {
+    native_seam::property(
+        move |state: &PadState| Ok(Variant::Integer(field(state))),
+        Some(ignored_set()),
+        class_only,
+    )
 }
 
-/// `new Pad()` constructor: the payload already holds the reference defaults.
-extern "C" fn pad_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
+fn pad_bool(field: fn(&PadState) -> bool) -> MemberFn {
+    native_seam::property(
+        move |state: &PadState| Ok(Variant::Integer(i64::from(field(state)))),
+        Some(ignored_set()),
+        class_only,
+    )
 }
 
-/// The reference accepts and ignores writes to every `Pad` property.
-extern "C" fn pad_noop_set(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    0
-}
-
-/// Generate a string `Pad` getter reading its per-object field.
-macro_rules! pad_get_str {
-    ($getter:ident, $field:ident, $name:literal) => {
-        extern "C" fn $getter(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let Some(resolved) = resolve(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("Pad.", $name, ": compat context is not bound"),
-                );
-            };
-            let ctx = resolved.ctx();
-            // SAFETY: `instance` is the live `PadState` payload the VM passed to this getter, and the borrow is used only within the call.
-            let state = unsafe { pad_state(instance) };
-            set_string_out(&ctx, out, &state.$field);
-            0
-        }
-    };
-}
-
-/// Generate an integer `Pad` getter reading its per-object field.
-macro_rules! pad_get_int {
-    ($getter:ident, $field:ident) => {
-        extern "C" fn $getter(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live `PadState` payload the VM passed to this getter, and the borrow is used only within the call.
-            let state = unsafe { pad_state(instance) };
-            set_int(out, state.$field);
-            0
-        }
-    };
-}
-
-/// Generate a boolean `Pad` getter reading its per-object field.
-macro_rules! pad_get_bool {
-    ($getter:ident, $field:ident) => {
-        extern "C" fn $getter(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live `PadState` payload the VM passed to this getter, and the borrow is used only within the call.
-            let state = unsafe { pad_state(instance) };
-            set_bool(out, state.$field);
-            0
-        }
-    };
-}
-
-pad_get_str!(pad_get_text, text, "text");
-pad_get_str!(pad_get_file_name, file_name, "fileName");
-pad_get_int!(pad_get_color, color);
-pad_get_bool!(pad_get_visible, visible);
-pad_get_str!(pad_get_title, title, "title");
-pad_get_int!(pad_get_font_color, font_color);
-pad_get_int!(pad_get_font_height, font_height);
-pad_get_int!(pad_get_font_size, font_size);
-pad_get_bool!(pad_get_font_bold, font_bold);
-pad_get_bool!(pad_get_font_italic, font_italic);
-pad_get_bool!(pad_get_font_underline, font_underline);
-pad_get_bool!(pad_get_font_strike_out, font_strike_out);
-pad_get_str!(pad_get_font_face, font_face, "fontFace");
-pad_get_bool!(pad_get_read_only, read_only);
-pad_get_bool!(pad_get_word_wrap, word_wrap);
-pad_get_int!(pad_get_opacity, opacity);
-pad_get_bool!(pad_get_show_status_bar, show_status_bar);
-pad_get_bool!(pad_get_show_scroll_bars, show_scroll_bars);
-pad_get_str!(pad_get_status_text, status_text, "statusText");
-pad_get_int!(pad_get_border_style, border_style);
-pad_get_int!(pad_get_width, width);
-pad_get_int!(pad_get_height, height);
-pad_get_int!(pad_get_top, top);
-pad_get_int!(pad_get_left, left);
-
-/// The `Pad` instance property list.
-///
-/// Written as explicit [`NativeInstancePropertyDef`] literals (rather than a
-/// helper closure) so `scripts/native_parity.py` can see every member; the
-/// order matches the reference `PadIntf.cpp`.
-fn pad_properties() -> Vec<NativeInstancePropertyDef> {
-    vec![
-        NativeInstancePropertyDef {
-            name: "text",
-            get: Some(pad_get_text),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fileName",
-            get: Some(pad_get_file_name),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "color",
-            get: Some(pad_get_color),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "visible",
-            get: Some(pad_get_visible),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "title",
-            get: Some(pad_get_title),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontColor",
-            get: Some(pad_get_font_color),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontHeight",
-            get: Some(pad_get_font_height),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontSize",
-            get: Some(pad_get_font_size),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontBold",
-            get: Some(pad_get_font_bold),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontItalic",
-            get: Some(pad_get_font_italic),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontUnderline",
-            get: Some(pad_get_font_underline),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontStrikeOut",
-            get: Some(pad_get_font_strike_out),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "fontFace",
-            get: Some(pad_get_font_face),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "readOnly",
-            get: Some(pad_get_read_only),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "wordWrap",
-            get: Some(pad_get_word_wrap),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "opacity",
-            get: Some(pad_get_opacity),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "showStatusBar",
-            get: Some(pad_get_show_status_bar),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "showScrollBars",
-            get: Some(pad_get_show_scroll_bars),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "statusText",
-            get: Some(pad_get_status_text),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "borderStyle",
-            get: Some(pad_get_border_style),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "width",
-            get: Some(pad_get_width),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "height",
-            get: Some(pad_get_height),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "top",
-            get: Some(pad_get_top),
-            set: Some(pad_noop_set),
-        },
-        NativeInstancePropertyDef {
-            name: "left",
-            get: Some(pad_get_left),
-            set: Some(pad_noop_set),
-        },
-    ]
+/// The one class object and member table the `Pad` class publishes.
+fn pad_class() -> Rc<NativeClass> {
+    let table: Vec<PadMember> = vec![
+        (
+            "Pad",
+            native_seam::instance(|_state: &mut PadState, _arguments, _objthis| Ok(Variant::Void)),
+        ),
+        ("text", pad_text(|state| &state.text)),
+        ("fileName", pad_text(|state| &state.file_name)),
+        ("color", pad_integer(|state| state.color)),
+        ("visible", pad_bool(|state| state.visible)),
+        ("title", pad_text(|state| &state.title)),
+        ("fontColor", pad_integer(|state| state.font_color)),
+        ("fontHeight", pad_integer(|state| state.font_height)),
+        ("fontSize", pad_integer(|state| state.font_size)),
+        ("fontBold", pad_bool(|state| state.font_bold)),
+        ("fontItalic", pad_bool(|state| state.font_italic)),
+        ("fontUnderline", pad_bool(|state| state.font_underline)),
+        ("fontStrikeOut", pad_bool(|state| state.font_strike_out)),
+        ("fontFace", pad_text(|state| &state.font_face)),
+        ("readOnly", pad_bool(|state| state.read_only)),
+        ("wordWrap", pad_bool(|state| state.word_wrap)),
+        ("opacity", pad_integer(|state| state.opacity)),
+        ("showStatusBar", pad_bool(|state| state.show_status_bar)),
+        ("showScrollBars", pad_bool(|state| state.show_scroll_bars)),
+        ("statusText", pad_text(|state| &state.status_text)),
+        ("borderStyle", pad_integer(|state| state.border_style)),
+        ("width", pad_integer(|state| state.width)),
+        ("height", pad_integer(|state| state.height)),
+        ("top", pad_integer(|state| state.top)),
+        ("left", pad_integer(|state| state.left)),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "Pad",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, _arguments| {
+            let instance: Rc<dyn Dispatch> = NativeInstance::new(class, "Pad", PadState::default());
+            native_seam::class_named_constructor(class, &instance, |_arguments| {
+                Ok(PadState::default())
+            })?;
+            Ok(Variant::Object(Closure::bound(instance)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance: Rc<NativeInstance<PadState>> =
+            NativeInstance::new(class, "Pad", PadState::default());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,101 +1530,11 @@ fn pad_properties() -> Vec<NativeInstancePropertyDef> {
 
 /// Register the input classes: `Mouse`, `Key` and `Pad`.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_class(&NativeClassBuilder {
-        name: "Mouse",
-        methods: vec![
-            NativeMethodDef {
-                name: "getCursorPos",
-                f: native_get_cursor_pos,
-            },
-            NativeMethodDef {
-                name: "getCursorX",
-                f: native_get_cursor_x,
-            },
-            NativeMethodDef {
-                name: "getCursorY",
-                f: native_get_cursor_y,
-            },
-            NativeMethodDef {
-                name: "setCursorPos",
-                f: native_set_cursor_pos,
-            },
-            NativeMethodDef {
-                name: "getWheelRot",
-                f: native_get_wheel_rot,
-            },
-            NativeMethodDef {
-                name: "getWheelRotX",
-                f: native_get_wheel_rot_x,
-            },
-            NativeMethodDef {
-                name: "getWheelRotY",
-                f: native_get_wheel_rot_y,
-            },
-            NativeMethodDef {
-                name: "getWheelRotZ",
-                f: native_get_wheel_rot_z,
-            },
-            NativeMethodDef {
-                name: "isVisible",
-                f: native_is_visible,
-            },
-            NativeMethodDef {
-                name: "setVisible",
-                f: native_set_visible,
-            },
-            NativeMethodDef {
-                name: "getPressed",
-                f: native_get_pressed,
-            },
-            NativeMethodDef {
-                name: "getReleased",
-                f: native_get_released,
-            },
-            NativeMethodDef {
-                name: "getRepeat",
-                f: native_get_repeat,
-            },
-            NativeMethodDef {
-                name: "getClickCount",
-                f: native_get_click_count,
-            },
-        ],
-        properties: Vec::new(),
-    })?;
-
-    ctx.register_class(&NativeClassBuilder {
-        name: "Key",
-        methods: vec![
-            NativeMethodDef {
-                name: "getPressed",
-                f: native_key_get_pressed,
-            },
-            NativeMethodDef {
-                name: "getReleased",
-                f: native_key_get_released,
-            },
-            NativeMethodDef {
-                name: "getRepeat",
-                f: native_key_get_repeat,
-            },
-        ],
-        properties: key_properties(),
-    })?;
-
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Pad",
-        create: pad_create,
-        destroy: pad_destroy,
-        invalidate: None,
-        methods: vec![NativeInstanceMethodDef {
-            name: "Pad",
-            f: pad_ctor,
-        }],
-        properties: pad_properties(),
-    })?;
-
-    Ok(())
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(mouse_class(engine))?;
+    ctx.register_rust_class(key_class(engine))?;
+    ctx.register_rust_class(pad_class())
 }
 
 // ---------------------------------------------------------------------------

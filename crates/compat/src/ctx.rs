@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::ffi::c_char;
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use crate::engine_api::InputState;
 use crate::engine_api::TextEngine;
@@ -12,8 +13,8 @@ use crate::engine_api::{DecodePool, Scene, Storage};
 use crate::engine_api::{FrameClock, FrameTimeSource};
 use tjs::vm::runtime::bridge::SharedGlobals;
 use tjs::{
-    NativeClassBuilder, NativeInstanceBuilder, NativeInstanceMembers, NativeStaticMembers,
-    Tjs2Engine, Tjs2ValueId,
+    NativeClass, NativeClassBuilder, NativeInstanceBuilder, NativeInstanceMembers,
+    NativeStaticMembers, Tjs2Engine, Tjs2ValueId,
 };
 
 use crate::CompatError;
@@ -358,6 +359,19 @@ impl CompatCtx {
     pub unsafe fn services_mut(&mut self) -> &mut CompatServices {
         // SAFETY: the caller upholds the exclusivity contract above.
         unsafe { &mut *(self.services as *mut CompatServices) }
+    }
+
+    /// Register a class built by the Rust seam.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompatError::Register`] when the VM rejects the class — a
+    /// duplicate class name, for instance.
+    pub fn register_rust_class(&self, class: Rc<NativeClass>) -> Result<(), CompatError> {
+        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+        unsafe { self.engine() }
+            .register_rust_class(class)
+            .map_err(CompatError::Register)
     }
 
     /// Register a static native class, mapping the `tjs` error string

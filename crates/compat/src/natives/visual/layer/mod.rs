@@ -1,27 +1,30 @@
 //! The visual `Layer` native class.
 #![allow(unsafe_code)]
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void};
+use std::rc::{Rc, Weak};
 
 use crate::engine_api::InputState;
 use crate::engine_api::{LayerState, Rect, Scene};
 use api::blend::BlendMode;
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_OBJECT, VAL_REAL, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue, VAL_VOID, Value};
 
 use super::common::{
     DEFAULT_FONT_COLOR, DEFAULT_FONT_FACE, DEFAULT_FONT_HEIGHT, ObjectHandle, ObjectKind,
     VisualState, actual_color_bytes, argb_to_rgba, bound, duplicate_object, input_ref,
-    reparent_layer, resolve_object_id, scene_mut, scene_ref, set_object_out, set_retained_out,
-    set_visual_string_out,
+    register_seam_class, reparent_layer, scene_mut, scene_ref, set_visual_string_out,
 };
 use crate::collections::Map;
 use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::construct;
 use crate::natives::system::{value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 mod blend;
@@ -248,14 +251,16 @@ fn layer_has_content(scene: &Scene, id: u32) -> bool {
 }
 
 #[derive(Default)]
-struct LayerInst {
+pub(crate) struct LayerInst {
     id: Option<u32>,
     /// Set by the native constructor (`super.Layer(...)`). Before it runs the
     /// layer exists but is detached from its window and parent; `id` is
     /// already allocated so the reference's pre-`Construct` member writes
     /// land.
     attached: bool,
-    font_object: Option<DetachedValue>,
+    /// The cached `Font` wrapper. A member read of `font` hands the same
+    /// object back, so the cell is filled from behind a shared payload borrow.
+    font_object: RefCell<Option<DetachedValue>>,
     /// Reference `tTJSNI_BaseLayer::CursorX_Work` (`LayerIntf.cpp:347`): the
     /// pending X `SetCursorX` stores for the next `SetCursorY`.
     cursor_x_work: i32,
@@ -266,12 +271,199 @@ struct LayerInst {
     type_value: i64,
 }
 
+impl LayerInst {
+    /// The scene id the layer holds, once it is constructed.
+    ///
+    /// The scene record is created with the object and released with it, so
+    /// the id is the layer's identity for every L2 operation; a member a
+    /// plugin attaches to the class reads it here rather than resolving the
+    /// receiver again.
+    pub(crate) fn scene_id(&self) -> Option<u32> {
+        self.id
+    }
+}
+
 /// The scene id a `Layer` payload carries — the reader behind the VM's
 /// native-instance lookup (`native_instance_payload("Layer")`), replacing
 /// the removed `id`/`nativeId` script members for engine call sites.
 pub(super) fn layer_payload_id(payload: *mut c_void) -> Option<u32> {
     // SAFETY: `native_instance_payload("Layer")` only hands out Layer payloads.
     unsafe { &*(payload as *const LayerInst) }.id
+}
+
+/// The scene id in the payload of a `Layer` instance held by the runtime.
+pub(super) fn layer_seam_payload_id(payload: &dyn Any) -> Option<u32> {
+    // A member that hands its own object back as an argument is running with
+    // this payload borrowed; it has no id to offer from here, and the member
+    // reports the argument it cannot use.
+    payload
+        .downcast_ref::<RefCell<LayerInst>>()?
+        .try_borrow()
+        .ok()?
+        .scene_id()
+}
+
+// ---------------------------------------------------------------------------
+// The class's own instance index
+// ---------------------------------------------------------------------------
+
+/// Scene id → the runtime instance that owns it.
+///
+/// The object registry hands a scene id back to the script object that wraps
+/// it, but only as a dispatch value, which cannot reach a payload. The class
+/// keeps its own weak index so a member can release the state of a layer
+/// whose scene record is already gone.
+#[derive(Default)]
+struct LayerIndex {
+    /// The payload-bearing object behind each scene id, held weakly.
+    instances: crate::collections::Map<u32, Weak<dyn NativeObject>>,
+}
+
+/// The payload cell of one instance.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<LayerInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<LayerInst>>()
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// A member failure carrying a message.
+pub(super) fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// A retained script object as a member result.
+pub(super) fn detached_variant(
+    host: &Tjs2Engine,
+    value: DetachedValue,
+) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), value)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// A detached duplicate of a retained script object as a member result.
+fn duplicated_variant(host: &Tjs2Engine, value: &DetachedValue) -> Result<Variant, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(value.raw_id())
+        .map_err(engine_error)?;
+    detached_variant(host, duplicate)
+}
+
+/// The script object a value names, with TJS `null` answering `None`.
+fn object_of(value: &Variant) -> Option<&Rc<dyn Dispatch>> {
+    match value {
+        Variant::Object(closure) => closure.object(),
+        _ => None,
+    }
+}
+
+/// A registered script object of `kind` as a member result (`void` when it
+/// has none).
+pub(super) fn object_variant(
+    ctx: &CompatCtx,
+    host: &Tjs2Engine,
+    kind: ObjectKind,
+    id: u32,
+) -> Result<Variant, ObjectError> {
+    match duplicate_object(ctx, host, kind, id) {
+        Some(object) => detached_variant(host, object),
+        None => Ok(Variant::Void),
+    }
+}
+
+/// The retained script object an options argument names, when it is one.
+pub(super) fn option_object(
+    host: &Tjs2Engine,
+    value: Option<&Variant>,
+) -> Result<Option<DetachedValue>, String> {
+    let Some(object) = value.and_then(object_of) else {
+        return Ok(None);
+    };
+    match host.retain_rust_object(Rc::clone(object)) {
+        Ok(RetainedValue::Object(retained)) => Ok(Some(retained)),
+        Ok(RetainedValue::Value(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The scene id a script argument names as an instance of one of `classes`.
+///
+/// A number is the scene id itself, TJS `null` names nothing, and an object
+/// resolves through the instance index of its class. Anything else answers
+/// `message`, the failure the member reports.
+///
+/// A Rust-held object carries its own identity, so the class's index answers it
+/// directly. Only a value the engine owns is retained and looked up by its
+/// retained id; the retained form of a Rust object has no identity of its own,
+/// so the anchor cannot answer for it.
+pub(super) fn object_argument_id(
+    host: &Tjs2Engine,
+    value: &Variant,
+    classes: &[&str],
+    message: &str,
+) -> Result<Option<u32>, ObjectError> {
+    match value {
+        Variant::Void => Ok(None),
+        Variant::Integer(id) => Ok(u32::try_from(*id).ok()),
+        Variant::Real(id) => Ok(u32::try_from(*id as i64).ok()),
+        Variant::Object(_) => {
+            let Some(object) = object_of(value) else {
+                return Ok(None);
+            };
+            if let Some(resolved) = crate::binding::resolve(host.raw()) {
+                let ctx = resolved.ctx();
+                match super::common::seam_dispatch_id(&ctx, host, object, classes) {
+                    Ok(Some(id)) => return Ok(Some(id)),
+                    // not an instance of these classes: the retained lookup
+                    // below answers for a value the engine owns
+                    Ok(None) => {}
+                    Err(error) => return Err(engine_error(error)),
+                }
+            }
+            let retained = host
+                .retain_rust_object(Rc::clone(object))
+                .map_err(engine_error)?;
+            let RetainedValue::Object(retained) = retained else {
+                return Err(engine_error(message));
+            };
+            super::common::native_instance_id(host, retained.raw_id(), classes)
+                .map_err(engine_error)?
+                .map(Some)
+                .ok_or_else(|| engine_error(message))
+        }
+        Variant::String(_) | Variant::Octet(_) => Err(engine_error(message)),
+    }
+}
+
+/// Register the script object that wraps a layer under its scene id.
+fn register_layer_object(
+    ctx: &CompatCtx,
+    id: u32,
+    instance: &Rc<dyn NativeObject>,
+    receiver: &Rc<dyn Dispatch>,
+) {
+    let services = crate::native_util::services(ctx);
+    services
+        .state::<VisualState>()
+        .objects
+        .layers
+        .insert(id, ObjectHandle::runtime(receiver));
+    services
+        .state::<LayerIndex>()
+        .instances
+        .insert(id, Rc::downgrade(instance));
+}
+
+/// Release the script object of a layer from the object registry.
+fn unregister_layer_object(ctx: &CompatCtx, id: u32) {
+    let services = crate::native_util::services(ctx);
+    services.state::<VisualState>().objects.layers.remove(&id);
+    services.state::<LayerIndex>().instances.remove(&id);
 }
 
 /// The window pointer position, preferring an active touch contact.
@@ -293,24 +485,6 @@ fn pointer_or_touch(input: &InputState) -> (f32, f32) {
     input.pointer()
 }
 
-/// See `register_window`.
-///
-/// The layer is registered as a non-owning [`ObjectHandle`]: the script
-/// object must be able to reach reference count zero so its native
-/// `Invalidate`/destroy callbacks run and the scene record is released
-/// (reference `tTJSNI_BaseLayer::Owner`, `LayerIntf.h:173`).
-fn register_layer(ctx: &CompatCtx, id: u32, objthis: *mut c_void) {
-    if objthis.is_null() {
-        return;
-    }
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    unsafe { ctx.services() }
-        .state::<VisualState>()
-        .objects
-        .layers
-        .insert(id, ObjectHandle::new(objthis));
-}
-
 /// Build a TJS array of retained Layer objects (used by `Layer.children`).
 fn layer_array(host: &Tjs2Engine, ctx: &CompatCtx, ids: &[u32]) -> Result<DetachedValue, String> {
     let array = construct::array(host)?;
@@ -329,17 +503,18 @@ fn layer_array(host: &Tjs2Engine, ctx: &CompatCtx, ids: &[u32]) -> Result<Detach
 }
 
 // ---------------------------------------------------------------------------
-// Layer
+// Instance lifecycle
 // ---------------------------------------------------------------------------
 
-extern "C" fn layer_create(engine: *mut c_void) -> *mut c_void {
-    // The reference's `CreateNativeInstance` returns a layer that already
-    // carries its default rect and main image; only the window/parent join is
-    // deferred to `Construct`. A script subclass touches members from its
-    // class prelude or before `super.Layer(...)`, so the scene record must
-    // exist from creation, detached until the join.
-    // A fresh layer carries the alpha type, which is the blend the scene
-    // record starts with.
+/// Make a layer instance whose payload owns a detached scene record.
+///
+/// A layer is created with its default rect and main image; only the
+/// window/parent join is deferred to the constructor. A script subclass
+/// touches members from its class prelude or before `super.Layer(...)`, so the
+/// scene record must exist from creation, detached until the join. A fresh
+/// layer carries the alpha type, which is the blend the scene record starts
+/// with.
+fn make_instance(class: &Rc<NativeClass>, engine: *mut c_void) -> Rc<NativeInstance<LayerInst>> {
     let mut inst = LayerInst {
         type_value: blend::LT_ALPHA,
         ..Default::default()
@@ -357,32 +532,29 @@ extern "C" fn layer_create(engine: *mut c_void) -> *mut c_void {
             scene.remove_layer(id);
         }
     }
-    Box::into_raw(Box::new(inst)) as *mut c_void
+    let cleanup: DropHook<LayerInst> = Rc::new(move |payload| release_layer(engine, payload));
+    NativeInstance::with_drop(class, "Layer", inst, Some(cleanup))
 }
 
-extern "C" fn layer_invalidate(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `layer_create` allocated the payload and the VM keeps it
-    // alive for the duration of the callback.
-    let inst = unsafe { &mut *(instance as *mut LayerInst) };
-    let Some(id) = inst.id else {
+/// Release everything a layer's payload owns.
+///
+/// The id is taken first, so the release is idempotent: a second call finds
+/// nothing to do.
+fn release_layer(engine: *mut c_void, inst: &mut LayerInst) {
+    let Some(id) = inst.id.take() else {
         return;
     };
-    // An invalidated layer can no longer hand out its cached `Font` object,
-    // so release it now rather than when the script object drops.
-    drop(inst.font_object.take());
+    // The layer can no longer hand out its cached `Font` object, so release
+    // it now rather than when the script object drops.
+    drop(inst.font_object.borrow_mut().take());
     let Ok((_resolved, ctx)) = bound(engine) else {
         return;
     };
-    // Reference `Invalidate()` flips `Shutdown` before any detach or blur
-    // (`reference/cpp/core/visual/LayerIntf.cpp:515-516`), so the blur the
-    // teardown triggers (`:538-544` → `Part()` `:624-631` → `SeverChild`
-    // `:657-665` via `LayerManager.cpp:197-201`, `:690-711`) sees an inert
-    // layer: the search origin has lost the manager and can only clear
-    // focus, and an invalidated focus holder fires no `onBlur`
-    // (`LayerManager.cpp:786-787`).
+    unregister_layer_object(&ctx, id);
+    // `Shutdown` flips before any detach or blur, so the blur the teardown
+    // triggers sees an inert layer: the search origin has lost the layer and
+    // can only clear the focus, and an invalidated focus holder fires no
+    // `onBlur`.
     if let Ok(scene) = scene_mut(&ctx)
         && let Some(layer) = scene.layer_mut(id)
     {
@@ -392,7 +564,7 @@ extern "C" fn layer_invalidate(engine: *mut c_void, instance: *mut c_void) {
     if let Ok(scene) = scene_mut(&ctx) {
         // The layer is parted from its parent and every direct child is
         // severed with a plain detach: a child keeps its native layer, its
-        // script object and its validity until that child is finalized on its
+        // script object and its validity until that child is released on its
         // own. `Scene::invalidate_layer` performs exactly that detach: it
         // removes this layer's record and leaves the children's records alive.
         //
@@ -402,157 +574,102 @@ extern "C" fn layer_invalidate(engine: *mut c_void, instance: *mut c_void) {
         // of working.
         scene.invalidate_layer(id);
     }
-    // The plugin families keep their per-layer state keyed by layer id; the
-    // reference frees it with the layer object
-    // (`reference/cpp/plugins/layerExMovie.cpp:318-327`).
+    // The plugin families keep their per-layer state keyed by layer id; it is
+    // freed with the layer object.
     crate::natives::plugins::layer_ex::forget_layer(&ctx, id);
-    release_orphaned_layer_state(&ctx, _resolved.engine());
+    release_orphaned_layer_state(&ctx);
 }
 
-/// Release the cached L3 state of layers whose Scene record is already gone.
+/// Release the cached state of layers whose scene record is already gone.
 ///
-/// Their `LayerInst.font_object` would otherwise keep a retained `Font`
-/// forever; the script object itself is finalized by its own lifetime.
-fn release_orphaned_layer_state(ctx: &CompatCtx, host: &Tjs2Engine) {
+/// Their `LayerInst` font cell would otherwise keep a retained `Font`
+/// forever; the script object itself is released by its own lifetime.
+fn release_orphaned_layer_state(ctx: &CompatCtx) {
     let Some(scene) = scene_ref(ctx).ok() else {
         return;
     };
-    let candidates: Vec<(u32, *mut c_void)> = {
-        // SAFETY: the caller resolved a live compat context.
-        let services = unsafe { ctx.services() };
-        let mut state = services.state::<VisualState>();
-        let candidates = state
-            .objects
-            .layers
-            .iter()
-            .filter(|(id, _)| scene.layer(**id).is_none())
-            .map(|(id, handle)| (*id, handle.as_ptr()))
-            .collect();
-        // The Scene record is gone, so drop the registry entry before
-        // touching the script objects; a re-entrant `layer_invalidate` then
-        // sees no stale candidates.
-        state
-            .objects
-            .layers
-            .retain(|id, _| scene.layer(*id).is_some());
-        candidates
-    };
-    for (id, raw) in candidates {
-        let Ok(object) = host.retain_object_detached(raw) else {
-            continue;
-        };
-        if let Ok(Some(payload)) = host.native_instance_payload(object.raw_id(), "Layer") {
-            // SAFETY: `native_instance_payload("Layer")` only returns Layer
-            // payloads, and `object` keeps the payload alive for this call.
-            let inst = unsafe { &mut *(payload.as_ptr() as *mut LayerInst) };
-            drop(inst.font_object.take());
+    let services = crate::native_util::services(ctx);
+    let candidates: Vec<(u32, Rc<dyn NativeObject>)> = services
+        .state::<LayerIndex>()
+        .instances
+        .iter()
+        .filter(|(id, _)| scene.layer(**id).is_none())
+        .filter_map(|(id, weak)| weak.upgrade().map(|instance| (*id, instance)))
+        .collect();
+    // The scene record is gone, so drop the entries before touching the
+    // payloads; a re-entrant release then sees no stale candidate.
+    services
+        .state::<LayerIndex>()
+        .instances
+        .retain(|id, _| scene.layer(*id).is_some());
+    services
+        .state::<VisualState>()
+        .objects
+        .layers
+        .retain(|id, _| scene.layer(*id).is_some());
+    for (id, instance) in candidates {
+        // A candidate whose payload is missing or not a `LayerInst` has no font
+        // object to release, and the scene record above is already gone.
+        match payload_cell(instance.as_ref()) {
+            Ok(cell) => drop(cell.borrow_mut().font_object.borrow_mut().take()),
+            // Not a layer payload: there is no font object to release.
+            Err(ObjectError::InvalidObject) => continue,
+            Err(error) => {
+                log::warn!(
+                    "compat.layer: release layer {id}: the font payload could not be read: {error}"
+                );
+            }
         }
         crate::natives::plugins::layer_ex::forget_layer(ctx, id);
-        // The script object keeps its remaining members and is finalized when
-        // its own references drop; invalidating it here would run a finalizer
-        // against the already removed Scene record.
+        // The script object keeps its remaining members and is released when
+        // its own references drop.
     }
 }
 
-extern "C" fn layer_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; `layer_destroy` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut LayerInst) };
-    if let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        unsafe { ctx.services() }
-            .state::<VisualState>()
-            .objects
-            .layers
-            .remove(&id);
-        // A payload destroyed without the invalidate hook still owns a
-        // detached record; remove it so no scene entry is left behind.
-        if let Ok(scene) = scene_mut(&ctx) {
-            scene.remove_layer(id);
-        }
-        // Idempotent with the invalidate hook, which always runs first; a
-        // payload destroyed without it still drops its per-layer plugin
-        // state.
-        crate::natives::plugins::layer_ex::forget_layer(&ctx, id);
-    }
-    // Dropping the payload releases the cached `font` object.
-    // SAFETY: instance came from `layer_create`'s `Box::into_raw` and is
-    // freed exactly once by the VM.
-    drop(unsafe { Box::from_raw(instance as *mut LayerInst) });
-}
-
-/// `Layer(window, parent)` — add a layer to the scene and return its id.
+/// `Layer(window, parent)` — join the layer's scene record to its window and
+/// parent.
 ///
 /// `window` may be a `Window` object (or an integer id); `parent` a `Layer`
-/// object/id or null. A missing window attaches to the scene's first window
+/// object/id or `void`. A missing window attaches to the scene's first window
 /// (the game has one window).
-extern "C" fn layer_ctor(
+fn construct_layer(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; `layer_ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut LayerInst) };
+    arguments: &[Variant],
+    inst: &mut LayerInst,
+) -> Result<(), ObjectError> {
     if inst.attached {
-        return report_error(out_error, "Layer: this layer is already constructed");
+        return Err(engine_error("Layer: this layer is already constructed"));
     }
-    // Window: explicit object/id, else the scene's first window.
-    let window = match a.first() {
-        Some(value)
-            if value.ty == VAL_OBJECT || value.ty == VAL_INTEGER || value.ty == VAL_REAL =>
-        {
-            match resolve_object_id(resolved.engine(), value, &["Window"]) {
-                Ok(id) if id >= 0 => Some(id),
-                Ok(_) => None,
-                Err(error) => return report_error(out_error, &format!("Layer: {error}")),
-            }
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let host = resolved.engine();
+    // Both arguments are resolved before the scene borrow so a getter cannot
+    // re-enter the VM while `&mut Scene` is held.
+    let window = match arguments.first() {
+        Some(value) if !matches!(value, Variant::Void) => {
+            object_argument_id(host, value, &["Window"], "Layer")?
         }
         _ => None,
     };
-    // Parent: a `Layer` object/id, else the window root. Resolved before the
-    // scene borrow so the getter cannot re-enter the VM while `&mut Scene` is
-    // held.
-    let parent = match a.get(1) {
-        Some(value) if value.ty == VAL_OBJECT => {
-            match resolve_object_id(resolved.engine(), value, &["Layer"]) {
-                Ok(id) if id >= 0 => Some(id as u32),
-                Ok(_) => None,
-                Err(error) => return report_error(out_error, &format!("Layer: {error}")),
-            }
-        }
-        Some(value) if value.ty == VAL_INTEGER && value.integer >= 0 => Some(value.integer as u32),
-        _ => None,
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let parent = arguments
+        .get(1)
+        .map(|value| object_argument_id(host, value, &["Layer"], "Layer"))
+        .transpose()?
+        .flatten();
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let window = match window {
-        Some(id) if scene.window(id as u32).is_some() => id as u32,
+        Some(id) if scene.window(id).is_some() => id,
         _ => match scene.windows.first() {
             Some(window) => window.id,
             None => {
-                return report_error(
-                    out_error,
+                return Err(engine_error(
                     "Layer: no window in the scene — create a Window first",
-                );
+                ));
             }
         },
     };
     let id = match inst.id {
-        // `layer_create` already allocated the detached scene record; join it
-        // to `window`/`parent` (the reference `Construct`).
+        // Creation already allocated the detached scene record; join it to
+        // `window`/`parent`.
         Some(id) => {
             scene.attach_layer(id, window, parent);
             id
@@ -566,7 +683,7 @@ extern "C" fn layer_ctor(
             }
             if !scene.ensure_layer_image(id, 32, 32) {
                 scene.remove_layer(id);
-                return report_error(out_error, "Layer: could not allocate the default image");
+                return Err(engine_error("Layer: could not allocate the default image"));
             }
             inst.id = Some(id);
             id
@@ -585,9 +702,398 @@ extern "C" fn layer_ctor(
     }
     inst.attached = true;
     log::trace!("Layer created: id={id} parent={parent:?}");
-    register_layer(&ctx, id, objthis);
-    set_int(out, i64::from(id));
-    0
+    Ok(())
+}
+
+/// Join a layer's scene record to the script object that wraps it.
+fn bind_layer(
+    engine: *mut c_void,
+    instance: &Rc<dyn NativeObject>,
+    receiver: &Rc<dyn Dispatch>,
+    id: u32,
+) {
+    let Ok((_resolved, ctx)) = bound(engine) else {
+        return;
+    };
+    register_layer_object(&ctx, id, instance, receiver);
+}
+
+/// Run the class-named constructor on the receiver and file the layer.
+fn construct_and_bind(
+    engine: *mut c_void,
+    arguments: &[Variant],
+    instance: &Rc<dyn NativeObject>,
+    receiver: &Rc<dyn Dispatch>,
+) -> Result<(), ObjectError> {
+    let cell = payload_cell(instance.as_ref())?;
+    let mut payload = cell.borrow_mut();
+    construct_layer(engine, arguments, &mut payload)?;
+    if let Some(id) = payload.id {
+        bind_layer(engine, instance, receiver, id);
+    }
+    Ok(())
+}
+
+/// Install the class-named constructor on an instance.
+fn install_layer_constructor(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    engine: *mut c_void,
+) -> Result<(), ObjectError> {
+    let bound_receiver = Rc::clone(receiver);
+    class.install_named_constructor(receiver, move |arguments, instance| {
+        construct_and_bind(engine, arguments, instance, &bound_receiver)?;
+        Ok(Variant::Void)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The members that cross the object boundary
+// ---------------------------------------------------------------------------
+
+/// TJS `AsInteger`: numbers pass through, text is read with the integer
+/// grammar, the other kinds are zero.
+pub(super) fn variant_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => crate::natives::tjsnum::tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// The text a string argument carries: text as it is, a number as its
+/// printed form, the other kinds empty.
+pub(super) fn variant_text(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
+    }
+}
+
+/// TJS `AsReal`: numbers pass through, text is read with the number grammar,
+/// the other kinds are zero.
+pub(super) fn variant_real(value: &Variant) -> f64 {
+    match value {
+        Variant::Integer(number) => *number as f64,
+        Variant::Real(number) => *number,
+        Variant::String(text) => crate::natives::system::tjs_string_to_real(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0.0,
+    }
+}
+
+/// TJS `operator bool`.
+pub(super) fn variant_truthy(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => {
+            crate::natives::tjsnum::tjs_string_to_integer(&text.to_string()) != 0
+        }
+        Variant::Void => false,
+        Variant::Octet(_) => true,
+        Variant::Object(closure) => !closure.is_null(),
+    }
+}
+
+/// The scene id an instance payload holds, or the failure its members report.
+pub(super) fn layer_id(inst: &LayerInst, member: &str) -> Result<u32, ObjectError> {
+    inst.id
+        .ok_or_else(|| engine_error(format!("Layer.{member}: this layer is not constructed")))
+}
+
+/// `Layer.assignImages(srcLayer)` — copy the source layer's images into this
+/// layer. The argument is resolved only through the Layer instance index, so
+/// a non-object, `null`, or a non-Layer object is refused; a missing argument
+/// is a parameter-count failure. A released Layer is still a Layer for the
+/// lookup — its payload keeps the id until it drops — and contributes no
+/// images, so the destination's images are deallocated.
+fn assign_images_member(engine: *mut c_void) -> MemberFn {
+    native_seam::refused_instance::<LayerInst>(move |payload, arguments, _objthis| {
+        let Some(value) = arguments.first() else {
+            return Err(engine_error("Layer.assignImages requires 1 argument"));
+        };
+        let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+        let source = object_argument_id(
+            resolved.engine(),
+            value,
+            &["Layer"],
+            "Layer.assignImages: not a Layer object",
+        )?
+        .ok_or_else(|| engine_error("Layer.assignImages: not a Layer object"))?;
+        let id = layer_id(payload, "assignImages")?;
+        let scene = scene_mut(&ctx).map_err(engine_error)?;
+        assign_images(scene, id, source).map_err(engine_error)?;
+        Ok(Variant::Void)
+    })
+}
+
+/// `Layer.copyFromBitmapToMainImage(bitmap)` — copy the source pixels into
+/// the layer's MainImage (allocating/resizing it to match) and adjust the
+/// layer rectangle and image offsets to the assigned image; the clip resets
+/// and `ImageModified` is set. A `null` argument skips the copy.
+fn copy_from_bitmap_member(engine: *mut c_void) -> MemberFn {
+    native_seam::refused_instance::<LayerInst>(move |payload, arguments, _objthis| {
+        let Some(value) = arguments.first() else {
+            return Err(engine_error(
+                "Layer.copyFromBitmapToMainImage requires a Bitmap argument",
+            ));
+        };
+        let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+        let Some(bitmap_id) = object_argument_id(
+            resolved.engine(),
+            value,
+            &["Bitmap"],
+            "Layer.copyFromBitmapToMainImage: not a Bitmap",
+        )?
+        else {
+            return Ok(Variant::Void);
+        };
+        let id = layer_id(payload, "copyFromBitmapToMainImage")?;
+        let scene = scene_mut(&ctx).map_err(engine_error)?;
+        let (width, height, rgba) =
+            resolved_bitmap_pixels(scene, bitmap_id, "Layer.copyFromBitmapToMainImage")
+                .map_err(engine_error)?;
+        if !scene.set_layer_image_size(id, width, height) {
+            return Err(engine_error(
+                "Layer.copyFromBitmapToMainImage: could not resize the layer image",
+            ));
+        }
+        let Some(layer_bitmap) = scene.layer(id).and_then(|l| l.bitmap) else {
+            return Err(engine_error(
+                "Layer.copyFromBitmapToMainImage: the layer has no main image",
+            ));
+        };
+        // The copy replaces the layer's image: a decode the layer still
+        // carries is cancelled, so the copied pixels are not overwritten by
+        // the stale image.
+        if !scene.replace_bitmap_image(layer_bitmap, width, height, rgba) {
+            return Err(engine_error(
+                "Layer.copyFromBitmapToMainImage: the layer image could not be replaced",
+            ));
+        }
+        if !scene.internal_set_image_size(id, width, height) {
+            return Err(engine_error(
+                "Layer.copyFromBitmapToMainImage: could not size the layer image",
+            ));
+        }
+        Ok(Variant::Void)
+    })
+}
+
+/// `Layer.getLayerAt(x, y [, excludeSelf [, getDisabled]])` — the frontmost
+/// layer at the point, as a Layer object (or `null`).
+fn get_layer_at_member(engine: *mut c_void) -> MemberFn {
+    native_seam::refused_instance::<LayerInst>(move |payload, arguments, _objthis| {
+        if arguments.len() < 2 {
+            return Err(engine_error("Layer.getLayerAt requires 2 arguments"));
+        }
+        let x = variant_integer(&arguments[0]) as i32;
+        let y = variant_integer(&arguments[1]) as i32;
+        let exclude_self = arguments.get(2).is_some_and(variant_truthy);
+        let get_disabled = arguments.get(3).is_some_and(variant_truthy);
+        let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+        let id = layer_id(payload, "getLayerAt")?;
+        // The hit test reads a layer's main image: an image whose decode has
+        // not landed yet is waited for first.
+        let window = scene_ref(&ctx)
+            .map_err(engine_error)?
+            .layer(id)
+            .map(|layer| layer.window);
+        if let Some(window) = window {
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            crate::event::resolve_layer_images(scene, window);
+        }
+        let hit = crate::event::hit_test(&ctx, id, x, y, exclude_self, get_disabled);
+        let object = hit
+            .and_then(|layer| duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer));
+        match object {
+            Some(object) => detached_variant(resolved.engine(), object),
+            None => Ok(Variant::Void),
+        }
+    })
+}
+
+/// `layer.font` — the layer's `Font` object (created lazily and cached).
+fn font_member(engine: *mut c_void) -> MemberFn {
+    native_seam::property::<LayerInst>(
+        move |payload: &LayerInst| {
+            let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+            let host = resolved.engine();
+            // A layer hands out its `Font` only once the native constructor
+            // joined it to the scene.
+            if !payload.attached {
+                return Err(engine_error("Layer.font: this layer is not constructed"));
+            }
+            let id = layer_id(payload, "font")?;
+            if let Some(cached) = payload.font_object.borrow().as_ref() {
+                return duplicated_variant(host, cached);
+            }
+            let font_id = {
+                let scene = scene_mut(&ctx).map_err(engine_error)?;
+                if scene.layer(id).is_none() {
+                    return Err(engine_error("Layer: layer no longer exists"));
+                }
+                match scene.layer(id).and_then(|layer| layer.font_id) {
+                    Some(font) if scene.font(font).is_some() => font,
+                    _ => {
+                        let font = scene.add_font(
+                            DEFAULT_FONT_FACE.to_string(),
+                            DEFAULT_FONT_HEIGHT,
+                            argb_to_rgba(DEFAULT_FONT_COLOR),
+                        );
+                        if let Some(layer) = scene.layer_mut(id) {
+                            layer.font_id = Some(font);
+                        }
+                        font
+                    }
+                }
+            };
+            let (answer, wrapper) = super::font::create_bound_font(host, &ctx, font_id)?;
+            *payload.font_object.borrow_mut() = Some(wrapper);
+            Ok(answer)
+        },
+        None::<fn(&mut LayerInst, &Variant) -> Result<Variant, ObjectError>>,
+        class_only,
+    )
+}
+
+/// `layer.window` — the owning window object.
+fn window_member(engine: *mut c_void) -> MemberFn {
+    native_seam::property::<LayerInst>(
+        move |payload: &LayerInst| {
+            let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+            let id = payload
+                .id
+                .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+            let window = scene_ref(&ctx)
+                .map_err(engine_error)?
+                .layer(id)
+                .ok_or_else(|| engine_error("Layer: layer no longer exists"))?
+                .window;
+            match duplicate_object(&ctx, resolved.engine(), ObjectKind::Window, window) {
+                Some(object) => detached_variant(resolved.engine(), object),
+                None => Ok(Variant::Void),
+            }
+        },
+        None::<fn(&mut LayerInst, &Variant) -> Result<Variant, ObjectError>>,
+        class_only,
+    )
+}
+
+/// `layer.parent` — the parent layer object, or `null`.
+///
+/// The write re-parents the layer: a self-parent and a move under another
+/// focus domain are refused before any detach or blur; a detach blurs the
+/// subtree it takes away.
+fn parent_member(engine: *mut c_void) -> MemberFn {
+    native_seam::property::<LayerInst>(
+        move |payload: &LayerInst| {
+            let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+            let id = payload
+                .id
+                .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+            let parent = scene_ref(&ctx)
+                .map_err(engine_error)?
+                .layer(id)
+                .ok_or_else(|| engine_error("Layer: layer no longer exists"))?
+                .parent;
+            let object = parent.and_then(|layer| {
+                duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer)
+            });
+            match object {
+                Some(object) => detached_variant(resolved.engine(), object),
+                None => Ok(Variant::Void),
+            }
+        },
+        Some(move |payload: &mut LayerInst, value: &Variant| {
+            let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+            let parent = match value {
+                Variant::Void => None,
+                _ => object_argument_id(
+                    resolved.engine(),
+                    value,
+                    &["Layer"],
+                    "Layer.parent: expected a native Layer object",
+                )?,
+            };
+            let id = layer_id(payload, "parent")?;
+            let old_parent = scene_ref(&ctx)
+                .map_err(engine_error)?
+                .layer(id)
+                .and_then(|layer| layer.parent);
+            // A parentless layer owns its own manager, so "different
+            // manager" is "different focus domain".
+            if parent == Some(id) {
+                return Err(engine_error("Layer.parent: Cannot set parent self"));
+            }
+            if let Some(parent) = parent {
+                let scene = scene_ref(&ctx).map_err(engine_error)?;
+                let same_domain = scene
+                    .layer(id)
+                    .zip(scene.layer(parent))
+                    .is_some_and(|(layer, target)| layer.domain == target.domain);
+                if !same_domain {
+                    return Err(engine_error(
+                        "Layer.parent: Cannot move to under Other primary layer",
+                    ));
+                }
+            }
+            // The layer is parted while it is still attached to its old
+            // parent, and only then re-attached; parting blurs the subtree it
+            // takes away, so the blur sees the pre-move tree.
+            if old_parent.is_some() {
+                blur_tree(&ctx, id);
+            }
+            let scene = scene_mut(&ctx).map_err(engine_error)?;
+            reparent_layer(scene, id, parent);
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
+}
+
+/// `layer.nextFocusable` / `layer.prevFocusable`.
+fn neighbor_member(engine: *mut c_void, pick: fn(&Scene, u32) -> Option<u32>) -> MemberFn {
+    native_seam::property::<LayerInst>(
+        move |payload: &LayerInst| {
+            let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+            let id = layer_id(payload, "nextFocusable")?;
+            let neighbor = {
+                let scene = scene_ref(&ctx).map_err(engine_error)?;
+                scene
+                    .layer(id)
+                    .ok_or_else(|| engine_error("Layer: layer no longer exists"))?;
+                pick(scene, id)
+            };
+            let object = neighbor.and_then(|layer| {
+                duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer)
+            });
+            match object {
+                Some(object) => detached_variant(resolved.engine(), object),
+                None => Ok(Variant::Void),
+            }
+        },
+        None::<fn(&mut LayerInst, &Variant) -> Result<Variant, ObjectError>>,
+        class_only,
+    )
+}
+
+/// `layer.children` — an array of the direct child Layer objects.
+fn children_member(engine: *mut c_void) -> MemberFn {
+    native_seam::property::<LayerInst>(
+        move |payload: &LayerInst| {
+            let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+            let id = layer_id(payload, "children")?;
+            let children = scene_ref(&ctx).map_err(engine_error)?.ordered_children(id);
+            let array = layer_array(resolved.engine(), &ctx, &children).map_err(engine_error)?;
+            detached_variant(resolved.engine(), array)
+        },
+        None::<fn(&mut LayerInst, &Variant) -> Result<Variant, ObjectError>>,
+        class_only,
+    )
 }
 
 /// `Layer.setPos(left, top [, width, height])`.
@@ -1109,151 +1615,6 @@ fn assign_images(scene: &mut Scene, dest: u32, source: u32) -> Result<(), String
     Ok(())
 }
 
-/// `Layer.assignImages(srcLayer)` — copy the source layer's images into this
-/// layer (reference `tTJSNI_BaseLayer::AssignImages`,
-/// `LayerIntf.cpp:2394-2432`). The argument is resolved only through the
-/// Layer native instance, so a non-object, `null`, or a non-Layer object
-/// raises `TVPSpecifyLayer` (`LayerIntf.cpp:9860-9882`); a missing argument
-/// is `TJS_E_BADPARAMCOUNT` (`:9860-9861`). An invalidated Layer is still a
-/// Layer for the lookup — its native instance stays registered until the
-/// object is destructed — and contributes no images, so the destination's
-/// images are deallocated.
-extern "C" fn layer_assign_images(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Layer.assignImages requires 1 argument");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.assignImages: compat context is not bound");
-    };
-    // Reference `param[0]->AsObjectClosureNoAddRef()` throws for a
-    // non-object, then `NativeInstanceSupport(TJS_NIS_GETINSTANCE,
-    // Layer::ClassID)` and `TVPSpecifyLayer` reject the rest
-    // (`LayerIntf.cpp:9863-9875`).
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let value = &unsafe { args(argv, argc) }[0];
-    if value.ty != VAL_OBJECT {
-        return report_error(out_error, "Layer.assignImages: not a Layer object");
-    }
-    let source = match resolve_object_id(resolved.engine(), value, &["Layer"]) {
-        Ok(id) if id >= 0 => id as u32,
-        _ => return report_error(out_error, "Layer.assignImages: not a Layer object"),
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_assign_images`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Layer.assignImages: this layer is not constructed",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Err(error) = assign_images(scene, id, source) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
-}
-
-/// `Layer.copyFromBitmapToMainImage(bitmap)` — copy the source pixels into
-/// the layer's MainImage (allocating/resizing it to match) and adjust the
-/// layer rectangle and image offsets to the assigned image; the clip resets
-/// and `ImageModified` is set.
-extern "C" fn layer_copy_from_bitmap_to_main_image(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage requires a Bitmap argument",
-        );
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage: compat context is not bound",
-        );
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let value = &unsafe { args(argv, argc) }[0];
-    // A `null` argument is an object value with no object: the copy is skipped
-    // and the call succeeds.
-    if value.ty == tjs::VAL_NULL {
-        set_void(out);
-        return 0;
-    }
-    if value.ty != tjs::VAL_OBJECT {
-        return report_error(out_error, "Layer.copyFromBitmapToMainImage: not a Bitmap");
-    }
-    let bitmap_id = match resolve_object_id(resolved.engine(), value, &["Bitmap"]) {
-        Ok(id) if id >= 0 => id as u32,
-        _ => {
-            return report_error(out_error, "Layer.copyFromBitmapToMainImage: not a Bitmap");
-        }
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_copy_from_bitmap_to_main_image`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage: this layer is not constructed",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let (width, height, rgba) =
-        match resolved_bitmap_pixels(scene, bitmap_id, "Layer.copyFromBitmapToMainImage") {
-            Ok(pixels) => pixels,
-            Err(error) => return report_error(out_error, &error),
-        };
-    if !scene.set_layer_image_size(id, width, height) {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage: could not resize the layer image",
-        );
-    }
-    let Some(layer_bitmap) = scene.layer(id).and_then(|l| l.bitmap) else {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage: the layer has no main image",
-        );
-    };
-    // The copy replaces the layer's image: a decode the layer still carries is
-    // cancelled, so the copied pixels are not overwritten by the stale image.
-    if !scene.replace_bitmap_image(layer_bitmap, width, height, rgba) {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage: the layer image could not be replaced",
-        );
-    }
-    if !scene.internal_set_image_size(id, width, height) {
-        return report_error(
-            out_error,
-            "Layer.copyFromBitmapToMainImage: could not size the layer image",
-        );
-    }
-    set_void(out);
-    0
-}
-
 /// `Layer.independMainImage()` — give the layer a private copy of its
 /// MainImage.
 extern "C" fn layer_independ_main_image(
@@ -1336,89 +1697,6 @@ extern "C" fn layer_bring_to_front(
         Err(error) => return report_error(out_error, &error),
     };
     scene.layer_move_to_front(id);
-    set_void(out);
-    0
-}
-
-/// Re-parent a layer from a script argument (`Layer.parent` setter; the
-/// reference exposes no `setParentId` method).
-extern "C" fn layer_set_parent_id(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.parent: compat context is not bound");
-    };
-    let parent = if argc >= 1 {
-        // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-        let value = &unsafe { args(argv, argc) }[0];
-        if value.ty == VAL_VOID {
-            None
-        } else {
-            match resolve_object_id(resolved.engine(), value, &["Layer"]) {
-                Ok(id) if id >= 0 => Some(id as u32),
-                Ok(_) => None,
-                Err(error) => return report_error(out_error, &format!("Layer.parent: {error}")),
-            }
-        }
-    } else {
-        None
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_parent_id`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.parent: this layer is not constructed");
-    };
-    let old_parent = {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        scene.layer(id).and_then(|l| l.parent)
-    };
-    // `Join` refuses a self-parent (`reference/cpp/core/visual/LayerIntf.cpp:612-613`)
-    // and a move under a parent whose manager differs (`:614-615`) before
-    // any part or blur; every parentless layer owns its own manager, so
-    // "different manager" is "different focus domain". A missing record on
-    // either side is a released manager, which also fails the comparison.
-    if parent == Some(id) {
-        return report_error(out_error, "Layer.parent: Cannot set parent self");
-    }
-    if let Some(parent) = parent {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        let same_domain = scene
-            .layer(id)
-            .zip(scene.layer(parent))
-            .is_some_and(|(layer, target)| layer.domain == target.domain);
-        if !same_domain {
-            return report_error(
-                out_error,
-                "Layer.parent: Cannot move to under Other primary layer",
-            );
-        }
-    }
-    // Reference `Join` calls `Part()` while the layer is still attached to
-    // its old parent and only then re-attaches it
-    // (`reference/cpp/core/visual/LayerIntf.cpp:619-621`); `Part()` fires
-    // `NotifyPart` -> `BlurTree` before the sever, so the blur sees the
-    // pre-move tree (`LayerIntf.cpp:624-631`, `LayerManager.cpp:197-201`,
-    // `:690-711`).
-    if old_parent.is_some() {
-        blur_tree(&ctx, id);
-    }
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    reparent_layer(scene, id, parent);
     set_void(out);
     0
 }
@@ -1659,54 +1937,6 @@ extern "C" fn layer_set_province_pixel(
     };
     scene.set_province_pixel(id, x, y, n);
     set_void(out);
-    0
-}
-
-/// `Layer.getLayerAt(x, y [, excludeSelf [, getDisabled]])` — the frontmost
-/// layer at the point, as a Layer object (or `null`).
-extern "C" fn layer_get_layer_at(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.getLayerAt requires 2 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let exclude_self = a.get(2).is_some_and(value_as_bool);
-    let get_disabled = a.get(3).is_some_and(value_as_bool);
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.getLayerAt: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_get_layer_at`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.getLayerAt: this layer is not constructed");
-    };
-    // The hit test reads a layer's main image: an image whose decode has
-    // not landed yet is waited for first.
-    let window = match scene_ref(&ctx) {
-        Ok(scene) => scene.layer(id).map(|layer| layer.window),
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Some(window) = window {
-        let scene = match scene_mut(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        crate::event::resolve_layer_images(scene, window);
-    }
-    let hit = crate::event::hit_test(&ctx, id, x, y, exclude_self, get_disabled);
-    let object =
-        hit.and_then(|layer| duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer));
-    set_object_out(resolved.engine(), out, object.as_ref());
     0
 }
 
@@ -3558,604 +3788,615 @@ extern "C" fn layer_hint_set(
     }
 }
 
-/// `layer.window` — the owning window object.
-extern "C" fn layer_window_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.window: compat context is not bound");
-    };
-    let window = match with_layer_read(engine, instance, |l| l.window) {
-        Ok(window) => window,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let object = duplicate_object(&ctx, resolved.engine(), ObjectKind::Window, window);
-    set_object_out(resolved.engine(), out, object.as_ref());
-    0
-}
-
-/// `layer.parent` — the parent layer object, or `null`.
-extern "C" fn layer_parent_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.parent: compat context is not bound");
-    };
-    let parent = match with_layer_read(engine, instance, |l| l.parent) {
-        Ok(parent) => parent,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let object = parent
-        .and_then(|layer| duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer));
-    set_object_out(resolved.engine(), out, object.as_ref());
-    0
-}
-
-/// `layer.parent = layer` — re-parent (null/void detaches to the window
-/// root).
-extern "C" fn layer_parent_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_set_parent_id(
-        engine,
-        instance,
-        1,
-        value,
-        std::ptr::null_mut(),
-        out_error,
-        std::ptr::null_mut(),
-    )
-}
-
-/// `layer.children` — an array of the direct child Layer objects.
-extern "C" fn layer_children_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.children: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_children_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.children: this layer is not constructed");
-    };
-    let children = {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        scene.ordered_children(id)
-    };
-    match layer_array(resolved.engine(), &ctx, &children) {
-        Ok(array) => {
-            set_retained_out(resolved.engine(), out, array.raw_id());
-            std::mem::forget(array);
-        }
-        Err(error) => return report_error(out_error, &error),
+/// The carrier for a member body written against the callback ABI.
+///
+/// The class object publishes a callable that refuses the call, as it does for
+/// every member that needs an instance. A member that takes or answers a script
+/// object is not served by this carrier; its own implementation supplies the
+/// entry instead.
+fn member(engine: *mut c_void, body: tjs::NativeInstanceMethodFn) -> MemberFn {
+    match crate::native_util::method::<LayerInst>(engine, body) {
+        MemberFn::Instance(call) => MemberFn::Refused(call),
+        other => other,
     }
-    0
 }
 
-/// `layer.nextFocusable` / `prevFocusable`.
-extern "C" fn layer_next_focusable_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_focusable_neighbor(engine, instance, out, out_error, Scene::next_focusable)
+/// A read-only `Layer` property entry built from its callback-ABI getter.
+macro_rules! layer_read_prop {
+    ($engine:expr, $get:expr) => {
+        native_seam::property::<LayerInst>(
+            move |payload: &LayerInst| {
+                crate::native_util::get_body(
+                    $engine,
+                    $get,
+                    payload as *const LayerInst as *mut c_void,
+                )
+            },
+            None::<fn(&mut LayerInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        )
+    };
 }
 
-extern "C" fn layer_prev_focusable_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_focusable_neighbor(engine, instance, out, out_error, Scene::prev_focusable)
+/// A writable `Layer` property entry built from its callback-ABI getter and
+/// setter.
+macro_rules! layer_write_prop {
+    ($engine:expr, $get:expr, $set:expr) => {
+        native_seam::property::<LayerInst>(
+            move |payload: &LayerInst| {
+                crate::native_util::get_body(
+                    $engine,
+                    $get,
+                    payload as *const LayerInst as *mut c_void,
+                )
+            },
+            Some(move |payload: &mut LayerInst, value: &Variant| {
+                crate::native_util::set_body(
+                    $engine,
+                    $set,
+                    payload as *mut LayerInst as *mut c_void,
+                    value,
+                )
+            }),
+            class_only,
+        )
+    };
 }
 
-fn layer_focusable_neighbor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    f: impl Fn(&Scene, u32) -> Option<u32>,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_focusable_neighbor`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer: this layer is not constructed");
-    };
-    let neighbor = {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        f(scene, id)
-    };
-    let object = neighbor
-        .and_then(|layer| duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer));
-    set_object_out(resolved.engine(), out, object.as_ref());
-    0
-}
-
-/// `layer.font` — the layer's `Font` object (created lazily and cached).
-extern "C" fn layer_font_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.font: compat context is not bound");
-    };
-    let host = resolved.engine();
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; `layer_font_get` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut LayerInst) };
-    // Reference `tTJSNI_BaseLayer::GetFontObjectNoAddRef` raises until the
-    // native constructor has joined the layer; the id alone is no longer
-    // enough once it is allocated at creation.
-    if !inst.attached {
-        return report_error(out_error, "Layer.font: this layer is not constructed");
-    }
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.font: this layer is not constructed");
-    };
-    boxed_font_object(host, &ctx, inst, id, out, out_error)
-}
-
-/// Look up (or build) the layer's font wrapper.
-fn boxed_font_object(
-    host: &Tjs2Engine,
-    ctx: &CompatCtx,
-    inst: &mut LayerInst,
-    layer_id: u32,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if let Some(cached) = inst.font_object.as_ref() {
-        set_object_out(host, out, Some(cached));
-        return 0;
-    }
-    let font_id = {
-        let scene = match scene_mut(ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
-        let Some(layer) = scene.layer(layer_id) else {
-            return report_error(out_error, "Layer: layer no longer exists");
-        };
-        match layer.font_id.filter(|id| scene.font(*id).is_some()) {
-            Some(id) => id,
-            None => {
-                let id = scene.add_font(
-                    DEFAULT_FONT_FACE.to_string(),
-                    DEFAULT_FONT_HEIGHT,
-                    argb_to_rgba(DEFAULT_FONT_COLOR),
-                );
-                if let Some(layer) = scene.layer_mut(layer_id) {
-                    layer.font_id = Some(id);
-                }
-                id
-            }
-        }
-    };
-    let wrapper = match ScriptScope::new(host, ctx).evaluate(
-        "new Font()",
-        "layer.font",
-        ScriptOptions::default(),
-    ) {
-        Ok(RetainedValue::Object(object)) => object,
-        Ok(RetainedValue::Value(_)) => {
-            set_void(out);
-            return 0;
-        }
-        Err(error) => return report_error(out_error, &format!("Layer.font: {error}")),
-    };
-    if let Err(error) = super::font::bind_font_object(host, ctx, wrapper.raw_id(), font_id) {
-        return report_error(out_error, &format!("Layer.font: {error}"));
-    }
-    inst.font_object = Some(wrapper);
-    set_object_out(host, out, inst.font_object.as_ref());
-    0
-}
-
-pub(super) fn register_layer_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let mut methods = vec![
-        NativeInstanceMethodDef {
-            name: "Layer",
-            f: layer_ctor,
-        },
-        NativeInstanceMethodDef {
-            name: "setPos",
-            f: layer_set_pos,
-        },
-        NativeInstanceMethodDef {
-            name: "setSize",
-            f: layer_set_size,
-        },
-        NativeInstanceMethodDef {
-            name: "setSizeToImageSize",
-            f: layer_set_size_to_image_size,
-        },
-        NativeInstanceMethodDef {
-            name: "setImagePos",
-            f: layer_set_image_pos,
-        },
-        NativeInstanceMethodDef {
-            name: "setImageSize",
-            f: layer_set_image_size,
-        },
-        NativeInstanceMethodDef {
-            name: "assignImages",
-            f: layer_assign_images,
-        },
-        NativeInstanceMethodDef {
-            name: "copyFromBitmapToMainImage",
-            f: layer_copy_from_bitmap_to_main_image,
-        },
-        NativeInstanceMethodDef {
-            name: "independMainImage",
-            f: layer_independ_main_image,
-        },
-        NativeInstanceMethodDef {
-            name: "bringToFront",
-            f: layer_bring_to_front,
-        },
-        NativeInstanceMethodDef {
-            name: "focus",
-            f: layer_focus,
-        },
-        NativeInstanceMethodDef {
-            name: "update",
-            f: layer_update,
-        },
-        NativeInstanceMethodDef {
-            name: "setClip",
-            f: layer_set_clip,
-        },
-        NativeInstanceMethodDef {
-            name: "getProvincePixel",
-            f: layer_get_province_pixel,
-        },
-        NativeInstanceMethodDef {
-            name: "setProvincePixel",
-            f: layer_set_province_pixel,
-        },
-        NativeInstanceMethodDef {
-            name: "getLayerAt",
-            f: layer_get_layer_at,
-        },
-        NativeInstanceMethodDef {
-            name: "fillRect",
-            f: layer_fill_rect,
-        },
+/// The one class object and member table this class publishes.
+fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("setPos", member(engine, layer_set_pos)),
+        ("setSize", member(engine, layer_set_size)),
+        (
+            "setSizeToImageSize",
+            member(engine, layer_set_size_to_image_size),
+        ),
+        ("setImagePos", member(engine, layer_set_image_pos)),
+        ("setImageSize", member(engine, layer_set_image_size)),
+        (
+            "independMainImage",
+            member(engine, layer_independ_main_image),
+        ),
+        ("bringToFront", member(engine, layer_bring_to_front)),
+        ("focus", member(engine, layer_focus)),
+        ("update", member(engine, layer_update)),
+        ("setClip", member(engine, layer_set_clip)),
+        ("getProvincePixel", member(engine, layer_get_province_pixel)),
+        ("setProvincePixel", member(engine, layer_set_province_pixel)),
+        ("fillRect", member(engine, layer_fill_rect)),
+        (
+            "visible",
+            layer_write_prop!(engine, layer_visible_get, layer_visible_set),
+        ),
+        (
+            "opacity",
+            layer_write_prop!(engine, layer_opacity_get, layer_opacity_set),
+        ),
+        (
+            "width",
+            layer_write_prop!(engine, layer_width_get, layer_width_set),
+        ),
+        (
+            "height",
+            layer_write_prop!(engine, layer_height_get, layer_height_set),
+        ),
+        (
+            "left",
+            layer_write_prop!(engine, layer_left_get, layer_left_set),
+        ),
+        (
+            "top",
+            layer_write_prop!(engine, layer_top_get, layer_top_set),
+        ),
+        (
+            "type",
+            layer_write_prop!(engine, layer_type_get, layer_type_set),
+        ),
+        (
+            "hasImage",
+            layer_write_prop!(engine, layer_has_image_get, layer_has_image_set),
+        ),
+        (
+            "absolute",
+            layer_write_prop!(engine, layer_absolute_get, layer_absolute_set),
+        ),
+        (
+            "order",
+            layer_write_prop!(engine, layer_order_get, layer_order_set),
+        ),
+        (
+            "hitThreshold",
+            layer_write_prop!(engine, layer_hit_threshold_get, layer_hit_threshold_set),
+        ),
+        (
+            "hitType",
+            layer_write_prop!(engine, layer_hit_type_get, layer_hit_type_set),
+        ),
+        (
+            "cursor",
+            layer_write_prop!(engine, layer_cursor_get, layer_cursor_set),
+        ),
+        (
+            "cursorX",
+            layer_write_prop!(engine, layer_cursor_x_get, layer_cursor_x_set),
+        ),
+        (
+            "cursorY",
+            layer_write_prop!(engine, layer_cursor_y_get, layer_cursor_y_set),
+        ),
+        (
+            "face",
+            layer_write_prop!(engine, layer_face_get, layer_face_set),
+        ),
+        (
+            "holdAlpha",
+            layer_write_prop!(engine, layer_hold_alpha_get, layer_hold_alpha_set),
+        ),
+        (
+            "imageLeft",
+            layer_write_prop!(engine, layer_image_left_get, layer_image_left_set),
+        ),
+        (
+            "imageTop",
+            layer_write_prop!(engine, layer_image_top_get, layer_image_top_set),
+        ),
+        (
+            "imageWidth",
+            layer_write_prop!(engine, layer_image_width_get, layer_image_width_set),
+        ),
+        (
+            "imageHeight",
+            layer_write_prop!(engine, layer_image_height_get, layer_image_height_set),
+        ),
+        (
+            "focusable",
+            layer_write_prop!(engine, layer_focusable_get, layer_focusable_set),
+        ),
+        (
+            "joinFocusChain",
+            layer_write_prop!(
+                engine,
+                layer_join_focus_chain_get,
+                layer_join_focus_chain_set
+            ),
+        ),
+        (
+            "enabled",
+            layer_write_prop!(engine, layer_enabled_get, layer_enabled_set),
+        ),
+        (
+            "cached",
+            layer_write_prop!(engine, layer_cached_get, layer_cached_set),
+        ),
+        (
+            "imageModified",
+            layer_write_prop!(engine, layer_image_modified_get, layer_image_modified_set),
+        ),
+        (
+            "name",
+            layer_write_prop!(engine, layer_name_get, layer_name_set),
+        ),
+        (
+            "attentionLeft",
+            layer_write_prop!(engine, layer_attention_left_get, layer_attention_left_set),
+        ),
+        (
+            "attentionTop",
+            layer_write_prop!(engine, layer_attention_top_get, layer_attention_top_set),
+        ),
+        (
+            "useAttention",
+            layer_write_prop!(engine, layer_use_attention_get, layer_use_attention_set),
+        ),
+        (
+            "clipLeft",
+            layer_write_prop!(engine, layer_clip_left_get, layer_clip_left_set),
+        ),
+        (
+            "clipTop",
+            layer_write_prop!(engine, layer_clip_top_get, layer_clip_top_set),
+        ),
+        (
+            "clipWidth",
+            layer_write_prop!(engine, layer_clip_width_get, layer_clip_width_set),
+        ),
+        (
+            "clipHeight",
+            layer_write_prop!(engine, layer_clip_height_get, layer_clip_height_set),
+        ),
+        (
+            "hint",
+            layer_write_prop!(engine, layer_hint_get, layer_hint_set),
+        ),
+        (
+            "showParentHint",
+            layer_write_prop!(
+                engine,
+                layer_show_parent_hint_get,
+                layer_show_parent_hint_set
+            ),
+        ),
+        (
+            "ignoreHintSensing",
+            layer_write_prop!(
+                engine,
+                layer_ignore_hint_sensing_get,
+                layer_ignore_hint_sensing_set
+            ),
+        ),
+        (
+            "imeMode",
+            layer_write_prop!(engine, layer_ime_mode_get, layer_ime_mode_set),
+        ),
+        (
+            "neutralColor",
+            layer_write_prop!(engine, layer_neutral_color_get, layer_neutral_color_set),
+        ),
+        (
+            "absoluteOrderMode",
+            layer_write_prop!(
+                engine,
+                layer_absolute_order_mode_get,
+                layer_absolute_order_mode_set
+            ),
+        ),
+        (
+            "callOnPaint",
+            layer_write_prop!(engine, layer_call_on_paint_get, layer_call_on_paint_set),
+        ),
+        (
+            "mainImageBuffer",
+            layer_read_prop!(engine, layer_main_image_buffer_get),
+        ),
+        (
+            "mainImageBufferForWrite",
+            layer_read_prop!(engine, layer_main_image_buffer_for_write_get),
+        ),
+        (
+            "mainImageBufferPitch",
+            layer_read_prop!(engine, layer_main_image_buffer_pitch_get),
+        ),
+        (
+            "provinceImageBuffer",
+            layer_read_prop!(engine, layer_province_image_buffer_get),
+        ),
+        (
+            "provinceImageBufferForWrite",
+            layer_read_prop!(engine, layer_province_image_buffer_for_write_get),
+        ),
+        (
+            "provinceImageBufferPitch",
+            layer_read_prop!(engine, layer_province_image_buffer_pitch_get),
+        ),
+        ("focused", layer_read_prop!(engine, layer_focused_get)),
+        (
+            "nodeVisible",
+            layer_read_prop!(engine, layer_node_visible_get),
+        ),
+        (
+            "nodeEnabled",
+            layer_read_prop!(engine, layer_node_enabled_get),
+        ),
+        (
+            "nodeFocusable",
+            layer_read_prop!(engine, layer_node_focusable_get),
+        ),
+        ("isPrimary", layer_read_prop!(engine, layer_is_primary_get)),
+        ("assignImages", assign_images_member(engine)),
+        ("copyFromBitmapToMainImage", copy_from_bitmap_member(engine)),
+        ("getLayerAt", get_layer_at_member(engine)),
+        ("font", font_member(engine)),
+        ("window", window_member(engine)),
+        ("parent", parent_member(engine)),
+        (
+            "nextFocusable",
+            neighbor_member(engine, Scene::next_focusable),
+        ),
+        (
+            "prevFocusable",
+            neighbor_member(engine, Scene::prev_focusable),
+        ),
+        ("children", children_member(engine)),
+        ("finalize", native_seam::finalizer()),
+        // The pixel family.
+        // A member whose source argument is a script object resolves it and
+        // hands the body its scene id; the rest take numbers only.
+        (
+            "operateAffine",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_operate_affine(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "affineCopy",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_affine_copy(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "affineBlend",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_affine_blend(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "affinePile",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_affine_pile(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "stretchCopy",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_stretch_copy(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "stretchBlend",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_stretch_blend(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "stretchPile",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_stretch_pile(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "pileRect",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_pile_rect(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "piledCopy",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_piled_copy(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "blendRect",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_blend_rect(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "copyRect",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::layer_copy_rect(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "operateRect",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::operate_rect(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "operateStretch",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::operate_stretch(engine, payload, arguments)
+                },
+            ),
+        ),
+        ("colorRect", member(engine, pixels::layer_color_rect)),
+        (
+            "copy9Patch",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::copy_9patch(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "copyToBitmapFromMainImage",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::copy_to_bitmap_from_main_image(engine, payload, arguments)
+                },
+            ),
+        ),
+        ("convertType", member(engine, pixels::layer_convert_type)),
+        ("flipLR", member(engine, pixels::layer_flip_lr)),
+        ("flipUD", member(engine, pixels::layer_flip_ud)),
+        ("doBoxBlur", member(engine, pixels::layer_do_box_blur)),
+        ("gaussianBlur", member(engine, pixels::layer_gaussian_blur)),
+        ("adjustGamma", member(engine, pixels::layer_adjust_gamma)),
+        ("doGrayScale", member(engine, pixels::layer_do_gray_scale)),
+        ("light", member(engine, pixels::layer_light)),
+        (
+            "independProvinceImage",
+            member(engine, pixels::layer_independ_province_image),
+        ),
+        (
+            "loadImages",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    pixels::load_images(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "loadProvinceImage",
+            member(engine, pixels::layer_load_province_image),
+        ),
+        (
+            "saveLayerImage",
+            member(engine, pixels::layer_save_layer_image),
+        ),
+        ("getMainPixel", member(engine, pixels::layer_get_main_pixel)),
+        ("setMainPixel", member(engine, pixels::layer_set_main_pixel)),
+        ("getMaskPixel", member(engine, pixels::layer_get_mask_pixel)),
+        ("setMaskPixel", member(engine, pixels::layer_set_mask_pixel)),
+        ("dump", member(engine, pixels::layer_dump)),
+        ("drawText", member(engine, pixels::layer_draw_text)),
+        ("drawGlyph", member(engine, pixels::layer_draw_glyph)),
+        ("getTextWidth", member(engine, pixels::layer_get_text_width)),
+        (
+            "getTextHeight",
+            member(engine, pixels::layer_get_text_height),
+        ),
+        // The event handlers.
+        ("onBeforeFocus", member(engine, events::on_before_focus)),
+        ("onBlur", member(engine, events::on_blur)),
+        ("onClick", member(engine, events::on_click)),
+        ("onDoubleClick", member(engine, events::on_double_click)),
+        ("onFocus", member(engine, events::on_focus)),
+        ("onHitTest", member(engine, events::on_hit_test)),
+        ("onKeyDown", member(engine, events::on_key_down)),
+        ("onKeyPress", member(engine, events::on_key_press)),
+        ("onKeyUp", member(engine, events::on_key_up)),
+        ("onMouseDown", member(engine, events::on_mouse_down)),
+        ("onMouseEnter", member(engine, events::on_mouse_enter)),
+        ("onMouseLeave", member(engine, events::on_mouse_leave)),
+        ("onMouseMove", member(engine, events::on_mouse_move)),
+        ("onMouseUp", member(engine, events::on_mouse_up)),
+        ("onMouseWheel", member(engine, events::on_mouse_wheel)),
+        ("onMultiTouch", member(engine, events::on_multi_touch)),
+        ("onNodeDisabled", member(engine, events::on_node_disabled)),
+        ("onNodeEnabled", member(engine, events::on_node_enabled)),
+        ("onPaint", member(engine, events::on_paint)),
+        (
+            "onSearchNextFocusable",
+            member(engine, events::on_search_next_focusable),
+        ),
+        (
+            "onSearchPrevFocusable",
+            member(engine, events::on_search_prev_focusable),
+        ),
+        ("onTouchDown", member(engine, events::on_touch_down)),
+        ("onTouchMove", member(engine, events::on_touch_move)),
+        ("onTouchRotate", member(engine, events::on_touch_rotate)),
+        ("onTouchScaling", member(engine, events::on_touch_scaling)),
+        ("onTouchUp", member(engine, events::on_touch_up)),
+        (
+            "onTransitionCompleted",
+            member(engine, events::on_transition_completed),
+        ),
+        // The focus family.
+        (
+            "focusNext",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, _arguments, _objthis| {
+                    focus::focus_neighbor(engine, payload, true)
+                },
+            ),
+        ),
+        (
+            "focusPrev",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, _arguments, _objthis| {
+                    focus::focus_neighbor(engine, payload, false)
+                },
+            ),
+        ),
+        (
+            "setAttentionPos",
+            member(engine, focus::layer_set_attention_pos),
+        ),
+        ("setCursorPos", member(engine, focus::layer_set_cursor_pos)),
+        (
+            "releaseCapture",
+            member(engine, focus::layer_release_capture),
+        ),
+        (
+            "releaseTouchCapture",
+            member(engine, focus::layer_release_touch_capture),
+        ),
+        // The sibling-order family.
+        (
+            "moveBefore",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    order::move_relative_member(engine, payload, arguments, true)
+                },
+            ),
+        ),
+        (
+            "moveBehind",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    order::move_relative_member(engine, payload, arguments, false)
+                },
+            ),
+        ),
+        ("bringToBack", member(engine, order::layer_bring_to_back)),
+        ("setMode", member(engine, order::layer_set_mode)),
+        ("removeMode", member(engine, order::layer_remove_mode)),
+        // The transition family.
+        (
+            "beginTransition",
+            native_seam::refused_instance::<LayerInst>(
+                move |payload: &mut LayerInst, arguments, _objthis| {
+                    transitions::begin_transition(engine, payload, arguments)
+                },
+            ),
+        ),
+        (
+            "stopTransition",
+            member(engine, transitions::layer_stop_transition),
+        ),
     ];
-    methods.extend(pixels::method_defs());
-    methods.extend(events::method_defs());
-    methods.extend(focus::method_defs());
-    methods.extend(order::method_defs());
-    methods.extend(transitions::method_defs());
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Layer",
-        create: layer_create,
-        destroy: layer_destroy,
-        invalidate: Some(layer_invalidate),
-        methods,
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "font",
-                get: Some(layer_font_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "visible",
-                get: Some(layer_visible_get),
-                set: Some(layer_visible_set),
-            },
-            NativeInstancePropertyDef {
-                name: "opacity",
-                get: Some(layer_opacity_get),
-                set: Some(layer_opacity_set),
-            },
-            NativeInstancePropertyDef {
-                name: "width",
-                get: Some(layer_width_get),
-                set: Some(layer_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "height",
-                get: Some(layer_height_get),
-                set: Some(layer_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "left",
-                get: Some(layer_left_get),
-                set: Some(layer_left_set),
-            },
-            NativeInstancePropertyDef {
-                name: "top",
-                get: Some(layer_top_get),
-                set: Some(layer_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "type",
-                get: Some(layer_type_get),
-                set: Some(layer_type_set),
-            },
-            NativeInstancePropertyDef {
-                name: "hasImage",
-                get: Some(layer_has_image_get),
-                set: Some(layer_has_image_set),
-            },
-            NativeInstancePropertyDef {
-                name: "mainImageBuffer",
-                get: Some(layer_main_image_buffer_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "mainImageBufferForWrite",
-                get: Some(layer_main_image_buffer_for_write_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "mainImageBufferPitch",
-                get: Some(layer_main_image_buffer_pitch_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "provinceImageBuffer",
-                get: Some(layer_province_image_buffer_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "provinceImageBufferForWrite",
-                get: Some(layer_province_image_buffer_for_write_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "provinceImageBufferPitch",
-                get: Some(layer_province_image_buffer_pitch_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "absolute",
-                get: Some(layer_absolute_get),
-                set: Some(layer_absolute_set),
-            },
-            NativeInstancePropertyDef {
-                name: "order",
-                get: Some(layer_order_get),
-                set: Some(layer_order_set),
-            },
-            NativeInstancePropertyDef {
-                name: "hitThreshold",
-                get: Some(layer_hit_threshold_get),
-                set: Some(layer_hit_threshold_set),
-            },
-            NativeInstancePropertyDef {
-                name: "hitType",
-                get: Some(layer_hit_type_get),
-                set: Some(layer_hit_type_set),
-            },
-            NativeInstancePropertyDef {
-                name: "cursor",
-                get: Some(layer_cursor_get),
-                set: Some(layer_cursor_set),
-            },
-            NativeInstancePropertyDef {
-                name: "cursorX",
-                get: Some(layer_cursor_x_get),
-                set: Some(layer_cursor_x_set),
-            },
-            NativeInstancePropertyDef {
-                name: "cursorY",
-                get: Some(layer_cursor_y_get),
-                set: Some(layer_cursor_y_set),
-            },
-            NativeInstancePropertyDef {
-                name: "face",
-                get: Some(layer_face_get),
-                set: Some(layer_face_set),
-            },
-            NativeInstancePropertyDef {
-                name: "holdAlpha",
-                get: Some(layer_hold_alpha_get),
-                set: Some(layer_hold_alpha_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imageLeft",
-                get: Some(layer_image_left_get),
-                set: Some(layer_image_left_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imageTop",
-                get: Some(layer_image_top_get),
-                set: Some(layer_image_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imageWidth",
-                get: Some(layer_image_width_get),
-                set: Some(layer_image_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imageHeight",
-                get: Some(layer_image_height_get),
-                set: Some(layer_image_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "window",
-                get: Some(layer_window_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "parent",
-                get: Some(layer_parent_get),
-                set: Some(layer_parent_set),
-            },
-            NativeInstancePropertyDef {
-                name: "focusable",
-                get: Some(layer_focusable_get),
-                set: Some(layer_focusable_set),
-            },
-            NativeInstancePropertyDef {
-                name: "focused",
-                get: Some(layer_focused_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "nodeVisible",
-                get: Some(layer_node_visible_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "nodeEnabled",
-                get: Some(layer_node_enabled_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "nodeFocusable",
-                get: Some(layer_node_focusable_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "joinFocusChain",
-                get: Some(layer_join_focus_chain_get),
-                set: Some(layer_join_focus_chain_set),
-            },
-            NativeInstancePropertyDef {
-                name: "nextFocusable",
-                get: Some(layer_next_focusable_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "prevFocusable",
-                get: Some(layer_prev_focusable_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "children",
-                get: Some(layer_children_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "enabled",
-                get: Some(layer_enabled_get),
-                set: Some(layer_enabled_set),
-            },
-            NativeInstancePropertyDef {
-                name: "isPrimary",
-                get: Some(layer_is_primary_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "cached",
-                get: Some(layer_cached_get),
-                set: Some(layer_cached_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imageModified",
-                get: Some(layer_image_modified_get),
-                set: Some(layer_image_modified_set),
-            },
-            NativeInstancePropertyDef {
-                name: "name",
-                get: Some(layer_name_get),
-                set: Some(layer_name_set),
-            },
-            NativeInstancePropertyDef {
-                name: "attentionLeft",
-                get: Some(layer_attention_left_get),
-                set: Some(layer_attention_left_set),
-            },
-            NativeInstancePropertyDef {
-                name: "attentionTop",
-                get: Some(layer_attention_top_get),
-                set: Some(layer_attention_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "useAttention",
-                get: Some(layer_use_attention_get),
-                set: Some(layer_use_attention_set),
-            },
-            NativeInstancePropertyDef {
-                name: "clipLeft",
-                get: Some(layer_clip_left_get),
-                set: Some(layer_clip_left_set),
-            },
-            NativeInstancePropertyDef {
-                name: "clipTop",
-                get: Some(layer_clip_top_get),
-                set: Some(layer_clip_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "clipWidth",
-                get: Some(layer_clip_width_get),
-                set: Some(layer_clip_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "clipHeight",
-                get: Some(layer_clip_height_get),
-                set: Some(layer_clip_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "hint",
-                get: Some(layer_hint_get),
-                set: Some(layer_hint_set),
-            },
-            NativeInstancePropertyDef {
-                name: "showParentHint",
-                get: Some(layer_show_parent_hint_get),
-                set: Some(layer_show_parent_hint_set),
-            },
-            NativeInstancePropertyDef {
-                name: "ignoreHintSensing",
-                get: Some(layer_ignore_hint_sensing_get),
-                set: Some(layer_ignore_hint_sensing_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imeMode",
-                get: Some(layer_ime_mode_get),
-                set: Some(layer_ime_mode_set),
-            },
-            NativeInstancePropertyDef {
-                name: "neutralColor",
-                get: Some(layer_neutral_color_get),
-                set: Some(layer_neutral_color_set),
-            },
-            NativeInstancePropertyDef {
-                name: "absoluteOrderMode",
-                get: Some(layer_absolute_order_mode_get),
-                set: Some(layer_absolute_order_mode_set),
-            },
-            NativeInstancePropertyDef {
-                name: "callOnPaint",
-                get: Some(layer_call_on_paint_get),
-                set: Some(layer_call_on_paint_set),
-            },
-        ],
-    })
+    let class = NativeClass::new(
+        "Layer",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = make_instance(class, engine);
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            let native: Rc<dyn NativeObject> = instance.clone();
+            {
+                let cell = payload_cell(native.as_ref())?;
+                let mut payload = cell.borrow_mut();
+                construct_layer(engine, arguments, &mut payload)?;
+                if let Some(id) = payload.id {
+                    bind_layer(engine, &native, &receiver, id);
+                }
+            }
+            install_layer_constructor(class, &receiver, engine)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = make_instance(class, engine);
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        install_layer_constructor(class, receiver, engine)?;
+        Ok(Some(instance))
+    });
+    class
+}
+
+/// Register the `Layer` class on the VM.
+pub(super) fn register_layer_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    register_seam_class(ctx, layer_class(engine))
 }

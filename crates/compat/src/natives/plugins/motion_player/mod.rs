@@ -46,12 +46,10 @@ pub(crate) mod texture;
 
 use std::ffi::c_void;
 
-use tjs::{
-    DetachedValue, NativeClassBuilder, NativePropertyDef, RetainedValue, TjsValue, VAL_INTEGER,
-    VAL_NULL, VAL_OBJECT, VAL_REAL, VAL_STRING, Value,
-};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{DetachedValue, RetainedValue, TjsValue};
 
-use crate::native_util::value_as_string;
 use crate::natives::construct;
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
@@ -90,29 +88,66 @@ pub(crate) enum StoredValue {
 }
 
 impl StoredValue {
-    /// Capture a raw callback value.
-    pub(crate) fn from_value(value: &Value, ctx: &CompatCtx) -> Self {
-        match value.ty {
-            VAL_NULL => Self::Null,
-            VAL_INTEGER => Self::Integer(value.integer),
-            VAL_REAL => Self::Real(value.real),
-            VAL_STRING => Self::String(value_as_string(value)),
-            VAL_OBJECT => {
-                // SAFETY: the caller resolved `ctx` from the installed binding.
-                unsafe { ctx.engine() }
-                    .retain_object_arg(value)
-                    .map(Self::Object)
-                    .unwrap_or(Self::Void)
-            }
-            _ => Self::Void,
-        }
-    }
-
     /// The TJS object id, if this value is an object.
     pub(crate) fn object_id(&self) -> Option<usize> {
         match self {
             Self::Object(module) => Some(module.raw_id().as_ptr() as usize),
             _ => None,
+        }
+    }
+
+    /// Capture a script value the Rust member table hands to a member.
+    ///
+    /// An object keeps the identity the script sees: one the engine owns is
+    /// retained as it is, and one the Rust side owns is anchored in the
+    /// script scope so it has an id here too.
+    pub(crate) fn from_variant(value: &Variant, ctx: &CompatCtx) -> Result<Self, String> {
+        match value {
+            Variant::Void => Ok(Self::Void),
+            Variant::Integer(number) => Ok(Self::Integer(*number)),
+            Variant::Real(number) => Ok(Self::Real(*number)),
+            Variant::String(text) => Ok(Self::String(String::from_utf16_lossy(text.as_utf16()))),
+            Variant::Octet(_) => Ok(Self::Void),
+            Variant::Object(closure) => {
+                let Some(object) = closure.object() else {
+                    return Ok(Self::Null);
+                };
+                // SAFETY: the caller resolved `ctx` from the installed binding.
+                let engine = unsafe { ctx.engine() };
+                let retained = match object.engine_id() {
+                    Some(id) => engine.duplicate_retained(id),
+                    None => tjs::vm::runtime::bridge::retain_host_object(
+                        engine,
+                        object,
+                        &crate::native_util::services(ctx).script_globals(),
+                    )
+                    .map_err(|error| error.to_string()),
+                }?;
+                Ok(Self::Object(retained))
+            }
+        }
+    }
+
+    /// This value as the script value a member hands back.
+    pub(crate) fn to_variant(&self, ctx: &CompatCtx) -> Result<Variant, String> {
+        match self {
+            Self::Void | Self::Null => Ok(Variant::Void),
+            Self::Integer(value) => Ok(Variant::Integer(*value)),
+            Self::Real(value) => Ok(Variant::Real(*value)),
+            Self::String(value) => Ok(Variant::String(TjsString::from(value.clone()))),
+            Self::Object(module) => {
+                // SAFETY: the caller resolved `ctx` from the installed binding.
+                let engine = unsafe { ctx.engine() };
+                let duplicate = engine.duplicate_retained(module.raw_id())?;
+                let handle = tjs::vm::runtime::bridge::CHandle::new(
+                    std::rc::Rc::new(engine.share()),
+                    duplicate,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(Variant::Object(tjs::vm::runtime::variant::Closure::bound(
+                    std::rc::Rc::new(handle),
+                )))
+            }
         }
     }
 
@@ -138,111 +173,123 @@ impl StoredValue {
 // Motion namespace constants
 // ---------------------------------------------------------------------------
 
-/// The `Motion` namespace constant values registered by the reference.
-const CONSTANTS: &[(&str, i64)] = &[
-    ("LayerTypeObj", 0),
-    ("LayerTypeShape", 1),
-    ("LayerTypeLayout", 2),
-    ("LayerTypeMotion", 3),
-    ("LayerTypeParticle", 4),
-    ("LayerTypeCamera", 5),
-    ("ShapeTypePoint", 0),
-    ("ShapeTypeCircle", 1),
-    ("ShapeTypeRect", 2),
-    ("ShapeTypeQuad", 3),
-    ("PlayFlagForce", 1),
-    ("PlayFlagChain", 2),
-    ("PlayFlagAsCan", 4),
-    ("PlayFlagJoin", 8),
-    ("PlayFlagStealth", 16),
-    ("TransformOrderFlip", 0),
-    ("TransformOrderAngle", 1),
-    ("TransformOrderZoom", 2),
-    ("TransformOrderSlant", 3),
-    ("CoordinateRecutangularXY", 0),
-    ("CoordinateRecutangularXZ", 1),
-    ("MaskModeStencil", 0),
-    ("MaskModeAlpha", 1),
-];
-
-macro_rules! const_getter {
-    ($name:ident, $value:expr) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut std::ffi::c_char,
-        ) -> std::os::raw::c_int {
-            crate::native_util::set_int(out, $value);
-            0
-        }
-    };
-}
-
-const_getter!(motion_layertype_obj, 0);
-const_getter!(motion_layertype_shape, 1);
-const_getter!(motion_layertype_layout, 2);
-const_getter!(motion_layertype_motion, 3);
-const_getter!(motion_layertype_particle, 4);
-const_getter!(motion_layertype_camera, 5);
-const_getter!(motion_shapetype_point, 0);
-const_getter!(motion_shapetype_circle, 1);
-const_getter!(motion_shapetype_rect, 2);
-const_getter!(motion_shapetype_quad, 3);
-const_getter!(motion_playflag_force, 1);
-const_getter!(motion_playflag_chain, 2);
-const_getter!(motion_playflag_ascan, 4);
-const_getter!(motion_playflag_join, 8);
-const_getter!(motion_playflag_stealth, 16);
-const_getter!(motion_transform_flip, 0);
-const_getter!(motion_transform_angle, 1);
-const_getter!(motion_transform_zoom, 2);
-const_getter!(motion_transform_slant, 3);
-const_getter!(motion_coord_xy, 0);
-const_getter!(motion_coord_xz, 1);
-const_getter!(motion_mask_stencil, 0);
-const_getter!(motion_mask_alpha, 1);
-
-fn motion_properties() -> Vec<NativePropertyDef> {
-    let getters: std::collections::BTreeMap<&'static str, tjs::NativePropertyGetFn> = [
+/// The `Motion` namespace class.
+///
+/// Every member is a constant; the class is the object the plugin attaches its
+/// subclasses to, so a script reads `Motion.LayerTypeMotion` and
+/// `Motion.Player` from the same class object.
+fn motion_class() -> std::rc::Rc<tjs::NativeClass> {
+    let table: Vec<(&'static str, tjs::native_seam::MemberFn)> = vec![
         (
             "LayerTypeObj",
-            motion_layertype_obj as tjs::NativePropertyGetFn,
+            tjs::native_seam::value(|_class| Variant::Integer(0)),
         ),
-        ("LayerTypeShape", motion_layertype_shape),
-        ("LayerTypeLayout", motion_layertype_layout),
-        ("LayerTypeMotion", motion_layertype_motion),
-        ("LayerTypeParticle", motion_layertype_particle),
-        ("LayerTypeCamera", motion_layertype_camera),
-        ("ShapeTypePoint", motion_shapetype_point),
-        ("ShapeTypeCircle", motion_shapetype_circle),
-        ("ShapeTypeRect", motion_shapetype_rect),
-        ("ShapeTypeQuad", motion_shapetype_quad),
-        ("PlayFlagForce", motion_playflag_force),
-        ("PlayFlagChain", motion_playflag_chain),
-        ("PlayFlagAsCan", motion_playflag_ascan),
-        ("PlayFlagJoin", motion_playflag_join),
-        ("PlayFlagStealth", motion_playflag_stealth),
-        ("TransformOrderFlip", motion_transform_flip),
-        ("TransformOrderAngle", motion_transform_angle),
-        ("TransformOrderZoom", motion_transform_zoom),
-        ("TransformOrderSlant", motion_transform_slant),
-        ("CoordinateRecutangularXY", motion_coord_xy),
-        ("CoordinateRecutangularXZ", motion_coord_xz),
-        ("MaskModeStencil", motion_mask_stencil),
-        ("MaskModeAlpha", motion_mask_alpha),
-    ]
-    .into_iter()
-    .collect();
-    CONSTANTS
-        .iter()
-        .filter_map(|(name, _)| {
-            getters.get(name).map(|get| NativePropertyDef {
-                name,
-                get: Some(*get),
-                set: None,
-            })
-        })
-        .collect()
+        (
+            "LayerTypeShape",
+            tjs::native_seam::value(|_class| Variant::Integer(1)),
+        ),
+        (
+            "LayerTypeLayout",
+            tjs::native_seam::value(|_class| Variant::Integer(2)),
+        ),
+        (
+            "LayerTypeMotion",
+            tjs::native_seam::value(|_class| Variant::Integer(3)),
+        ),
+        (
+            "LayerTypeParticle",
+            tjs::native_seam::value(|_class| Variant::Integer(4)),
+        ),
+        (
+            "LayerTypeCamera",
+            tjs::native_seam::value(|_class| Variant::Integer(5)),
+        ),
+        (
+            "ShapeTypePoint",
+            tjs::native_seam::value(|_class| Variant::Integer(0)),
+        ),
+        (
+            "ShapeTypeCircle",
+            tjs::native_seam::value(|_class| Variant::Integer(1)),
+        ),
+        (
+            "ShapeTypeRect",
+            tjs::native_seam::value(|_class| Variant::Integer(2)),
+        ),
+        (
+            "ShapeTypeQuad",
+            tjs::native_seam::value(|_class| Variant::Integer(3)),
+        ),
+        (
+            "PlayFlagForce",
+            tjs::native_seam::value(|_class| Variant::Integer(1)),
+        ),
+        (
+            "PlayFlagChain",
+            tjs::native_seam::value(|_class| Variant::Integer(2)),
+        ),
+        (
+            "PlayFlagAsCan",
+            tjs::native_seam::value(|_class| Variant::Integer(4)),
+        ),
+        (
+            "PlayFlagJoin",
+            tjs::native_seam::value(|_class| Variant::Integer(8)),
+        ),
+        (
+            "PlayFlagStealth",
+            tjs::native_seam::value(|_class| Variant::Integer(16)),
+        ),
+        (
+            "TransformOrderFlip",
+            tjs::native_seam::value(|_class| Variant::Integer(0)),
+        ),
+        (
+            "TransformOrderAngle",
+            tjs::native_seam::value(|_class| Variant::Integer(1)),
+        ),
+        (
+            "TransformOrderZoom",
+            tjs::native_seam::value(|_class| Variant::Integer(2)),
+        ),
+        (
+            "TransformOrderSlant",
+            tjs::native_seam::value(|_class| Variant::Integer(3)),
+        ),
+        (
+            "CoordinateRecutangularXY",
+            tjs::native_seam::value(|_class| Variant::Integer(0)),
+        ),
+        (
+            "CoordinateRecutangularXZ",
+            tjs::native_seam::value(|_class| Variant::Integer(1)),
+        ),
+        (
+            "MaskModeStencil",
+            tjs::native_seam::value(|_class| Variant::Integer(0)),
+        ),
+        (
+            "MaskModeAlpha",
+            tjs::native_seam::value(|_class| Variant::Integer(1)),
+        ),
+    ];
+    let construct: Option<std::rc::Rc<tjs::native_seam::ConstructorFn>> =
+        Some(std::rc::Rc::new(|class, _arguments| {
+            let instance: std::rc::Rc<dyn tjs::vm::runtime::object::Dispatch> =
+                tjs::native_seam::NativeInstance::new(class, "Motion", ());
+            Ok(Variant::Object(tjs::vm::runtime::variant::Closure::bound(
+                instance,
+            )))
+        }));
+    let class = tjs::NativeClass::new("Motion", std::rc::Rc::new(()), table, construct);
+    class.set_base_constructor(|class, receiver| {
+        let instance = tjs::native_seam::NativeInstance::new(class, "Motion", ());
+        let native: std::rc::Rc<dyn tjs::native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 // ---------------------------------------------------------------------------
@@ -319,11 +366,7 @@ fn attach_named(
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // Motion namespace. If it already exists, only fill in missing members.
     if !global_exists(ctx, "Motion") {
-        ctx.register_class(&NativeClassBuilder {
-            name: "Motion",
-            methods: vec![],
-            properties: motion_properties(),
-        })?;
+        ctx.register_rust_class(motion_class())?;
     }
 
     // `Player` is a top-level class in the reference and is aliased into
@@ -451,14 +494,14 @@ fn install_shortcut_globals(ctx: &CompatCtx) {
     if !global_exists(ctx, "ShortCutInitialPadKeyMap") {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
         if let Err(error) = unsafe { ctx.engine() }
-            .exec_script_rust("global.ShortCutInitialPadKeyMap = %[];", "motion_player")
+            .exec_script("global.ShortCutInitialPadKeyMap = %[];", "motion_player")
         {
             log::warn!("motion_player: cannot define ShortCutInitialPadKeyMap: {error}");
         }
     }
     if !global_exists(ctx, "ShortCutInitialGamePadKeyMap") {
         // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-        if let Err(error) = unsafe { ctx.engine() }.exec_script_rust(
+        if let Err(error) = unsafe { ctx.engine() }.exec_script(
             "global.ShortCutInitialGamePadKeyMap = %[];",
             "motion_player",
         ) {
@@ -469,11 +512,10 @@ fn install_shortcut_globals(ctx: &CompatCtx) {
 
 /// Install the class-static `Player.useD3D` probe object.
 ///
-/// The reference's post-registration callback attaches an empty dictionary to
-/// the `Player` class with `TJS_STATICMEMBER`, so `Motion.Player.useD3D` reads
-/// as an object (`reference/cpp/plugins/motionplayer/main.cpp:498-509`). The
-/// marker is created once and duplicated on every read so its identity is
-/// stable across reads.
+/// The post-registration callback attaches an empty dictionary to the `Player`
+/// class with `TJS_STATICMEMBER`, so `Motion.Player.useD3D` reads as an
+/// object. The marker is created once and duplicated on every read so its
+/// identity is stable across reads.
 fn register_use_d3d_probe(ctx: &CompatCtx) -> Result<(), CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
@@ -489,51 +531,55 @@ fn register_use_d3d_probe(ctx: &CompatCtx) -> Result<(), CompatError> {
     unsafe { ctx.services() }
         .state::<MotionState>()
         .use_d3d_probe = Some(marker);
-    ctx.register_static_members(&tjs::NativeStaticMembers {
-        class_name: "Player",
-        methods: vec![],
-        properties: vec![NativePropertyDef {
-            name: "useD3D",
-            get: Some(player_use_d3d_probe),
-            set: None,
-        }],
+    let globals = crate::native_util::services(ctx).script_globals();
+    let raw = engine.raw() as *mut c_void;
+    tjs::vm::runtime::natives::registry::add_member(
+        &globals,
+        "Player",
+        "useD3D",
+        use_d3d_probe_member(raw),
+    )
+    .map_err(|error| {
+        CompatError::Register(format!(
+            "motion_player: could not add Player.useD3D: {error}"
+        ))
     })
 }
 
-/// Getter for the class-static `Player.useD3D` probe object
-/// (`reference/cpp/plugins/motionplayer/main.cpp:498-509`).
-extern "C" fn player_use_d3d_probe(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-) -> std::os::raw::c_int {
-    let Some(resolved) = crate::natives::system::resolve(engine) else {
-        return crate::native_util::report_error(
-            out_error,
-            "Player.useD3D: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the caller resolved the live binding; `ctx` outlives `services`.
-    let services = unsafe { ctx.services() };
-    let id = services
-        .state::<MotionState>()
-        .use_d3d_probe
-        .as_ref()
-        .map(DetachedValue::raw_id);
-    let Some(id) = id else {
-        return crate::native_util::report_error(
-            out_error,
-            "Player.useD3D: the probe marker is not initialized",
-        );
-    };
-    match resolved.engine().duplicate_retained(id) {
-        Ok(duplicate) => {
-            helpers::set_retained(out, duplicate);
-            0
-        }
-        Err(error) => {
-            crate::native_util::report_error(out_error, &format!("Player.useD3D: {error}"))
-        }
-    }
+/// The `Player.useD3D` class property: the probe marker, duplicated per read.
+fn use_d3d_probe_member(engine: *mut c_void) -> tjs::native_seam::MemberFn {
+    tjs::native_seam::class_property(
+        move || {
+            let resolved = crate::natives::system::resolve(engine)
+                .ok_or_else(|| engine_error("Player.useD3D: compat context is not bound"))?;
+            let ctx = resolved.ctx();
+            // SAFETY: the caller resolved the live binding; `ctx` outlives `services`.
+            let services = unsafe { ctx.services() };
+            let id = services
+                .state::<MotionState>()
+                .use_d3d_probe
+                .as_ref()
+                .map(DetachedValue::raw_id)
+                .ok_or_else(|| {
+                    engine_error("Player.useD3D: the probe marker is not initialized")
+                })?;
+            let duplicate = resolved
+                .engine()
+                .duplicate_retained(id)
+                .map_err(|error| engine_error(format!("Player.useD3D: {error}")))?;
+            let handle = tjs::vm::runtime::bridge::CHandle::new(
+                std::rc::Rc::new(resolved.engine().share()),
+                duplicate,
+            )?;
+            Ok(Variant::Object(tjs::vm::runtime::variant::Closure::bound(
+                std::rc::Rc::new(handle),
+            )))
+        },
+        None::<fn(&Variant) -> Result<Variant, tjs::ObjectError>>,
+    )
+}
+
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> tjs::ObjectError {
+    tjs::ObjectError::Engine(TjsString::from(message.into()))
 }

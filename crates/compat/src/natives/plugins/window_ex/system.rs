@@ -21,10 +21,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-use tjs::{
-    DetachedValue, NativeMethodDef, NativeStaticMembers, RetainedValue, Tjs2Engine, TjsValue,
-    VAL_STRING, Value,
-};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue, VAL_STRING, Value};
 
 use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::construct;
@@ -944,66 +941,36 @@ extern "C" fn sys_get_cpu_type(
 
 /// Register the `System` static members added by `windowEx.dll`.
 pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "System",
-        methods: vec![
-            NativeMethodDef {
-                name: "getDisplayMonitors",
-                f: sys_get_display_monitors,
-            },
-            NativeMethodDef {
-                name: "getMonitorInfo",
-                f: sys_get_monitor_info,
-            },
-            NativeMethodDef {
-                name: "getCursorPos",
-                f: sys_get_cursor_pos,
-            },
-            NativeMethodDef {
-                name: "setCursorPos",
-                f: sys_set_cursor_pos,
-            },
-            NativeMethodDef {
-                name: "getSystemMetrics",
-                f: sys_get_system_metrics,
-            },
-            NativeMethodDef {
-                name: "readEnvValue",
-                f: sys_read_env_value,
-            },
-            NativeMethodDef {
-                name: "expandEnvString",
-                f: sys_expand_env_string,
-            },
-            NativeMethodDef {
-                name: "setApplicationIcon",
-                f: sys_set_application_icon,
-            },
-            NativeMethodDef {
-                name: "setIconicPreview",
-                f: sys_set_iconic_preview,
-            },
-            NativeMethodDef {
-                name: "getDoubleClickTime",
-                f: sys_get_double_click_time,
-            },
-            NativeMethodDef {
-                name: "breathe",
-                f: sys_breathe,
-            },
-            NativeMethodDef {
-                name: "isBreathing",
-                f: sys_is_breathing,
-            },
-            NativeMethodDef {
-                name: "getAboutString",
-                f: sys_get_about_string,
-            },
-            NativeMethodDef {
-                name: "getCPUType",
-                f: sys_get_cpu_type,
-            },
-        ],
-        properties: vec![],
-    })
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let globals = unsafe { ctx.services() }.script_globals();
+    let methods: [(&'static str, tjs::NativeMethodFn); 14] = [
+        ("getDisplayMonitors", sys_get_display_monitors),
+        ("getMonitorInfo", sys_get_monitor_info),
+        ("getCursorPos", sys_get_cursor_pos),
+        ("setCursorPos", sys_set_cursor_pos),
+        ("getSystemMetrics", sys_get_system_metrics),
+        ("readEnvValue", sys_read_env_value),
+        ("expandEnvString", sys_expand_env_string),
+        ("setApplicationIcon", sys_set_application_icon),
+        ("setIconicPreview", sys_set_iconic_preview),
+        ("getDoubleClickTime", sys_get_double_click_time),
+        ("breathe", sys_breathe),
+        ("isBreathing", sys_is_breathing),
+        ("getAboutString", sys_get_about_string),
+        ("getCPUType", sys_get_cpu_type),
+    ];
+    for (name, f) in methods {
+        tjs::vm::runtime::natives::registry::add_member(
+            &globals,
+            "System",
+            name,
+            tjs::native_seam::static_member(move |_class, arguments, _objthis| {
+                crate::native_util::invoke_static_c_abi(raw, f, arguments)
+            }),
+        )
+        .map_err(|error| CompatError::Register(format!("windowEx: System.{name}: {error}")))?;
+    }
+    Ok(())
 }

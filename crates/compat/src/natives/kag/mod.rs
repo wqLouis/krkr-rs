@@ -1,36 +1,38 @@
 //! `KAGParser` native class and the `.ks` scenario parser.
 //!
-//! Behavioral reference: `crates/tvp-kagparser/src/*` and the pure
-//! `crates/kag` parser. The [`parser`] half is a dependency-free transform
-//! (no VM, no engine); [`state`] is the pull state machine; [`kvp`] holds
-//! the string codecs used by macro storage and `store`/`restore`; this
-//! module is the thin native adapter that registers `KAGParser` on the VM
-//! and marshals script values.
+//! The [`parser`] half is a dependency-free transform (no VM, no engine);
+//! [`state`] is the pull state machine; [`kvp`] holds the string codecs used by
+//! macro storage and `store`/`restore`; this module is the thin native adapter
+//! that publishes `KAGParser` through the Rust member-table seam and marshals
+//! script values.
 //!
 //! # Object results
 //!
-//! The reference `getNextTag` returns a *string encoding* of the
-//! tag dictionary. `tjs` can retain an object and the C++ trampoline consumes a
-//! `VAL_RETAINED` result, so `getNextTag` returns a **real TJS
-//! Dictionary** (`tagname` plus every attribute plus `taglist`, an array of
-//! member names in source order, matching the reference's `ArgValue`). The
-//! dictionary is the VM's own dictionary class and it is populated through
+//! `getNextTag` returns a **real Dictionary** (`tagname` plus every attribute
+//! plus `taglist`, an array of member names in source order). The dictionary
+//! is the VM's own dictionary class and it is populated through
 //! `Tjs2Engine::set_member`, so no scenario text is evaluated as TJS and no
 //! script is compiled for the tag. The parser keeps **one** dictionary and
 //! clears it before every tag, so the script sees the same dictionary object
 //! for every tag, and the owner handlers (`onJump`, `onCall`, `onReturn`)
-//! receive that same object.
-//! `macros`, `macroParams` and `paramMacros` likewise return real
-//! Dictionaries.
+//! receive that same object. `macros`, `macroParams` and `paramMacros`
+//! likewise return real Dictionaries.
+//!
+//! # The owner object
+//!
+//! A parser belongs to the object it is attached to: scenario expressions are
+//! evaluated with that object as their `this` (so a free name resolves on the
+//! parser first — `mp` is the macro parameters — and on the global after it),
+//! and the owner's `onLabel`/`onScript`/`onJump`/`onCall`/`onReturn`/
+//! `onScenarioLoad`/`onScenarioLoaded` members are dispatched through it. The
+//! payload records that object as a weak handle and publishes its engine value
+//! on first use.
 //!
 //! # No process globals
 //!
-//! The per-instance parser state lives in the native instance payload
-//! (created/destroyed by [`kagparser_create`]/[`kagparser_destroy`]); the
-//! only process-wide state touched is the documented engine binding
-//! (`crate::binding`) used to resolve the VM and its attached
-//! `engine_api::Storage`. The `out.string` scratch buffer is kept in
-//! [`CompatServices`] state, not a thread-local.
+//! The per-instance parser state lives in the native instance payload; the only
+//! process-wide state touched is the engine binding (`crate::binding`), which
+//! resolves the VM and its attached `engine_api::Storage`.
 #![allow(unsafe_code)]
 
 mod kvp;
@@ -41,20 +43,21 @@ mod state;
 // paths, so expose the shared number coercion under a `kag::` name.
 pub(crate) use crate::natives::tjsnum;
 
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::ptr;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::{Rc, Weak};
+
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use crate::engine_api::Storage;
-use tjs::{
-    DetachedValue, Engine, NativeInstanceBuilder, NativeInstanceMethodDef,
-    NativeInstancePropertyDef, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue, VAL_INTEGER,
-    VAL_OBJECT, VAL_REAL, VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
-};
-
-use crate::binding;
-use crate::native_util::{args, report_error, set_int, set_null, set_void};
+use crate::native_util::services;
 use crate::natives::event::event_dictionary;
-use crate::natives::system::{tjs_string_to_integer, try_value_as_i64, value_as_bool};
+use crate::natives::system::{resolve, tjs_string_to_integer};
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -63,51 +66,259 @@ use state::{
     ScenarioLoadedCallback, ScriptCallback, TagCallback,
 };
 
+/// The failure for a value that is not a parser object.
+const UNSPECIFIED: &str = "Please specify KAGParser object.";
+
+/// The failure a member reports when the engine binding is not installed.
+const NOT_BOUND: &str = "KAGParser: compat context is not bound";
+
+/// The class handle, so an argument object can be mapped back to its instance.
+type ClassHandle = Rc<RefCell<Option<Weak<NativeClass>>>>;
+
 // ---------------------------------------------------------------------------
-// per-VM scratch buffers
+// values and conversions
 // ---------------------------------------------------------------------------
 
-/// Reusable `out.string` scratch. The C++ trampoline copies the string
-/// immediately after the callback returns, so the buffer only has to outlive
-/// the callback — keeping it here (rather than leaking a `CString` or using
-/// a thread-local) respects the "one process-wide binding" rule.
-#[derive(Default)]
-struct KagScratch {
-    buf: Vec<u8>,
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-// ---------------------------------------------------------------------------
-// context / environment
-// ---------------------------------------------------------------------------
+/// The write a read-only property answers.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
 
-/// Resolve the bound VM for a callback's raw engine pointer.
-fn resolve_host(engine: *mut c_void) -> Result<&'static Tjs2Engine, String> {
-    binding::resolve(engine as *mut Engine)
+/// The VM a bound member runs on.
+fn host_of(engine: *mut c_void) -> Result<&'static Tjs2Engine, ObjectError> {
+    resolve(engine)
         .map(|resolved| resolved.engine())
-        .ok_or_else(|| "KAGParser: compat context is not bound".to_string())
+        .ok_or_else(|| engine_error(NOT_BOUND))
 }
 
-/// The L2 storage attached to the bound services, if any.
-fn resolve_storage(engine: *mut c_void) -> Result<Option<*mut Storage>, String> {
-    let resolved = binding::resolve(engine as *mut Engine)
-        .ok_or_else(|| "KAGParser: compat context is not bound".to_string())?;
-    let ctx = resolved.ctx();
-    // SAFETY: `resolved` comes from the installed binding, so the services
-    // pointer is live for the (single-threaded) callback.
-    Ok(unsafe { ctx.services() }.storage())
+/// A script value in its string form: a text passes through, an integer and a
+/// real answer their decimal form, and the empty value is the empty text.
+fn param_to_string(value: &Variant) -> Result<String, String> {
+    match value {
+        Variant::String(text) => Ok(text.to_string()),
+        Variant::Integer(number) => Ok(number.to_string()),
+        Variant::Real(number) => Ok(number.to_string()),
+        Variant::Void => Ok(String::new()),
+        Variant::Object(_) | Variant::Octet(_) => {
+            Err("KAGParser: argument cannot be converted to a string".to_string())
+        }
+    }
 }
 
-/// Run `f` with the bound services.
-fn with_services<R>(
+/// A script value in its boolean form (`operator bool`): strings are
+/// `AsInteger() != 0`, void and `null` are false, every other object is true.
+fn param_to_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Void => false,
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Object(closure) => closure.object().is_some(),
+        Variant::Octet(_) => true,
+    }
+}
+
+/// A script value in its integer form (`AsInteger`), raising on the kinds the
+/// conversion has no integer form for.
+fn argument_as_integer(value: &Variant) -> Result<i64, String> {
+    match value {
+        Variant::Integer(number) => Ok(*number),
+        Variant::Real(number) => Ok(*number as i64),
+        Variant::String(text) => Ok(tjs_string_to_integer(&text.to_string())),
+        Variant::Void => Ok(0),
+        Variant::Object(closure) if closure.is_null() => {
+            Err("value is null, not an integer".to_string())
+        }
+        Variant::Object(_) => Err("value is an object, not an integer".to_string()),
+        Variant::Octet(_) => Err("value is an octet, not an integer".to_string()),
+    }
+}
+
+/// A membership test for a callback result (`operator bool`): a string is
+/// `AsInteger() != 0`, so `"0.5"` and a bare `"false"` are false.
+fn tjs_value_truthy(value: &TjsValue) -> bool {
+    match value {
+        TjsValue::Void => false,
+        TjsValue::Integer(number) => *number != 0,
+        TjsValue::Real(number) => *number != 0.0,
+        TjsValue::String(text) => tjs_string_to_integer(text) != 0,
+        TjsValue::Octet(bytes) => !bytes.is_empty(),
+        TjsValue::Object | TjsValue::Retained(_) => true,
+    }
+}
+
+/// A retained object as a variant the member call can return.
+fn object_variant(host: &Tjs2Engine, object: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), object)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// A second handle to an object the payload owns, as a variant.
+fn duplicate_variant(
+    host: &Tjs2Engine,
+    object: &DetachedValue,
+    what: &str,
+) -> Result<Variant, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(object.raw_id())
+        .map_err(|error| engine_error(format!("KAGParser.{what}: {error}")))?;
+    object_variant(host, duplicate)
+}
+
+/// Steal an object argument, whether the script handed over an engine object or
+/// a Rust object published through an engine anchor.
+fn retained_argument(
+    host: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+    message: &str,
+) -> Result<DetachedValue, ObjectError> {
+    let Variant::Object(closure) = value else {
+        return Err(engine_error(message));
+    };
+    let object = closure.object().ok_or_else(|| engine_error(message))?;
+    match object.engine_id() {
+        Some(id) => host.duplicate_retained(id).map_err(engine_error),
+        None => retain_host_object(host, object, &services.script_globals())
+            .map_err(|error| engine_error(error.to_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the instance payload
+// ---------------------------------------------------------------------------
+
+/// One published dictionary and the content it was built from.
+///
+/// The parser hands the *same* dictionary object out on every read, so the
+/// object is rebuilt only when the content changed.
+#[derive(Default)]
+struct DictCache {
+    /// The cached dictionary (identity-stable while unchanged).
+    dict: Option<DetachedValue>,
+    /// The content last published through `dict`.
+    snapshot: Vec<(String, String)>,
+}
+
+/// The native instance payload: the parser state plus the cached `macros` /
+/// `macroParams` dictionary objects.
+///
+/// The dictionary caches are behind a cell because a property read refreshes
+/// them; the tag dictionary is shared with the owner callbacks, which run while
+/// the walk holds the state.
+struct KagParserInst {
+    state: KagParserState,
+    /// The parser's one tag dictionary, cleared before every tag.
+    tag_dict: Rc<RefCell<Option<DetachedValue>>>,
+    /// The `macros` dictionary and its content.
+    macros_cache: RefCell<DictCache>,
+    /// The `macroParams`/`mp` dictionary and its content.
+    macro_args_cache: RefCell<DictCache>,
+    /// The object this parser belongs to (its scenario scope and the owner of
+    /// its callbacks).
+    owner: Option<DetachedValue>,
+}
+
+impl KagParserInst {
+    fn new() -> Self {
+        Self {
+            state: KagParserState::default(),
+            tag_dict: Rc::new(RefCell::new(None)),
+            macros_cache: RefCell::default(),
+            macro_args_cache: RefCell::default(),
+            owner: None,
+        }
+    }
+
+    /// The state a construction leaves: an empty walk with no cached
+    /// dictionary, keeping the object the parser belongs to.
+    fn reset(&mut self) {
+        self.state.clear();
+        self.tag_dict = Rc::new(RefCell::new(None));
+        *self.macros_cache.get_mut() = DictCache::default();
+        *self.macro_args_cache.get_mut() = DictCache::default();
+    }
+}
+
+/// The payload cell of a parser instance.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<KagParserInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<KagParserInst>>()
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// Re-initialise an instance the way a construction does, keeping the object
+/// the parser belongs to.
+fn reset_payload(instance: &dyn NativeObject) -> Result<Variant, ObjectError> {
+    payload_cell(instance)?.borrow_mut().reset();
+    Ok(Variant::Void)
+}
+
+/// The class this module publishes.
+fn class_from(handle: &ClassHandle) -> Result<Rc<NativeClass>, ObjectError> {
+    handle
+        .borrow()
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// The instance behind a script object of this class.
+///
+/// An object that crossed the engine keeps the instance as the receiver of the
+/// class-named member the class published, so the lookup uses that receiver
+/// when the object itself is only a proxy.
+fn class_instance(
+    handle: &ClassHandle,
+    object: &Rc<dyn Dispatch>,
+) -> Result<Option<Rc<dyn NativeObject>>, ObjectError> {
+    let class = class_from(handle)?;
+    if let Some(instance) = class.instance_for_lookup(Some(object.as_ref())) {
+        return Ok(Some(instance));
+    }
+    let Some(Variant::Object(named)) = object.rust_member(&TjsString::from(class.name())) else {
+        return Ok(None);
+    };
+    let Some(receiver) = named.objthis() else {
+        return Ok(None);
+    };
+    Ok(class.instance_for_lookup(Some(receiver.as_ref())))
+}
+
+/// Publish the object a parser belongs to, so a scenario expression runs with
+/// it as its scope and its event handlers are reachable.
+///
+/// An object the engine owns is retained as itself; a Rust object is published
+/// as the engine value the bridge anchors it in.
+fn publish_owner(
     engine: *mut c_void,
-    f: impl FnOnce(&CompatServices) -> R,
-) -> Result<R, String> {
-    let resolved = binding::resolve(engine as *mut Engine)
-        .ok_or_else(|| "KAGParser: compat context is not bound".to_string())?;
+    owner: &Rc<dyn Dispatch>,
+) -> Result<DetachedValue, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| engine_error(NOT_BOUND))?;
+    let host = resolved.engine();
     let ctx = resolved.ctx();
-    // SAFETY: `resolved` comes from the installed binding.
-    Ok(f(unsafe { ctx.services() }))
+    let globals = services(&ctx).script_globals();
+    let unpublished = |error: String| {
+        engine_error(format!(
+            "KAGParser: the parser object was not published: {error}"
+        ))
+    };
+    match owner.engine_id() {
+        Some(id) => host.duplicate_retained(id).map_err(unpublished),
+        None => retain_host_object(host, owner, &globals)
+            .map_err(|error| unpublished(error.to_string())),
+    }
 }
+
+// ---------------------------------------------------------------------------
+// the walk environment
+// ---------------------------------------------------------------------------
 
 /// A boxed expression evaluator (`Env.eval`).
 type EvalFn = Box<dyn FnMut(&str) -> Result<EvalResult, String>>;
@@ -168,23 +379,23 @@ struct KagEnv {
 }
 
 /// A TJS closure that yields an object's string form (`'' + v`, the VM's
-/// `TJSObjectToString` path).
+/// object-to-string path).
 const OBJECT_TO_STRING_SRC: &str = "(function(v){ return '' + v; })";
 
 /// A TJS closure returning the `count` of a dictionary member (a
 /// `[name, value, ...]` array). The member is read and counted in TJS so the
-/// array's own receiver is used; an array cannot cross the ABI as a Rust
-/// value without its `count` lookup resolving against the wrong receiver.
+/// array's own receiver is used; an array cannot cross as a Rust value without
+/// its `count` lookup resolving against the wrong receiver.
 const PARAM_MACRO_COUNT_SRC: &str = "(function(d,k){ var a=d[k]; return a.count; })";
 
 /// A TJS closure returning one element of a dictionary member array. Like
 /// [`PARAM_MACRO_COUNT_SRC`] the array is indexed in TJS, so only a scalar
-/// crosses the ABI.
+/// crosses.
 const PARAM_MACRO_ELEMENT_SRC: &str = "(function(d,k,i){ var a=d[k]; return a[i]; })";
 
-/// The string form of an already-evaluated TJS object. The object is passed
-/// to a helper closure as a retained argument, so the expression that produced
-/// it is never evaluated a second time.
+/// The string form of an already-evaluated TJS object. The object is passed to
+/// a helper closure as a retained argument, so the expression that produced it
+/// is never evaluated a second time.
 fn object_to_string(scripts: &ScriptScope<'_>, object: &DetachedValue) -> Result<String, String> {
     let engine = scripts.engine();
     let helper = match scripts.evaluate(
@@ -192,8 +403,8 @@ fn object_to_string(scripts: &ScriptScope<'_>, object: &DetachedValue) -> Result
         "KAGParser.to_string",
         ScriptOptions::default(),
     ) {
-        Ok(RetainedValue::Object(helper)) => helper,
-        Ok(RetainedValue::Value(value)) => {
+        Ok(tjs::RetainedValue::Object(helper)) => helper,
+        Ok(tjs::RetainedValue::Value(value)) => {
             return Err(format!("KAGParser: object-to-string helper is {value:?}"));
         }
         Err(error) => return Err(error.to_string()),
@@ -214,12 +425,12 @@ impl KagEnv {
         engine: &'static Tjs2Engine,
         ctx: &CompatCtx,
         storage: Option<*mut Storage>,
-        owner: *mut c_void,
-        instance: *mut KagParserInstance,
+        owner: Option<Tjs2ValueId>,
+        tag_dict: Rc<RefCell<Option<DetachedValue>>>,
     ) -> Self {
         // The expression is evaluated with the parser as its context: a free
-        // name resolves on the parser first (`mp` is the macro parameters)
-        // and on the global after it.
+        // name resolves on the parser first (`mp` is the macro parameters) and
+        // on the global after it.
         let scripts = ScriptScope::new(engine, ctx);
         let eval: EvalFn = Box::new(move |exp: &str| -> Result<EvalResult, String> {
             // Evaluate the expression exactly once; the object arm carries
@@ -230,28 +441,28 @@ impl KagEnv {
                     exp,
                     "KAGParser",
                     ScriptOptions {
-                        context: owner,
+                        context: owner.map_or(std::ptr::null_mut(), Tjs2ValueId::as_ptr),
                         lineofs: 0,
                     },
                 )
                 .map_err(|error| error.to_string())?;
             match value {
-                RetainedValue::Value(TjsValue::Void) => Ok(EvalResult::Void),
-                RetainedValue::Value(TjsValue::Integer(i)) => Ok(EvalResult::Integer(i)),
-                RetainedValue::Value(TjsValue::Real(r)) => Ok(EvalResult::Real(r)),
-                RetainedValue::Value(TjsValue::String(s)) => Ok(EvalResult::Str(s)),
-                RetainedValue::Value(TjsValue::Octet(_)) => {
+                tjs::RetainedValue::Value(TjsValue::Void) => Ok(EvalResult::Void),
+                tjs::RetainedValue::Value(TjsValue::Integer(i)) => Ok(EvalResult::Integer(i)),
+                tjs::RetainedValue::Value(TjsValue::Real(r)) => Ok(EvalResult::Real(r)),
+                tjs::RetainedValue::Value(TjsValue::String(s)) => Ok(EvalResult::Str(s)),
+                tjs::RetainedValue::Value(TjsValue::Octet(_)) => {
                     Err("KAGParser: eval produced an octet".to_string())
                 }
-                RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => {
+                tjs::RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => {
                     Err("KAGParser: eval produced an unretained object".to_string())
                 }
-                RetainedValue::Object(object) => {
+                tjs::RetainedValue::Object(object) => {
                     // An object is stringified on the string path and tested
                     // with `operator bool` (`Object != nullptr`) on the
-                    // condition path. `class_names` fails for TJS `null` (an
-                    // object with no dispatch target), so it tells null apart
-                    // from a real object.
+                    // condition path. `class_names` fails for the null object
+                    // (an object with no dispatch target), so it tells null
+                    // apart from a real object.
                     let truthy = engine.class_names(object.raw_id()).is_ok();
                     let text = object_to_string(&scripts, &object)?;
                     Ok(EvalResult::Object { text, truthy })
@@ -269,78 +480,56 @@ impl KagEnv {
                 .map_err(|e| e.to_string())?;
             crate::text::decode_text(&bytes, crate::text::TextEncoding::Detect)
         });
-        let label: Option<LabelClosure> = if owner.is_null() {
-            None
-        } else {
-            Some(Box::new(move |label: &str, page: Option<&str>| {
-                let Ok(id) = engine.retain_object_detached(owner) else {
-                    return;
-                };
+        let label: Option<LabelClosure> = owner.map(|id| -> LabelClosure {
+            Box::new(move |label: &str, page: Option<&str>| {
                 let arguments = [
                     TjsValue::String(label.to_string()),
                     page.map(|p| TjsValue::String(p.to_string()))
                         .unwrap_or(TjsValue::Void),
                 ];
-                // A missing `onLabel` (base KAGParser) or any error the
-                // handler raises is ignored, matching the reference.
-                let _ = engine.call_member(id.raw_id(), "onLabel", &arguments);
-            }))
-        };
-        let script: Option<ScriptClosure> = if owner.is_null() {
-            None
-        } else {
-            Some(Box::new(
-                move |script: &str, storage: &str, start: usize| {
-                    let Ok(id) = engine.retain_object_detached(owner) else {
-                        return;
-                    };
-                    let arguments = [
-                        TjsValue::String(script.to_string()),
-                        TjsValue::String(storage.to_string()),
-                        TjsValue::Integer(start as i64),
-                    ];
-                    // A missing `onScript` or a handler error is ignored
-                    // (`KAGParser.cpp:1163-1170`).
-                    let _ = engine.call_member(id.raw_id(), "onScript", &arguments);
-                },
-            ))
-        };
-        let jump = owner_tag_closure(engine, owner, "onJump", instance);
-        let call = owner_tag_closure(engine, owner, "onCall", instance);
-        let return_ = owner_tag_closure(engine, owner, "onReturn", instance);
-        let scenario_load: Option<ScenarioLoadClosure> = if owner.is_null() {
-            None
-        } else {
-            Some(Box::new(move |name: &str| -> Option<String> {
-                let Ok(id) = engine.retain_object_detached(owner) else {
-                    return None;
-                };
-                // `onScenarioLoad` overrides the scenario only when it
-                // returns a string (`KAGParser.cpp:925-932`).
+                // A missing `onLabel` or any error the handler raises is
+                // ignored.
+                let _ = engine.call_member(id, "onLabel", &arguments);
+            })
+        });
+        let script: Option<ScriptClosure> = owner.map(|id| -> ScriptClosure {
+            Box::new(move |script: &str, storage: &str, start: usize| {
+                let arguments = [
+                    TjsValue::String(script.to_string()),
+                    TjsValue::String(storage.to_string()),
+                    TjsValue::Integer(start as i64),
+                ];
+                // A missing `onScript` or a handler error is ignored.
+                let _ = engine.call_member(id, "onScript", &arguments);
+            })
+        });
+        let jump = owner_tag_closure(engine, owner, "onJump", Rc::clone(&tag_dict));
+        let call = owner_tag_closure(engine, owner, "onCall", Rc::clone(&tag_dict));
+        let return_ = owner_tag_closure(engine, owner, "onReturn", Rc::clone(&tag_dict));
+        let scenario_load: Option<ScenarioLoadClosure> = owner.map(|id| -> ScenarioLoadClosure {
+            Box::new(move |name: &str| -> Option<String> {
+                // `onScenarioLoad` overrides the scenario only when it returns
+                // a string.
                 match engine.call_member(
-                    id.raw_id(),
+                    id,
                     "onScenarioLoad",
                     &[TjsValue::String(name.to_string())],
                 ) {
                     Ok(TjsValue::String(text)) => Some(text),
                     _ => None,
                 }
-            }))
-        };
-        let scenario_loaded: Option<ScenarioLoadedClosure> = if owner.is_null() {
-            None
-        } else {
-            Some(Box::new(move |name: &str| {
-                let Ok(id) = engine.retain_object_detached(owner) else {
-                    return;
-                };
-                let _ = engine.call_member(
-                    id.raw_id(),
-                    "onScenarioLoaded",
-                    &[TjsValue::String(name.to_string())],
-                );
-            }))
-        };
+            })
+        });
+        let scenario_loaded: Option<ScenarioLoadedClosure> =
+            owner.map(|id| -> ScenarioLoadedClosure {
+                Box::new(move |name: &str| {
+                    let _ = engine.call_member(
+                        id,
+                        "onScenarioLoaded",
+                        &[TjsValue::String(name.to_string())],
+                    );
+                })
+            });
         Self {
             eval,
             load,
@@ -382,27 +571,21 @@ impl KagEnv {
     }
 }
 
-/// Build an owner veto closure for `member` (`onJump`/`onCall`/`onReturn`).
-/// A missing handler or any error leaves the tag processed, matching the
-/// reference's `process = true` default.
+/// Build an owner veto closure for `member` (`onJump`/`onCall`/`onReturn`). A
+/// missing handler or any error leaves the tag processed.
 ///
 /// The closure hands the owner the parser's own tag dictionary — the object
 /// `getNextTag` returns.
 fn owner_tag_closure(
     engine: &'static Tjs2Engine,
-    owner: *mut c_void,
+    owner: Option<Tjs2ValueId>,
     member: &'static str,
-    instance: *mut KagParserInstance,
+    tag_dict: Rc<RefCell<Option<DetachedValue>>>,
 ) -> Option<TagClosure> {
-    if owner.is_null() {
-        return None;
-    }
+    let owner = owner?;
     Some(Box::new(
         move |name: &str, params: &[(String, String)]| -> bool {
-            let Ok(id) = engine.retain_object_detached(owner) else {
-                return true;
-            };
-            let Ok(dict) = tag_dictionary(engine, instance) else {
+            let Ok(dict) = tag_dictionary(engine, &tag_dict) else {
                 return true;
             };
             if let Err(error) = fill_tag_dict(engine, &dict, name, params) {
@@ -410,7 +593,7 @@ fn owner_tag_closure(
                 return true;
             }
             match engine.call_member(
-                id.raw_id(),
+                owner,
                 member,
                 &[TjsValue::Retained(dict.raw_id().as_ptr() as u64)],
             ) {
@@ -421,55 +604,43 @@ fn owner_tag_closure(
     ))
 }
 
-/// TJS `operator bool` coercion for a callback result
-/// (`tjs2/tjsVariant.h:913-935`): strings use `AsInteger() != 0`
-/// (`tjs2/tjsVariant.cpp:301-307`), so `"0.5"` and a bare `"true"` flag
-/// convert as their integer value.
-fn tjs_value_truthy(value: &TjsValue) -> bool {
-    match value {
-        TjsValue::Void => false,
-        TjsValue::Integer(i) => *i != 0,
-        TjsValue::Real(r) => *r != 0.0,
-        TjsValue::String(s) => tjs_string_to_integer(s) != 0,
-        TjsValue::Octet(bytes) => !bytes.is_empty(),
-        TjsValue::Object | TjsValue::Retained(_) => true,
-    }
+/// Build the walk environment for a member call, resolving the VM, the storage
+/// and the owner object.
+fn make_env(engine: *mut c_void, inst: &KagParserInst) -> Result<KagEnv, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| engine_error(NOT_BOUND))?;
+    let host = resolved.engine();
+    let ctx = resolved.ctx();
+    let storage = services(&ctx).storage();
+    Ok(KagEnv::new(
+        host,
+        &ctx,
+        storage,
+        inst.owner.as_ref().map(DetachedValue::raw_id),
+        Rc::clone(&inst.tag_dict),
+    ))
 }
 
-/// Build the walk environment for a callback, resolving the VM/storage.
-fn make_env(
-    engine: *mut c_void,
-    instance: *mut KagParserInstance,
-    owner: *mut c_void,
-) -> Result<KagEnv, String> {
-    let resolved = binding::resolve(engine as *mut Engine)
-        .ok_or_else(|| "KAGParser: compat context is not bound".to_string())?;
-    let host = resolved.engine();
-    let storage = resolve_storage(engine)?;
-    Ok(KagEnv::new(host, &resolved.ctx(), storage, owner, instance))
-}
+// ---------------------------------------------------------------------------
+// dictionaries
+// ---------------------------------------------------------------------------
 
 /// Synchronize the live `macros` dictionary with the parser's macro table.
 ///
-/// The reference keeps one `Macros` dictionary that scripts and
-/// `@macro`/`@erasemacro` both mutate and the walk reads
-/// (`KAGParser.cpp:2471-2481`). Our walk state owns the table, so:
+/// The parser keeps one `macros` dictionary that scripts and
+/// `@macro`/`@erasemacro` both mutate and the walk reads. The walk state owns
+/// the table, so:
 /// * when the state changed since the last publish, rebuild the cached
 ///   dictionary from it;
-/// * otherwise read the cached dictionary back, picking up script
-///   mutations.
-fn sync_macros(host: &Tjs2Engine, instance: &mut KagParserInstance) -> Result<(), String> {
-    let Some(dict_id) = instance.macros_dict.as_ref().map(DetachedValue::raw_id) else {
+/// * otherwise read the cached dictionary back, picking up script mutations.
+fn sync_macros(host: &Tjs2Engine, inst: &mut KagParserInst) -> Result<(), String> {
+    let mut guard = inst.macros_cache.borrow_mut();
+    let cache = &mut *guard;
+    let Some(dict_id) = cache.dict.as_ref().map(DetachedValue::raw_id) else {
         return Ok(());
     };
-    let state_entries = instance.state.macros_entries();
-    if state_entries != instance.macros_snapshot {
-        return publish_cached_dict(
-            host,
-            &mut instance.macros_dict,
-            &mut instance.macros_snapshot,
-            &state_entries,
-        );
+    let state_entries = inst.state.macros_entries();
+    if state_entries != cache.snapshot {
+        return publish_cached_dict(host, &mut cache.dict, &mut cache.snapshot, &state_entries);
     }
     let names = host.enum_members(dict_id)?;
     let mut entries: Vec<(String, String)> = Vec::with_capacity(names.len());
@@ -478,72 +649,63 @@ fn sync_macros(host: &Tjs2Engine, instance: &mut KagParserInstance) -> Result<()
         entries.push((name, body));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    if entries != instance.macros_snapshot {
-        instance.state.set_macros(entries.clone());
-        instance.macros_snapshot = entries;
+    if entries != cache.snapshot {
+        inst.state.set_macros(entries.clone());
+        cache.snapshot = entries;
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// result marshalling
-// ---------------------------------------------------------------------------
-
-/// Write a NUL-terminated copy of `s` into `out.string`. The scratch buffer
-/// is owned by [`CompatServices`] state, so its pointer stays valid until the
-/// next string result overwrites it (after the C++ side has copied).
-fn set_string_result(services: &CompatServices, out: *mut Value, s: &str) {
-    let mut scratch = services.state::<KagScratch>();
-    scratch.buf.clear();
-    scratch.buf.extend_from_slice(s.as_bytes());
-    scratch.buf.push(0);
-    if out.is_null() {
-        return;
+/// Publish `entries` through a cached dictionary: reuse the cached object while
+/// the content is unchanged — the parser hands the same dictionary out on every
+/// read — and rebuild it when the content changed. A TJS `Dictionary` cannot be
+/// cleared through an instance member (`clear` and `assign` are class members,
+/// so instance lookup misses them), so an unchanged read reuses the object and
+/// a changed one replaces it.
+fn publish_cached_dict(
+    host: &Tjs2Engine,
+    cache: &mut Option<DetachedValue>,
+    snapshot: &mut Vec<(String, String)>,
+    entries: &[(String, String)],
+) -> Result<(), String> {
+    if cache.is_some() && snapshot.as_slice() == entries {
+        return Ok(());
     }
-    let ptr = scratch.buf.as_ptr() as *const c_char;
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_STRING;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = ptr;
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
+    *cache = Some(retain_dict(host, entries)?);
+    *snapshot = entries.to_vec();
+    Ok(())
+}
+
+/// Retain an object-valued member of a retained object. `member` records the
+/// object as the most recent object result, which the detached retention
+/// resolves against.
+fn retain_object_member(
+    host: &Tjs2Engine,
+    object: Tjs2ValueId,
+    key: &str,
+) -> Option<DetachedValue> {
+    if !matches!(host.member(object, key), Ok(TjsValue::Object)) {
+        return None;
+    }
+    host.retain_value_detached(&TjsValue::Object).ok()
+}
+
+/// A scalar member in its string form.
+fn scalar_member(host: &Tjs2Engine, object: Tjs2ValueId, key: &str) -> Option<String> {
+    match host.member(object, key) {
+        Ok(TjsValue::String(value)) => Some(value),
+        Ok(TjsValue::Integer(value)) => Some(value.to_string()),
+        Ok(TjsValue::Real(value)) => Some(value.to_string()),
+        _ => None,
     }
 }
 
-/// Write a retained object into `out` as `VAL_RETAINED`; the C++ trampoline
-/// consumes the retention when it copies the result.
-fn set_retained_object(out: *mut Value, object: DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = object.raw_id().as_ptr() as usize;
-        }
-    }
-    // The C++ conversion consumes the id; forgetting the wrapper avoids a
-    // redundant (but safe) release.
-    std::mem::forget(object);
-}
-
-/// Evaluate a small object expression (a TJS helper) and retain the
-/// resulting object.
-fn retained_object(scripts: &ScriptScope<'_>, expression: &str) -> Result<DetachedValue, String> {
-    match scripts
-        .evaluate(expression, "KAGParser", ScriptOptions::default())
-        .map_err(|e| e.to_string())?
-    {
-        RetainedValue::Object(object) => Ok(object),
-        RetainedValue::Value(value) => Err(format!(
-            "KAGParser: expression {expression:?} did not yield an object ({value:?})"
-        )),
+/// A dictionary/array element count, read from the object's `count` member.
+fn object_count(host: &Tjs2Engine, object: Tjs2ValueId) -> Result<i64, String> {
+    match host.member(object, "count")? {
+        TjsValue::Integer(count) => Ok(count),
+        TjsValue::Real(count) => Ok(count as i64),
+        other => Err(format!("KAGParser: count is not numeric ({other:?})")),
     }
 }
 
@@ -571,43 +733,40 @@ fn retain_dict(engine: &Tjs2Engine, entries: &[(String, String)]) -> Result<Deta
 /// The parser's tag dictionary, cleared and ready to be filled.
 ///
 /// The parser keeps one dictionary and clears it before every tag, so the
-/// script sees the same dictionary object for every tag of the walk — and
-/// the owner handlers (`onJump`, `onCall`, `onReturn`) receive that same
-/// object.
+/// script sees the same dictionary object for every tag of the walk — and the
+/// owner handlers (`onJump`, `onCall`, `onReturn`) receive that same object.
 ///
-/// The dictionary is created on the first tag instead of in the constructor,
-/// so a parser that never walks a scenario allocates nothing.
+/// The dictionary is created on the first tag instead of in the constructor, so
+/// a parser that never walks a scenario allocates nothing.
 fn tag_dictionary(
     engine: &Tjs2Engine,
-    instance: *mut KagParserInstance,
+    slot: &Rc<RefCell<Option<DetachedValue>>>,
 ) -> Result<DetachedValue, String> {
-    // SAFETY: `instance` is the live payload of the parser object the native
-    // was called on, and the VM owns it for the whole call. The borrow below
-    // covers the tag dictionary alone — the walk state the caller holds is a
-    // different field of the same payload.
-    let slot = unsafe { &mut (*instance).tag_dict };
-    if slot.is_none() {
-        *slot = Some(event_dictionary(engine)?);
-    }
-    let dict = match slot.as_ref() {
-        Some(dict) => dict,
-        // The dictionary was created just above.
-        None => return Err("KAGParser: the tag dictionary is missing".to_string()),
+    let id = {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(event_dictionary(engine)?);
+        }
+        let Some(dict) = slot.as_ref() else {
+            // The dictionary was created just above.
+            return Err("KAGParser: the tag dictionary is missing".to_string());
+        };
+        dict.raw_id()
     };
-    clear_dictionary(engine, dict)?;
-    // The caller gets its own handle; the instance keeps the dictionary alive
+    clear_dictionary(engine, id)?;
+    // The caller gets its own handle; the payload keeps the dictionary alive
     // for the parser's lifetime.
-    engine.duplicate_retained(dict.raw_id())
+    engine.duplicate_retained(id)
 }
 
 /// Empty a dictionary.
 ///
-/// The dictionary class's `clear` is a static member, so it is not reachable
-/// through the instance's own member table; deleting every member reaches
-/// the same state the class's `clear` leaves the dictionary in.
-fn clear_dictionary(engine: &Tjs2Engine, dict: &DetachedValue) -> Result<(), String> {
-    for name in engine.enum_members(dict.raw_id())? {
-        engine.delete_member(dict.raw_id(), &name)?;
+/// The dictionary class's `clear` is a class member, so it is not reachable
+/// through the instance's own member table; deleting every member reaches the
+/// same state.
+fn clear_dictionary(engine: &Tjs2Engine, dict: Tjs2ValueId) -> Result<(), String> {
+    for name in engine.enum_members(dict)? {
+        engine.delete_member(dict, &name)?;
     }
     Ok(())
 }
@@ -627,8 +786,7 @@ fn fill_tag_dict(
     )?;
     for (key, value) in params {
         // An attribute whose name is empty (a tag written `[x =v]`) has no
-        // member in the dictionary: the write that would create it is
-        // rejected, and the name stays in `taglist` only.
+        // member in the dictionary: the name stays in `taglist` only.
         if key.is_empty() {
             continue;
         }
@@ -646,423 +804,14 @@ fn fill_tag_dict(
     Ok(())
 }
 
-/// Write a tag dictionary to a native result slot.
-fn set_tag_result(
-    engine: &Tjs2Engine,
-    out: *mut Value,
-    instance: *mut KagParserInstance,
-    name: &str,
-    params: &[(String, String)],
-) -> Result<(), String> {
-    let dict = tag_dictionary(engine, instance)?;
-    fill_tag_dict(engine, &dict, name, params)?;
-    set_retained_object(out, dict);
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// argument conversion
-// ---------------------------------------------------------------------------
-
-/// Convert a native argument to a string the way `ttstr x = *param[i]` does.
-fn param_to_string(v: &Value) -> Result<String, String> {
-    match v.ty {
-        VAL_STRING => {
-            if v.string.is_null() {
-                Ok(String::new())
-            } else {
-                // SAFETY: argv strings are NUL-terminated UTF-8 for the call.
-                Ok(unsafe { CStr::from_ptr(v.string) }
-                    .to_string_lossy()
-                    .into_owned())
-            }
-        }
-        VAL_INTEGER => Ok(v.integer.to_string()),
-        VAL_REAL => Ok(v.real.to_string()),
-        VAL_VOID => Ok(String::new()),
-        _ => Err("KAGParser: argument cannot be converted to a string".to_string()),
-    }
-}
-
-/// Convert a native argument to a boolean like the reference
-/// `param->operator bool()` (`tjsVariant.h:913-935`): strings are
-/// `AsInteger() != 0`, void and `null` are false, objects are `Object !=
-/// nullptr`. The reference conversion never fails, so neither does this.
-fn param_to_bool(v: &Value) -> bool {
-    value_as_bool(v)
-}
-
-// ---------------------------------------------------------------------------
-// instance payload
-// ---------------------------------------------------------------------------
-
-/// The native instance payload: the parser state plus the cached `macros` /
-/// `macroParams` dictionary objects.
-///
-/// The reference hands the *same* dictionary object out on every read
-/// (`GetMacrosNoAddRef` / `GetMacroTopNoAddRef`, `KAGParser.cpp:2471-2508`)
-/// and releases those dictionaries at `Invalidate`
-/// (`KAGParser.cpp:373-391`), so the cache lives with the payload and the
-/// `invalidate` hook drops it.
-struct KagParserInstance {
-    state: KagParserState,
-    /// The parser's one tag dictionary, cleared before every tag.
-    tag_dict: Option<DetachedValue>,
-    /// The cached `macros` dictionary (identity-stable while unchanged).
-    macros_dict: Option<DetachedValue>,
-    /// The content last published through `macros_dict`.
-    macros_snapshot: Vec<(String, String)>,
-    /// The cached `macroParams`/`mp` dictionary (identity-stable while
-    /// unchanged).
-    macro_args_dict: Option<DetachedValue>,
-    /// The content last published through `macro_args_dict`.
-    macro_args_snapshot: Vec<(String, String)>,
-}
-
-impl KagParserInstance {
-    fn new() -> Self {
-        Self {
-            state: KagParserState::default(),
-            tag_dict: None,
-            macros_dict: None,
-            macros_snapshot: Vec::new(),
-            macro_args_dict: None,
-            macro_args_snapshot: Vec::new(),
-        }
-    }
-}
-
-extern "C" fn kagparser_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(KagParserInstance::new())) as *mut c_void
-}
-
-extern "C" fn kagparser_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if !instance.is_null() {
-        // SAFETY: instance came from kagparser_create (Box::into_raw) and is
-        // released exactly once by the VM.
-        drop(unsafe { Box::from_raw(instance as *mut KagParserInstance) });
-    }
-}
-
-/// The parser state for the object a method was called on.
-fn state_of(instance: *mut c_void) -> &'static mut KagParserState {
-    // SAFETY: the dispatcher verified the object is a live KAGParser instance.
-    &mut unsafe { &mut *(instance as *mut KagParserInstance) }.state
-}
-
-/// The full payload for the object a method was called on.
-fn instance_of(instance: *mut c_void) -> &'static mut KagParserInstance {
-    // SAFETY: the dispatcher verified the object is a live KAGParser instance.
-    unsafe { &mut *(instance as *mut KagParserInstance) }
-}
-
-/// Reference `tTJSNI_KAGParser::Invalidate` (`KAGParser.cpp:373-391`):
-/// release the tag dictionary and the cached `Macros`/argument dictionaries,
-/// clear the macro-argument stack and the scenario buffer, and drop `Owner`. The payload
-/// retains no objects across calls, so clearing the parser state and the three
-/// dictionaries releases everything the reference releases and leaves no
-/// walk state to fire callbacks from.
-extern "C" fn kagparser_invalidate(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    let instance = instance_of(instance);
-    instance.tag_dict = None;
-    instance.macros_dict = None;
-    instance.macros_snapshot.clear();
-    instance.macro_args_dict = None;
-    instance.macro_args_snapshot.clear();
-    instance.state.clear();
-}
-
-/// `KAGParser()` — constructor member (empty; the payload already exists for
-/// `new KAGParser()` and is created for script subclasses).
-extern "C" fn kagparser_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// scenario / walk
-// ---------------------------------------------------------------------------
-
-/// `loadScenario(storageName)`.
-extern "C" fn native_load_scenario(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "KAGParser.loadScenario requires 1 argument");
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let name = match param_to_string(&unsafe { args(argv, argc) }[0]) {
-        Ok(name) => name,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let mut env = match make_env(engine, instance as *mut KagParserInstance, objthis) {
-        Ok(env) => env,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let state = state_of(instance);
-    log::info!("KAGParser: scenario loaded : {name}");
-    match state.load_scenario(&name, &mut env.environ()) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-/// `getNextTag()` — the next tag as a real Dictionary, or void at end of
-/// scenario.
-extern "C" fn native_get_next_tag(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let mut env = match make_env(engine, instance as *mut KagParserInstance, objthis) {
-        Ok(env) => env,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let instance = instance_of(instance);
-    // The tag dictionary lives in the parser's payload; the walk below holds
-    // the walk state, so the payload is reached through the raw pointer.
-    let parser = ptr::from_mut(instance);
-    // Pick up script mutations of the live `macros` table before the walk.
-    if let Err(e) = sync_macros(host, instance) {
-        return report_error(out_error, &e);
-    }
-    match instance.state.next_tag(&mut env.environ()) {
-        Ok(Some((name, params))) => match set_tag_result(host, out, parser, &name, &params) {
-            Ok(()) => 0,
-            Err(e) => report_error(out_error, &e),
-        },
-        Ok(None) => {
-            set_void(out);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-/// `goToLabel(label)`.
-extern "C" fn native_go_to_label(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "KAGParser.goToLabel requires 1 argument");
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let name = match param_to_string(&unsafe { args(argv, argc) }[0]) {
-        Ok(name) => name,
-        Err(e) => return report_error(out_error, &e),
-    };
-    match state_of(instance).go_to_label(&name) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-/// `callLabel(label)`.
-extern "C" fn native_call_label(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "KAGParser.callLabel requires 1 argument");
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let name = match param_to_string(&unsafe { args(argv, argc) }[0]) {
-        Ok(name) => name,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let mut env = match make_env(engine, instance as *mut KagParserInstance, objthis) {
-        Ok(env) => env,
-        Err(e) => return report_error(out_error, &e),
-    };
-    match state_of(instance).call_label(&name, &mut env.environ()) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-/// Retain an object-valued member of a retained object (the reference
-/// `PropGet` + variant copy). `member` records the object as the most
-/// recent object result, which `retain_value_detached` resolves against.
-fn retain_object_member(
-    host: &Tjs2Engine,
-    object: Tjs2ValueId,
-    key: &str,
-) -> Option<DetachedValue> {
-    if !matches!(host.member(object, key), Ok(TjsValue::Object)) {
-        return None;
-    }
-    host.retain_value_detached(&TjsValue::Object).ok()
-}
-
-/// A scalar member in its string form (reference `ttstr str = val;`).
-fn scalar_member(host: &Tjs2Engine, object: Tjs2ValueId, key: &str) -> Option<String> {
-    match host.member(object, key) {
-        Ok(TjsValue::String(value)) => Some(value),
-        Ok(TjsValue::Integer(value)) => Some(value.to_string()),
-        Ok(TjsValue::Real(value)) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
-/// A dictionary/array element count — the reference reads the `count` member
-/// of `macroArgs` / `callStack` (`KAGParser.cpp:752`, `776`).
-fn object_count(host: &Tjs2Engine, object: Tjs2ValueId) -> Result<i64, String> {
-    match host.member(object, "count")? {
-        TjsValue::Integer(count) => Ok(count),
-        TjsValue::Real(count) => Ok(count as i64),
-        other => Err(format!("KAGParser: count is not numeric ({other:?})")),
-    }
-}
-
-/// `assign(src)` — copy another parser's state (reference
-/// `_this->Assign(*src)` after the `NativeInstanceSupport(ClassID_KAGParser)`
-/// check, `KAGParser.cpp:2273-2295`): a non-object or a non-`KAGParser`
-/// object raises the reference `TVPKAGSpecifyKAGParser`
-/// (`KAGParser.cpp:59-60`), and a live parser is copied wholesale
-/// (`operator=`, `KAGParser.cpp:395-466`).
-extern "C" fn native_assign(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "KAGParser.assign requires 1 argument");
-    }
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let value = &unsafe { args(argv, argc) }[0];
-    // The bare reference `TVPKAGSpecifyKAGParser` text
-    // (`KAGParser.cpp:59-60`).
-    const UNSPECIFIED: &str = "Please specify KAGParser object.";
-    if value.ty != VAL_OBJECT || value.object_handle().is_null() {
-        return report_error(out_error, UNSPECIFIED);
-    }
-    let object = match host.retain_object_arg(value) {
-        Ok(object) => object,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let payload = match host.native_instance_payload(object.raw_id(), "KAGParser") {
-        Ok(Some(payload)) => payload,
-        Ok(None) => return report_error(out_error, UNSPECIFIED),
-        Err(e) => return report_error(out_error, &e),
-    };
-    // SAFETY: the payload is the engine-owned `KagParserInstance`
-    // allocated by `kagparser_create`; it stays valid while `object` holds
-    // the retained id and the single-threaded VM runs. Self-assignment
-    // reads the source state before overwriting the destination, so it is
-    // safe too.
-    let source = unsafe { &*(payload.as_ptr() as *const KagParserInstance) };
-    state_of(instance).assign_from(&source.state);
-    set_void(out);
-    0
-}
-
-/// `clear()`.
-extern "C" fn native_clear(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    state_of(instance).clear();
-    set_void(out);
-    0
-}
-
-/// `store()` — serialize the parser state into a **dictionary** (reference
-/// `tTJSNI_KAGParser::Store`, `KAGParser.cpp:469-636`): the reference
-/// top-level members (`storageName`, `curLine`, `ExcludeLevel`, ... plus the
-/// nested `macros`, `macroArgs` and `callStack` containers) and the emulator
-/// snapshot under `data`, which [`native_restore`] uses as its ordered entry
-/// source. Restore reloads the scenario and rewinds to `curLabel`, ignoring
-/// the saved walk position.
-extern "C" fn native_store(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let state = state_of(instance);
-    match build_store_dict(host, state) {
-        Ok(dict) => {
-            set_retained_object(out, dict);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-/// Build the reference `Store()` dictionary for the current state.
+/// Build the `store()` dictionary for the current state.
 fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<DetachedValue, String> {
     let dict = event_dictionary(host)?;
     let raw = dict.raw_id();
     // The emulator snapshot `restore` reads; its saved walk position is
     // ignored so the label rewind still applies.
     host.set_member(raw, "data", &TjsValue::String(state.store()))?;
-    // Reference top-level members (`KAGParser.cpp:616-634` and the cur*
-    // block below it).
+    // The save-format top-level members, plus the `cur*` walk state.
     for (key, value) in [
         (
             "storageName",
@@ -1107,7 +856,7 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
     ] {
         host.set_member(raw, key, &value)?;
     }
-    // `macros` dictionary (`KAGParser.cpp:506-520`).
+    // `macros` dictionary.
     let macros = retain_dict(host, &state.macros_entries())?;
     host.set_member(
         raw,
@@ -1115,7 +864,7 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
         &TjsValue::Retained(macros.raw_id().as_ptr() as u64),
     )?;
     drop(macros);
-    // `macroArgs`: an array of dictionaries (`KAGParser.cpp:521-544`).
+    // `macroArgs`: an array of dictionaries.
     let levels = host.new_array()?;
     for (index, level) in state.macro_args_entries().iter().enumerate() {
         let level_dict = retain_dict(host, level)?;
@@ -1132,7 +881,7 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
         &TjsValue::Retained(levels.raw_id().as_ptr() as u64),
     )?;
     drop(levels);
-    // `callStack`: an array of dictionaries (`KAGParser.cpp:546-634`).
+    // `callStack`: an array of dictionaries.
     let stack = host.new_array()?;
     for (index, entry) in state.call_stack_snapshots().iter().enumerate() {
         let entry_dict = event_dictionary(host)?;
@@ -1188,71 +937,9 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
     Ok(dict)
 }
 
-/// `restore(dict)` — restore from a `store()` dictionary (reference
-/// `tTJSNI_KAGParser::Restore(iTJSDispatch2*)`, `KAGParser.cpp:723-906`).
-/// The argument must be an **object**, raising on a non-object argument; our
-/// own snapshots are read through the `data` member, and dictionary-shaped
-/// saves are imported through [`dict_to_entries`].
-extern "C" fn native_restore(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "KAGParser.restore requires 1 argument");
-    }
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let value = &unsafe { args(argv, argc) }[0];
-    if value.ty != VAL_OBJECT || value.object_handle().is_null() {
-        return report_error(
-            out_error,
-            "KAGParser.restore: please specify the dictionary returned by store()",
-        );
-    }
-    let object = match host.retain_object_arg(value) {
-        Ok(object) => object,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let mut env = match make_env(engine, instance as *mut KagParserInstance, objthis) {
-        Ok(env) => env,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let state = state_of(instance);
-    match host.member(object.raw_id(), "data") {
-        // The emulator's own snapshot; `restore_decoded` applies the save
-        // fields and rewinds to `curLabel`.
-        Ok(TjsValue::String(snapshot)) => match state.restore(&snapshot, &mut env.environ()) {
-            Ok(()) => {
-                set_void(out);
-                0
-            }
-            Err(e) => report_error(out_error, &e),
-        },
-        // A reference-format dictionary (or anything else): import it.
-        _ => match dict_to_entries(host, object.raw_id()) {
-            Ok(entries) => match state.restore_decoded(entries, &mut env.environ()) {
-                Ok(()) => {
-                    set_void(out);
-                    0
-                }
-                Err(e) => report_error(out_error, &e),
-            },
-            Err(e) => report_error(out_error, &e),
-        },
-    }
-}
-
-/// Convert a reference-format save dictionary into the emulator's ordered
-/// entries for `KagParserState::restore_decoded`, mapping the member names
-/// the reference reads (`KAGParser.cpp:723-906`) onto the state's keys.
+/// Convert a save dictionary into the emulator's ordered entries for
+/// `KagParserState::restore_decoded`, mapping the member names the save format
+/// carries onto the state's keys.
 fn dict_to_entries(host: &Tjs2Engine, dict: Tjs2ValueId) -> Result<Vec<(String, String)>, String> {
     let mut entries: Vec<(String, String)> = Vec::new();
     let scalar = |src: &str, dst: &str, entries: &mut Vec<(String, String)>| {
@@ -1260,8 +947,7 @@ fn dict_to_entries(host: &Tjs2Engine, dict: Tjs2ValueId) -> Result<Vec<(String, 
             entries.push((dst.to_string(), value));
         }
     };
-    // Top-level scalars (`KAGParser.cpp:857-906`), mapped onto the
-    // emulator's walk state.
+    // Top-level scalars, mapped onto the emulator's walk state.
     scalar("storageName", "storageName", &mut entries);
     scalar("storageShortName", "storageShortName", &mut entries);
     scalar("curLabel", "curLabel", &mut entries);
@@ -1279,8 +965,7 @@ fn dict_to_entries(host: &Tjs2Engine, dict: Tjs2ValueId) -> Result<Vec<(String, 
     scalar("IfLevelExecutedStack", "ifLevelExecutedStack", &mut entries);
     scalar("macroArgStackBase", "macroArgStackBase", &mut entries);
 
-    // `macroArgs` (`KAGParser.cpp:740-769`), including the reference's
-    // `TVPKAGMalformedSaveData` depth check (`KAGParser.cpp:51`).
+    // `macroArgs`, including the depth check a malformed save must fail.
     let explicit_depth =
         host.member(dict, "macroArgStackDepth")
             .ok()
@@ -1310,7 +995,7 @@ fn dict_to_entries(host: &Tjs2Engine, dict: Tjs2ValueId) -> Result<Vec<(String, 
         drop(levels);
     }
 
-    // `macros` (`KAGParser.cpp:727-735`).
+    // `macros`.
     if let Some(macros) = retain_object_member(host, dict, "macros") {
         let names = host.enum_members(macros.raw_id())?;
         entries.push(("macrosCount".to_string(), names.len().to_string()));
@@ -1321,9 +1006,9 @@ fn dict_to_entries(host: &Tjs2Engine, dict: Tjs2ValueId) -> Result<Vec<(String, 
         drop(macros);
     }
 
-    // `callStack` (`KAGParser.cpp:774-855`): map the reference entry keys
-    // onto the emulator's (`orgLineStr` → `orgSig`, `pos` → `curPos`,
-    // `lineBuffer`/`lineBufferUsing` → the entry's expansion buffer).
+    // `callStack`: the save entry keys are mapped onto the emulator's
+    // (`orgLineStr` → `orgSig`, `pos` → `curPos`, `lineBuffer`/
+    // `lineBufferUsing` → the entry's expansion buffer).
     if let Some(stack) = retain_object_member(host, dict, "callStack") {
         let count = object_count(host, stack.raw_id())?;
         entries.push(("callStackCount".to_string(), count.to_string()));
@@ -1358,332 +1043,11 @@ fn dict_to_entries(host: &Tjs2Engine, dict: Tjs2ValueId) -> Result<Vec<(String, 
     Ok(entries)
 }
 
-/// `clearCallStack()`.
-extern "C" fn native_clear_call_stack(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    state_of(instance).clear_call_stack();
-    set_void(out);
-    0
-}
-
-/// `popMacroArgs()`.
-extern "C" fn native_pop_macro_args(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match state_of(instance).pop_macro_args_public() {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-/// `interrupt()`.
-extern "C" fn native_interrupt(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    state_of(instance).interrupt();
-    set_void(out);
-    0
-}
-
-/// `resetInterrupt()`.
-extern "C" fn native_reset_interrupt(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    state_of(instance).reset_interrupt();
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// property-style accessors (methods)
-// ---------------------------------------------------------------------------
-
-macro_rules! prop_get_int {
-    ($name:ident, $method:ident) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let state = state_of(instance);
-            set_int(out, state.$method() as i64);
-            0
-        }
-    };
-}
-
-macro_rules! prop_get_int_field {
-    ($name:ident, $field:ident) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let state = state_of(instance);
-            set_int(out, state.$field as i64);
-            0
-        }
-    };
-}
-
-macro_rules! prop_get_bool {
-    ($name:ident, $field:ident) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            set_int(out, i64::from(state_of(instance).$field));
-            0
-        }
-    };
-}
-
-macro_rules! prop_set_bool {
-    ($name:ident, $field:ident) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: value follows the trampoline contract.
-            let v = param_to_bool(unsafe { &*value });
-            state_of(instance).$field = v;
-            0
-        }
-    };
-}
-
-macro_rules! prop_get_string {
-    ($name:ident, $method:ident) => {
-        extern "C" fn $name(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let s = state_of(instance).$method().to_string();
-            match with_services(engine, |services| set_string_result(services, out, &s)) {
-                Ok(()) => 0,
-                Err(e) => report_error(out_error, &e),
-            }
-        }
-    };
-}
-
-/// Publish `entries` through a cached dictionary: reuse the cached object
-/// while the content is unchanged — the reference hands the same dictionary
-/// out on every read (`GetMacrosNoAddRef` / `GetMacroTopNoAddRef`,
-/// `KAGParser.cpp:2474`, `2487-2501`) — and rebuild it when the content
-/// changed. The reference mutates its dictionary in place instead, but a TJS
-/// `Dictionary` cannot be cleared through an instance member (`clear` and
-/// `assign` are `TJS_STATICMEMBER`s, `tjsDictionary.cpp:235-245`, `186-211`,
-/// so instance lookup misses them — which is why the reference itself fetches
-/// `DicClear` from the *class object* at `KAGParser.cpp:336-344`) and the C
-/// ABI has no explicit-`objthis` invocation for the class-fetched method.
-fn publish_cached_dict(
-    host: &Tjs2Engine,
-    cache: &mut Option<DetachedValue>,
-    snapshot: &mut Vec<(String, String)>,
-    entries: &[(String, String)],
-) -> Result<(), String> {
-    if cache.is_some() && snapshot.as_slice() == entries {
-        return Ok(());
-    }
-    *cache = Some(retain_dict(host, entries)?);
-    *snapshot = entries.to_vec();
-    Ok(())
-}
-
-/// `getMacroParams()` — the top macro-args dictionary, or `null` when the
-/// stack is empty (reference `GetMacroTopNoAddRef`, `KAGParser.cpp:2191-2196`
-/// + the null `tTJSVariant` at `2499-2501`).
-extern "C" fn native_get_macro_params(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let instance = instance_of(instance);
-    let Some(entries) = instance.state.macro_params_entries() else {
-        set_null(out);
-        return 0;
-    };
-    if let Err(e) = publish_cached_dict(
-        host,
-        &mut instance.macro_args_dict,
-        &mut instance.macro_args_snapshot,
-        entries,
-    ) {
-        return report_error(out_error, &e);
-    }
-    let Some(dict) = instance.macro_args_dict.as_ref() else {
-        set_void(out);
-        return 0;
-    };
-    match host.duplicate_retained(dict.raw_id()) {
-        Ok(duplicate) => set_retained_object(out, duplicate),
-        Err(e) => return report_error(out_error, &e),
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// native properties
-// ---------------------------------------------------------------------------
-
-prop_get_bool!(prop_ignore_cr_get, ignore_cr);
-prop_set_bool!(prop_ignore_cr_set, ignore_cr);
-prop_get_bool!(prop_process_special_tags_get, process_special_tags);
-prop_set_bool!(prop_process_special_tags_set, process_special_tags);
-prop_get_bool!(prop_multi_line_tag_enabled_get, multi_line_tag_enabled);
-prop_set_bool!(prop_multi_line_tag_enabled_set, multi_line_tag_enabled);
-prop_get_int_field!(prop_debug_level_get, debug_level);
-prop_get_int!(prop_cur_line_get, cur_line);
-prop_get_int!(prop_cur_pos_get, cur_pos);
-prop_get_int!(prop_call_stack_depth_get, call_stack_depth);
-prop_get_string!(prop_cur_line_str_get, cur_line_str);
-prop_get_string!(prop_cur_storage_get, storage_name);
-prop_get_string!(prop_cur_label_get, cur_label);
-
-extern "C" fn prop_debug_level_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: value follows the trampoline contract.
-    // `SetDebugLevel((tTVPKAGDebugLevel)(tjs_int)(*param))` uses the
-    // reference `operator tjs_int` → `AsInteger` conversion, which truncates
-    // reals and raises on objects (`tjsVariant.h:933-935`).
-    let level = match try_value_as_i64(unsafe { &*value }) {
-        Ok(level) => level as i32,
-        Err(e) => return report_error(out_error, &e),
-    };
-    state_of(instance).debug_level = level;
-    0
-}
-
-extern "C" fn prop_cur_storage_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: value follows the trampoline contract.
-    let name = match param_to_string(unsafe { &*value }) {
-        Ok(name) => name,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let mut env = match make_env(engine, instance as *mut KagParserInstance, objthis) {
-        Ok(env) => env,
-        Err(e) => return report_error(out_error, &e),
-    };
-    match state_of(instance).load_scenario(&name, &mut env.environ()) {
-        Ok(()) => 0,
-        Err(e) => report_error(out_error, &e),
-    }
-}
-
-extern "C" fn prop_macros_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let instance = instance_of(instance);
-    let entries = instance.state.macros_entries();
-    if let Err(e) = publish_cached_dict(
-        host,
-        &mut instance.macros_dict,
-        &mut instance.macros_snapshot,
-        &entries,
-    ) {
-        return report_error(out_error, &e);
-    }
-    let Some(dict) = instance.macros_dict.as_ref() else {
-        set_void(out);
-        return 0;
-    };
-    match host.duplicate_retained(dict.raw_id()) {
-        Ok(duplicate) => set_retained_object(out, duplicate),
-        Err(e) => return report_error(out_error, &e),
-    }
-    0
-}
-
-extern "C" fn prop_macro_params_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    native_get_macro_params(
-        engine,
-        instance,
-        0,
-        ptr::null(),
-        out,
-        out_error,
-        ptr::null_mut(),
-    )
-}
+/// One `paramMacros` entry: the macro name and its `[name, value, ...]` pairs.
+type ParamMacroEntry = (String, Vec<(String, String)>);
 
 /// Build a `paramMacros` dictionary: macro name → the flattened
-/// `[name, value, name, value, ...]` array the KAGParserEx readme documents
-/// (`reference/cpp/plugins/KAGParser/readme.txt:51-55`).
+/// `[name, value, name, value, ...]` array the plugin's readme documents.
 fn retain_param_macros_dict(
     host: &Tjs2Engine,
     entries: &[(String, Vec<(String, String)>)],
@@ -1707,12 +1071,9 @@ fn retain_param_macros_dict(
 
 /// Read a `paramMacros` dictionary back into the state's ordered entries.
 /// Each value is the alternating `[name, value, ...]` array; a missing or
-/// non-array value is an error (no silent fallback). The count and elements
-/// are read through TJS helpers (see [`PARAM_MACRO_COUNT_SRC`] and
-/// [`PARAM_MACRO_ELEMENT_SRC`]) so no object crosses the ABI.
-/// One `paramMacros` entry: the macro name and its `[name, value, ...]` pairs.
-type ParamMacroEntry = (String, Vec<(String, String)>);
-
+/// non-array value is an error. The count and the elements are read through TJS
+/// helpers (see [`PARAM_MACRO_COUNT_SRC`] and [`PARAM_MACRO_ELEMENT_SRC`]) so no
+/// object crosses.
 fn read_param_macros_dict(
     host: &Tjs2Engine,
     scripts: &ScriptScope<'_>,
@@ -1758,10 +1119,10 @@ fn read_param_macros_dict(
     Ok(entries)
 }
 
-/// Invoke a `paramMacros` reader helper with the dictionary and macro name
-/// (and, for an element read, the array index). The dictionary is duplicated
-/// so the call's argument conversion cannot invalidate the caller's handle
-/// for the next iteration.
+/// Invoke a `paramMacros` reader helper with the dictionary and macro name (and,
+/// for an element read, the array index). The dictionary is duplicated so the
+/// call's argument conversion cannot invalidate the caller's handle for the
+/// next iteration.
 fn call_param_macro_helper(
     host: &Tjs2Engine,
     helper: &DetachedValue,
@@ -1781,7 +1142,7 @@ fn call_param_macro_helper(
 }
 
 /// Read one element of a `paramMacros` array through the element helper and
-/// render it as the reference's `ttstr` conversion of a scalar.
+/// render it as a scalar's text form.
 fn scalar_param_macro_element(
     host: &Tjs2Engine,
     helper: &DetachedValue,
@@ -1800,219 +1161,586 @@ fn scalar_param_macro_element(
     }
 }
 
-/// `paramMacros` getter (KAGParserEx). Returns the dictionary of registered
-/// parameter macros.
-extern "C" fn prop_param_macros_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
-    };
-    let entries = state_of(instance).param_macros_entries();
-    match retain_param_macros_dict(host, &entries) {
-        Ok(dict) => {
-            set_retained_object(out, dict);
-            0
-        }
-        Err(e) => report_error(out_error, &e),
+/// Evaluate a small object expression (a TJS helper) and retain the resulting
+/// object.
+fn retained_object(scripts: &ScriptScope<'_>, expression: &str) -> Result<DetachedValue, String> {
+    match scripts
+        .evaluate(expression, "KAGParser", ScriptOptions::default())
+        .map_err(|e| e.to_string())?
+    {
+        tjs::RetainedValue::Object(object) => Ok(object),
+        tjs::RetainedValue::Value(value) => Err(format!(
+            "KAGParser: expression {expression:?} did not yield an object ({value:?})"
+        )),
     }
 }
 
-/// `paramMacros` setter (KAGParserEx): replace the registered parameter
-/// macros from a dictionary of `[name, value, ...]` arrays.
-extern "C" fn prop_param_macros_set(
+/// The tag dictionary's content as a member result.
+fn tag_result(
+    host: &Tjs2Engine,
+    slot: &Rc<RefCell<Option<DetachedValue>>>,
+    name: &str,
+    params: &[(String, String)],
+) -> Result<Variant, ObjectError> {
+    let dict = tag_dictionary(host, slot).map_err(engine_error)?;
+    fill_tag_dict(host, &dict, name, params).map_err(engine_error)?;
+    object_variant(host, dict)
+}
+
+// ---------------------------------------------------------------------------
+// scenario / walk
+// ---------------------------------------------------------------------------
+
+/// `loadScenario(storageName)`.
+fn load_scenario(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let host = match resolve_host(engine) {
-        Ok(host) => host,
-        Err(e) => return report_error(out_error, &e),
+    inst: &mut KagParserInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Err(engine_error("KAGParser.loadScenario requires 1 argument"));
     };
-    // SAFETY: value follows the trampoline contract.
-    let value = unsafe { &*value };
-    if value.ty != VAL_OBJECT || value.object_handle().is_null() {
-        return report_error(
-            out_error,
-            "KAGParser.paramMacros: please specify a dictionary",
-        );
+    let name = param_to_string(value).map_err(engine_error)?;
+    let mut env = make_env(engine, inst)?;
+    log::info!("KAGParser: scenario loaded : {name}");
+    inst.state
+        .load_scenario(&name, &mut env.environ())
+        .map_err(engine_error)?;
+    Ok(Variant::Void)
+}
+
+/// `getNextTag()` — the next tag as a real Dictionary, or void at the end of
+/// the scenario.
+fn get_next_tag(engine: *mut c_void, inst: &mut KagParserInst) -> Result<Variant, ObjectError> {
+    let host = host_of(engine)?;
+    let mut env = make_env(engine, inst)?;
+    // Pick up script mutations of the live `macros` table before the walk.
+    sync_macros(host, inst).map_err(engine_error)?;
+    match inst
+        .state
+        .next_tag(&mut env.environ())
+        .map_err(engine_error)?
+    {
+        Some((name, params)) => tag_result(host, &inst.tag_dict, &name, &params),
+        None => Ok(Variant::Void),
     }
-    let object = match host.retain_object_arg(value) {
-        Ok(object) => object,
-        Err(e) => return report_error(out_error, &e),
+}
+
+/// `goToLabel(label)`.
+fn go_to_label(inst: &mut KagParserInst, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Err(engine_error("KAGParser.goToLabel requires 1 argument"));
     };
-    let resolved = match binding::resolve(engine as *mut Engine) {
-        Some(resolved) => resolved,
-        None => return report_error(out_error, "KAGParser: compat context is not bound"),
+    let name = param_to_string(value).map_err(engine_error)?;
+    inst.state.go_to_label(&name).map_err(engine_error)?;
+    Ok(Variant::Void)
+}
+
+/// `callLabel(label)`.
+fn call_label(
+    engine: *mut c_void,
+    inst: &mut KagParserInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Err(engine_error("KAGParser.callLabel requires 1 argument"));
     };
+    let name = param_to_string(value).map_err(engine_error)?;
+    let mut env = make_env(engine, inst)?;
+    inst.state
+        .call_label(&name, &mut env.environ())
+        .map_err(engine_error)?;
+    Ok(Variant::Void)
+}
+
+/// `assign(src)` — copy another parser's state. A non-object or a non-parser
+/// object raises the same specification error.
+fn assign(
+    engine: *mut c_void,
+    class: &ClassHandle,
+    inst: &mut KagParserInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Err(engine_error("KAGParser.assign requires 1 argument"));
+    };
+    host_of(engine)?;
+    let Variant::Object(closure) = value else {
+        return Err(engine_error(UNSPECIFIED));
+    };
+    let Some(object) = closure.object() else {
+        return Err(engine_error(UNSPECIFIED));
+    };
+    let Some(source) = class_instance(class, object)? else {
+        return Err(engine_error(UNSPECIFIED));
+    };
+    let cell = payload_cell(source.as_ref())?;
+    // A source that is this very object is already borrowed by this call, and
+    // copying a parser onto itself changes nothing.
+    if let Ok(source) = cell.try_borrow() {
+        inst.state.assign_from(&source.state);
+    }
+    Ok(Variant::Void)
+}
+
+/// `clear()`.
+fn clear(inst: &mut KagParserInst) -> Result<Variant, ObjectError> {
+    inst.state.clear();
+    Ok(Variant::Void)
+}
+
+/// `store()` — the parser state as a dictionary.
+fn store(engine: *mut c_void, inst: &KagParserInst) -> Result<Variant, ObjectError> {
+    let host = host_of(engine)?;
+    let dict = build_store_dict(host, &inst.state).map_err(engine_error)?;
+    object_variant(host, dict)
+}
+
+/// `restore(dict)` — restore from a `store()` dictionary. The argument must be
+/// an object; our own snapshots are read through the `data` member, and
+/// dictionary-shaped saves are imported through [`dict_to_entries`].
+fn restore(
+    engine: *mut c_void,
+    inst: &mut KagParserInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(value) = arguments.first() else {
+        return Err(engine_error("KAGParser.restore requires 1 argument"));
+    };
+    let resolved = resolve(engine).ok_or_else(|| engine_error(NOT_BOUND))?;
+    let host = resolved.engine();
     let ctx = resolved.ctx();
+    let object = retained_argument(
+        host,
+        services(&ctx),
+        value,
+        "KAGParser.restore: please specify the dictionary returned by store()",
+    )?;
+    let mut env = make_env(engine, inst)?;
+    match host.member(object.raw_id(), "data") {
+        // The emulator's own snapshot; `restore` applies the save fields and
+        // rewinds to `curLabel`.
+        Ok(TjsValue::String(snapshot)) => {
+            inst.state
+                .restore(&snapshot, &mut env.environ())
+                .map_err(engine_error)?;
+        }
+        // A save-format dictionary (or anything else): import it.
+        _ => {
+            let entries = dict_to_entries(host, object.raw_id()).map_err(engine_error)?;
+            inst.state
+                .restore_decoded(entries, &mut env.environ())
+                .map_err(engine_error)?;
+        }
+    }
+    Ok(Variant::Void)
+}
+
+/// `clearCallStack()`.
+fn clear_call_stack(inst: &mut KagParserInst) -> Result<Variant, ObjectError> {
+    inst.state.clear_call_stack();
+    Ok(Variant::Void)
+}
+
+/// `popMacroArgs()`.
+fn pop_macro_args(inst: &mut KagParserInst) -> Result<Variant, ObjectError> {
+    inst.state.pop_macro_args_public().map_err(engine_error)?;
+    Ok(Variant::Void)
+}
+
+// ---------------------------------------------------------------------------
+// properties
+// ---------------------------------------------------------------------------
+
+/// `macros` — the parser's macro table as a dictionary.
+fn macros(engine: *mut c_void, inst: &KagParserInst) -> Result<Variant, ObjectError> {
+    let host = host_of(engine)?;
+    let entries = inst.state.macros_entries();
+    let mut guard = inst.macros_cache.borrow_mut();
+    let cache = &mut *guard;
+    publish_cached_dict(host, &mut cache.dict, &mut cache.snapshot, &entries)
+        .map_err(engine_error)?;
+    match cache.dict.as_ref() {
+        Some(dict) => duplicate_variant(host, dict, "macros"),
+        None => Ok(Variant::Void),
+    }
+}
+
+/// `macroParams` / `mp` — the top macro-args dictionary, or `null` when the
+/// stack is empty.
+fn macro_params(engine: *mut c_void, inst: &KagParserInst) -> Result<Variant, ObjectError> {
+    let host = host_of(engine)?;
+    let Some(entries) = inst.state.macro_params_entries() else {
+        return Ok(Variant::Object(Closure::null()));
+    };
+    let mut guard = inst.macro_args_cache.borrow_mut();
+    let cache = &mut *guard;
+    publish_cached_dict(host, &mut cache.dict, &mut cache.snapshot, entries)
+        .map_err(engine_error)?;
+    match cache.dict.as_ref() {
+        Some(dict) => duplicate_variant(host, dict, "macroParams"),
+        None => Ok(Variant::Void),
+    }
+}
+
+/// `paramMacros` — the dictionary of registered parameter macros.
+fn param_macros(engine: *mut c_void, inst: &KagParserInst) -> Result<Variant, ObjectError> {
+    let host = host_of(engine)?;
+    let entries = inst.state.param_macros_entries();
+    let dict = retain_param_macros_dict(host, &entries).map_err(engine_error)?;
+    object_variant(host, dict)
+}
+
+/// `paramMacros = dict` — replace the registered parameter macros from a
+/// dictionary of `[name, value, ...]` arrays.
+fn set_param_macros(
+    engine: *mut c_void,
+    inst: &mut KagParserInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let host = host_of(engine)?;
+    let resolved = resolve(engine).ok_or_else(|| engine_error(NOT_BOUND))?;
+    let ctx = resolved.ctx();
+    let object = retained_argument(
+        host,
+        services(&ctx),
+        value,
+        "KAGParser.paramMacros: please specify a dictionary",
+    )?;
     let scripts = ScriptScope::new(resolved.engine(), &ctx);
     match read_param_macros_dict(host, &scripts, object.raw_id()) {
         Ok(entries) => {
-            state_of(instance).set_param_macros(entries);
-            0
+            inst.state.set_param_macros(entries);
+            Ok(Variant::Void)
         }
-        Err(e) => report_error(out_error, &e),
+        Err(error) => Err(engine_error(error)),
     }
+}
+
+/// `curStorage = name` — load the named scenario.
+fn set_cur_storage(
+    engine: *mut c_void,
+    inst: &mut KagParserInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let name = param_to_string(value).map_err(engine_error)?;
+    let mut env = make_env(engine, inst)?;
+    inst.state
+        .load_scenario(&name, &mut env.environ())
+        .map_err(engine_error)?;
+    Ok(Variant::Void)
+}
+
+/// `debugLevel = level` — the script's integer conversion, which truncates
+/// reals and raises on objects.
+fn set_debug_level(inst: &mut KagParserInst, value: &Variant) -> Result<Variant, ObjectError> {
+    let level = argument_as_integer(value).map_err(engine_error)?;
+    inst.state.debug_level = level as i32;
+    Ok(Variant::Void)
+}
+
+// ---------------------------------------------------------------------------
+// the member table
+// ---------------------------------------------------------------------------
+
+/// A boolean property backed by one payload field.
+fn bool_property(get: fn(&KagParserInst) -> bool, set: fn(&mut KagParserInst, bool)) -> MemberFn {
+    native_seam::property::<KagParserInst>(
+        move |payload| Ok(Variant::Integer(i64::from(get(payload)))),
+        Some(move |payload: &mut KagParserInst, value: &Variant| {
+            set(payload, param_to_bool(value));
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
+}
+
+/// The one class object and member table this class publishes.
+fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let handle: ClassHandle = Rc::new(RefCell::new(None));
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+
+    table.push((
+        "loadScenario",
+        native_seam::instance(move |inst: &mut KagParserInst, arguments, _objthis| {
+            load_scenario(engine, inst, arguments)
+        }),
+    ));
+    table.push((
+        "goToLabel",
+        native_seam::instance(|inst: &mut KagParserInst, arguments, _objthis| {
+            go_to_label(inst, arguments)
+        }),
+    ));
+    table.push((
+        "callLabel",
+        native_seam::instance(move |inst: &mut KagParserInst, arguments, _objthis| {
+            call_label(engine, inst, arguments)
+        }),
+    ));
+    table.push((
+        "getNextTag",
+        native_seam::instance(move |inst: &mut KagParserInst, _arguments, _objthis| {
+            get_next_tag(engine, inst)
+        }),
+    ));
+    let class_handle = Rc::clone(&handle);
+    table.push((
+        "assign",
+        native_seam::instance(move |inst: &mut KagParserInst, arguments, _objthis| {
+            assign(engine, &class_handle, inst, arguments)
+        }),
+    ));
+    table.push((
+        "clear",
+        native_seam::instance(|inst: &mut KagParserInst, _arguments, _objthis| clear(inst)),
+    ));
+    table.push((
+        "store",
+        native_seam::instance(move |inst: &mut KagParserInst, _arguments, _objthis| {
+            store(engine, inst)
+        }),
+    ));
+    table.push((
+        "restore",
+        native_seam::instance(move |inst: &mut KagParserInst, arguments, _objthis| {
+            restore(engine, inst, arguments)
+        }),
+    ));
+    table.push((
+        "clearCallStack",
+        native_seam::instance(|inst: &mut KagParserInst, _arguments, _objthis| {
+            clear_call_stack(inst)
+        }),
+    ));
+    table.push((
+        "popMacroArgs",
+        native_seam::instance(|inst: &mut KagParserInst, _arguments, _objthis| {
+            pop_macro_args(inst)
+        }),
+    ));
+    table.push((
+        "interrupt",
+        native_seam::instance(|inst: &mut KagParserInst, _arguments, _objthis| {
+            inst.state.interrupt();
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "resetInterrupt",
+        native_seam::instance(|inst: &mut KagParserInst, _arguments, _objthis| {
+            inst.state.reset_interrupt();
+            Ok(Variant::Void)
+        }),
+    ));
+
+    table.push((
+        "ignoreCR",
+        bool_property(
+            |inst| inst.state.ignore_cr,
+            |inst, value| inst.state.ignore_cr = value,
+        ),
+    ));
+    table.push((
+        "processSpecialTags",
+        bool_property(
+            |inst| inst.state.process_special_tags,
+            |inst, value| inst.state.process_special_tags = value,
+        ),
+    ));
+    table.push((
+        "multiLineTagEnabled",
+        bool_property(
+            |inst| inst.state.multi_line_tag_enabled,
+            |inst, value| inst.state.multi_line_tag_enabled = value,
+        ),
+    ));
+    table.push((
+        "debugLevel",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| Ok(Variant::Integer(i64::from(inst.state.debug_level))),
+            Some(set_debug_level),
+            class_only,
+        ),
+    ));
+    table.push((
+        "curLine",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| Ok(Variant::Integer(inst.state.cur_line() as i64)),
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.curLine: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "curPos",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| Ok(Variant::Integer(inst.state.cur_pos() as i64)),
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.curPos: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "curLineStr",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| {
+                Ok(Variant::String(TjsString::from(
+                    inst.state.cur_line_str().to_string(),
+                )))
+            },
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.curLineStr: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "callStackDepth",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| Ok(Variant::Integer(inst.state.call_stack_depth() as i64)),
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.callStackDepth: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "curStorage",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| {
+                Ok(Variant::String(TjsString::from(
+                    inst.state.storage_name().to_string(),
+                )))
+            },
+            Some(move |inst: &mut KagParserInst, value: &Variant| {
+                set_cur_storage(engine, inst, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "curLabel",
+        native_seam::property::<KagParserInst>(
+            |inst: &KagParserInst| {
+                Ok(Variant::String(TjsString::from(
+                    inst.state.cur_label().to_string(),
+                )))
+            },
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.curLabel: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "macros",
+        native_seam::property::<KagParserInst>(
+            move |inst| macros(engine, inst),
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.macros: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "paramMacros",
+        native_seam::property::<KagParserInst>(
+            move |inst| param_macros(engine, inst),
+            Some(move |inst: &mut KagParserInst, value: &Variant| {
+                set_param_macros(engine, inst, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "macroParams",
+        native_seam::property::<KagParserInst>(
+            move |inst| macro_params(engine, inst),
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error(
+                    "KAGParser.macroParams: the member cannot be written",
+                ))
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "mp",
+        native_seam::property::<KagParserInst>(
+            move |inst| macro_params(engine, inst),
+            Some(|_: &mut KagParserInst, _: &Variant| {
+                Err(engine_error("KAGParser.mp: the member cannot be written"))
+            }),
+            class_only,
+        ),
+    ));
+    table.push(("finalize", native_seam::finalizer()));
+
+    let ctor_engine = engine;
+    let class = NativeClass::new(
+        "KAGParser",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, _arguments| {
+            let instance = NativeInstance::new(class, "KAGParser", KagParserInst::new());
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            class.install_named_constructor(&receiver, |_arguments, instance| {
+                reset_payload(instance.as_ref())
+            })?;
+            let owner = publish_owner(ctor_engine, &receiver)?;
+            payload_cell(instance.as_ref())?.borrow_mut().owner = Some(owner);
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    *handle.borrow_mut() = Some(Rc::downgrade(&class));
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::new(class, "KAGParser", KagParserInst::new());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, instance| {
+            reset_payload(instance.as_ref())
+        })?;
+        let owner = publish_owner(engine, receiver)?;
+        payload_cell(instance.as_ref())?.borrow_mut().owner = Some(owner);
+        Ok(Some(instance))
+    });
+    class
 }
 
 // ---------------------------------------------------------------------------
 // registration
 // ---------------------------------------------------------------------------
 
-/// Register the `KAGParser` native instance class.
+/// Register the `KAGParser` class through the Rust member-table seam.
 ///
-/// The core startup pass calls this from
-/// [`crate::natives::register_all`]; no plugin link is required.
+/// The core startup pass calls this from [`crate::natives::register_all`]; no
+/// plugin link is required.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "KAGParser",
-        create: kagparser_create,
-        destroy: kagparser_destroy,
-        invalidate: Some(kagparser_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "KAGParser",
-                f: kagparser_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "loadScenario",
-                f: native_load_scenario,
-            },
-            NativeInstanceMethodDef {
-                name: "goToLabel",
-                f: native_go_to_label,
-            },
-            NativeInstanceMethodDef {
-                name: "callLabel",
-                f: native_call_label,
-            },
-            NativeInstanceMethodDef {
-                name: "getNextTag",
-                f: native_get_next_tag,
-            },
-            NativeInstanceMethodDef {
-                name: "assign",
-                f: native_assign,
-            },
-            NativeInstanceMethodDef {
-                name: "clear",
-                f: native_clear,
-            },
-            NativeInstanceMethodDef {
-                name: "store",
-                f: native_store,
-            },
-            NativeInstanceMethodDef {
-                name: "restore",
-                f: native_restore,
-            },
-            NativeInstanceMethodDef {
-                name: "clearCallStack",
-                f: native_clear_call_stack,
-            },
-            NativeInstanceMethodDef {
-                name: "popMacroArgs",
-                f: native_pop_macro_args,
-            },
-            NativeInstanceMethodDef {
-                name: "interrupt",
-                f: native_interrupt,
-            },
-            NativeInstanceMethodDef {
-                name: "resetInterrupt",
-                f: native_reset_interrupt,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "ignoreCR",
-                get: Some(prop_ignore_cr_get),
-                set: Some(prop_ignore_cr_set),
-            },
-            NativeInstancePropertyDef {
-                name: "processSpecialTags",
-                get: Some(prop_process_special_tags_get),
-                set: Some(prop_process_special_tags_set),
-            },
-            NativeInstancePropertyDef {
-                name: "multiLineTagEnabled",
-                get: Some(prop_multi_line_tag_enabled_get),
-                set: Some(prop_multi_line_tag_enabled_set),
-            },
-            NativeInstancePropertyDef {
-                name: "debugLevel",
-                get: Some(prop_debug_level_get),
-                set: Some(prop_debug_level_set),
-            },
-            NativeInstancePropertyDef {
-                name: "curLine",
-                get: Some(prop_cur_line_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "curPos",
-                get: Some(prop_cur_pos_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "curLineStr",
-                get: Some(prop_cur_line_str_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "callStackDepth",
-                get: Some(prop_call_stack_depth_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "curStorage",
-                get: Some(prop_cur_storage_get),
-                set: Some(prop_cur_storage_set),
-            },
-            NativeInstancePropertyDef {
-                name: "curLabel",
-                get: Some(prop_cur_label_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "macros",
-                get: Some(prop_macros_get),
-                // `TJS_DENY_NATIVE_PROP_SETTER` (`KAGParser.cpp:2482`).
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "paramMacros",
-                get: Some(prop_param_macros_get),
-                set: Some(prop_param_macros_set),
-            },
-            NativeInstancePropertyDef {
-                name: "macroParams",
-                get: Some(prop_macro_params_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "mp",
-                get: Some(prop_macro_params_get),
-                set: None,
-            },
-        ],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    ctx.register_rust_class(kag_parser_class(engine.raw() as *mut c_void))
 }
 
 /// The `KAGParserEx.dll` / `KAGParser.dll` plugin entry.
 ///
 /// `KAGParser` is a core native class, registered once at startup by
-/// [`register`] from [`crate::natives::register_all`]. The DLLs register no
-/// TJS surface of their own, so linking them must succeed without adding the
-/// class again.
+/// [`register`]. The DLLs register no TJS surface of their own, so linking them
+/// succeeds without adding the class again.
 pub fn register_plugin(_ctx: &mut CompatCtx) -> Result<(), CompatError> {
     Ok(())
 }
@@ -2022,10 +1750,8 @@ mod tests {
     use super::tjs_value_truthy;
     use tjs::TjsValue;
 
-    /// `tTJSVariant::operator bool` for a string is `AsInteger() != 0`
-    /// (`reference/cpp/core/tjs2/tjsVariant.h:913-925`,
-    /// `reference/cpp/core/tjs2/tjsVariant.cpp:301-307`), so `"0.5"` is false
-    /// while `"true"` and `"12abc"` are true.
+    /// `tTJSVariant::operator bool` for a string is `AsInteger() != 0`, so
+    /// `"0.5"` is false while `"true"` and `"12abc"` are true.
     #[test]
     fn truthy_strings_use_as_integer() {
         assert!(!tjs_value_truthy(&TjsValue::String("0.5".into())));

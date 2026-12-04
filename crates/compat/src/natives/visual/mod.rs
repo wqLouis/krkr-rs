@@ -88,9 +88,12 @@ pub(crate) use bitmap::{
     COLOR_KEY_NONE, PendingLoad, image_candidates, load_cached_storage_image, resolve_pending_load,
     resolved_image_name, set_index_plane_decoder, submit_pending_load,
 };
-mod common;
+pub(crate) mod common;
 pub(crate) use common::{ObjectKind, duplicate_object, swap_red_blue};
-pub(crate) use layer::{clear_layer_focus, focus_layer, focus_layer_in_input_domain, from_native};
+pub(crate) use layer::{
+    LayerInst, clear_layer_focus, focus_layer, focus_layer_in_input_domain, from_native,
+};
+pub(crate) use window::WindowInst;
 mod draw_device;
 mod font;
 mod layer;

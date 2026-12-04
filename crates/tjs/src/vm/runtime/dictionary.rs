@@ -104,6 +104,7 @@
 use std::rc::Rc;
 
 use super::array::{ArrayObject, array_elements};
+use super::cache::MemberSite;
 use super::natives::conversion_error;
 use super::number::Number;
 use super::object::{CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context};
@@ -369,14 +370,7 @@ pub fn read_structure(body: &[u8]) -> Result<Variant, StructError> {
 /// the stream does not start with the binary signature, and
 /// [`StructError::Read`] when the body is not one this reader accepts.
 pub fn read_struct_stream(name: &TjsString, mode: &TjsString) -> Result<Variant, StructError> {
-    let mut stream = match stream::open_binary_read(name, mode) {
-        Ok(stream) => stream,
-        Err(StreamError::NotInstalled) if name.is_empty() => {
-            return Err(StreamError::CannotOpen { name: name.clone() }.into());
-        }
-        Err(StreamError::NotInstalled) => return Err(StructError::InvalidArgument),
-        Err(error) => return Err(error.into()),
-    };
+    let mut stream = stream::open_binary_read(name, mode)?;
     let size = stream.size()?;
     if size < BINARY_HEADER.len() as u64 {
         return Err(StructError::InvalidArgument);
@@ -1455,6 +1449,19 @@ pub struct Dictionary {
 }
 
 impl Dictionary {
+    /// The store's read with the dictionary's absent-member rule applied.
+    fn read_answer(
+        answer: Result<Variant, ObjectError>,
+        flags: MemberFlags,
+    ) -> Result<Variant, ObjectError> {
+        match answer {
+            Err(ObjectError::MemberNotFound) if !flags.contains(MemberFlags::MUST_EXIST) => {
+                Ok(Variant::Void)
+            }
+            answer => answer,
+        }
+    }
+
     /// A dictionary that holds no member.
     pub fn new() -> Self {
         Self {
@@ -1835,12 +1842,17 @@ impl Dispatch for Dictionary {
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
-        match self.object.prop_get(name, flags, objthis) {
-            Err(ObjectError::MemberNotFound) if !flags.contains(MemberFlags::MUST_EXIST) => {
-                Ok(Variant::Void)
-            }
-            answer => answer,
-        }
+        Self::read_answer(self.object.prop_get(name, flags, objthis), flags)
+    }
+
+    fn prop_get_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        Self::read_answer(self.object.prop_get_with(site, name, flags, objthis), flags)
     }
 
     fn prop_set(
@@ -1851,6 +1863,28 @@ impl Dispatch for Dictionary {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         self.object.prop_set(name, flags, value, objthis)
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.object.prop_set_through(name, flags, value, objthis)
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.object
+            .prop_set_through_with(site, name, flags, value, objthis)
     }
 
     fn delete_member(

@@ -9,9 +9,13 @@
 //! (`KEYFIRST`/`KEYDOWN`, `MOUSEFIRST`/`MOUSEMOVE`, ...) to the *last* name
 //! the table holds, and the dictionary is built from the same source.
 
-use tjs::{DetachedValue, Tjs2Engine, TjsValue};
+use std::rc::Rc;
 
-use crate::natives::construct;
+use tjs::vm::runtime::dictionary::Dictionary;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{RetainedValue, Tjs2Engine};
 
 /// `(name, value)` in reference order. Later entries with the same value win
 /// the reverse lookup, matching the reference's `PropSet` order.
@@ -274,15 +278,26 @@ pub(crate) fn name_for(number: i64) -> Option<&'static str> {
 
 /// Build the `Window._Notifications` dictionary. Both directions are
 /// emitted (name -> number and number -> name), exactly like the reference.
-pub(crate) fn build_dictionary(engine: &Tjs2Engine) -> Result<DetachedValue, String> {
-    let dictionary = construct::dictionary(engine)?;
+pub(crate) fn build_dictionary(engine: &Tjs2Engine) -> Result<RetainedValue, String> {
+    let dictionary = Rc::new(Dictionary::new());
     for (name, value) in NOTIFICATIONS {
-        engine.set_member(dictionary.raw_id(), name, &TjsValue::Integer(*value))?;
-        engine.set_member(
-            dictionary.raw_id(),
-            &value.to_string(),
-            &TjsValue::String((*name).to_string()),
-        )?;
+        dictionary
+            .prop_set(
+                &TjsString::from(*name),
+                MemberFlags::ENSURE,
+                &Variant::from(*value),
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+        dictionary
+            .prop_set(
+                &TjsString::from(value.to_string().as_str()),
+                MemberFlags::ENSURE,
+                &Variant::from(TjsString::from(*name)),
+                None,
+            )
+            .map_err(|error| error.to_string())?;
     }
-    Ok(dictionary)
+    let object: Rc<dyn Dispatch> = dictionary;
+    engine.retain_rust_object(object)
 }

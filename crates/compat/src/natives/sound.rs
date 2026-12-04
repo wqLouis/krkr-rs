@@ -70,6 +70,11 @@
 //! completions were posted with `TVP_EPT_POST` in the reference, so they are
 //! delivered at the next [`sound_poll`].
 //!
+//! A delivery a member body makes is queued on the instance that owns the
+//! body's payload cell, and the instance runs it once that borrow is released
+//! and before the member answers — still inside the call, but a handler may
+//! read and write the buffer that dispatched it.
+//!
 //! # Fading
 //!
 //! The reference fade is driven by the 60 ms sound-buffer beat
@@ -86,15 +91,15 @@
 //!
 //! # Teardown
 //!
-//! `invalidate` runs [`sound_invalidate`]: it tears the object down exactly
+//! `finalize` (which `invalidate` runs) tears the object down exactly
 //! like the reference `Invalidate` chain (`WaveImpl.cpp:1960-1974`,
 //! `WaveIntf.cpp:885-894`, `SoundBufferBaseIntf.cpp:46-55`) — playback stops
-//! (the mixer channel is removed), every retained value (`self`, `filters`,
-//! `flags`, `labels`, the action owner) is released, the cached `labels`
-//! dictionary is invalidated, and no further events are dispatched. Dropping
-//! the last script reference without `invalidate` cannot destroy the object:
-//! the port retains `this` so the poll can dispatch through it (TJS2 has no
-//! cycle collector), which is why teardown is `invalidate`-driven here.
+//! (the mixer channel is removed), every retained value (`filters`, `flags`,
+//! `labels`, the action owner) is released, the cached `labels` dictionary is
+//! invalidated, and no further events are dispatched. The dispatch-state entry
+//! holds the script object only weakly, so releasing the last handle on the
+//! object runs the same teardown: a buffer the script dropped stops playing
+//! and leaves the state.
 //!
 //! # Deliberately deferred
 //!
@@ -131,7 +136,10 @@
 //!   `new WaveSoundBuffer(null)` does.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::any::Any;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use api::media::AudioSpec;
@@ -141,21 +149,20 @@ use crate::engine_api::{
     LoopCondition, LoopInfo, LoopLink, Mixer, SoundBuffer, SoundChannel, SoundError, SoundEvent,
     SoundLabel, SoundSource, Status,
 };
+use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{CHandle, scope_global};
+use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    NativeMethodDef, NativePropertyDef, NativeStaticMembers, RetainedValue, Tjs2Engine,
-    Tjs2ValueId, TjsValue, VAL_INTEGER, VAL_REAL, VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
+    DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue, VAL_INTEGER, VAL_REAL,
+    VAL_STRING, Value,
 };
 
 use crate::collections::Map;
-use crate::native_util::{
-    callback_args, host_ref, inst_mut, inst_ref, object_is_valid, report_error, set_int, set_void,
-    value_as_string, value_ref,
-};
+use crate::native_util::{host_ref, value_as_string};
 use crate::natives::construct;
-use crate::natives::event::event_object;
-use crate::natives::system::{resolve, set_string_out, value_as_bool, value_as_i64};
-use crate::script::{ScriptOptions, ScriptScope};
+use crate::natives::system::{resolve, tjs_string_to_integer, tjs_string_to_real, value_as_i64};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -474,15 +481,15 @@ struct SoundObject {
     /// `channels` and `totalTime` read it, not the decoder's presence, so a
     /// side-car failure still reports the format.
     format: Option<SoundFormat>,
-    /// The raw `objthis` handle of the buffer (reference
-    /// `tTJSNI_BaseSoundBuffer::Owner`, `SoundBufferBaseIntf.h:45`, held with
-    /// no reference); the poll retains it on demand to deliver events through
-    /// its class chain. `0` means no owner was recorded.
-    self_obj: usize,
+    /// The script object the buffer's events are delivered through
+    /// (reference `tTJSNI_BaseSoundBuffer::Owner`, `SoundBufferBaseIntf.h:45`),
+    /// held weakly so the dispatch-state entry never roots the object it
+    /// describes. `None` means no owner was recorded.
+    self_object: Option<ObjectHandle>,
     /// Retained `param[0]`, the reference `ActionOwner` closure
     /// (`SoundBufferBaseIntf.cpp:44-45`); `None` is the reference's empty
     /// closure, which the native event members skip.
-    action_owner: Option<DetachedValue>,
+    action_owner: Option<Variant>,
     /// Stable `filters` array (reference `GetFiltersNoAddRef`).
     filters: Option<DetachedValue>,
     /// Cached `flags` proxy (reference `GetWaveFlagsObjectNoAddRef`), so
@@ -651,22 +658,85 @@ impl SoundState {
 /// Payload of one `WaveSoundBuffer` TJS object.
 #[derive(Default)]
 struct SoundInst {
-    /// Registered object id (`None` until the constructor runs).
+    /// Registered object id (`None` until the constructor runs, and again once
+    /// the playback state was torn down).
     id: Option<u64>,
+    /// The instance's own dispatch handle, held weakly so the payload never
+    /// roots its object. A member another module installs on this class needs
+    /// it to run the object's script overrides through the engine.
+    self_dispatch: Option<Weak<dyn Dispatch>>,
 }
 
 // ---------------------------------------------------------------------------
 // Marshalling helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve the bound engine for a callback and return its dispatch context.
+/// A native failure with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// Resolve the bound engine for a member and return its dispatch context.
 fn bound(
     engine: *mut c_void,
-) -> Result<(crate::natives::system::EngineBinding, CompatCtx), String> {
-    let resolved =
-        resolve(engine).ok_or_else(|| "sound: compat context is not bound".to_string())?;
+) -> Result<(crate::natives::system::EngineBinding, CompatCtx), ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error("WaveSoundBuffer: compat context is not bound"))?;
     let ctx = resolved.ctx();
     Ok((resolved, ctx))
+}
+
+/// The registered object id of one instance's payload.
+fn payload_id(payload: &SoundInst, what: &str) -> Result<u64, ObjectError> {
+    payload
+        .id
+        .ok_or_else(|| engine_error(format!("WaveSoundBuffer.{what}: not constructed")))
+}
+
+/// TJS numeric coercion for the members that take a number.
+fn variant_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
+}
+
+/// TJS numeric coercion for the real-valued members (`fade`, `setPos`).
+fn variant_f64(value: &Variant) -> f64 {
+    match value {
+        Variant::Integer(number) => *number as f64,
+        Variant::Real(number) => *number,
+        Variant::String(text) => tjs_string_to_real(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0.0,
+    }
+}
+
+/// TJS truth coercion for the flag-valued members.
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
+    }
+}
+
+/// TJS text coercion for the storage name.
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
 }
 
 /// TJS numeric coercion for the real-valued members (`fade`, `setPos`).
@@ -696,34 +766,64 @@ fn set_real(out: *mut Value, value: f64) {
     }
 }
 
-/// Write a retained id into `out` (the C++ trampoline consumes the
-/// retention).
-fn set_retained_out(out: *mut Value, id: Tjs2ValueId) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id.as_ptr() as usize;
-    }
+/// Build the `WaveFlags` proxy that `flags` reports.
+///
+/// The proxy is an instance of the class the script scope publishes under the
+/// name, built from that class's own member table. Constructing it here keeps
+/// the getter free of any script compile or run.
+fn build_flags_proxy(
+    host: &Tjs2Engine,
+    services: &CompatServices,
+    id: u64,
+) -> Result<DetachedValue, ObjectError> {
+    let globals = services.script_globals();
+    let scope = scope_global(&globals)
+        .ok_or_else(|| engine_error("WaveSoundBuffer.flags: the script scope is not installed"))?;
+    let name = TjsString::from("WaveFlags");
+    let class = scope
+        .prop_get(&name, MemberFlags::MUST_EXIST, None)
+        .map_err(|error| engine_error(format!("WaveSoundBuffer.flags: {error}")))?;
+    let Variant::Object(closure) = class else {
+        return Err(engine_error(
+            "WaveSoundBuffer.flags: WaveFlags is not a class",
+        ));
+    };
+    let class = closure
+        .object()
+        .ok_or_else(|| engine_error("WaveSoundBuffer.flags: WaveFlags is not a class"))?;
+    let buffer = i64::try_from(id)
+        .map_err(|_| engine_error("WaveSoundBuffer.flags: the buffer id is out of range"))?;
+    let created = class.create_new(&TjsString::new(), Some(&[Variant::Integer(buffer)]), None)?;
+    let Variant::Object(created) = created else {
+        return Err(engine_error(
+            "WaveSoundBuffer.flags: the proxy was not built",
+        ));
+    };
+    let proxy = created
+        .object()
+        .ok_or_else(|| engine_error("WaveSoundBuffer.flags: the proxy was not built"))?;
+    retain_handle(host, Rc::clone(proxy))
 }
 
-/// Evaluate `expr` and return the resulting object, retained; `None` when the
-/// expression did not yield an object.
-fn eval_object(scripts: &ScriptScope<'_>, expr: &str, what: &str) -> Option<DetachedValue> {
-    match scripts.evaluate(expr, what, ScriptOptions::default()) {
-        Ok(RetainedValue::Object(object)) => Some(object),
-        Ok(_) => None,
-        Err(error) => {
-            log::warn!("{what}: evaluation failed: {error}");
-            None
-        }
+/// The label list a buffer holds and the sample rate those labels are timed in.
+///
+/// A copy taken under the dispatch-state borrow, so the dictionary built from
+/// it runs no engine call while that borrow is held.
+struct LabelSnapshot {
+    /// Sample rate of the loaded source, or `0` when nothing is loaded.
+    rate: u32,
+    /// The buffer's labels, in playback order.
+    labels: Vec<SoundLabel>,
+}
+
+/// Copy the label list out of one buffer.
+fn label_snapshot(object: &SoundObject) -> LabelSnapshot {
+    LabelSnapshot {
+        rate: object
+            .source
+            .as_ref()
+            .map_or(0, |source| source.sample_rate()),
+        labels: object.buffer.labels().to_vec(),
     }
 }
 
@@ -732,13 +832,10 @@ fn eval_object(scripts: &ScriptScope<'_>, expr: &str, what: &str) -> Option<Deta
 ///
 /// The dictionary is the VM's own dictionary class, so no script is compiled
 /// to build it.
-fn build_labels(host: &Tjs2Engine, object: &SoundObject) -> Result<DetachedValue, String> {
-    let rate = object
-        .source
-        .as_ref()
-        .map_or(0, |source| source.sample_rate());
+fn build_labels(host: &Tjs2Engine, snapshot: &LabelSnapshot) -> Result<DetachedValue, String> {
+    let rate = snapshot.rate;
     let labels = construct::dictionary(host)?;
-    for label in object.buffer.labels() {
+    for label in &snapshot.labels {
         if label.name.is_empty() {
             continue;
         }
@@ -942,86 +1039,151 @@ fn tick_fade(object: &mut SoundObject, channel: &mut SoundChannel) -> bool {
 // Event delivery
 // ---------------------------------------------------------------------------
 
-/// Retain a sound buffer's script object from its raw non-owning handle
-/// (reference `tTJSNI_BaseSoundBuffer::Owner`, `SoundBufferBaseIntf.h:45`),
-/// for the duration of an event dispatch. The buffer can therefore reach
-/// reference count zero and finalize, running its destroy callback.
-fn retain_self(host: &Tjs2Engine, handle: usize) -> Option<DetachedValue> {
-    // A zero handle is the null pointer, which `retain_object_detached`
-    // rejects, yielding `None`.
-    host.retain_object_detached(handle as *mut c_void).ok()
-}
+/// The object one buffer's events are delivered to.
+///
+/// The handle is weak: the dispatch-state entry must not root the script
+/// object, so a buffer the script released releases its mixer channel and its
+/// retained values too.
+type ObjectHandle = Weak<dyn Dispatch>;
 
 /// Deliver one event through the object's class chain, so a script override
 /// wins over the native member (reference: `TVPPostEvent(Owner, Owner, ...)` →
 /// `Owner->FuncCall(<member>, ...)`, `SoundBufferBaseIntf.cpp:83-90`).
 ///
+/// The caller must hold no payload borrow: a handler runs arbitrary script,
+/// which may reach the object that dispatched it. A member body that is
+/// running under its own payload borrow queues the delivery through
+/// [`defer_event`] instead.
+///
 /// Failures are logged and never raised — the reference catches handler
 /// exceptions per event (`EventIntf.cpp:224-226`,
 /// `TVP_CATCH_AND_SHOW_SCRIPT_EXCEPTION`).
-fn dispatch_member(
+fn deliver_event(
     host: &Tjs2Engine,
-    owner: Option<Tjs2ValueId>,
+    owner: Option<&ObjectHandle>,
     member: &'static str,
     args: &[TjsValue],
 ) {
-    let Some(owner) = owner else {
+    let Some(object) = owner.and_then(Weak::upgrade) else {
         return;
     };
     // Reference `tTVPEvent::Deliver` checks the event target with
     // `TJSIsObjectValid(Target->IsValid(...))` and drops the event when the
-    // target was invalidated (`EventIntf.cpp:97-99`). The collected dispatch
-    // holds the raw retained id across other handlers' calls, so a peer
-    // handler can invalidate this object before its turn; skip it rather than
-    // call into an invalidated object.
-    if !is_valid_sound_object(host, owner) {
+    // target was invalidated.
+    if !object.is_valid() {
         return;
     }
-    if let Err(error) = host.call_member(owner, member, args) {
+    // The call runs through the engine entry: it looks the member up on the
+    // object's own class chain and runs a script override with a machine.
+    let retained = match retain_handle(host, object) {
+        Ok(retained) => retained,
+        Err(error) => {
+            log::warn!("compat.sound: {member} could not be dispatched: {error}");
+            return;
+        }
+    };
+    if let Err(error) = host.call_member(retained.raw_id(), member, args) {
         log::warn!("WaveSoundBuffer: {member} handler failed: {error}");
     }
 }
 
-/// Whether `id` still names a live, non-invalidated `WaveSoundBuffer` (or a
-/// script subclass of it) — the reference `Target->IsValid` check that
-/// `tTVPEvent::Deliver` makes before invoking a posted event
-/// (`reference/cpp/core/base/EventIntf.cpp:97-99`). The native-instance
-/// payload lookup reports `None` once the object is invalidated (the ABI's
-/// `GetNativePtr` guard, mirroring the reference teardown that sets
-/// `CanDeliverEvents = false` and clears `Owner`, `SoundBufferBaseIntf.cpp:46-54`)
-/// or its retained id was released.
-fn is_valid_sound_object(host: &Tjs2Engine, id: Tjs2ValueId) -> bool {
-    matches!(
-        host.native_instance_payload(id, "WaveSoundBuffer"),
-        Ok(Some(_))
-    )
+/// Queue one event delivery on the instance that owns the calling member's
+/// payload.
+///
+/// The instance runs it once the member's payload borrow is released and
+/// before the member returns, so a handler may read and write the object that
+/// dispatched the event.
+fn defer_event(
+    host: &'static Tjs2Engine,
+    receiver: &dyn Dispatch,
+    owner: Option<ObjectHandle>,
+    member: &'static str,
+    args: Vec<TjsValue>,
+) -> Result<(), ObjectError> {
+    receiver.defer(Box::new(move || {
+        deliver_event(host, owner.as_ref(), member, &args);
+        Ok(Variant::Void)
+    }))
 }
 
-/// Poll `id`'s buffer **right now** and deliver the status transition
-/// synchronously, like the reference `TVP_EPT_IMMEDIATE` `SetStatus`
-/// (`SoundBufferBaseIntf.cpp:75-92`, delivered inline per
-/// `EventIntf.cpp:217-228`).
+/// The dispatch handle that owns one payload cell.
+///
+/// A member body records its deliveries here: the handle is the instance whose
+/// `call_member` borrowed the payload, so it is also the instance that drains
+/// them when the borrow ends.
+fn owning_dispatch(payload: &SoundInst) -> Result<Rc<dyn Dispatch>, ObjectError> {
+    payload_dispatch(payload).ok_or(ObjectError::InvalidObject)
+}
+
+/// Retain a Rust object in the engine's own table, so a member call on it
+/// reaches the interpreter that runs script handlers.
+pub(crate) fn retain_handle(
+    host: &Tjs2Engine,
+    object: Rc<dyn Dispatch>,
+) -> Result<DetachedValue, ObjectError> {
+    match host.retain_rust_object(object) {
+        Ok(RetainedValue::Object(handle)) => Ok(handle),
+        Ok(RetainedValue::Value(_)) => Err(engine_error(
+            "WaveSoundBuffer: the object retained no handle",
+        )),
+        Err(error) => Err(engine_error(format!("WaveSoundBuffer: {error}"))),
+    }
+}
+
+/// Whether the object recorded for a buffer is still there and was already
+/// invalidated.
+fn owner_invalidated(owner: Option<&ObjectHandle>) -> bool {
+    match owner.and_then(Weak::upgrade) {
+        Some(object) => !object.is_valid(),
+        None => false,
+    }
+}
+
+/// Volume/pan scale conversion for the script boundary.
+fn to_script_volume(value: f32) -> i64 {
+    (f64::from(value) * TVP_VOLUME_SCALE).round() as i64
+}
+
+fn to_script_pan(value: f32) -> i64 {
+    (f64::from(value) * TVP_VOLUME_SCALE).round() as i64
+}
+
+/// Poll `id`'s buffer **right now** and queue the status transition it
+/// observed, so the member that changed the status reports it before it
+/// returns, through the instance's deferred deliveries.
 ///
 /// A status change first cancels the events still queued for this object
 /// (reference `TVPCancelSourceEvents(Owner)`, `SoundBufferBaseIntf.cpp:79-80`);
 /// labels and natural fade completions stay queued for the next
 /// [`sound_poll`], because the reference posted those with `TVP_EPT_POST`
 /// (`WaveIntf.cpp:897-908`, `SoundBufferBaseIntf.cpp:186-190`).
-fn drain_status_now(host: &Tjs2Engine, services: &CompatServices, id: u64) {
-    let mut immediate: Vec<(&'static str, Vec<TjsValue>)> = Vec::new();
-    let owner_handle = {
+///
+/// The deliveries run when `receiver` drains them, which is after this
+/// member's payload borrow ends.
+fn drain_status_now(
+    host: &'static Tjs2Engine,
+    services: &CompatServices,
+    id: u64,
+    receiver: &dyn Dispatch,
+) -> Result<(), ObjectError> {
+    let mut immediate: Vec<(ObjectHandle, &'static str, Vec<TjsValue>)> = Vec::new();
+    {
         let mut state = services.state::<SoundState>();
         let SoundState { mixer, objects, .. } = &mut *state;
         let Some(object) = objects.get_mut(&id) else {
-            return;
+            return Ok(());
         };
-        let owner = object.self_obj;
+        let owner = object.self_object.clone();
         if let Some(channel) = mixer.channel(object.channel_id) {
             for event in object.buffer.poll(channel) {
                 match event {
                     SoundEvent::StatusChanged(status) => {
                         object.pending.clear();
+                        let Some(owner) = owner.clone() else {
+                            continue;
+                        };
                         immediate.push((
+                            owner,
                             "onStatusChanged",
                             vec![TjsValue::String(status.as_str().to_string())],
                         ));
@@ -1037,132 +1199,16 @@ fn drain_status_now(host: &Tjs2Engine, services: &CompatServices, id: u64) {
                 }
             }
         }
-        owner
-    };
-    let owner = retain_self(host, owner_handle);
-    for (member, args) in immediate {
-        dispatch_member(
-            host,
-            owner.as_ref().map(DetachedValue::raw_id),
-            member,
-            &args,
-        );
     }
-}
-
-/// Volume/pan scale conversion for the script boundary.
-fn to_script_volume(value: f32) -> i64 {
-    (f64::from(value) * TVP_VOLUME_SCALE).round() as i64
-}
-
-fn to_script_pan(value: f32) -> i64 {
-    (f64::from(value) * TVP_VOLUME_SCALE).round() as i64
-}
-
-/// Resolve the bound context and the object id for a native callback (the
-/// common prelude of every instance member).
-macro_rules! with_sound {
-    ($engine:expr, $instance:expr, $what:literal, $out_error:expr,
-     |$ctx:ident, $services:ident, $id:ident| $body:block) => {{
-        let Ok((_resolved, $ctx)) = bound($engine) else {
-            return report_error(
-                $out_error,
-                concat!("WaveSoundBuffer.", $what, ": compat context is not bound"),
-            );
-        };
-        let Some(inst) = inst_ref::<SoundInst>($instance) else {
-            return report_error(
-                $out_error,
-                concat!("WaveSoundBuffer.", $what, ": missing instance"),
-            );
-        };
-        let Some($id) = inst.id else {
-            return report_error(
-                $out_error,
-                concat!("WaveSoundBuffer.", $what, ": not constructed"),
-            );
-        };
-        // SAFETY: the caller resolved the context from the installed binding.
-        let $services = unsafe { $ctx.services() };
-        $body
-    }};
-}
-
-/// Get an integer property from the object's channel.
-macro_rules! channel_int_getter {
-    ($fn_name:ident, $what:literal, |$object:ident, $channel:ident| $body:expr) => {
-        extern "C" fn $fn_name(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            with_sound!(engine, instance, $what, out_error, |_ctx, services, id| {
-                let value = with_object(services, id, |$object, mixer| {
-                    let $channel = mixer.channel($object.channel_id);
-                    $channel.map(|$channel| $body)
-                })
-                .flatten();
-                set_int(out, value.unwrap_or(0));
-                0
-            })
-        }
-    };
-}
-
-/// Get a real property from the object's channel.
-macro_rules! channel_real_getter {
-    ($fn_name:ident, $what:literal, |$object:ident, $channel:ident| $body:expr) => {
-        extern "C" fn $fn_name(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            with_sound!(engine, instance, $what, out_error, |_ctx, services, id| {
-                let value = with_object(services, id, |$object, mixer| {
-                    let $channel = mixer.channel($object.channel_id);
-                    $channel.map(|$channel| $body)
-                })
-                .flatten();
-                set_real(out, value.unwrap_or(0.0));
-                0
-            })
-        }
-    };
-}
-
-/// Set a property through a closure over the channel.
-macro_rules! channel_setter {
-    ($fn_name:ident, $what:literal, $value:ident, $out_error:ident, |$channel:ident| $body:block) => {
-        extern "C" fn $fn_name(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            $value: *const Value,
-            $out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            with_sound!(engine, instance, $what, $out_error, |_ctx, services, id| {
-                with_object(services, id, |object, mixer| {
-                    if let Some($channel) = mixer.channel(object.channel_id) {
-                        $body
-                    }
-                });
-                0
-            })
-        }
-    };
+    for (owner, member, args) in immediate {
+        defer_event(host, receiver, Some(owner), member, args)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Constructor / destructor
+// Lifecycle
 // ---------------------------------------------------------------------------
-
-extern "C" fn sound_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(SoundInst::default())) as *mut c_void
-}
 
 /// Remove `id`'s object from the dispatch state: drop the mixer channel and
 /// every retained value, and invalidate the cached `labels` dictionary — the
@@ -1189,94 +1235,129 @@ fn teardown(host: Option<&Tjs2Engine>, services: &CompatServices, id: u64) -> bo
             log::warn!("WaveSoundBuffer: could not invalidate the labels object: {error}");
         }
     }
-    // Dropping the object releases `self_obj`, `action_owner`, `filters`,
+    // Dropping the object releases `action_owner`, `filters`,
     // `flags_obj` and `labels_obj` (reference: `Filters->Release()`,
     // `ActionOwner.Release()`).
     drop(object);
     true
 }
 
-extern "C" fn sound_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `sound_create` and is freed exactly once.
-    let inst = unsafe { Box::from_raw(instance as *mut SoundInst) };
-    let Some(id) = inst.id else {
-        return;
-    };
-    let Some(resolved) = resolve(engine) else {
-        // The binding is removed before the engine is destroyed, in which case
-        // the state is dropped with the services anyway.
-        return;
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the resolved context is bound and alive.
-    let services = unsafe { ctx.services() };
-    teardown(Some(resolved.engine()), services, id);
+/// The cleanup attached to a payload: the object leaves the dispatch state
+/// when the script object that owns it is released.
+fn cleanup(engine: *mut c_void) -> DropHook<SoundInst> {
+    Rc::new(move |payload| {
+        let Some(id) = payload.id.take() else {
+            return;
+        };
+        let Some(resolved) = resolve(engine) else {
+            // The binding is removed before the engine is destroyed, in which
+            // case the state is dropped with the services anyway.
+            return;
+        };
+        let ctx = resolved.ctx();
+        // SAFETY: the resolved context is bound and alive.
+        let services = unsafe { ctx.services() };
+        teardown(Some(resolved.engine()), services, id);
+    })
 }
 
-/// The reference `Invalidate` chain for one `WaveSoundBuffer`
-/// (`WaveImpl.cpp:1960-1974`, `WaveIntf.cpp:885-894`,
-/// `SoundBufferBaseIntf.cpp:46-55`): playback stops (the mixer channel goes
-/// away), every retained value is released, the cached `labels` dictionary is
-/// invalidated, and — because the object id is cleared — no later poll
-/// dispatches anything (`CanDeliverEvents = false`). The payload itself is
-/// freed by [`sound_destroy`], exactly like the reference keeps the native
-/// instance alive across `invalidate`.
-extern "C" fn sound_invalidate(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the payload created by `sound_create`.
-    let inst = unsafe { &mut *(instance as *mut SoundInst) };
-    let Some(id) = inst.id.take() else {
-        return;
-    };
-    let Some(resolved) = resolve(engine) else {
-        return;
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the resolved context is bound and alive.
-    let services = unsafe { ctx.services() };
-    teardown(Some(resolved.engine()), services, id);
-}
-
-extern "C" fn sound_ctor(
+/// Make an instance whose payload releases its dispatch-state object.
+fn make_instance(
+    class: &Rc<NativeClass>,
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "WaveSoundBuffer: compat context is not bound");
-    };
-    let Some(inst) = inst_mut::<SoundInst>(instance) else {
-        return report_error(out_error, "WaveSoundBuffer: missing instance");
-    };
-    if inst.id.is_some() {
-        return report_error(out_error, "WaveSoundBuffer: already constructed");
+) -> Result<Rc<NativeInstance<SoundInst>>, ObjectError> {
+    let instance = NativeInstance::with_drop(
+        class,
+        "WaveSoundBuffer",
+        SoundInst::default(),
+        Some(cleanup(engine)),
+    );
+    {
+        let dispatch: Rc<dyn Dispatch> = instance.clone();
+        let cell = payload_cell(instance.as_ref())?;
+        cell.borrow_mut().self_dispatch = Some(Rc::downgrade(&dispatch));
     }
+    Ok(instance)
+}
+
+/// The dispatch handle a payload cell belongs to.
+///
+/// A member another module installs on this class has no payload type of its
+/// own; the handle is what reaches the object and runs its script overrides.
+pub(crate) fn payload_dispatch(payload: &dyn Any) -> Option<Rc<dyn Dispatch>> {
+    let payload = payload.downcast_ref::<SoundInst>()?;
+    payload.self_dispatch.as_ref()?.upgrade()
+}
+
+/// The dispatch handle of the buffer a class member was called on.
+pub(crate) fn instance_dispatch(
+    class: &NativeClass,
+    objthis: Option<&dyn Dispatch>,
+) -> Option<Rc<dyn Dispatch>> {
+    let instance = class.instance_for_lookup(objthis)?;
+    let cell = instance.payload().downcast_ref::<RefCell<SoundInst>>()?;
+    let dispatch = cell.borrow().self_dispatch.clone()?;
+    dispatch.upgrade()
+}
+
+/// Tear the buffer a class member was called on down to its unload state: the
+/// mixer channel and every retained value go, exactly as [`finalize_object`]
+/// leaves them, for a member another module installs under that name.
+pub(crate) fn teardown_instance(
+    engine: *mut c_void,
+    class: &NativeClass,
+    objthis: Option<&dyn Dispatch>,
+) -> Result<(), ObjectError> {
+    let Some(instance) = class.instance_for_lookup(objthis) else {
+        return Ok(());
+    };
+    let Some(cell) = instance.payload().downcast_ref::<RefCell<SoundInst>>() else {
+        return Ok(());
+    };
+    let id = cell.borrow_mut().id.take();
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let (resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    teardown(Some(resolved.engine()), services, id);
+    Ok(())
+}
+
+/// The payload cell of one instance.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<SoundInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<SoundInst>>()
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// Register one buffer in the dispatch state and record the script object its
+/// events are delivered through.
+fn construct_object(
+    engine: *mut c_void,
+    self_object: Option<&Rc<dyn Dispatch>>,
+    payload: &mut SoundInst,
+    arguments: &[Variant],
+) -> Result<(), ObjectError> {
+    if payload.id.is_some() {
+        return Err(engine_error("WaveSoundBuffer: already constructed"));
+    }
+    let (resolved, ctx) = bound(engine)?;
     let host = resolved.engine();
-    // `Owner = tjs_obj` (`SoundBufferBaseIntf.h:45`): the buffer object
-    // itself, for event dispatch. The reference stores a raw pointer with no
-    // reference, so the handle is not retained here; the poll retains it on
-    // demand.
-    let self_obj = objthis as usize;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
     // Reference `ActionOwner = param[0]->AsObjectClosure()`
     // (`SoundBufferBaseIntf.cpp:44-45`): *any* first argument is accepted, a
     // non-object yields the empty closure — here `None` — which the native
-    // event members never invoke. (The reference additionally raises
-    // `TJS_E_BADPARAMCOUNT` for a missing argument,
-    // `SoundBufferBaseIntf.cpp:32-33`; the port tolerates `argc == 0`, see
-    // the module docs — test suites outside this module construct that way.)
-    let raw_args = callback_args(argv, argc);
-    let action_owner = raw_args
-        .first()
-        .and_then(|value| host.retain_object_arg(value).ok());
+    // event members never invoke.
+    let action_owner = match arguments.first() {
+        Some(Variant::Object(closure)) if !closure.is_null() => {
+            Some(Variant::Object(closure.clone()))
+        }
+        _ => None,
+    };
     let filters = match construct::array(host) {
         Ok(array) => Some(array),
         Err(error) => {
@@ -1284,8 +1365,7 @@ extern "C" fn sound_ctor(
             None
         }
     };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
+    let owner = self_object.map(Rc::downgrade);
     let id = {
         let mut state = services.state::<SoundState>();
         let id = state.next_id.max(1);
@@ -1298,7 +1378,7 @@ extern "C" fn sound_ctor(
                 channel_id,
                 source: None,
                 format: None,
-                self_obj,
+                self_object: owner,
                 action_owner,
                 filters,
                 flags_obj: None,
@@ -1314,397 +1394,413 @@ extern "C" fn sound_ctor(
         );
         id
     };
-    inst.id = Some(id);
-    set_int(out, id as i64);
-    0
+    payload.id = Some(id);
+    Ok(())
+}
+
+/// Install the class-named constructor on an object, so a script subclass
+/// body reaches this class with `super.WaveSoundBuffer()`.
+fn install_constructor(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    engine: *mut c_void,
+) -> Result<(), ObjectError> {
+    let weak = Rc::downgrade(receiver);
+    class.install_named_constructor(receiver, move |arguments, instance| {
+        let self_object = weak.upgrade();
+        let cell = payload_cell(instance.as_ref())?;
+        construct_object(
+            engine,
+            self_object.as_ref(),
+            &mut cell.borrow_mut(),
+            arguments,
+        )?;
+        Ok(Variant::Void)
+    })
+}
+
+/// The reference `Invalidate` chain for one `WaveSoundBuffer`
+/// (`WaveImpl.cpp:1960-1974`, `WaveIntf.cpp:885-894`,
+/// `SoundBufferBaseIntf.cpp:46-55`): playback stops (the mixer channel goes
+/// away), every retained value is released, the cached `labels` dictionary is
+/// invalidated, and — because the object id is cleared — no later poll
+/// dispatches anything (`CanDeliverEvents = false`).
+fn finalize_object(
+    engine: *mut c_void,
+    payload: &mut SoundInst,
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let Some(id) = payload.id.take() else {
+        return Ok(Variant::Void);
+    };
+    let (resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    teardown(Some(resolved.engine()), services, id);
+    if let Some(receiver) = objthis {
+        receiver.invalidate();
+    }
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
 // Methods
 // ---------------------------------------------------------------------------
 
-extern "C" fn sound_open(
+fn open_body(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let raw_args = callback_args(argv, argc);
-    if raw_args.is_empty() {
-        return report_error(
-            out_error,
+    payload: &mut SoundInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(name_value) = arguments.first() else {
+        return Err(engine_error(
             "WaveSoundBuffer.open: a storage name is required",
-        );
-    }
-    let name = value_as_string(&raw_args[0]);
-    with_sound!(engine, instance, "open", out_error, |ctx, services, id| {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let host = unsafe { ctx.engine() };
+        ));
+    };
+    let name = variant_string(name_value);
+    let id = payload_id(payload, "open")?;
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
 
-        // Reference `Open` begins with `Clear()` (`WaveImpl.cpp:3041`): stop
-        // playback, delete the loop manager (a *fresh* set of loop flags,
-        // `WaveImpl.cpp:2358-2359`), `Paused = false` and
-        // `SetStatus(ssUnload)` (`WaveImpl.cpp:2365,2369`) — even when a later
-        // read fails, the buffer is left unloaded. The `Clear` status events
-        // are `TVP_EPT_IMMEDIATE` (`SoundBufferBaseIntf.cpp:75-92`), so they
-        // are dispatched inside this call.
-        let mut immediate: Vec<(&'static str, Vec<TjsValue>)> = Vec::new();
-        let owner_handle;
-        {
-            let mut state = services.state::<SoundState>();
-            let SoundState { mixer, objects, .. } = &mut *state;
-            let Some(object) = objects.get_mut(&id) else {
-                return report_error(out_error, "WaveSoundBuffer.open: not constructed");
-            };
-            owner_handle = object.self_obj;
-            let was_loaded = object.source.is_some();
-            let was_playing = mixer
-                .channel(object.channel_id)
-                .is_some_and(|channel| channel.status() == Status::Play);
-            if let Some(channel) = mixer.channel(object.channel_id) {
-                channel.stop();
-                channel.set_position(0.0);
-            }
-            object.buffer.close();
-            object.buffer.flags_mut().reset();
-            object.source = None;
-            object.paused = false;
-            if let Some(channel) = mixer.channel(object.channel_id) {
-                // Sync the status bookkeeping with the channel's stale state;
-                // the transitional event this poll observes is deliberately
-                // discarded — the manual stop/unload dispatch below is the
-                // reference's `Clear()` output.
-                let _ = object.buffer.poll(channel);
-            }
-            if was_loaded {
-                // `Stop()` raises "stop" only when it was playing
-                // (`WaveImpl.cpp:2989-2990`), then `SetStatus(ssUnload)`
-                // raises "unload" — and each `SetStatus` first cancels the
-                // queued events (`SoundBufferBaseIntf.cpp:79-80`).
-                object.pending.clear();
+    // Reference `Open` begins with `Clear()` (`WaveImpl.cpp:3041`): stop
+    // playback, delete the loop manager (a *fresh* set of loop flags,
+    // `WaveImpl.cpp:2358-2359`), `Paused = false` and
+    // `SetStatus(ssUnload)` (`WaveImpl.cpp:2365,2369`) — even when a later
+    // read fails, the buffer is left unloaded. The `Clear` status events
+    // are `TVP_EPT_IMMEDIATE` (`SoundBufferBaseIntf.cpp:75-92`), so they
+    // are dispatched inside this call.
+    let mut immediate: Vec<(ObjectHandle, &'static str, Vec<TjsValue>)> = Vec::new();
+    let owner;
+    {
+        let mut state = services.state::<SoundState>();
+        let SoundState { mixer, objects, .. } = &mut *state;
+        let Some(object) = objects.get_mut(&id) else {
+            return Err(engine_error("WaveSoundBuffer.open: not constructed"));
+        };
+        owner = object.self_object.clone();
+        let was_loaded = object.source.is_some();
+        let was_playing = mixer
+            .channel(object.channel_id)
+            .is_some_and(|channel| channel.status() == Status::Play);
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.stop();
+            channel.set_position(0.0);
+        }
+        object.buffer.close();
+        object.buffer.flags_mut().reset();
+        object.source = None;
+        object.paused = false;
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            // Sync the status bookkeeping with the channel's stale state;
+            // the transitional event this poll observes is deliberately
+            // discarded — the manual stop/unload dispatch below is the
+            // reference's `Clear()` output.
+            drop(object.buffer.poll(channel));
+        }
+        if was_loaded {
+            // `Stop()` raises "stop" only when it was playing
+            // (`WaveImpl.cpp:2989-2990`), then `SetStatus(ssUnload)`
+            // raises "unload" — and each `SetStatus` first cancels the
+            // queued events (`SoundBufferBaseIntf.cpp:79-80`).
+            object.pending.clear();
+            if let Some(owner) = owner.clone() {
                 if was_playing {
-                    immediate.push(("onStatusChanged", vec![TjsValue::String("stop".into())]));
+                    immediate.push((
+                        owner.clone(),
+                        "onStatusChanged",
+                        vec![TjsValue::String("stop".to_string())],
+                    ));
                 }
-                immediate.push(("onStatusChanged", vec![TjsValue::String("unload".into())]));
+                immediate.push((
+                    owner,
+                    "onStatusChanged",
+                    vec![TjsValue::String("unload".to_string())],
+                ));
             }
         }
-        let owner = retain_self(host, owner_handle);
-        for (member, args) in &immediate {
-            dispatch_member(
-                host,
-                owner.as_ref().map(DetachedValue::raw_id),
-                member,
-                args,
-            );
-        }
+    }
+    let receiver = owning_dispatch(payload)?;
+    for (owner, member, args) in immediate {
+        defer_event(host, receiver.as_ref(), Some(owner), member, args)?;
+    }
 
-        let Some(storage) = services.storage() else {
-            return report_error(out_error, "WaveSoundBuffer.open: no storage is attached");
-        };
-        // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
-        let lookup = strip_file_media(&name);
-        let audio = match host_ref(storage).read(lookup) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("WaveSoundBuffer.open: cannot read {name:?}: {error}"),
+    let Some(storage) = services.storage() else {
+        return Err(engine_error("WaveSoundBuffer.open: no storage is attached"));
+    };
+    // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
+    let lookup = strip_file_media(&name);
+    let audio = match host_ref(storage).read(lookup) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(engine_error(format!(
+                "WaveSoundBuffer.open: cannot read {name:?}: {error}"
+            )));
+        }
+    };
+    let sli_name = format!("{lookup}.sli");
+    // The reference tests `TVPIsExistentStorage(sliname)` and only then
+    // opens and reads it (`WaveImpl.cpp:3062-3082`); a missing side-car
+    // is skipped, but a read failure after the existence check
+    // propagates. The error is carried past the decode below so a
+    // decoder failure still reports first, as in the reference.
+    let (sli_bytes, sli_read_error) = match host_ref(storage).read(&sli_name) {
+        Ok(bytes) => (Some(bytes), None),
+        Err(StorageReadError::NotFound(_)) => (None, None),
+        Err(error) => (None, Some(error)),
+    };
+    // The *parse* result is carried past the decode: the reference
+    // creates the decoder and assigns `InputFormat`/`Frequency` *before*
+    // it parses the side-car (`WaveImpl.cpp:3043-3056`) and only then
+    // throws `TVPInvalidLoopInformation` (`WaveImpl.cpp:3077-3080`),
+    // which leaves the freshly assigned format in place (`Clear()` never
+    // zeroes it, `WaveImpl.cpp:2352-2370`). A decoder failure therefore
+    // reports first, exactly like the reference's `Create` throwing
+    // before the side-car is ever read.
+    let sli_parsed: Option<Result<LoopInfo, SliError>> =
+        sli_bytes.as_ref().map(|bytes| parse_sli(bytes));
+    let sli_info = sli_parsed
+        .as_ref()
+        .and_then(|parsed| parsed.as_ref().ok())
+        .cloned();
+    // Call the decoder outside the state borrow (it may allocate; the
+    // closure must not re-enter `CompatServices::state`).
+    let source = {
+        let state = services.state::<SoundState>();
+        if state.decoders.is_empty() {
+            return Err(engine_error(
+                "WaveSoundBuffer.open: no audio decoder is installed",
+            ));
+        }
+        let mut decoded = None;
+        let mut errors: Vec<String> = Vec::new();
+        for decoder in &state.decoders {
+            match decoder(&audio, sli_info.clone(), Some(&name)) {
+                Ok(source) => {
+                    decoded = Some(source);
+                    break;
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        match decoded {
+            Some(source) => source,
+            None => {
+                // Every decoder rejected the bytes: report *all* of them.
+                // A single one's message would hide the rest — e.g. the
+                // `wutcwf` TCWF mark error standing in for a `.ogg` the
+                // host decoder could have read.
+                let error = if errors.is_empty() {
+                    "no decoder matched".to_string()
+                } else {
+                    errors.join("; ")
+                };
+                return Err(engine_error(format!(
+                    "WaveSoundBuffer.open: cannot decode {name:?}: {error}"
+                )));
+            }
+        }
+    };
+    // `InputFormat = FilterOutput->GetFormat();
+    //  Frequency = InputFormat.SamplesPerSec;` (`WaveImpl.cpp:3054-3056`).
+    let format = SoundFormat {
+        rate: source.sample_rate(),
+        channels: source.channels(),
+        frames: source.frames(),
+    };
+    let stored = with_object(services, id, |object, _mixer| {
+        object.format = Some(format);
+        object.frequency = i64::from(format.rate);
+    });
+    if stored.is_none() {
+        return Err(engine_error("WaveSoundBuffer.open: not constructed"));
+    }
+    if let Some(error) = sli_read_error {
+        return Err(engine_error(format!(
+            "WaveSoundBuffer.open: cannot read {sli_name:?}: {error}"
+        )));
+    }
+    if let Some(Err(error)) = &sli_parsed {
+        // Reference `TVPThrowExceptionMessage(TVPInvalidLoopInformation,
+        // sliname)` + `Clear()` (`WaveImpl.cpp:3077-3080`): the buffer
+        // stays unloaded — the clear phase above already ran — while the
+        // just-assigned format survives.
+        return Err(engine_error(format!(
+            "WaveSoundBuffer.open: {name}.sli: {error}"
+        )));
+    }
+    let installed = with_object(services, id, |object, mixer| {
+        object.source = Some(source.clone());
+        object.paused = false;
+        object.buffer.open(source);
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            // Load the source onto the channel so `status` reports
+            // `"stop"` (the reference's post-`open` state) without
+            // starting the decode-ahead worker; only `play` does that.
+            // `looping` is *not* reset: the reference re-applies the
+            // instance flag to the fresh loop manager
+            // (`WaveImpl.cpp:3049`).
+            if object.buffer.load_on(channel).is_err() {
+                log::warn!(
+                    "WaveSoundBuffer.open: the buffer had no source to load onto the channel"
                 );
             }
-        };
-        let sli_name = format!("{lookup}.sli");
-        // The reference tests `TVPIsExistentStorage(sliname)` and only then
-        // opens and reads it (`WaveImpl.cpp:3062-3082`); a missing side-car
-        // is skipped, but a read failure after the existence check
-        // propagates. The error is carried past the decode below so a
-        // decoder failure still reports first, as in the reference.
-        let (sli_bytes, sli_read_error) = match host_ref(storage).read(&sli_name) {
-            Ok(bytes) => (Some(bytes), None),
-            Err(StorageReadError::NotFound(_)) => (None, None),
-            Err(error) => (None, Some(error)),
-        };
-        // The *parse* result is carried past the decode: the reference
-        // creates the decoder and assigns `InputFormat`/`Frequency` *before*
-        // it parses the side-car (`WaveImpl.cpp:3043-3056`) and only then
-        // throws `TVPInvalidLoopInformation` (`WaveImpl.cpp:3077-3080`),
-        // which leaves the freshly assigned format in place (`Clear()` never
-        // zeroes it, `WaveImpl.cpp:2352-2370`). A decoder failure therefore
-        // reports first, exactly like the reference's `Create` throwing
-        // before the side-car is ever read.
-        let sli_parsed: Option<Result<LoopInfo, SliError>> =
-            sli_bytes.as_ref().map(|bytes| parse_sli(bytes));
-        let sli_info = sli_parsed
-            .as_ref()
-            .and_then(|parsed| parsed.as_ref().ok())
-            .cloned();
-        // Call the decoder outside the state borrow (it may allocate; the
-        // closure must not re-enter `CompatServices::state`).
-        let source = {
-            let state = services.state::<SoundState>();
-            if state.decoders.is_empty() {
-                return report_error(
-                    out_error,
-                    "WaveSoundBuffer.open: no audio decoder is installed",
-                );
-            }
-            let mut decoded = None;
-            let mut errors: Vec<String> = Vec::new();
-            for decoder in &state.decoders {
-                match decoder(&audio, sli_info.clone(), Some(&name)) {
-                    Ok(source) => {
-                        decoded = Some(source);
-                        break;
-                    }
-                    Err(error) => errors.push(error),
-                }
-            }
-            match decoded {
-                Some(source) => source,
-                None => {
-                    // Every decoder rejected the bytes: report *all* of them.
-                    // A single one's message would hide the rest — e.g. the
-                    // `wutcwf` TCWF mark error standing in for a `.ogg` the
-                    // host decoder could have read.
-                    let error = if errors.is_empty() {
-                        "no decoder matched".to_string()
-                    } else {
-                        errors.join("; ")
-                    };
-                    return report_error(
-                        out_error,
-                        &format!("WaveSoundBuffer.open: cannot decode {name:?}: {error}"),
-                    );
-                }
-            }
-        };
-        // `InputFormat = FilterOutput->GetFormat();
-        //  Frequency = InputFormat.SamplesPerSec;` (`WaveImpl.cpp:3054-3056`).
-        let format = SoundFormat {
-            rate: source.sample_rate(),
-            channels: source.channels(),
-            frames: source.frames(),
-        };
-        let stored = with_object(services, id, |object, _mixer| {
-            object.format = Some(format);
-            object.frequency = i64::from(format.rate);
-        });
-        if stored.is_none() {
-            return report_error(out_error, "WaveSoundBuffer.open: not constructed");
         }
-        if let Some(error) = sli_read_error {
-            return report_error(
-                out_error,
-                &format!("WaveSoundBuffer.open: cannot read {sli_name:?}: {error}"),
-            );
+    });
+    if installed.is_none() {
+        return Err(engine_error("WaveSoundBuffer.open: not constructed"));
+    }
+    if sli_bytes.is_some() {
+        // Reference `RecreateWaveLabelsObject()` after a successful `.sli`
+        // read (`WaveImpl.cpp:3083`, `WaveIntf.cpp:910-918`): the cached
+        // dictionary is invalidated so the next read rebuilds it from the
+        // fresh loop manager. (A parse failure returned above, like the
+        // reference, without recreating.)
+        let cached = with_object(services, id, |object, _| object.labels_obj.take()).flatten();
+        if let Some(labels) = cached
+            && let Err(error) = host.invalidate_retained(labels.raw_id())
+        {
+            log::warn!("WaveSoundBuffer.open: could not invalidate the labels object: {error}");
         }
-        if let Some(Err(error)) = &sli_parsed {
-            // Reference `TVPThrowExceptionMessage(TVPInvalidLoopInformation,
-            // sliname)` + `Clear()` (`WaveImpl.cpp:3077-3080`): the buffer
-            // stays unloaded — the clear phase above already ran — while the
-            // just-assigned format survives.
-            return report_error(
-                out_error,
-                &format!("WaveSoundBuffer.open: {name}.sli: {error}"),
-            );
-        }
-        let installed = with_object(services, id, |object, mixer| {
-            object.source = Some(source.clone());
-            object.paused = false;
-            object.buffer.open(source);
-            if let Some(channel) = mixer.channel(object.channel_id) {
-                // Load the source onto the channel so `status` reports
-                // `"stop"` (the reference's post-`open` state) without
-                // starting the decode-ahead worker; only `play` does that.
-                // `looping` is *not* reset: the reference re-applies the
-                // instance flag to the fresh loop manager
-                // (`WaveImpl.cpp:3049`).
-                if object.buffer.load_on(channel).is_err() {
-                    log::warn!(
-                        "WaveSoundBuffer.open: the buffer had no source to load onto the channel"
-                    );
-                }
-            }
-        });
-        if installed.is_none() {
-            return report_error(out_error, "WaveSoundBuffer.open: not constructed");
-        }
-        if sli_bytes.is_some() {
-            // Reference `RecreateWaveLabelsObject()` after a successful `.sli`
-            // read (`WaveImpl.cpp:3083`, `WaveIntf.cpp:910-918`): the cached
-            // dictionary is invalidated so the next read rebuilds it from the
-            // fresh loop manager. (A parse failure returned above, like the
-            // reference, without recreating.)
-            let cached = with_object(services, id, |object, _| object.labels_obj.take()).flatten();
-            if let Some(labels) = cached
-                && let Err(error) = host.invalidate_retained(labels.raw_id())
-            {
-                log::warn!("WaveSoundBuffer.open: could not invalidate the labels object: {error}");
-            }
-        }
-        // Reference `SetStatus(ssStop)` at the end of `Open`
-        // (`WaveImpl.cpp:3086`) — `TVP_EPT_IMMEDIATE`, delivered here.
-        drain_status_now(host, services, id);
-        set_void(out);
-        0
-    })
+    }
+    // `open` leaves the buffer stopped and reports that transition.
+    drain_status_now(host, services, id, owning_dispatch(payload)?.as_ref())?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_play(
+fn play_body(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(engine, instance, "play", out_error, |ctx, services, id| {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let host = unsafe { ctx.engine() };
-        let filtered = match resolve_filtered_source(host, services, id) {
-            Ok(filtered) => filtered,
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("WaveSoundBuffer.play: filter chain failed: {error}"),
-                );
-            }
-        };
-        let result = with_object(services, id, |object, mixer| -> Result<bool, String> {
-            let Some(channel) = mixer.channel(object.channel_id) else {
-                return Err("the mixer channel is gone".to_string());
-            };
-            if object.source.is_none() {
-                // Reference `Play()`: `if(!Decoder) return;`
-                // (`WaveImpl.cpp:2958-2959`) — silent, no status change.
-                return Ok(false);
-            }
-            if channel.status() == Status::Play {
-                // `if(BufferPlaying) return;` (`WaveImpl.cpp:2960-2961`).
-                // `BufferPlaying` is false again once a non-looping track ran
-                // out (`WaveImpl.cpp:2658-2662`), so `play` after the end
-                // restarts it. `channel.status()` mirrors the flag exactly:
-                // a paused buffer still reports `play`.
-                return Ok(false);
-            }
-            // `StartPlay` resumes from the loop manager's position —
-            // `Stop()` rewound it to 0 (`WaveImpl.cpp:2993-2994`), a
-            // non-looping end resets it (`WaveImpl.cpp:2661-2662`), but a
-            // script seek performed before `play` survives ("play from first
-            // or current position", `WaveImpl.cpp:2956-2957`).
-            let seek = if channel.is_done() {
-                0.0
-            } else {
-                channel.position_seconds()
-            };
-            if filtered.is_some() {
-                // The filter chain wraps the raw source, so only the filtered
-                // render starts a decode-ahead worker; load the raw source
-                // without starting it.
-                object
-                    .buffer
-                    .load_on(channel)
-                    .map_err(|error| error.to_string())?;
-            } else {
-                object
-                    .buffer
-                    .play_on(channel)
-                    .map_err(|error| error.to_string())?;
-            }
-            if let Some(filtered) = &filtered {
-                // Replace the raw source with the filtered render while
-                // keeping the label cursor/flags `load_on` just reset.
-                channel.play(filtered.clone());
-                object.buffer.apply_flags_to(channel);
-            }
-            channel.set_position(seek);
-            if object.paused {
-                // `StartPlay` does not start the device while paused
-                // (`WaveImpl.cpp:2920-2925`).
-                channel.pause();
-            }
-            // The reference's secondary buffer survives `Clear()`
-            // (`WaveImpl.cpp:2352-2370` never destroys it), so
-            // `GetSamplePosition`/`GetPosition` start reporting real values
-            // from the first `play` on (`WaveImpl.cpp:3099-3100`).
-            object.device_ready = true;
-            Ok(true)
-        });
-        match result {
-            None => report_error(out_error, "WaveSoundBuffer.play: not constructed"),
-            Some(Err(error)) => report_error(out_error, &format!("WaveSoundBuffer.play: {error}")),
-            Some(Ok(false)) => {
-                set_void(out);
-                0
-            }
-            Some(Ok(true)) => {
-                // Reference `SetStatus(ssPlay)` is `TVP_EPT_IMMEDIATE`
-                // (`WaveImpl.cpp:2976-2977`, delivered inline per
-                // `EventIntf.cpp:217-228`).
-                drain_status_now(host, services, id);
-                set_void(out);
-                0
-            }
+    payload: &mut SoundInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let id = payload_id(payload, "play")?;
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let filtered = match resolve_filtered_source(host, services, id) {
+        Ok(filtered) => filtered,
+        Err(error) => {
+            return Err(engine_error(format!(
+                "WaveSoundBuffer.play: filter chain failed: {error}"
+            )));
         }
-    })
+    };
+    let result = with_object(services, id, |object, mixer| -> Result<bool, String> {
+        let Some(channel) = mixer.channel(object.channel_id) else {
+            return Err("the mixer channel is gone".to_string());
+        };
+        if object.source.is_none() {
+            // Reference `Play()`: `if(!Decoder) return;`
+            // (`WaveImpl.cpp:2958-2959`) — silent, no status change.
+            return Ok(false);
+        }
+        if channel.status() == Status::Play {
+            // `if(BufferPlaying) return;` (`WaveImpl.cpp:2960-2961`).
+            // `BufferPlaying` is false again once a non-looping track ran
+            // out (`WaveImpl.cpp:2658-2662`), so `play` after the end
+            // restarts it. `channel.status()` mirrors the flag exactly:
+            // a paused buffer still reports `play`.
+            return Ok(false);
+        }
+        // `StartPlay` resumes from the loop manager's position —
+        // `Stop()` rewound it to 0 (`WaveImpl.cpp:2993-2994`), a
+        // non-looping end resets it (`WaveImpl.cpp:2661-2662`), but a
+        // script seek performed before `play` survives ("play from first
+        // or current position", `WaveImpl.cpp:2956-2957`).
+        let seek = if channel.is_done() {
+            0.0
+        } else {
+            channel.position_seconds()
+        };
+        if filtered.is_some() {
+            // The filter chain wraps the raw source, so only the filtered
+            // render starts a decode-ahead worker; load the raw source
+            // without starting it.
+            object
+                .buffer
+                .load_on(channel)
+                .map_err(|error| error.to_string())?;
+        } else {
+            object
+                .buffer
+                .play_on(channel)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(filtered) = &filtered {
+            // Replace the raw source with the filtered render while
+            // keeping the label cursor/flags `load_on` just reset.
+            channel.play(filtered.clone());
+            object.buffer.apply_flags_to(channel);
+        }
+        channel.set_position(seek);
+        if object.paused {
+            // `StartPlay` does not start the device while paused
+            // (`WaveImpl.cpp:2920-2925`).
+            channel.pause();
+        }
+        // The reference's secondary buffer survives `Clear()`
+        // (`WaveImpl.cpp:2352-2370` never destroys it), so
+        // `GetSamplePosition`/`GetPosition` start reporting real values
+        // from the first `play` on (`WaveImpl.cpp:3099-3100`).
+        object.device_ready = true;
+        Ok(true)
+    });
+    match result {
+        None => Err(engine_error("WaveSoundBuffer.play: not constructed")),
+        Some(Err(error)) => Err(engine_error(format!("WaveSoundBuffer.play: {error}"))),
+        Some(Ok(false)) => Ok(Variant::Void),
+        Some(Ok(true)) => {
+            // `play` reports the transition to the playing state.
+            drain_status_now(host, services, id, owning_dispatch(payload)?.as_ref())?;
+            Ok(Variant::Void)
+        }
+    }
 }
 
-extern "C" fn sound_stop(
+fn stop_body(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(engine, instance, "stop", out_error, |ctx, services, id| {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let host = unsafe { ctx.engine() };
-        with_object(services, id, |object, mixer| {
-            if let Some(channel) = mixer.channel(object.channel_id) {
-                channel.stop();
-                // The reference `Stop()` rewinds to the start
-                // (`WaveImpl.cpp:2992-2994`). The fade state is deliberately
-                // untouched: `Stop()` never cancels a fade
-                // (`WaveImpl.cpp:2979-2995`).
-                channel.set_position(0.0);
-            }
-        });
-        // `if(Status != ssUnload) SetStatus(ssStop);`
-        // (`WaveImpl.cpp:2989-2990`) — `TVP_EPT_IMMEDIATE`, delivered here;
-        // an unloaded buffer raises nothing.
-        drain_status_now(host, services, id);
-        set_void(out);
-        0
-    })
+    payload: &mut SoundInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let id = payload_id(payload, "stop")?;
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.stop();
+            // The reference `Stop()` rewinds to the start
+            // (`WaveImpl.cpp:2992-2994`). The fade state is deliberately
+            // untouched: `Stop()` never cancels a fade
+            // (`WaveImpl.cpp:2979-2995`).
+            channel.set_position(0.0);
+        }
+    });
+    // A stop reports the transition; an unloaded buffer reports nothing.
+    drain_status_now(host, services, id, owning_dispatch(payload)?.as_ref())?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_fade(
+fn fade_body(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let raw_args = callback_args(argv, argc);
-    if raw_args.len() < 2 {
+    payload: &mut SoundInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
         // `if(numparams < 2) return TJS_E_BADPARAMCOUNT;`
         // (`WaveIntf.cpp:1144-1145`).
-        return report_error(out_error, "WaveSoundBuffer.fade(to, timeMs[, delayMs])");
+        return Err(engine_error("WaveSoundBuffer.fade(to, timeMs[, delayMs])"));
     }
     // `to = (tjs_int)*param[0]; time = (tjs_int)*param[1];` and the delay
     // only counts when a third argument is present and not void
     // (`WaveIntf.cpp:1148-1153`).
-    let to = value_as_i64(&raw_args[0]);
-    let time = value_as_i64(&raw_args[1]);
-    let delay = if raw_args.len() >= 3 && raw_args[2].ty != VAL_VOID {
-        value_as_i64(&raw_args[2])
+    let to = variant_i64(&arguments[0]);
+    let time = variant_i64(&arguments[1]);
+    let delay = if arguments.len() >= 3 && !matches!(arguments[2], Variant::Void) {
+        variant_i64(&arguments[2])
     } else {
         0
     };
@@ -1712,115 +1808,100 @@ extern "C" fn sound_fade(
         // `if(time <= 0 || blanktime < 0) TVPThrowExceptionMessage(TVPInvalidParam);`
         // (`SoundBufferBaseIntf.cpp:155-156`), message "Invalid argument"
         // (`MsgIntfInc.h:15`).
-        return report_error(out_error, "WaveSoundBuffer.fade: Invalid argument");
+        return Err(engine_error("WaveSoundBuffer.fade: Invalid argument"));
     }
-    with_sound!(engine, instance, "fade", out_error, |ctx, services, id| {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let host = unsafe { ctx.engine() };
-        let completions = with_object(services, id, |object, mixer| {
-            match mixer.channel(object.channel_id) {
-                Some(channel) => start_fade(object, channel, to, time, delay),
-                None => 0,
-            }
-        });
-        let Some(completions) = completions else {
-            return report_error(out_error, "WaveSoundBuffer.fade: not constructed");
+    let id = payload_id(payload, "fade")?;
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let result = with_object(services, id, |object, mixer| {
+        let completions = match mixer.channel(object.channel_id) {
+            Some(channel) => start_fade(object, channel, to, time, delay),
+            None => 0,
         };
-        // Reference `Fade` only manipulates the fade state — it never starts
-        // playback (`SoundBufferBaseIntf.cpp:149-171`) — and the
-        // `StopFade` calls it makes along the way post `onFadeCompleted`
-        // with `TVP_EPT_IMMEDIATE` (`SoundBufferBaseIntf.cpp:186-190`).
-        let handle = with_object(services, id, |object, _| object.self_obj).unwrap_or(0);
-        let owner = retain_self(host, handle);
+        (completions, object.self_object.clone())
+    });
+    let Some((completions, owner)) = result else {
+        return Err(engine_error("WaveSoundBuffer.fade: not constructed"));
+    };
+    // Reference `Fade` only manipulates the fade state — it never starts
+    // playback (`SoundBufferBaseIntf.cpp:149-171`) — and the
+    // `StopFade` calls it makes along the way post `onFadeCompleted`
+    // with `TVP_EPT_IMMEDIATE` (`SoundBufferBaseIntf.cpp:186-190`).
+    if completions > 0 {
+        let receiver = owning_dispatch(payload)?;
         for _ in 0..completions {
-            dispatch_member(
+            defer_event(
                 host,
-                owner.as_ref().map(DetachedValue::raw_id),
+                receiver.as_ref(),
+                owner.clone(),
                 "onFadeCompleted",
-                &[],
-            );
+                Vec::new(),
+            )?;
         }
-        set_void(out);
-        0
-    })
-}
-
-extern "C" fn sound_stop_fade(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "stopFade",
-        out_error,
-        |ctx, services, id| {
-            // SAFETY: the caller resolved `ctx` from the installed binding.
-            let host = unsafe { ctx.engine() };
-            let stopped = with_object(services, id, |object, mixer| {
-                let channel = mixer.channel(object.channel_id);
-                channel.map(|channel| stop_fade(object, channel))
-            });
-            let Some(stopped) = stopped.flatten() else {
-                return report_error(out_error, "WaveSoundBuffer.stopFade: not constructed");
-            };
-            if stopped {
-                // `_this->StopFade(false, true)`: jump to the target volume
-                // and post `onFadeCompleted` immediately
-                // (`WaveIntf.cpp:1161-1169`, `SoundBufferBaseIntf.cpp:174-193`).
-                // With no fade running (`if(InFading)`) it is a strict no-op —
-                // no event, no volume write.
-                let handle = with_object(services, id, |object, _| object.self_obj).unwrap_or(0);
-                let owner = retain_self(host, handle);
-                dispatch_member(
-                    host,
-                    owner.as_ref().map(DetachedValue::raw_id),
-                    "onFadeCompleted",
-                    &[],
-                );
-            }
-            set_void(out);
-            0
-        }
-    )
-}
-
-extern "C" fn sound_set_pos(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let raw_args = callback_args(argv, argc);
-    if raw_args.len() < 3 {
-        return report_error(out_error, "WaveSoundBuffer.setPos(x, y, z)");
     }
-    let x = value_as_f64(&raw_args[0]) as f32;
-    let y = value_as_f64(&raw_args[1]) as f32;
-    let z = value_as_f64(&raw_args[2]) as f32;
-    with_sound!(
-        engine,
-        instance,
-        "setPos",
-        out_error,
-        |_ctx, services, id| {
-            with_object(services, id, |object, mixer| {
-                if let Some(channel) = mixer.channel(object.channel_id) {
-                    channel.set_pos(x, y, z);
-                }
-            });
-            set_void(out);
-            0
+    Ok(Variant::Void)
+}
+
+fn stop_fade_body(
+    engine: *mut c_void,
+    payload: &mut SoundInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let id = payload_id(payload, "stopFade")?;
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let result = with_object(services, id, |object, mixer| {
+        let stopped = match mixer.channel(object.channel_id) {
+            Some(channel) => stop_fade(object, channel),
+            None => false,
+        };
+        (stopped, object.self_object.clone())
+    });
+    let Some((stopped, owner)) = result else {
+        return Err(engine_error("WaveSoundBuffer.stopFade: not constructed"));
+    };
+    if stopped {
+        // `_this->StopFade(false, true)`: jump to the target volume
+        // and post `onFadeCompleted` immediately
+        // (`WaveIntf.cpp:1161-1169`, `SoundBufferBaseIntf.cpp:174-193`).
+        // With no fade running (`if(InFading)`) it is a strict no-op —
+        // no event, no volume write.
+        defer_event(
+            host,
+            owning_dispatch(payload)?.as_ref(),
+            owner,
+            "onFadeCompleted",
+            Vec::new(),
+        )?;
+    }
+    Ok(Variant::Void)
+}
+
+fn set_pos_body(
+    engine: *mut c_void,
+    payload: &mut SoundInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("WaveSoundBuffer.setPos(x, y, z)"));
+    }
+    let x = variant_f64(&arguments[0]) as f32;
+    let y = variant_f64(&arguments[1]) as f32;
+    let z = variant_f64(&arguments[2]) as f32;
+    let id = payload_id(payload, "setPos")?;
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.set_pos(x, y, z);
         }
-    )
+    });
+    Ok(Variant::Void)
 }
 
 /// Convert one float sample with the reference non-downmix scale
@@ -1942,82 +2023,127 @@ fn read_vis_buffer(
     Ok(count)
 }
 
-extern "C" fn sound_get_vis_buffer(
+fn get_vis_buffer_body(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let raw_args = callback_args(argv, argc);
-    if raw_args.len() < 3 {
-        return report_error(
-            out_error,
+    payload: &mut SoundInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error(
             "WaveSoundBuffer.getVisBuffer(dest, numsamples, channels[, ahead])",
-        );
+        ));
     }
     // `tjs_int16 *dest = (tjs_int16 *)(tjs_int64)(*param[0]);`
-    let dest = value_as_i64(&raw_args[0]) as usize as *mut i16;
-    let numsamples = value_as_i64(&raw_args[1]) as i32;
-    let channels = value_as_i64(&raw_args[2]) as i32;
-    let ahead = if raw_args.len() >= 4 {
-        value_as_i64(&raw_args[3]) as i32
+    let dest = variant_i64(&arguments[0]) as usize as *mut i16;
+    let numsamples = variant_i64(&arguments[1]) as i32;
+    let channels = variant_i64(&arguments[2]) as i32;
+    let ahead = if arguments.len() >= 4 {
+        variant_i64(&arguments[3]) as i32
     } else {
         0
     };
-    with_sound!(
-        engine,
-        instance,
-        "getVisBuffer",
-        out_error,
-        |_ctx, services, id| {
-            let registered = {
-                let state = services.state::<SoundState>();
-                state.vis_buffers.get(&(dest as usize)).copied()
-            };
-            let result = with_object(services, id, |object, mixer| -> Result<usize, SoundError> {
-                if !object.use_vis_buffer || !object.device_ready || object.source.is_none() {
-                    return Ok(0);
-                }
-                let Some(channel) = mixer.channel(object.channel_id) else {
-                    return Ok(0);
-                };
-                if !channel.is_playing() {
-                    return Ok(0);
-                }
-                let Some(source) = channel.source() else {
-                    return Ok(0);
-                };
-                let Some(dest_len) = registered else {
-                    return Err(SoundError::Decode {
-                        message: "getVisBuffer destination is not a registered sample buffer"
-                            .to_string(),
-                    });
-                };
-                read_vis_buffer(
-                    source,
-                    channel.position_seconds(),
-                    numsamples,
-                    channels,
-                    ahead,
-                    dest,
-                    dest_len,
-                )
-            });
-            match result {
-                None => report_error(out_error, "WaveSoundBuffer.getVisBuffer: not constructed"),
-                Some(Ok(count)) => {
-                    set_int(out, count as i64);
-                    0
-                }
-                Some(Err(error)) => {
-                    report_error(out_error, &format!("WaveSoundBuffer.getVisBuffer: {error}"))
-                }
-            }
+    Ok(Variant::Integer(read_vis_samples(
+        engine, payload, dest, numsamples, channels, ahead,
+    )?))
+}
+
+/// The samples `getVisBuffer` copies out of one buffer's playback, with the
+/// payload already resolved.
+///
+/// A member another module installs on this class runs while the payload is
+/// borrowed, so it reaches the same reader through
+/// [`read_vis_samples_from_payload`] instead of the member dispatch.
+fn read_vis_samples(
+    engine: *mut c_void,
+    payload: &SoundInst,
+    dest: *mut i16,
+    numsamples: i32,
+    channels: i32,
+    ahead: i32,
+) -> Result<i64, ObjectError> {
+    let id = payload_id(payload, "getVisBuffer")?;
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let registered = {
+        let state = services.state::<SoundState>();
+        state.vis_buffers.get(&(dest as usize)).copied()
+    };
+    let result = with_object(services, id, |object, mixer| -> Result<usize, SoundError> {
+        if !object.use_vis_buffer || !object.device_ready || object.source.is_none() {
+            return Ok(0);
         }
-    )
+        let Some(channel) = mixer.channel(object.channel_id) else {
+            return Ok(0);
+        };
+        if !channel.is_playing() {
+            return Ok(0);
+        }
+        let Some(source) = channel.source() else {
+            return Ok(0);
+        };
+        let Some(dest_len) = registered else {
+            return Err(SoundError::Decode {
+                message: "getVisBuffer destination is not a registered sample buffer".to_string(),
+            });
+        };
+        read_vis_buffer(
+            source,
+            channel.position_seconds(),
+            numsamples,
+            channels,
+            ahead,
+            dest,
+            dest_len,
+        )
+    });
+    match result {
+        None => Err(engine_error(
+            "WaveSoundBuffer.getVisBuffer: not constructed",
+        )),
+        Some(Ok(count)) => Ok(count as i64),
+        Some(Err(error)) => Err(engine_error(format!(
+            "WaveSoundBuffer.getVisBuffer: {error}"
+        ))),
+    }
+}
+
+/// The samples this class copies for a member another module installs on it,
+/// with that member's payload already borrowed.
+pub(crate) fn read_vis_samples_from_payload(
+    engine: *mut c_void,
+    payload: &dyn Any,
+    dest: *mut i16,
+    numsamples: i32,
+    channels: i32,
+    ahead: i32,
+) -> Result<i64, ObjectError> {
+    let payload = payload
+        .downcast_ref::<SoundInst>()
+        .ok_or(ObjectError::InvalidObject)?;
+    read_vis_samples(engine, payload, dest, numsamples, channels, ahead)
+}
+
+/// Enable the visualization buffer of the object a payload belongs to.
+///
+/// The constructor that a member another module installs on this class runs on
+/// first use writes `useVisBuffer = 1`; that member already holds the payload,
+/// so the flag is written through the dispatch state rather than by a member
+/// write, and the read that follows sees it.
+pub(crate) fn enable_vis_buffer(engine: *mut c_void, payload: &dyn Any) -> Result<(), ObjectError> {
+    let payload = payload
+        .downcast_ref::<SoundInst>()
+        .ok_or(ObjectError::InvalidObject)?;
+    let Some(id) = payload.id else {
+        return Err(engine_error("WaveSoundBuffer: not constructed"));
+    };
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, _mixer| {
+        object.use_vis_buffer = true;
+    });
+    Ok(())
 }
 
 // Event forwarders. The frame poll delivers the L2 events by name through the
@@ -2025,68 +2151,6 @@ extern "C" fn sound_get_vis_buffer(
 // exist so `super.onStatusChanged(...)` still resolves — and, like the
 // reference natives, they re-invoke the constructor's action owner
 // (`WaveIntf.cpp:1195-1241`).
-
-/// Convert one callback argument into the event-member form. Objects are
-/// retained so they can cross as [`TjsValue::Retained`] (the retention is
-/// consumed while the variant copy is built); anything else unrepresentable
-/// becomes `void`.
-fn event_arg(host: &Tjs2Engine, value: &Value) -> (TjsValue, Option<DetachedValue>) {
-    match value.ty {
-        VAL_INTEGER => (TjsValue::Integer(value.integer), None),
-        VAL_REAL => (TjsValue::Real(value.real), None),
-        VAL_STRING => (TjsValue::String(value_as_string(value)), None),
-        VAL_VOID => (TjsValue::Void, None),
-        _ => match host.retain_object_arg(value) {
-            Ok(retained) => (
-                TjsValue::Retained(retained.raw_id().as_ptr() as u64),
-                Some(retained),
-            ),
-            Err(_) => (TjsValue::Void, None),
-        },
-    }
-}
-
-/// Build the reference action event dictionary
-/// (`TVPCreateEventObject` + `TVP_ACTION_INVOKE_MEMBER`,
-/// `EventIntf.cpp:709-736` and `EventIntf.h:208-225`): a dictionary carrying
-/// `type` (the event name), `target` (the object the native was invoked on)
-/// and, for `onStatusChanged`/`onLabel`, the first argument as `status`/`name`.
-fn action_event(
-    host: &Tjs2Engine,
-    objthis: *mut c_void,
-    event_type: &str,
-    member: Option<(&str, TjsValue)>,
-) -> Result<DetachedValue, String> {
-    let event = event_object(host, event_type, objthis)?;
-    if let Some((name, value)) = member {
-        host.set_member(event.raw_id(), name, &value)?;
-    }
-    Ok(event)
-}
-
-/// Shared body of the three native event members
-/// (`WaveIntf.cpp:1195-1241` with `TVP_ACTION_INVOKE_*`, `EventIntf.h:208-234`):
-///
-/// * no action owner (the reference's empty `AsObjectClosure`) → nothing runs;
-/// * otherwise the argument count is checked (`numparams < argnum` →
-///   `TJS_E_BADPARAMCOUNT`, `EventIntf.h:213`) and
-///   `actionOwner.action(event)` is invoked — its result is discarded, just
-///   like the reference never inspects the `FuncCall` result.
-///
-/// The owner is taken out of the state across the VM call so a re-entrant
-/// native sees consistent state, and restored afterwards unless the object
-/// was invalidated meanwhile (its drop then releases the owner).
-/// The raw arguments of one native member call, valid for the duration of the
-/// call only.
-struct CallArgs {
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-}
 
 /// One reference action member: the action name, the event member copied from
 /// the first argument (`TVP_ACTION_INVOKE_MEMBER`), and the minimum argument
@@ -2103,889 +2167,669 @@ struct ActionSpec {
     required_args: usize,
 }
 
-fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
-    let CallArgs {
-        engine,
-        instance,
-        argc,
-        argv,
-        out,
-        out_error,
-        objthis,
-    } = call;
-    let ActionSpec {
-        what,
-        arg_member,
-        required_args,
-    } = spec;
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            &format!("WaveSoundBuffer.{what}: compat context is not bound"),
-        );
-    };
+/// The action event dictionary
+/// (`TVPCreateEventObject` + `TVP_ACTION_INVOKE_MEMBER`,
+/// `EventIntf.cpp:709-736` and `EventIntf.h:208-225`): a dictionary carrying
+/// `type` (the event name), `target` (the object the native was invoked on)
+/// and, for `onStatusChanged`/`onLabel`, the first argument as
+/// `status`/`name`.
+fn action_event(
+    event_type: &str,
+    target: Option<&Rc<dyn Dispatch>>,
+    member: Option<(&str, Variant)>,
+) -> Result<Variant, ObjectError> {
+    let event: Rc<dyn Dispatch> = Rc::new(CustomObject::new([TjsString::from("Dictionary")]));
+    event.prop_set(
+        &TjsString::from("type"),
+        MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+        &Variant::String(TjsString::from(event_type)),
+        Some(event.as_ref()),
+    )?;
+    if let Some(target) = target {
+        event.prop_set(
+            &TjsString::from("target"),
+            MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            &Variant::Object(Closure::bound(Rc::clone(target))),
+            Some(event.as_ref()),
+        )?;
+    }
+    if let Some((name, value)) = member {
+        event.prop_set(
+            &TjsString::from(name),
+            MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            &value,
+            Some(event.as_ref()),
+        )?;
+    }
+    Ok(Variant::Object(Closure::bound(event)))
+}
+
+/// Shared body of the three native event members
+/// (`WaveIntf.cpp:1195-1241` with `TVP_ACTION_INVOKE_*`, `EventIntf.h:208-234`):
+///
+/// * no action owner (the reference's empty `AsObjectClosure`) → nothing runs;
+/// * a released or invalidated owner is skipped, which is the `if(obj.Object)`
+///   guard plus the call's own validity check;
+/// * otherwise the argument count is checked (`numparams < argnum` →
+///   `TJS_E_BADPARAMCOUNT`, `EventIntf.h:213`) and
+///   `actionOwner.action(event)` is invoked — its result is discarded, just
+///   like the reference never inspects the `FuncCall` result.
+///
+/// The dispatch is queued on the calling instance, so a handler runs with the
+/// state borrow and the member's payload borrow both released and may call
+/// back into the natives.
+fn forward_action(
+    engine: *mut c_void,
+    payload: &SoundInst,
+    arguments: &[Variant],
+    spec: ActionSpec,
+) -> Result<Variant, ObjectError> {
+    let id = payload_id(payload, spec.what)?;
+    let (resolved, ctx) = bound(engine)?;
     let host = resolved.engine();
-    // SAFETY: the dispatcher guarantees `instance` is the create payload.
-    let Some(inst) = (unsafe { (instance as *const SoundInst).as_ref() }) else {
-        return report_error(
-            out_error,
-            &format!("WaveSoundBuffer.{what}: missing instance"),
-        );
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
+    // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
-    let Some(id) = inst.id else {
-        // The constructor never completed, so the reference's `ActionOwner`
-        // is null and the member still returns `TJS_S_OK`.
-        set_void(out);
-        return 0;
+    let (owner, target) = {
+        let state = services.state::<SoundState>();
+        match state.objects.get(&id) {
+            Some(object) => (object.action_owner.clone(), object.self_object.clone()),
+            None => (None, None),
+        }
     };
-    let action = with_object(services, id, |object, _| object.action_owner.take()).flatten();
-    let Some(action) = action else {
+    let Some(owner) = owner else {
         // `if(obj.Object)` (`WaveIntf.cpp:1197,1213,1227`): without an action
         // owner the native does nothing — and the argument count is never
         // checked either, because the check lives inside that guard.
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     };
-    let restore = |action: DetachedValue| {
-        // When the object is gone, the closure is dropped without running and
-        // releases the owner.
-        let _ = with_object(services, id, |object, _| {
-            object.action_owner = Some(action);
-        });
+    let Some(action) = action_object(&owner) else {
+        return Ok(Variant::Void);
     };
     // A buffer whose action was released runs nothing and answers void.
-    if !object_is_valid(host, &action) {
-        restore(action);
-        set_void(out);
-        return 0;
+    if !action.is_valid() {
+        return Ok(Variant::Void);
     }
-    let raw_args = callback_args(argv, argc);
-    if raw_args.len() < required_args {
-        restore(action);
-        return report_error(
-            out_error,
-            &format!("WaveSoundBuffer.{what}: needs {required_args} argument(s)"),
-        );
+    if arguments.len() < spec.required_args {
+        return Err(engine_error(format!(
+            "WaveSoundBuffer.{}: needs {} argument(s)",
+            spec.what, spec.required_args
+        )));
     }
-    let mut event_member = None;
-    let mut member_retained = None;
-    if let Some(name) = arg_member {
-        let (value, retained) = event_arg(host, &raw_args[0]);
-        event_member = Some((name, value));
-        member_retained = retained;
-    }
-    let event = match action_event(host, objthis, what, event_member) {
-        Ok(event) => event,
-        Err(error) => {
-            drop(member_retained);
-            restore(action);
-            return report_error(out_error, &format!("WaveSoundBuffer.{what}: {error}"));
-        }
+    let target = target.and_then(|owner| owner.upgrade());
+    let member = spec
+        .arg_member
+        .and_then(|name| arguments.first().map(|value| (name, value.clone())));
+    let event = action_event(spec.what, target.as_ref(), member)?;
+    let Variant::Object(closure) = &event else {
+        return Ok(Variant::Void);
     };
-    // The event dictionary crosses as `TjsValue::Retained`; the C++ side
-    // consumes that retention while copying the argument, so dropping `event`
-    // afterwards is an idempotent no-op.
-    let event_id = event.raw_id().as_ptr() as u64;
+    let Some(event_object) = closure.object().cloned() else {
+        return Ok(Variant::Void);
+    };
+    let event_handle = retain_handle(host, event_object)?;
+    let owner = retain_handle(host, action)?;
+    // The event crosses as a retained handle: the call's copy consumes the
+    // retention, so the release below is the idempotent one.
+    let event_id = event_handle.raw_id().as_ptr() as usize as u64;
     // The reference never inspects this `FuncCall` result
     // (`EventIntf.h:227-234`): a plain object without an `action` member, a
     // throwing callback, and an already-invalidated action owner are all
     // swallowed by the delivery seam. The call must still happen; only its
     // failure is ignored.
-    drop(host.call_member(action.raw_id(), "action", &[TjsValue::Retained(event_id)]));
-    drop(event);
-    drop(member_retained);
-    restore(action);
-    set_void(out);
-    0
+    owning_dispatch(payload)?.defer(Box::new(move || {
+        if let Err(error) =
+            host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)])
+        {
+            log::warn!(
+                "compat.sound: {} action dispatch failed: {error}",
+                spec.what
+            );
+        }
+        Ok(Variant::Void)
+    }))?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_on_status_changed(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // `TVP_ACTION_INVOKE_BEGIN(1, "onStatusChanged", objthis)` +
-    // `TVP_ACTION_INVOKE_MEMBER("status")` (`WaveIntf.cpp:1195-1208`).
-    forward_action(
-        CallArgs {
-            engine,
-            instance,
-            argc,
-            argv,
-            out,
-            out_error,
-            objthis,
-        },
-        ActionSpec {
-            what: "onStatusChanged",
-            arg_member: Some("status"),
-            required_args: 1,
-        },
-    )
-}
-
-extern "C" fn sound_on_fade_completed(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // `TVP_ACTION_INVOKE_BEGIN(0, "onFadeCompleted", objthis)` — no
-    // argument, no count requirement (`WaveIntf.cpp:1210-1222`).
-    forward_action(
-        CallArgs {
-            engine,
-            instance,
-            argc,
-            argv,
-            out,
-            out_error,
-            objthis,
-        },
-        ActionSpec {
-            what: "onFadeCompleted",
-            arg_member: None,
-            required_args: 0,
-        },
-    )
-}
-
-extern "C" fn sound_on_label(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // `TVP_ACTION_INVOKE_BEGIN(1, "onLabel", objthis)` +
-    // `TVP_ACTION_INVOKE_MEMBER("name")` (`WaveIntf.cpp:1224-1241`).
-    forward_action(
-        CallArgs {
-            engine,
-            instance,
-            argc,
-            argv,
-            out,
-            out_error,
-            objthis,
-        },
-        ActionSpec {
-            what: "onLabel",
-            arg_member: Some("name"),
-            required_args: 1,
-        },
-    )
+/// The object an action-owner value names, when it still names one.
+fn action_object(owner: &Variant) -> Option<Rc<dyn Dispatch>> {
+    let Variant::Object(closure) = owner else {
+        return None;
+    };
+    closure.object().cloned()
 }
 
 // ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
 
+/// The value a channel-backed member reads, when the object and its channel
+/// are still there.
+fn channel_read<R>(
+    services: &CompatServices,
+    id: u64,
+    read: impl FnOnce(&SoundObject, &SoundChannel) -> R,
+) -> Option<R> {
+    with_object(services, id, |object, mixer| {
+        mixer
+            .channel(object.channel_id)
+            .map(|channel| read(&*object, &*channel))
+    })
+    .flatten()
+}
+
+/// A retained script object as a member value.
+fn object_variant(host: &Tjs2Engine, raw: Tjs2ValueId) -> Result<Variant, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(raw)
+        .map_err(|error| engine_error(format!("WaveSoundBuffer: {error}")))?;
+    let handle = CHandle::new(Rc::new(host.share()), duplicate)
+        .map_err(|error| engine_error(format!("WaveSoundBuffer: {error}")))?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
 // Reference `GetPosition` / `GetSamplePosition`: `if(!Decoder) return 0;` and
 // `if(!SoundBuffer) return 0;` (`WaveImpl.cpp:3147-3152`, `3097-3102`) —
 // nothing is observable before a source is open *and* the first `play`
 // created the device.
-channel_int_getter!(sound_position_get, "position", |object, channel| {
-    if object.source.is_none() || !object.device_ready {
-        0
-    } else {
-        (channel.position_seconds() * 1000.0).round() as i64
-    }
-});
-
-channel_int_getter!(
-    sound_sample_position_get,
-    "samplePosition",
-    |object, channel| {
+fn position_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |object, channel| {
         if object.source.is_none() || !object.device_ready {
             0
         } else {
-            let rate = object.source.as_ref().map_or(0, |s| s.sample_rate());
+            (channel.position_seconds() * 1000.0).round() as i64
+        }
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn sample_position_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |object, channel| {
+        if object.source.is_none() || !object.device_ready {
+            0
+        } else {
+            let rate = object
+                .source
+                .as_ref()
+                .map_or(0, |source| source.sample_rate());
             (channel.position_seconds() * f64::from(rate)).round() as i64
         }
-    }
-);
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
 
 // Reference `GetTotalTime` is `TotalSamples * 1000 / SamplesPerSec`
 // (`WaveImpl.cpp:3162-3165`) off the *stored* `InputFormat`, which survives a
 // failed `open`. With an unloaded (zeroed) format that is an integer division
 // by zero — undefined behaviour the port cannot reproduce, so it reports
 // `0` there.
-channel_int_getter!(sound_total_time_get, "totalTime", |object, _channel| {
-    object.format.map_or(0, |format| {
-        if format.rate == 0 {
-            0
-        } else {
-            (format.frames as f64 * 1000.0 / f64::from(format.rate)).round() as i64
-        }
-    })
-});
-
-channel_int_getter!(sound_looping_get, "looping", |_object, channel| {
-    i64::from(channel.looping)
-});
-
-channel_int_getter!(sound_volume_get, "volume", |_object, channel| {
-    to_script_volume(channel.volume())
-});
-
-channel_int_getter!(sound_volume2_get, "volume2", |_object, channel| {
-    to_script_volume(channel.volume2())
-});
-
-channel_int_getter!(sound_pan_get, "pan", |_object, channel| {
-    to_script_pan(channel.pan())
-});
-
-channel_real_getter!(sound_pos_x_get, "posX", |_object, channel| {
-    f64::from(channel.pos()[0])
-});
-
-channel_real_getter!(sound_pos_y_get, "posY", |_object, channel| {
-    f64::from(channel.pos()[1])
-});
-
-channel_real_getter!(sound_pos_z_get, "posZ", |_object, channel| {
-    f64::from(channel.pos()[2])
-});
-
-extern "C" fn sound_paused_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "paused",
-        out_error,
-        |_ctx, services, id| {
-            let value = with_object(services, id, |object, _mixer| Some(object.paused)).flatten();
-            set_int(out, i64::from(value.unwrap_or(false)));
-            0
-        }
-    )
-}
-
-extern "C" fn sound_bits_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(engine, instance, "bits", out_error, |_ctx, services, id| {
-        // The L2 pipeline is interleaved `f32`; there is no bit depth in
-        // `AudioSpec`, so report the decoded sample width. The reference
-        // reads `InputFormat.BitsPerSample`
-        // (`WaveImpl.h:157-163`), which survives a failed `open`.
-        let value = with_object(services, id, |object, _mixer| {
-            Some(if object.format.is_some() { 32 } else { 0 })
-        })
-        .flatten();
-        set_int(out, value.unwrap_or(0));
-        0
-    })
-}
-
-extern "C" fn sound_channels_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "channels",
-        out_error,
-        |_ctx, services, id| {
-            let value = with_object(services, id, |object, _mixer| {
-                // Reference `GetChannels` reads `InputFormat.Channels`
-                // (`WaveImpl.h:165-167`).
-                Some(object.format.map_or(0, |format| i64::from(format.channels)))
-            })
-            .flatten();
-            set_int(out, value.unwrap_or(0));
-            0
-        }
-    )
-}
-
-extern "C" fn sound_frequency_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "frequency",
-        out_error,
-        |_ctx, services, id| {
-            // Reference `GetFrequency` returns the stored field verbatim
-            // (`WaveImpl.h:230-232`): `0` before the first `open`, the
-            // source rate after it (`WaveImpl.cpp:3056`), whatever the
-            // script stored otherwise (`WaveImpl.cpp:3336-3342`).
-            let value =
-                with_object(services, id, |object, _mixer| Some(object.frequency)).flatten();
-            set_int(out, value.unwrap_or(0));
-            0
-        }
-    )
-}
-
-extern "C" fn sound_status_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "status",
-        out_error,
-        |ctx, services, id| {
-            let status = with_object(services, id, |object, mixer| {
-                if object.source.is_none() {
-                    // No decoder: the reference reports `ssUnload`
-                    // (`SoundBufferBaseIntf.cpp:56-63`) regardless of the
-                    // device's stale state.
-                    return Some(Status::Unload);
-                }
-                mixer
-                    .channel(object.channel_id)
-                    .map(|channel| channel.status())
-            })
-            .flatten()
-            .unwrap_or(Status::Unload);
-            set_string_out(&ctx, out, status.as_str());
-            0
-        }
-    )
-}
-
-extern "C" fn sound_use_vis_buffer_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "useVisBuffer",
-        out_error,
-        |_ctx, services, id| {
-            let value =
-                with_object(services, id, |object, _mixer| Some(object.use_vis_buffer)).flatten();
-            set_int(out, i64::from(value.unwrap_or(false)));
-            0
-        }
-    )
-}
-
-extern "C" fn sound_flags_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(engine, instance, "flags", out_error, |ctx, services, id| {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let host = unsafe { ctx.engine() };
-        let scripts = ScriptScope::new(host, &ctx);
-        // Reference `GetWaveFlagsObjectNoAddRef`: one proxy per buffer,
-        // built from the owning buffer and cached.
-        let cached = with_object(services, id, |object, _mixer| {
-            object.flags_obj.as_ref().map(|flags| flags.raw_id())
-        })
-        .flatten();
-        let raw = match cached {
-            Some(raw) => raw,
-            None => {
-                let object = match eval_object(
-                    &scripts,
-                    &format!("new WaveFlags({id})"),
-                    "WaveSoundBuffer.flags",
-                ) {
-                    Some(object) => object,
-                    None => {
-                        return report_error(
-                            out_error,
-                            "WaveSoundBuffer.flags: could not build the proxy",
-                        );
-                    }
-                };
-                let raw = object.raw_id();
-                let stored = with_object(services, id, |slot, _mixer| {
-                    slot.flags_obj = Some(object);
-                });
-                if stored.is_none() {
-                    return report_error(out_error, "WaveSoundBuffer.flags: not constructed");
-                }
-                raw
-            }
-        };
-        match host.duplicate_retained(raw) {
-            Ok(duplicate) => {
-                set_retained_out(out, duplicate.raw_id());
-                // The C++ conversion consumed the retention.
-                std::mem::forget(duplicate);
+fn total_time_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = with_object(services, id, |object, _mixer| {
+        object.format.map_or(0, |format| {
+            if format.rate == 0 {
                 0
+            } else {
+                (format.frames as f64 * 1000.0 / f64::from(format.rate)).round() as i64
             }
-            Err(error) => report_error(out_error, &format!("WaveSoundBuffer.flags: {error}")),
+        })
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn looping_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |_object, channel| i64::from(channel.looping));
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn volume_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |_object, channel| {
+        to_script_volume(channel.volume())
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn volume2_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |_object, channel| {
+        to_script_volume(channel.volume2())
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn pan_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |_object, channel| {
+        to_script_pan(channel.pan())
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn pos_component_get(engine: *mut c_void, id: u64, axis: usize) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = channel_read(services, id, |_object, channel| {
+        f64::from(channel.pos()[axis])
+    });
+    Ok(Variant::Real(value.unwrap_or(0.0)))
+}
+
+fn paused_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = with_object(services, id, |object, _mixer| i64::from(object.paused));
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn bits_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    // The L2 pipeline is interleaved `f32`; there is no bit depth in
+    // `AudioSpec`, so report the decoded sample width. The reference
+    // reads `InputFormat.BitsPerSample`
+    // (`WaveImpl.h:157-163`), which survives a failed `open`.
+    let value = with_object(
+        services,
+        id,
+        |object, _mixer| {
+            if object.format.is_some() { 32 } else { 0 }
+        },
+    );
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn channels_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    // Reference `GetChannels` reads `InputFormat.Channels`
+    // (`WaveImpl.h:165-167`).
+    let value = with_object(services, id, |object, _mixer| {
+        object.format.map_or(0, |format| i64::from(format.channels))
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn frequency_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    // Reference `GetFrequency` returns the stored field verbatim
+    // (`WaveImpl.h:230-232`): `0` before the first `open`, the
+    // source rate after it (`WaveImpl.cpp:3056`), whatever the
+    // script stored otherwise (`WaveImpl.cpp:3336-3342`).
+    let value = with_object(services, id, |object, _mixer| object.frequency);
+    Ok(Variant::Integer(value.unwrap_or(0)))
+}
+
+fn status_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let status = with_object(services, id, |object, mixer| {
+        if object.source.is_none() {
+            // No decoder: the reference reports `ssUnload`
+            // (`SoundBufferBaseIntf.cpp:56-63`) regardless of the
+            // device's stale state.
+            return Some(Status::Unload);
         }
+        mixer
+            .channel(object.channel_id)
+            .map(|channel| channel.status())
     })
+    .flatten();
+    let Some(status) = status else {
+        return Ok(Variant::String(TjsString::from(Status::Unload.as_str())));
+    };
+    Ok(Variant::String(TjsString::from(status.as_str())))
 }
 
-extern "C" fn sound_labels_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "labels",
-        out_error,
-        |ctx, services, id| {
-            // SAFETY: the caller resolved `ctx` from the installed binding.
-            let host = unsafe { ctx.engine() };
-            // Reference `GetWaveLabelsObjectNoAddRef` caches the dictionary
-            // (`WaveIntf.cpp:1041-1043`): repeated reads yield the *same*
-            // object until `RecreateWaveLabelsObject` invalidates it (a
-            // successful `.sli` read, `WaveImpl.cpp:3083`, or `invalidate`).
-            let cached = with_object(services, id, |object, _mixer| {
-                object.labels_obj.as_ref().map(DetachedValue::raw_id)
-            })
-            .flatten();
-            let raw = match cached {
-                Some(raw) => raw,
-                None => {
-                    let built =
-                        with_object(services, id, |object, _mixer| build_labels(host, object));
-                    let Some(built) = built else {
-                        return report_error(out_error, "WaveSoundBuffer.labels: not constructed");
-                    };
-                    let object = match built {
-                        Ok(object) => object,
-                        Err(error) => {
-                            return report_error(
-                                out_error,
-                                &format!(
-                                    "WaveSoundBuffer.labels: could not build the dictionary: {error}"
-                                ),
-                            );
-                        }
-                    };
-                    let raw = object.raw_id();
-                    let stored = with_object(services, id, |slot, _mixer| {
-                        slot.labels_obj = Some(object);
-                    });
-                    if stored.is_none() {
-                        return report_error(out_error, "WaveSoundBuffer.labels: not constructed");
-                    }
-                    raw
-                }
-            };
-            match host.duplicate_retained(raw) {
-                Ok(duplicate) => {
-                    set_retained_out(out, duplicate.raw_id());
-                    // The C++ conversion consumed the retention.
-                    std::mem::forget(duplicate);
-                    0
-                }
-                Err(error) => report_error(out_error, &format!("WaveSoundBuffer.labels: {error}")),
-            }
-        }
-    )
+fn use_vis_buffer_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let value = with_object(services, id, |object, _mixer| {
+        i64::from(object.use_vis_buffer)
+    });
+    Ok(Variant::Integer(value.unwrap_or(0)))
 }
 
-extern "C" fn sound_filters_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "filters",
-        out_error,
-        |_ctx, services, id| {
-            let Ok((resolved, _)) = bound(engine) else {
-                return report_error(out_error, "WaveSoundBuffer.filters: not bound");
-            };
-            let host = resolved.engine();
-            let filters = with_object(services, id, |object, _mixer| {
-                object.filters.as_ref().map(|filters| filters.raw_id())
-            })
-            .flatten();
-            match filters {
-                Some(raw) => {
-                    match host.duplicate_retained(raw) {
-                        Ok(duplicate) => {
-                            set_retained_out(out, duplicate.raw_id());
-                            std::mem::forget(duplicate);
-                        }
-                        Err(error) => {
-                            return report_error(
-                                out_error,
-                                &format!("WaveSoundBuffer.filters: {error}"),
-                            );
-                        }
-                    }
-                    0
-                }
-                None => report_error(out_error, "WaveSoundBuffer.filters: not constructed"),
+fn flags_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    // Reference `GetWaveFlagsObjectNoAddRef`: one proxy per buffer,
+    // built from the owning buffer and cached.
+    let cached = with_object(services, id, |object, _mixer| {
+        object.flags_obj.as_ref().map(|flags| flags.raw_id())
+    })
+    .flatten();
+    let raw = match cached {
+        Some(raw) => raw,
+        None => {
+            let object = build_flags_proxy(host, services, id)?;
+            let raw = object.raw_id();
+            let stored = with_object(services, id, |slot, _mixer| {
+                slot.flags_obj = Some(object);
+            });
+            if stored.is_none() {
+                return Err(engine_error("WaveSoundBuffer.flags: not constructed"));
             }
+            raw
         }
-    )
+    };
+    object_variant(host, raw)
+}
+
+fn labels_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    // Reference `GetWaveLabelsObjectNoAddRef` caches the dictionary
+    // (`WaveIntf.cpp:1041-1043`): repeated reads yield the *same*
+    // object until `RecreateWaveLabelsObject` invalidates it (a
+    // successful `.sli` read, `WaveImpl.cpp:3083`, or `invalidate`).
+    let cached = with_object(services, id, |object, _mixer| {
+        object.labels_obj.as_ref().map(DetachedValue::raw_id)
+    })
+    .flatten();
+    let raw = match cached {
+        Some(raw) => raw,
+        None => {
+            // The label list is copied out under the state borrow; the
+            // dictionary is built from that copy with no state borrow held.
+            let snapshot = with_object(services, id, |object, _mixer| label_snapshot(object));
+            let Some(snapshot) = snapshot else {
+                return Err(engine_error("WaveSoundBuffer.labels: not constructed"));
+            };
+            let object = build_labels(host, &snapshot).map_err(|error| {
+                engine_error(format!(
+                    "WaveSoundBuffer.labels: could not build the dictionary: {error}"
+                ))
+            })?;
+            let raw = object.raw_id();
+            let stored = with_object(services, id, |slot, _mixer| {
+                slot.labels_obj = Some(object);
+            });
+            if stored.is_none() {
+                return Err(engine_error("WaveSoundBuffer.labels: not constructed"));
+            }
+            raw
+        }
+    };
+    object_variant(host, raw)
+}
+
+fn filters_get(engine: *mut c_void, id: u64) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine)?;
+    let host = resolved.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let filters = with_object(services, id, |object, _mixer| {
+        object.filters.as_ref().map(|filters| filters.raw_id())
+    })
+    .flatten();
+    let Some(raw) = filters else {
+        return Err(engine_error("WaveSoundBuffer.filters: not constructed"));
+    };
+    object_variant(host, raw)
 }
 
 /// Reference `SetPosition`/`SetSamplePosition` (the setters that also touch
 /// the [`SoundObject`] are written out explicitly — see
 /// `WaveImpl.cpp:3131-3160`).
-extern "C" fn sound_position_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let ms = value_as_i64(value_ref(value));
-    with_sound!(
-        engine,
-        instance,
-        "position",
-        out_error,
-        |_ctx, services, id| {
-            with_object(services, id, |object, mixer| {
-                // The reference casts through `tjs_uint64`
-                // (`WaveIntf.cpp:1257-1263`) so a negative value wraps huge
-                // and the `TotalSamples <= possamples` guard silently ignores
-                // it (`WaveImpl.cpp:3131-3136`); a position at or past the
-                // end is ignored the same way. With no decoder there is no
-                // loop manager — the reference would dereference null, the
-                // port skips the write and the getter reports 0 regardless
-                // (`WaveImpl.cpp:3147-3152`).
-                let Some(source) = object.source.as_ref() else {
-                    return;
-                };
-                if ms < 0 {
-                    return;
-                }
-                let seconds = ms as f64 / 1000.0;
-                if seconds >= source.duration_seconds() {
-                    return;
-                }
-                if let Some(channel) = mixer.channel(object.channel_id) {
-                    channel.set_position(seconds);
-                }
-            });
-            0
+fn position_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
+    let ms = variant_i64(value);
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        // The reference casts through `tjs_uint64`
+        // (`WaveIntf.cpp:1257-1263`) so a negative value wraps huge
+        // and the `TotalSamples <= possamples` guard silently ignores
+        // it (`WaveImpl.cpp:3131-3136`); a position at or past the
+        // end is ignored the same way. With no decoder there is no
+        // loop manager — the reference would dereference null, the
+        // port skips the write and the getter reports 0 regardless
+        // (`WaveImpl.cpp:3147-3152`).
+        let Some(source) = object.source.as_ref() else {
+            return;
+        };
+        if ms < 0 {
+            return;
         }
-    )
+        let seconds = ms as f64 / 1000.0;
+        if seconds >= source.duration_seconds() {
+            return;
+        }
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.set_position(seconds);
+        }
+    });
+    Ok(Variant::Void)
 }
 
-channel_setter!(sound_looping_set, "looping", value, out_error, |channel| {
-    channel.looping = value_as_bool(value_ref(value));
-});
-
-channel_setter!(sound_volume_set, "volume", value, out_error, |channel| {
-    channel.set_volume(SoundState::script_volume_to_gain(value_as_i64(value_ref(
-        value,
-    ))));
-});
-
-channel_setter!(sound_volume2_set, "volume2", value, out_error, |channel| {
-    channel.set_volume2(SoundState::script_volume_to_gain(value_as_i64(value_ref(
-        value,
-    ))));
-});
-
-channel_setter!(sound_pan_set, "pan", value, out_error, |channel| {
-    channel.set_pan(SoundState::script_pan_to_balance(value_as_i64(value_ref(
-        value,
-    ))));
-});
-
-// The setters that also touch `SoundObject` are written out explicitly.
-
-extern "C" fn sound_sample_position_set(
+fn sample_position_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let samples = value_as_i64(value_ref(value));
-    with_sound!(
-        engine,
-        instance,
-        "samplePosition",
-        out_error,
-        |_ctx, services, id| {
-            with_object(services, id, |object, mixer| {
-                // Reference `SetSamplePosition`: a negative value wraps huge
-                // through `tjs_uint64` and the `TotalSamples <= possamples`
-                // guard ignores it, as does a seek past the end
-                // (`WaveImpl.cpp:3131-3136`, `WaveIntf.cpp:1275-1284`);
-                // without a decoder there is no loop manager to seek.
-                let Some(source) = object.source.as_ref() else {
-                    return;
-                };
-                if samples < 0 || samples as u64 >= source.frames() {
-                    return;
-                }
-                let rate = source.sample_rate();
-                if rate > 0
-                    && let Some(channel) = mixer.channel(object.channel_id)
-                {
-                    channel.set_position(samples as f64 / f64::from(rate));
-                }
-            });
-            0
+    id: u64,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let samples = variant_i64(value);
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        // Reference `SetSamplePosition`: a negative value wraps huge
+        // through `tjs_uint64` and the `TotalSamples <= possamples`
+        // guard ignores it, as does a seek past the end
+        // (`WaveImpl.cpp:3131-3136`, `WaveIntf.cpp:1275-1284`);
+        // without a decoder there is no loop manager to seek.
+        let Some(source) = object.source.as_ref() else {
+            return;
+        };
+        if samples < 0 || samples as u64 >= source.frames() {
+            return;
         }
-    )
+        let rate = source.sample_rate();
+        if rate > 0
+            && let Some(channel) = mixer.channel(object.channel_id)
+        {
+            channel.set_position(samples as f64 / f64::from(rate));
+        }
+    });
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_paused_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let paused = value_as_bool(value_ref(value));
-    with_sound!(
-        engine,
-        instance,
-        "paused",
-        out_error,
-        |_ctx, services, id| {
-            with_object(services, id, |object, mixer| {
-                object.paused = paused;
-                if let Some(channel) = mixer.channel(object.channel_id) {
-                    if paused {
-                        channel.pause();
-                    } else {
-                        channel.resume();
-                    }
-                }
-            });
-            0
+fn paused_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
+    let paused = variant_bool(value);
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        object.paused = paused;
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            if paused {
+                channel.pause();
+            } else {
+                channel.resume();
+            }
         }
-    )
+    });
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_frequency_set(
+fn looping_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
+    let looping = variant_bool(value);
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.looping = looping;
+        }
+    });
+    Ok(Variant::Void)
+}
+
+fn volume_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
+    let gain = SoundState::script_volume_to_gain(variant_i64(value));
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.set_volume(gain);
+        }
+    });
+    Ok(Variant::Void)
+}
+
+fn volume2_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
+    let gain = SoundState::script_volume_to_gain(variant_i64(value));
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.set_volume2(gain);
+        }
+    });
+    Ok(Variant::Void)
+}
+
+fn pan_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
+    let balance = SoundState::script_pan_to_balance(variant_i64(value));
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            channel.set_pan(balance);
+        }
+    });
+    Ok(Variant::Void)
+}
+
+fn pos_component_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+    id: u64,
+    value: &Variant,
+    axis: usize,
+) -> Result<Variant, ObjectError> {
+    let component = variant_f64(value) as f32;
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, mixer| {
+        if let Some(channel) = mixer.channel(object.channel_id) {
+            let mut pos = channel.pos();
+            pos[axis] = component;
+            channel.set_pos(pos[0], pos[1], pos[2]);
+        }
+    });
+    Ok(Variant::Void)
+}
+
+fn frequency_set(engine: *mut c_void, id: u64, value: &Variant) -> Result<Variant, ObjectError> {
     // Reference `SetFrequency((tjs_int)*param)` stores verbatim — no clamp,
     // no reset sentinel (`WaveImpl.cpp:3336-3342`); the member has no
     // playback effect because `SetFrequencyToBuffer` is a no-op
     // (`WaveImpl.cpp:3329-3334`).
-    let frequency = value_as_i64(value_ref(value));
-    with_sound!(
-        engine,
-        instance,
-        "frequency",
-        out_error,
-        |_ctx, services, id| {
-            with_object(services, id, |object, _mixer| {
-                object.frequency = frequency;
-            });
-            0
-        }
-    )
+    let frequency = variant_i64(value);
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, _mixer| {
+        object.frequency = frequency;
+    });
+    Ok(Variant::Void)
 }
 
 /// Reference `totalTime` setter: registered but marked "not yet implemented"
 /// (`WaveIntf.cpp:1319-1330`) — the write succeeds and changes nothing (it
 /// must not raise like the `TJS_DENY_NATIVE_PROP_SETTER` members).
-extern "C" fn sound_total_time_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_sound!(
-        engine,
-        instance,
-        "totalTime",
-        out_error,
-        |_ctx, _services, _id| { 0 }
-    )
+fn total_time_set(engine: *mut c_void, _id: u64, _value: &Variant) -> Result<Variant, ObjectError> {
+    bound(engine)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_use_vis_buffer_set(
+fn use_vis_buffer_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let enabled = value_as_bool(value_ref(value));
-    with_sound!(
-        engine,
-        instance,
-        "useVisBuffer",
-        out_error,
-        |_ctx, services, id| {
-            with_object(services, id, |object, _mixer| {
-                object.use_vis_buffer = enabled;
-            });
-            0
-        }
-    )
-}
-
-extern "C" fn sound_pos_x_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    sound_pos_component_set(engine, instance, value, out_error, 0)
-}
-
-extern "C" fn sound_pos_y_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    sound_pos_component_set(engine, instance, value, out_error, 1)
-}
-
-extern "C" fn sound_pos_z_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    sound_pos_component_set(engine, instance, value, out_error, 2)
-}
-
-fn sound_pos_component_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    axis: usize,
-) -> c_int {
-    let component = value_as_f64(value_ref(value)) as f32;
-    with_sound!(engine, instance, "pos", out_error, |_ctx, services, id| {
-        with_object(services, id, |object, mixer| {
-            if let Some(channel) = mixer.channel(object.channel_id) {
-                let mut pos = channel.pos();
-                pos[axis] = component;
-                channel.set_pos(pos[0], pos[1], pos[2]);
-            }
-        });
-        0
-    })
+    id: u64,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let enabled = variant_bool(value);
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    with_object(services, id, |object, _mixer| {
+        object.use_vis_buffer = enabled;
+    });
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
 // Static members
 // ---------------------------------------------------------------------------
 
-extern "C" fn sound_global_volume_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "WaveSoundBuffer.globalVolume: not bound");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
+fn global_volume_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
     let volume = services.state::<SoundState>().mixer.global_volume();
-    set_int(out, to_script_volume(volume));
-    0
+    Ok(Variant::Integer(to_script_volume(volume)))
 }
 
-extern "C" fn sound_global_volume_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let volume = SoundState::script_volume_to_gain(value_as_i64(value_ref(value)));
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "WaveSoundBuffer.globalVolume: not bound");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
+fn global_volume_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
+    let volume = SoundState::script_volume_to_gain(variant_i64(value));
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
     services
         .state::<SoundState>()
         .mixer
         .set_global_volume(volume);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_global_focus_mode_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "WaveSoundBuffer.globalFocusMode: not bound");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
+fn global_focus_mode_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
     // The reference getter just re-casts the stored static — no clamping
     // (`WaveIntf.cpp:1609-1613`, stored at `WaveImpl.cpp:1889-1891`).
     let mode = services.state::<SoundState>().global_focus_mode;
-    set_int(out, i64::from(mode));
-    0
+    Ok(Variant::Integer(i64::from(mode)))
 }
 
-extern "C" fn sound_global_focus_mode_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn global_focus_mode_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
     // Reference `SetGlobalFocusMode((tTVPSoundGlobalFocusMode)(tjs_int)*param)`
     // stores whatever integer the script wrote (`WaveIntf.cpp:1616-1618`).
-    let mode = value_as_i64(value_ref(value)) as i32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "WaveSoundBuffer.globalFocusMode: not bound");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
+    let mode = variant_i64(value) as i32;
+    let (_resolved, ctx) = bound(engine)?;
+    // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
     let mut state = services.state::<SoundState>();
     state.global_focus_mode = mode;
@@ -2995,25 +2839,335 @@ extern "C" fn sound_global_focus_mode_set(
     state
         .mixer
         .set_global_focus_mode(if (0..=2).contains(&mode) { mode } else { 0 });
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn sound_free_direct_sound(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if bound(engine).is_err() {
-        return report_error(
-            out_error,
-            "WaveSoundBuffer.freeDirectSound: compat context is not bound",
-        );
+// ---------------------------------------------------------------------------
+// The member table
+// ---------------------------------------------------------------------------
+
+/// The one member table the `WaveSoundBuffer` class publishes.
+fn wave_sound_buffer_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+
+    table.push((
+        "WaveSoundBuffer",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            // The class-named constructor of an object that already went
+            // through it: the second call reports "already constructed".
+            construct_object(engine, None, payload, arguments)?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "finalize",
+        native_seam::refused_instance::<SoundInst>(move |payload, _arguments, objthis| {
+            finalize_object(engine, payload, objthis)
+        }),
+    ));
+    table.push((
+        "open",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            open_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "play",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            play_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "stop",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            stop_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "fade",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            fade_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "stopFade",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            stop_fade_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "setPos",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            set_pos_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "getVisBuffer",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            get_vis_buffer_body(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "onStatusChanged",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            // `TVP_ACTION_INVOKE_BEGIN(1, "onStatusChanged", objthis)` +
+            // `TVP_ACTION_INVOKE_MEMBER("status")` (`WaveIntf.cpp:1195-1208`).
+            forward_action(
+                engine,
+                payload,
+                arguments,
+                ActionSpec {
+                    what: "onStatusChanged",
+                    arg_member: Some("status"),
+                    required_args: 1,
+                },
+            )
+        }),
+    ));
+    table.push((
+        "onFadeCompleted",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            // `TVP_ACTION_INVOKE_BEGIN(0, "onFadeCompleted", objthis)` — no
+            // argument, no count requirement (`WaveIntf.cpp:1210-1222`).
+            forward_action(
+                engine,
+                payload,
+                arguments,
+                ActionSpec {
+                    what: "onFadeCompleted",
+                    arg_member: None,
+                    required_args: 0,
+                },
+            )
+        }),
+    ));
+    table.push((
+        "onLabel",
+        native_seam::refused_instance::<SoundInst>(move |payload, arguments, _objthis| {
+            // `TVP_ACTION_INVOKE_BEGIN(1, "onLabel", objthis)` +
+            // `TVP_ACTION_INVOKE_MEMBER("name")` (`WaveIntf.cpp:1224-1241`).
+            forward_action(
+                engine,
+                payload,
+                arguments,
+                ActionSpec {
+                    what: "onLabel",
+                    arg_member: Some("name"),
+                    required_args: 1,
+                },
+            )
+        }),
+    ));
+    table.extend([
+        (
+            "freeDirectSound",
+            native_seam::static_member(move |_class, _arguments, _objthis| {
+                bound(engine)?;
+                // There is no DirectSound device in this port.
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "globalVolume",
+            native_seam::class_property(
+                move || global_volume_get(engine),
+                Some(move |value: &Variant| global_volume_set(engine, value)),
+            ),
+        ),
+        (
+            "globalFocusMode",
+            native_seam::class_property(
+                move || global_focus_mode_get(engine),
+                Some(move |value: &Variant| global_focus_mode_set(engine, value)),
+            ),
+        ),
+    ]);
+
+    table.push((
+        "position",
+        native_seam::property::<SoundInst>(
+            move |payload| position_get(engine, payload_id(payload, "position")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                position_set(engine, payload_id(payload, "position")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "samplePosition",
+        native_seam::property::<SoundInst>(
+            move |payload| sample_position_get(engine, payload_id(payload, "samplePosition")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                sample_position_set(engine, payload_id(payload, "samplePosition")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "paused",
+        native_seam::property::<SoundInst>(
+            move |payload| paused_get(engine, payload_id(payload, "paused")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                paused_set(engine, payload_id(payload, "paused")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "totalTime",
+        native_seam::property::<SoundInst>(
+            move |payload| total_time_get(engine, payload_id(payload, "totalTime")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                total_time_set(engine, payload_id(payload, "totalTime")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "looping",
+        native_seam::property::<SoundInst>(
+            move |payload| looping_get(engine, payload_id(payload, "looping")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                looping_set(engine, payload_id(payload, "looping")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "volume",
+        native_seam::property::<SoundInst>(
+            move |payload| volume_get(engine, payload_id(payload, "volume")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                volume_set(engine, payload_id(payload, "volume")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "volume2",
+        native_seam::property::<SoundInst>(
+            move |payload| volume2_get(engine, payload_id(payload, "volume2")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                volume2_set(engine, payload_id(payload, "volume2")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "pan",
+        native_seam::property::<SoundInst>(
+            move |payload| pan_get(engine, payload_id(payload, "pan")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                pan_set(engine, payload_id(payload, "pan")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    for (name, axis) in [("posX", 0usize), ("posY", 1), ("posZ", 2)] {
+        table.push((
+            name,
+            native_seam::property::<SoundInst>(
+                move |payload| pos_component_get(engine, payload_id(payload, name)?, axis),
+                Some(move |payload: &mut SoundInst, value: &Variant| {
+                    pos_component_set(engine, payload_id(payload, name)?, value, axis)
+                }),
+                class_only,
+            ),
+        ));
     }
-    // There is no DirectSound device in this port.
-    set_void(out);
-    0
+    table.push((
+        "status",
+        native_seam::property::<SoundInst>(
+            move |payload| status_get(engine, payload_id(payload, "status")?),
+            None::<fn(&mut SoundInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "frequency",
+        native_seam::property::<SoundInst>(
+            move |payload| frequency_get(engine, payload_id(payload, "frequency")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                frequency_set(engine, payload_id(payload, "frequency")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "bits",
+        native_seam::property::<SoundInst>(
+            move |payload| bits_get(engine, payload_id(payload, "bits")?),
+            None::<fn(&mut SoundInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "channels",
+        native_seam::property::<SoundInst>(
+            move |payload| channels_get(engine, payload_id(payload, "channels")?),
+            None::<fn(&mut SoundInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "flags",
+        native_seam::property::<SoundInst>(
+            move |payload| flags_get(engine, payload_id(payload, "flags")?),
+            None::<fn(&mut SoundInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "labels",
+        native_seam::property::<SoundInst>(
+            move |payload| labels_get(engine, payload_id(payload, "labels")?),
+            None::<fn(&mut SoundInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "filters",
+        native_seam::property::<SoundInst>(
+            move |payload| filters_get(engine, payload_id(payload, "filters")?),
+            None::<fn(&mut SoundInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "useVisBuffer",
+        native_seam::property::<SoundInst>(
+            move |payload| use_vis_buffer_get(engine, payload_id(payload, "useVisBuffer")?),
+            Some(move |payload: &mut SoundInst, value: &Variant| {
+                use_vis_buffer_set(engine, payload_id(payload, "useVisBuffer")?, value)
+            }),
+            class_only,
+        ),
+    ));
+    table.push(("PhaseVocoder", phase_vocoder::nested_class_property(engine)));
+
+    let class = NativeClass::new(
+        "WaveSoundBuffer",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = make_instance(class, engine)?;
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            {
+                let cell = payload_cell(instance.as_ref())?;
+                construct_object(engine, Some(&receiver), &mut cell.borrow_mut(), arguments)?;
+            }
+            install_constructor(class, &receiver, engine)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = make_instance(class, engine)?;
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        install_constructor(class, receiver, engine)?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 // ---------------------------------------------------------------------------
@@ -3025,13 +3179,31 @@ extern "C" fn sound_free_direct_sound(
 /// runs, so a handler may call back into the natives.
 fn advance_and_dispatch(ctx: &mut CompatCtx, dt: f64) -> Result<(), CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let host = unsafe { ctx.engine() };
-    // SAFETY: see above.
     let services = unsafe { ctx.services() };
 
-    // Collect `(handler, args)` pairs with the borrow held, then release it
-    // before touching the VM.
-    let mut dispatches: Vec<(usize, &'static str, Vec<TjsValue>)> = Vec::new();
+    // An instance the script invalidated without finalizing stops with this
+    // frame: its entry leaves the dispatch state exactly as a released one
+    // does, so its channel and retained values go with it.
+    let invalidated: Vec<u64> = {
+        let state = services.state::<SoundState>();
+        state
+            .objects
+            .iter()
+            .filter(|(_, object)| owner_invalidated(object.self_object.as_ref()))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    if !invalidated.is_empty() {
+        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+        let host = unsafe { ctx.engine() };
+        for id in invalidated {
+            teardown(Some(host), services, id);
+        }
+    }
+
+    // Collect `(object, member, args)` triples with the borrow held, then
+    // release it before any script handler runs.
+    let mut dispatches: Vec<(ObjectHandle, &'static str, Vec<TjsValue>)> = Vec::new();
     {
         let mut state = services.state::<SoundState>();
         let SoundState {
@@ -3044,7 +3216,7 @@ fn advance_and_dispatch(ctx: &mut CompatCtx, dt: f64) -> Result<(), CompatError>
             mixer.advance(dt);
         }
         for object in objects.values_mut() {
-            let owner = object.self_obj;
+            let owner = object.self_object.clone();
             // The reference's 60 ms sound-buffer beat drives the fade ramp
             // (`SoundBufferBaseIntf.cpp:104-128`); a natural completion is
             // posted with `TVP_EPT_POST` (`SoundBufferBaseIntf.cpp:186-190`)
@@ -3065,45 +3237,46 @@ fn advance_and_dispatch(ctx: &mut CompatCtx, dt: f64) -> Result<(), CompatError>
                     object.pending.push(("onFadeCompleted", Vec::new()));
                 }
             }
+            // Queued (`TVP_EPT_POST`) events first: they were posted before
+            // anything this poll observes. A buffer with no recorded owner
+            // still polls; its events have nowhere to go.
+            let queued = std::mem::take(&mut object.pending);
+            if let Some(owner) = &owner {
+                for (member, args) in queued {
+                    dispatches.push((owner.clone(), member, args));
+                }
+            }
             let Some(channel) = mixer.channel(object.channel_id) else {
                 continue;
             };
-            // Queued (`TVP_EPT_POST`) events first: they were posted before
-            // anything this poll observes. An absent owner handle is kept as
-            // the null pointer and skipped at dispatch, after the borrow is
-            // released.
-            for (member, args) in std::mem::take(&mut object.pending) {
-                dispatches.push((owner, member, args));
-            }
             // Always poll — the watermark/status bookkeeping must advance
             // even when the script object handle is absent.
             let events = object.buffer.poll(channel);
+            let Some(owner) = &owner else {
+                continue;
+            };
             for event in events {
                 match event {
                     SoundEvent::StatusChanged(status) => dispatches.push((
-                        owner,
+                        owner.clone(),
                         "onStatusChanged",
                         vec![TjsValue::String(status.as_str().to_string())],
                     )),
                     SoundEvent::FadeCompleted => {
-                        dispatches.push((owner, "onFadeCompleted", Vec::new()));
+                        dispatches.push((owner.clone(), "onFadeCompleted", Vec::new()));
                     }
                     SoundEvent::Label(name) => {
-                        dispatches.push((owner, "onLabel", vec![TjsValue::String(name)]));
+                        dispatches.push((owner.clone(), "onLabel", vec![TjsValue::String(name)]));
                     }
                 }
             }
         }
     }
 
-    for (handle, member, args) in dispatches {
-        let owner = retain_self(host, handle);
-        dispatch_member(
-            host,
-            owner.as_ref().map(DetachedValue::raw_id),
-            member,
-            &args,
-        );
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let host = unsafe { ctx.engine() };
+    for (owner, member, args) in &dispatches {
+        deliver_event(host, Some(owner), member, args);
     }
     Ok(())
 }
@@ -3225,203 +3398,25 @@ pub fn set_output_latency(ctx: &CompatCtx, seconds: f64) {
 
 /// The number of live `WaveSoundBuffer` objects in the dispatch state.
 ///
-/// A host diagnostic: the buffer's destroy callback removes the object, so a
-/// count that grows across create/drop cycles is a retention leak.
+/// A host diagnostic: the buffer's cleanup removes the object, so a count that
+/// grows across create/drop cycles is a retention leak.
 pub(crate) fn object_count(services: &CompatServices) -> usize {
     services.state::<SoundState>().objects.len()
 }
 
 /// Register the `WaveSoundBuffer` class.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "WaveSoundBuffer",
-        create: sound_create,
-        destroy: sound_destroy,
-        invalidate: Some(sound_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "WaveSoundBuffer",
-                f: sound_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "open",
-                f: sound_open,
-            },
-            NativeInstanceMethodDef {
-                name: "play",
-                f: sound_play,
-            },
-            NativeInstanceMethodDef {
-                name: "stop",
-                f: sound_stop,
-            },
-            NativeInstanceMethodDef {
-                name: "fade",
-                f: sound_fade,
-            },
-            NativeInstanceMethodDef {
-                name: "stopFade",
-                f: sound_stop_fade,
-            },
-            NativeInstanceMethodDef {
-                name: "setPos",
-                f: sound_set_pos,
-            },
-            NativeInstanceMethodDef {
-                name: "getVisBuffer",
-                f: sound_get_vis_buffer,
-            },
-            NativeInstanceMethodDef {
-                name: "onStatusChanged",
-                f: sound_on_status_changed,
-            },
-            NativeInstanceMethodDef {
-                name: "onFadeCompleted",
-                f: sound_on_fade_completed,
-            },
-            NativeInstanceMethodDef {
-                name: "onLabel",
-                f: sound_on_label,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "position",
-                get: Some(sound_position_get),
-                set: Some(sound_position_set),
-            },
-            NativeInstancePropertyDef {
-                name: "samplePosition",
-                get: Some(sound_sample_position_get),
-                set: Some(sound_sample_position_set),
-            },
-            NativeInstancePropertyDef {
-                name: "paused",
-                get: Some(sound_paused_get),
-                set: Some(sound_paused_set),
-            },
-            NativeInstancePropertyDef {
-                name: "totalTime",
-                get: Some(sound_total_time_get),
-                set: Some(sound_total_time_set),
-            },
-            NativeInstancePropertyDef {
-                name: "looping",
-                get: Some(sound_looping_get),
-                set: Some(sound_looping_set),
-            },
-            NativeInstancePropertyDef {
-                name: "volume",
-                get: Some(sound_volume_get),
-                set: Some(sound_volume_set),
-            },
-            NativeInstancePropertyDef {
-                name: "volume2",
-                get: Some(sound_volume2_get),
-                set: Some(sound_volume2_set),
-            },
-            NativeInstancePropertyDef {
-                name: "pan",
-                get: Some(sound_pan_get),
-                set: Some(sound_pan_set),
-            },
-            NativeInstancePropertyDef {
-                name: "posX",
-                get: Some(sound_pos_x_get),
-                set: Some(sound_pos_x_set),
-            },
-            NativeInstancePropertyDef {
-                name: "posY",
-                get: Some(sound_pos_y_get),
-                set: Some(sound_pos_y_set),
-            },
-            NativeInstancePropertyDef {
-                name: "posZ",
-                get: Some(sound_pos_z_get),
-                set: Some(sound_pos_z_set),
-            },
-            NativeInstancePropertyDef {
-                name: "status",
-                get: Some(sound_status_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "frequency",
-                get: Some(sound_frequency_get),
-                set: Some(sound_frequency_set),
-            },
-            NativeInstancePropertyDef {
-                name: "bits",
-                get: Some(sound_bits_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "channels",
-                get: Some(sound_channels_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "flags",
-                get: Some(sound_flags_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "labels",
-                get: Some(sound_labels_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "filters",
-                get: Some(sound_filters_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "useVisBuffer",
-                get: Some(sound_use_vis_buffer_get),
-                set: Some(sound_use_vis_buffer_set),
-            },
-        ],
-    })?;
-
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "WaveSoundBuffer",
-        methods: vec![NativeMethodDef {
-            name: "freeDirectSound",
-            f: sound_free_direct_sound,
-        }],
-        properties: vec![
-            NativePropertyDef {
-                name: "globalVolume",
-                get: Some(sound_global_volume_get),
-                set: Some(sound_global_volume_set),
-            },
-            NativePropertyDef {
-                name: "globalFocusMode",
-                get: Some(sound_global_focus_mode_get),
-                set: Some(sound_global_focus_mode_set),
-            },
-        ],
-    })?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine().raw() as *mut c_void };
+    ctx.register_rust_class(wave_sound_buffer_class(engine))?;
     // `WaveSoundBuffer.flags` builds a `WaveFlags` proxy, so the class must
     // exist before a script reads `flags`.
     wave_flags::register(ctx)?;
     // The reference attaches the `PhaseVocoder` class to the `WaveSoundBuffer`
     // class object (`ScriptMgnIntf.cpp`), so scripts use
-    // `new WaveSoundBuffer.PhaseVocoder()`. Register it under a hidden global
-    // name and alias it onto the class, keeping the global namespace clean.
+    // `new WaveSoundBuffer.PhaseVocoder()`. The nested member is registered in
+    // `phase_vocoder::register`; no global alias is published.
     phase_vocoder::register(ctx)?;
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    ScriptScope::new(unsafe { ctx.engine() }, ctx)
-        .run(
-            "if(typeof WaveSoundBuffer.PhaseVocoder == \"undefined\"){\
-                 WaveSoundBuffer.PhaseVocoder = __TvpPhaseVocoder;\
-             }",
-            "WaveSoundBuffer_PhaseVocoder",
-            ScriptOptions::default(),
-        )
-        .map_err(|error| {
-            CompatError::Register(format!("register WaveSoundBuffer.PhaseVocoder: {error}"))
-        })?;
     Ok(())
 }
 
@@ -3571,7 +3566,13 @@ mod tests {
             }
         }
 
-        fn run(&self, script: &str) {
+        /// Run a script through the engine's own script entry.
+        ///
+        /// This is the entry the engine and every game use. The compiled entry
+        /// cannot be evidence for a member write: a `PropSet` from it lands on
+        /// the anchor's dictionary and never reaches the object the member
+        /// serves, so `s.looping = true` would be lost before the test saw it.
+        fn run_rust(&self, script: &str) {
             self.engine
                 .exec_script(script, "sound-unit")
                 .unwrap_or_else(|error| panic!("exec {script:?} failed: {error}"));
@@ -3614,7 +3615,7 @@ mod tests {
     fn open_reports_metadata_and_the_stop_status() {
         let _lock = vm_lock();
         let env = Env::new(None);
-        env.run("var s = new WaveSoundBuffer(); s.open('tone.wav');");
+        env.run_rust("var s = new WaveSoundBuffer(); s.open('tone.wav');");
         assert_eq!(env.eval_int("s.totalTime"), 1000, "1 s = 1000 ms");
         assert_eq!(env.eval_int("s.channels"), 1);
         assert_eq!(env.eval_int("s.bits"), 32, "the engine pipeline is f32");
@@ -3630,8 +3631,8 @@ mod tests {
     fn play_advances_and_fires_status_events() {
         let _lock = vm_lock();
         let env = Env::new(None);
-        env.run(EVENT_SCRIPT);
-        env.run("s.open('tone.wav'); s.play();");
+        env.run_rust(EVENT_SCRIPT);
+        env.run_rust("s.open('tone.wav'); s.play();");
         env.advance(0.4);
         assert_eq!(env.eval_int("s.position"), 400);
         assert_eq!(env.eval_str("s.status"), "play");
@@ -3651,15 +3652,17 @@ mod tests {
     fn play_while_paused_does_not_restart() {
         let _lock = vm_lock();
         let env = Env::new(None);
-        env.run("var s = new WaveSoundBuffer(); s.open('tone.wav'); s.paused = true; s.play();");
+        env.run_rust(
+            "var s = new WaveSoundBuffer(); s.open('tone.wav'); s.paused = true; s.play();",
+        );
         env.advance(0.3);
         assert_eq!(env.eval_int("s.position"), 0, "paused does not advance");
         assert_eq!(env.eval_int("s.paused"), 1);
-        env.run("s.paused = false;");
+        env.run_rust("s.paused = false;");
         env.advance(0.2);
         assert_eq!(env.eval_int("s.position"), 200);
         // `play` while started is a no-op and keeps the position.
-        env.run("s.play();");
+        env.run_rust("s.play();");
         assert_eq!(env.eval_int("s.position"), 200);
     }
 
@@ -3667,13 +3670,13 @@ mod tests {
     fn fade_completion_fires_on_fade_completed() {
         let _lock = vm_lock();
         let env = Env::new(None);
-        env.run(EVENT_SCRIPT);
-        env.run("s.open('tone.wav'); s.play();");
+        env.run_rust(EVENT_SCRIPT);
+        env.run_rust("s.open('tone.wav'); s.play();");
         // `time = 50` is below the 60 ms beat: the reference completes the
         // fade *inside* `Fade` (`SoundBufferBaseIntf.cpp:168-170`) — volume
         // jumps to the target and `onFadeCompleted` is posted before `fade`
         // returns.
-        env.run("s.fade(0, 50);");
+        env.run_rust("s.fade(0, 50);");
         assert_eq!(env.eval_str("events[events.count - 1]"), "fade");
         assert_eq!(env.eval_int("s.volume"), 0);
         // A later poll raises nothing new for that fade.
@@ -3686,8 +3689,8 @@ mod tests {
     fn sli_labels_fire_on_label() {
         let _lock = vm_lock();
         let env = Env::new(Some("#2.00\nLabel { Position=8820; Name='mid'; }\n"));
-        env.run(EVENT_SCRIPT);
-        env.run("s.open('tone.wav'); s.play();");
+        env.run_rust(EVENT_SCRIPT);
+        env.run_rust("s.open('tone.wav'); s.play();");
         // 8820 granules at 44.1 kHz is 0.2 s; the label also appears in the
         // `labels` dictionary.
         assert_eq!(env.eval_int("s.labels.mid.samplePosition"), 8820);
@@ -3700,7 +3703,9 @@ mod tests {
     fn looping_keeps_the_buffer_playing() {
         let _lock = vm_lock();
         let env = Env::new(None);
-        env.run("var s = new WaveSoundBuffer(); s.open('tone.wav'); s.looping = true; s.play();");
+        env.run_rust(
+            "var s = new WaveSoundBuffer(); s.open('tone.wav'); s.looping = true; s.play();",
+        );
         env.advance(2.5);
         assert_eq!(env.eval_str("s.status"), "play");
         assert!(env.eval_int("s.position") < 1000);
@@ -3712,7 +3717,7 @@ mod tests {
         let env = Env::new(None);
         // A 1 s tone stretched 2x is still playing at 1.5 s; without the
         // filter it would have stopped.
-        env.run(
+        env.run_rust(
             "var s = new WaveSoundBuffer(); s.open('tone.wav'); \
              var pv = new WaveSoundBuffer.PhaseVocoder(); pv.time = 2.0; \
              s.filters.add(pv); s.play();",

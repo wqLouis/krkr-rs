@@ -46,6 +46,8 @@ use super::exec::{Machine, Operator};
 use super::global::GlobalObject;
 use super::object::{Dispatch, MemberFlags, ObjectError};
 use super::retained::{RetainError, RetainedId, RetainedTable};
+
+pub use super::retained::RetainedId as HeldValueId;
 use super::string::TjsString;
 use super::variant::Variant;
 use crate::vm::codegen::context::ContextType;
@@ -84,6 +86,10 @@ pub enum CoreError {
     /// A construction answered a value that is not an object.
     #[error("the class produced no object")]
     NoObject,
+
+    /// The host's opaque handle space has no unused name left.
+    #[error("the retained-value handle space is exhausted")]
+    HandleExhausted,
 }
 
 /// The operations an engine applies to a member.
@@ -140,6 +146,46 @@ struct Compiled {
     block: Rc<Block>,
 }
 
+/// The host's opaque name for a held value.
+///
+/// The name is an index into one engine's handle table; a release removes it,
+/// and a later retention takes a fresh name. A name from another engine has no
+/// entry here and is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RetainedHandle(u64);
+
+impl RetainedHandle {
+    /// The raw handle, for the host's opaque id.
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// A handle from the host's raw id.
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+/// The names one engine has handed out, and the values they name.
+#[derive(Default)]
+struct HandleTable {
+    /// The next name to hand out.
+    next: u64,
+    /// The held value each live name names.
+    by_name: BTreeMap<u64, RetainedId>,
+    /// Names the engine keeps for its own script answers.
+    ///
+    /// An answer a caller has not retained is an internal holder, not an id
+    /// handed out to a caller.
+    internal: std::collections::BTreeSet<u64>,
+    /// Names whose value has been copied into a call argument.
+    ///
+    /// Passing a retained value into a call consumes it on the VM side; the
+    /// handle that carried it may still be dropped afterwards, and that drop
+    /// must not release the value a second time.
+    consumed: std::collections::BTreeSet<u64>,
+}
+
 /// The script engine: one global scope, one set of held values, one cache of
 /// compiled scripts.
 pub struct EngineCore {
@@ -147,6 +193,8 @@ pub struct EngineCore {
     global: Rc<GlobalObject>,
     /// The values the engine holds for its callers.
     retained: RefCell<RetainedTable>,
+    /// The opaque names callers use for held values.
+    handles: RefCell<HandleTable>,
     /// The blocks this engine has compiled.
     scripts: RefCell<BTreeMap<ScriptKey, Compiled>>,
 }
@@ -157,6 +205,20 @@ impl EngineCore {
         Self {
             global: Rc::new(GlobalObject::new()),
             retained: RefCell::new(RetainedTable::new()),
+            handles: RefCell::new(HandleTable::default()),
+            scripts: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// An engine whose global publishes `registry`'s classes.
+    ///
+    /// This keeps the retained-value table's own global on the one registry
+    /// the host engine shares.
+    pub fn with_registry(registry: Rc<RefCell<super::natives::registry::NativeRegistry>>) -> Self {
+        Self {
+            global: Rc::new(GlobalObject::with_registry(registry, None)),
+            retained: RefCell::new(RetainedTable::new()),
+            handles: RefCell::new(HandleTable::default()),
             scripts: RefCell::new(BTreeMap::new()),
         }
     }
@@ -264,9 +326,263 @@ impl EngineCore {
         self.retained.borrow_mut().release(id).map(|_| ())
     }
 
-    /// How many values the engine holds right now.
+    /// How many values the engine holds right now, including its own
+    /// script-answer holders.
     pub fn retained_count(&self) -> usize {
         self.retained.borrow().count()
+    }
+
+    /// Keeps `value` and names it with a fresh host handle.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::HandleExhausted`] when no fresh name is left.
+    pub fn retain_handle(&self, value: Variant) -> Result<RetainedHandle, CoreError> {
+        let id = self.retained.borrow_mut().retain(value);
+        self.name(id)
+    }
+
+    /// Keeps `object` as its own receiver and names it with a fresh host
+    /// handle.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::HandleExhausted`] when no fresh name is left.
+    pub fn retain_object_handle(
+        &self,
+        object: &Rc<dyn Dispatch>,
+    ) -> Result<RetainedHandle, CoreError> {
+        let id = self.retained.borrow_mut().retain_object(object);
+        self.name(id)
+    }
+
+    /// The value a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or from another
+    /// engine.
+    pub fn value_handle(&self, handle: RetainedHandle) -> Result<Variant, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.value(id)
+    }
+
+    /// How many retained names the engine has handed to callers.
+    ///
+    /// An internal answer holder is not an id a caller can use, so it is not
+    /// counted here.
+    pub fn caller_count(&self) -> usize {
+        let handles = self.handles.borrow();
+        handles.by_name.len() - handles.internal.len()
+    }
+
+    /// Mark `handle` as the engine's own answer holder.
+    pub fn mark_internal(&self, handle: RetainedHandle) {
+        self.handles.borrow_mut().internal.insert(handle.raw());
+    }
+
+    /// Adds one holder to a value without making another held value.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale, and
+    /// [`CoreError::HandleExhausted`] when no fresh name is left.
+    pub fn add_ref_handle(&self, handle: RetainedHandle) -> Result<RetainedHandle, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.retained.borrow_mut().add_ref(id)?;
+        self.name(id)
+    }
+
+    /// Copies the value a host handle names into a call argument, consuming
+    /// the handle.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or from another
+    /// engine.
+    pub fn consume_handle(&self, handle: RetainedHandle) -> Result<(), CoreError> {
+        let mut handles = self.handles.borrow_mut();
+        let id = handles
+            .by_name
+            .remove(&handle.raw())
+            .ok_or(RetainError::StaleHandle(handle.raw()))?;
+        handles.internal.remove(&handle.raw());
+        handles.consumed.insert(handle.raw());
+        drop(handles);
+        Ok(self.retained.borrow_mut().release(id).map(|_| ())?)
+    }
+
+    /// Releases one holder of the value a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or from another
+    /// engine.
+    pub fn release_handle(&self, handle: RetainedHandle) -> Result<(), CoreError> {
+        let mut handles = self.handles.borrow_mut();
+        if handles.consumed.contains(&handle.raw()) {
+            return Ok(());
+        }
+        let id = handles
+            .by_name
+            .remove(&handle.raw())
+            .ok_or(RetainError::StaleHandle(handle.raw()))?;
+        handles.internal.remove(&handle.raw());
+        drop(handles);
+        // the value stays held while another handle names it
+        self.retained.borrow_mut().release(id)?;
+        Ok(())
+    }
+
+    /// The held value a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or from another
+    /// engine.
+    pub fn resolve_handle(&self, handle: RetainedHandle) -> Result<RetainedId, CoreError> {
+        self.handles
+            .borrow()
+            .by_name
+            .get(&handle.raw())
+            .copied()
+            .ok_or_else(|| CoreError::Retained(RetainError::StaleHandle(handle.raw())))
+    }
+
+    /// The names of the object's members, sorted and without repeats.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn enum_members_handle(&self, handle: RetainedHandle) -> Result<Vec<TjsString>, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.enum_members(id)
+    }
+
+    /// The class names the object a host handle names carries.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn class_names_handle(&self, handle: RetainedHandle) -> Result<Vec<TjsString>, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.class_names(id)
+    }
+
+    /// Whether the object a host handle names belongs to `class`.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn is_instance_of_handle(
+        &self,
+        handle: RetainedHandle,
+        class: &TjsString,
+    ) -> Result<bool, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.is_instance_of(id, class)
+    }
+
+    /// Whether the object a host handle names is still usable.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn is_valid_handle(&self, handle: RetainedHandle) -> Result<bool, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.is_valid(id)
+    }
+
+    /// The member `name` of the object a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn member_read_handle(
+        &self,
+        handle: RetainedHandle,
+        name: &TjsString,
+    ) -> Result<Option<Variant>, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.member_read(id, name)
+    }
+
+    /// Writes `value` to the member `name` of the object a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn member_write_handle(
+        &self,
+        handle: RetainedHandle,
+        name: &TjsString,
+        value: &Variant,
+    ) -> Result<(), CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.member_write(id, name, value)
+    }
+
+    /// Invokes the named member of the object a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object,
+    /// and [`CoreError::Object`] when the member refuses the call.
+    pub fn call_member_handle(
+        &self,
+        handle: RetainedHandle,
+        name: &TjsString,
+        args: &[Variant],
+    ) -> Result<Variant, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        let (object, objthis) = self.object(id)?;
+        Ok(object.func_call(name, Some(args), objthis.as_deref())?)
+    }
+
+    /// Invokes the value a host handle names with `args`.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale, and
+    /// [`CoreError::Run`] when the call raises.
+    pub fn call_value_handle(
+        &self,
+        handle: RetainedHandle,
+        args: &[Variant],
+    ) -> Result<Variant, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.call_value(id, args)
+    }
+
+    /// Invalidates the object a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn invalidate_handle(&self, handle: RetainedHandle) -> Result<bool, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        let (object, _) = self.object(id)?;
+        Ok(object.invalidate())
+    }
+
+    /// A host name for a value the engine has just made.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::HandleExhausted`] when no fresh name is left.
+    pub fn handle_for_id(&self, id: RetainedId) -> Result<RetainedHandle, CoreError> {
+        self.name(id)
+    }
+
+    fn name(&self, id: RetainedId) -> Result<RetainedHandle, CoreError> {
+        let mut handles = self.handles.borrow_mut();
+        let next = handles
+            .next
+            .checked_add(1)
+            .ok_or(CoreError::HandleExhausted)?;
+        handles.by_name.insert(next, id);
+        handles.next = next;
+        Ok(RetainedHandle(next))
     }
 
     /// A fresh retention of the global object — the object a script's `global`
@@ -541,6 +857,8 @@ impl fmt::Debug for EngineCore {
             .debug_struct("EngineCore")
             .field("global", &self.global)
             .field("retained", &self.retained.borrow().count())
+            .field("handles", &self.handles.borrow().by_name.len())
+            .field("caller_handles", &self.caller_count())
             .field("scripts", &self.scripts.borrow().len())
             .finish()
     }

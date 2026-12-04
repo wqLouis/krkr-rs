@@ -14,24 +14,31 @@
 //! `TVPAddContinuousEventHook`).
 //!
 //! Surface (reference `NCB_ATTACH_CLASS_WITH_HOOK(layerExMovie, Layer)`):
-//! `Layer.openMovie` / `startMovie` / `stopMovie` / `isPlayingMovie`, plus
-//! the `onStartMovie` / `onStopMovie` / `onUpdateMovie` callbacks. The
-//! callbacks are registered as no-op native methods so a script can override
-//! them on the layer instance (the reference reads the script members).
+//! `Layer.openMovie` / `startMovie` / `stopMovie` / `isPlayingMovie`. The
+//! `onStartMovie` / `onStopMovie` / `onUpdateMovie` callbacks are resolved on
+//! the layer object by name when the event fires, so a script that defines
+//! one gets it and one that does not is skipped.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::{FrameCopy, VideoEvent, VideoOverlay, blit_frame_to_layer};
 use api::blend::BlendMode;
-use tjs::{NativeObjThisMethodDef, Tjs2Engine, Value};
+use tjs::Tjs2Engine;
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
 
-use super::{VideoSource, bound, layer_from_objthis, scene_mut};
+use super::{VideoSource, bound, engine_error, scene_mut, truthy, value_text};
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_void};
+use crate::native_util::services;
 use crate::natives::system::frame_clock_f64;
 use crate::natives::video::{MovieAudio, Resync, decoded_audio, frame_resync};
-use crate::natives::visual::{ObjectKind, duplicate_object};
+use crate::natives::visual::common::{ObjectHandle, VisualState};
+use crate::natives::visual::{LayerInst, ObjectKind, duplicate_object};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -135,10 +142,6 @@ pub fn set_movie_source(ctx: &CompatCtx, source: Box<dyn VideoSource>) {
     // SAFETY: the caller holds a live, bound context.
     let services = unsafe { ctx.services() };
     services.state::<LayerExMovieState>().source = Some(source);
-}
-
-fn value_string(v: &Value) -> String {
-    crate::native_util::value_as_string(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -343,21 +346,53 @@ pub(crate) fn forget_layer(ctx: &CompatCtx, id: u32) {
     slot.overlay.close();
 }
 
-/// Invoke `layer.<member>`. The callbacks are registered as no-op native
-/// methods, so the member always exists; a script override wins.
+/// Invoke `layer.<member>` when the layer's script defines it, and skip the
+/// event when it does not.
 ///
-/// The slot holds no script object, so the receiver is resolved through the
-/// layer registry and retained for the call only.
+/// A handler is the layer's own member, read without running a property and
+/// called only when the read found it; an absent handler is its own answer,
+/// and the event is then skipped. The slot holds no script object, so the
+/// receiver is resolved through the layer registry and retained for the call
+/// only.
 fn dispatch_callback(ctx: &CompatCtx, host: &Tjs2Engine, layer_id: u32, member: &str) {
-    let Some(object) = duplicate_object(ctx, host, ObjectKind::Layer, layer_id) else {
+    let Some(object) = registered_layer(ctx, layer_id) else {
         // No receiver is registered for this id: the layer was invalidated
         // (the destroy hook drops its entry) or never ran its `Layer`
         // constructor.
-        log::debug!("LayerExMovie: layer #{layer_id} has no script object for {member}");
+        log::debug!("compat.layer: LayerExMovie: layer #{layer_id} has no script object for {member}");
         return;
     };
-    if let Err(error) = host.call_member(object.raw_id(), member, &[]) {
-        log::warn!("LayerExMovie: {member}: {error}");
+    let name = TjsString::from(member);
+    match object.prop_get(&name, MemberFlags::IGNORE_PROPERTY, Some(object.as_ref())) {
+        Ok(_) => {}
+        Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {
+            log::debug!("compat.layer: LayerExMovie: layer #{layer_id} defines no {member}");
+            return;
+        }
+        Err(error) => {
+            log::warn!("compat.layer: LayerExMovie: layer #{layer_id}: {member} cannot be read: {error}");
+            return;
+        }
+    }
+    // The call goes through the retained handle, so the handler runs with the
+    // layer as its receiver whether the script defined it on the instance or
+    // the class answers it.
+    let Some(retained) = duplicate_object(ctx, host, ObjectKind::Layer, layer_id) else {
+        log::debug!("compat.layer: LayerExMovie: layer #{layer_id} left the layer registry");
+        return;
+    };
+    if let Err(error) = host.call_member(retained.raw_id(), member, &[]) {
+        log::warn!("compat.layer: LayerExMovie: {member}: {error}");
+    }
+}
+
+/// The script object a layer registered, without retaining it.
+fn registered_layer(ctx: &CompatCtx, layer_id: u32) -> Option<Rc<dyn Dispatch>> {
+    // SAFETY: the caller holds a live, bound context.
+    let services = unsafe { ctx.services() };
+    let state = services.state::<VisualState>();
+    match state.objects.layers.get(&layer_id)? {
+        ObjectHandle::Runtime(object) => object.upgrade(),
     }
 }
 
@@ -487,146 +522,113 @@ fn present(source: &mut Option<Box<dyn VideoSource>>, slot: &mut MovieSlot) {
 // `Layer` members
 // ---------------------------------------------------------------------------
 
-/// `Layer.openMovie(filename, alpha)` — reference arity 2
-/// (`void openMovie(const tjs_char *filename, bool alpha)`,
-/// `reference/cpp/plugins/layerExMovie.cpp:72`, registered with
-/// `NCB_METHOD(openMovie)` at `:338`, so NCB raises `TJS_E_BADPARAMCOUNT`
-/// for fewer arguments — `reference/cpp/core/plugin/ncbind.hpp:1178`).
-extern "C" fn layer_open_movie(
+/// `Layer.openMovie(filename, alpha)`.
+fn open_movie_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.openMovie requires 2 arguments");
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Layer.openMovie requires 2 arguments"));
     }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.openMovie: compat context is not bound");
-    };
-    let id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => return report_error(out_error, "Layer.openMovie: the receiver is not a Layer"),
-        Err(error) => return report_error(out_error, &format!("Layer.openMovie: {error}")),
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let filename = value_string(&a[0]);
-    let alpha = a.get(1).is_some_and(crate::natives::system::value_as_bool);
-    if let Err(error) = open_movie(&ctx, id, &filename, alpha) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let filename = value_text(arguments.first());
+    let alpha = arguments.get(1).is_some_and(truthy);
+    open_movie(&ctx, layer_id, &filename, alpha).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-/// `Layer.startMovie(loop)` — reference arity 1 (`void startMovie(bool
-/// loop)`, `reference/cpp/plugins/layerExMovie.cpp:74`, `NCB_METHOD` at
-/// `:339` → `reference/cpp/core/plugin/ncbind.hpp:1178`).
-extern "C" fn layer_start_movie(
+/// `Layer.startMovie(loop)`.
+fn start_movie_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Layer.startMovie requires 1 argument");
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Layer.startMovie requires 1 argument"));
     }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.startMovie: compat context is not bound");
-    };
-    let id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return report_error(out_error, "Layer.startMovie: the receiver is not a Layer");
-        }
-        Err(error) => return report_error(out_error, &format!("Layer.startMovie: {error}")),
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let looping = a.first().is_some_and(crate::natives::system::value_as_bool);
-    if let Err(error) = start_movie(&ctx, resolved.engine(), id, looping) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let looping = arguments.first().is_some_and(truthy);
+    start_movie(&ctx, resolved.engine(), layer_id, looping).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn layer_stop_movie(
+/// `Layer.stopMovie()`.
+fn stop_movie_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.stopMovie: compat context is not bound");
-    };
-    let id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => return report_error(out_error, "Layer.stopMovie: the receiver is not a Layer"),
-        Err(error) => return report_error(out_error, &format!("Layer.stopMovie: {error}")),
-    };
-    if let Err(error) = stop_movie(&ctx, resolved.engine(), id) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    stop_movie(&ctx, resolved.engine(), layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn layer_is_playing_movie(
+/// `Layer.isPlayingMovie()`.
+fn is_playing_movie_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.isPlayingMovie: compat context is not bound",
-        );
-    };
-    let id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            return report_error(
-                out_error,
-                "Layer.isPlayingMovie: the receiver is not a Layer",
-            );
-        }
-        Err(error) => return report_error(out_error, &format!("Layer.isPlayingMovie: {error}")),
-    };
-    set_bool(out, is_playing(&ctx, id));
-    0
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(is_playing(&ctx, layer_id))))
 }
 
-/// The `Layer`-instance method definitions.
-pub(super) fn layer_method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "openMovie",
-            f: layer_open_movie,
-        },
-        NativeObjThisMethodDef {
-            name: "startMovie",
-            f: layer_start_movie,
-        },
-        NativeObjThisMethodDef {
-            name: "stopMovie",
-            f: layer_stop_movie,
-        },
-        NativeObjThisMethodDef {
-            name: "isPlayingMovie",
-            f: layer_is_playing_movie,
-        },
-    ]
+/// Attach the movie members to the `Layer` class.
+pub(super) fn attach(ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
+    };
+    add_member(
+        "openMovie",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("this layer is not constructed"))?;
+                open_movie_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "startMovie",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("this layer is not constructed"))?;
+                start_movie_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "stopMovie",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("this layer is not constructed"))?;
+                stop_movie_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "isPlayingMovie",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("this layer is not constructed"))?;
+                is_playing_movie_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -703,6 +705,11 @@ mod tests {
             movie_poll(&ctx, f64::MAX).expect("poll");
         }
 
+        /// Run a script through the engine's own script entry.
+        ///
+        /// The compiled entry cannot be evidence for a member write: a
+        /// `PropSet` from it lands on the anchor's dictionary and never reaches
+        /// the object the member serves, so `l.onStartMovie = fn` would be lost.
         fn run(&self, script: &str) {
             self.engine
                 .exec_script(script, "layer-ex-movie-unit")

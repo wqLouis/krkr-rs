@@ -280,7 +280,7 @@ the C++ calls through `tjsNumberParse.h:40` and `tjsDate.cpp:30`.
 |---|---|---|---|
 | value model | `vm/runtime/variant.rs::Variant` | `tests/value_layer.rs` over `value_layer.txt` (69 rows) | — |
 | object model | `vm/runtime/object.rs::Dispatch`, `CustomObject` | `tests/object_members.rs`, `tests/engine_core.rs` | nothing script-side; the identity is still the C id |
-| retained ids | `vm/runtime/retained.rs::{RetainedTable, RetainedId}` — slot + generation, `RetainError::Stale` on reuse | `tests/engine_core.rs` drives `EngineCore`'s full retained API | **not on the production path**: `runtime/engine.rs` runs through `bridge::CHandle`, whose identity is a C++ anchor; `EngineCore`'s only callers are the `tjs` tests and two benches |
+| retained ids | `vm/runtime/retained.rs::{RetainedTable, RetainedId}` — slot + generation, `RetainError::Stale` on reuse | `tests/engine_core.rs` drives `EngineCore`'s full retained API | **not on the production path**: `runtime/engine.rs` runs through `bridge::CHandle`, whose retained ids are the compiled VM's while the identity it answers is Rust-owned (`vm/runtime/identity.rs`, one table per VM); `EngineCore`'s only callers are the `tjs` tests and two benches |
 | compile | `vm::compile`, `vm::compile_expression_result` (`vm/mod.rs`) | `tests/vm_pipeline.rs`, `fixtures/corpus_digest.txt` (297 rows) | — |
 | execute | `vm/runtime/engine.rs::{run, run_with_members_options, eval_with_members_options}` over `runtime/exec::build::Block` and `Machine` | `tests/rust_engine.rs`, `tests/interpreter_answers.rs`; production through `Scripts.execStorage`, `ScriptScope::evaluate` and `Tjs2Engine::exec_script_rust` | the handle's `exec_script` and eight eval sites take the C++ entries |
 | bytecode **writer** | — | `tests/bytecode.rs` reads and checks the container; nothing writes it | the writer `Scripts.compileStorage` needs (§4 step 3) |
@@ -289,7 +289,7 @@ the C++ calls through `tjsNumberParse.h:40` and `tjsDate.cpp:30`.
 | rehash | `runtime/member.rs::MemberMap` refiles its members when it grows (`member.rs:486`) | `tests/rehash_growth.rs::growth_rebuilds_the_member_map` | `tjs2_do_rehash` and its wrapper are deleted; `Scripts.rehash` and `rehash_poll` no longer call the engine |
 | class registry | `vm/runtime/natives/registry.rs::NativeRegistry` — a fixed table, private `Class` trait | `tests/native_classes.rs` | no registration entry by name with a fn table, and no payload slot on an instance |
 | native instance payload | — | — | a Rust object slot the class dispatch reads |
-| streams | `vm/runtime/stream.rs` (member rules over a `StreamHost`), `crates/compat/src/streams.rs` (the installed host), `runtime/dictionary.rs::save_struct_text` | `tests/stream_members.rs` (37 rows), `tests/save_struct_stream.rs` | the Rust host writes files and the `FE FE <mode>` container with a `flate2`/`zlib-rs` payload; `cpp/streams.cpp` still serves the compiled VM's factories |
+| streams | `vm/runtime/stream.rs` (member rules over a `StreamHost`, the `FileStreams` host and its formats), `crates/compat/src/streams.rs` (the storage-backed store), `runtime/dictionary.rs::save_struct_text` | `tests/stream_members.rs` (37 rows), `tests/save_struct_stream.rs` | the Rust host writes files and the `FE FE <mode>` container with a `flate2`/`zlib-rs` payload; `cpp/streams.cpp` still serves the compiled VM's factories |
 | message table | `vm/runtime/message.rs`, `exec/throw.rs` | `tests/message_table.rs`, `fixtures/raise_messages.txt`; `krkr-gate l4-parity` | — |
 
 ---

@@ -64,6 +64,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use tjs::vm::runtime::stream::{self, FileStreams};
 use tjs::{Tjs2Engine, TjsValue};
 
 /// The block name every case runs under.
@@ -523,7 +524,7 @@ pub fn run_local(cases: &[Case], sides: Sides) -> Vec<Run> {
                 (rust, engine)
             }
         };
-        let status = classify_status(&rust, &engine);
+        let status = compare_outcomes(&rust, &engine);
         runs.push(Run {
             name: case.name.clone(),
             area: case.area.clone(),
@@ -550,7 +551,7 @@ fn run_isolated(case: &Case, sides: Sides) -> Run {
             (outcome.clone(), outcome)
         }
     };
-    let status = classify_status(&rust, &engine);
+    let status = compare_outcomes(&rust, &engine);
     Run {
         name: case.name.clone(),
         area: case.area.clone(),
@@ -702,14 +703,19 @@ fn decode_quoted(field: &str) -> Result<String, String> {
     }
 }
 
+/// Reads one outcome line as the shape the reporter produces.
+pub fn parse_outcome(text: &str) -> Outcome {
+    match text.strip_prefix("noanswer|") {
+        Some(reason) => Outcome::Unanswered {
+            reason: reason.to_owned(),
+        },
+        None => classify(text),
+    }
+}
+
 /// Reads one escaped outcome as the shape the reporter produces.
 fn decode_outcome(text: &str) -> Result<Outcome, String> {
-    match text.strip_prefix("noanswer|") {
-        Some(reason) => Ok(Outcome::Unanswered {
-            reason: reason.to_owned(),
-        }),
-        None => Ok(classify(text)),
-    }
+    Ok(parse_outcome(text))
 }
 
 /// Which executor a run goes through.
@@ -727,6 +733,12 @@ enum RustExecutor {
 /// executor — starts on an empty VM, which is what the process-global binding
 /// requires.
 fn execute(script: &str, executor: RustExecutor) -> Outcome {
+    // A bare engine has no storage namespace, so the matrix is the composition
+    // root for the save/load members: it installs the local file host the
+    // compiled engine has by its own stream factories.
+    if stream::host().is_none() {
+        stream::install(std::sync::Arc::new(FileStreams::local(PathBuf::new())));
+    }
     let engine = match Tjs2Engine::new() {
         Ok(engine) => engine,
         Err(error) => {
@@ -743,7 +755,7 @@ fn execute(script: &str, executor: RustExecutor) -> Outcome {
     // dereference.
     unsafe { engine.set_log_cb(None, std::ptr::null_mut()) };
     let answer = match executor {
-        RustExecutor::Rust => engine.exec_script_rust(script, BLOCK_NAME),
+        RustExecutor::Rust => engine.exec_script(script, BLOCK_NAME),
         RustExecutor::Compiled => engine.exec_script_cpp(script, BLOCK_NAME),
     };
     let outcome = match answer {
@@ -844,12 +856,17 @@ const SYNTAX_ERROR: &str = "!failed:Syntax error";
 /// an empty message.
 const MISSING_PART: &str = "!truncated";
 
-/// Compares the two outcomes.
+/// Compares two outcomes with the rule the live matrix uses.
 ///
 /// A raise a handler cannot catch — a conversion failure the language makes
 /// outside the catch machinery — leaves the script before the reporter runs, so
 /// the run itself fails. The failure the host sees is then the outcome, and two
 /// equal failures are an agreement; a case that never answered at all is not.
+pub fn compare_outcomes(rust: &Outcome, engine: &Outcome) -> Status {
+    classify_status(rust, engine)
+}
+
+/// The comparison rule behind [`compare_outcomes`].
 fn classify_status(rust: &Outcome, engine: &Outcome) -> Status {
     if (!rust.is_answer() && !rust.is_raised()) || (!engine.is_answer() && !engine.is_raised()) {
         return match (rust, engine) {

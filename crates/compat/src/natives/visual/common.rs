@@ -1,20 +1,23 @@
 //! Shared helpers, dispatch state and value utilities for the visual natives.
 #![allow(unsafe_code)]
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
+use std::rc::{Rc, Weak};
 
 use crate::engine_api::DecodePool;
 use crate::engine_api::InputState;
 use crate::engine_api::Scene;
 use crate::engine_api::TimerId;
-use tjs::{
-    DetachedValue, Tjs2Engine, Tjs2ValueId, VAL_INTEGER, VAL_OBJECT, VAL_REAL, VAL_RETAINED, Value,
-};
+use tjs::native_seam::{NativeClass, NativeObject};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::Dispatch;
+use tjs::vm::runtime::string::TjsString;
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, Value, Variant};
 
 use crate::CompatCtx;
 use crate::collections::Map;
-use crate::native_util::{set_null, set_void};
 use crate::natives::system::resolve;
 
 /// Default font face used when a `Font` is created without a face (the
@@ -45,23 +48,17 @@ pub(crate) struct ObjectRegistry {
 /// The registry must not retain the object, so the script object can reach
 /// reference count zero and run its invalidate/destructor when its script
 /// references drop. A lookup retains the object only for the returned handle.
-#[derive(Clone, Copy)]
-pub(crate) struct ObjectHandle {
-    raw: usize,
+#[derive(Clone)]
+pub(crate) enum ObjectHandle {
+    /// An object the runtime holds, named weakly: the registry keeps the
+    /// object reachable but never keeps it alive.
+    Runtime(Weak<dyn Dispatch>),
 }
 
 impl ObjectHandle {
-    /// Wrap a live `objthis` pointer. The registry entry is removed by the
-    /// class's destroy callback while the object is still alive.
-    pub(crate) fn new(object: *mut c_void) -> Self {
-        Self {
-            raw: object as usize,
-        }
-    }
-
-    /// The raw script object pointer.
-    pub(crate) fn as_ptr(&self) -> *mut c_void {
-        self.raw as *mut c_void
+    /// Name a runtime-held object without retaining it.
+    pub(crate) fn runtime(object: &Rc<dyn Dispatch>) -> Self {
+        Self::Runtime(Rc::downgrade(object))
     }
 }
 
@@ -93,13 +90,10 @@ pub(crate) struct TimerBinding {
     /// (`if(obj.Object)`, `TimerIntf.cpp:161`), so such a timer is accepted
     /// silently and never called back. Taken out across the VM call so the
     /// state borrow is released while the action runs.
-    pub(crate) action_owner: Option<DetachedValue>,
-    /// The raw `objthis` handle of the timer object itself (reference
-    /// `tTJSNI_BaseTimer::Owner`, `TimerIntf.cpp:52`, held with no
-    /// reference), for `onTimer` dispatch through its class chain (a script
-    /// subclass override wins). `dispatch_on_timer` retains it on demand.
-    /// `0` means no owner was recorded.
-    pub(crate) owner: usize,
+    pub(crate) action_owner: Option<tjs::vm::runtime::variant::Variant>,
+    /// The timer object itself (held as a weak handle), for `onTimer` dispatch
+    /// through its class chain (a script subclass override wins).
+    pub(crate) owner: std::rc::Weak<dyn tjs::vm::runtime::object::Dispatch>,
     /// The reference `ActionName` (`TimerIntf.cpp:48-49`), stored verbatim:
     /// it defaults to `TVPActionName == "action"` (`EventIntf.cpp:740`) and
     /// is overwritten only when the script passes a non-void second
@@ -176,6 +170,10 @@ pub(crate) struct VisualState {
     /// setters need their own so a re-entrant visual callback cannot clobber
     /// a System result mid-marshal.)
     pub(crate) scratch: RefCell<Vec<u8>>,
+    /// The classes this family builds through the runtime seam, by class
+    /// name. A class that holds its instances in Rust indexes them itself;
+    /// the weak handle keeps this state from outliving the class.
+    pub(crate) seam_classes: Map<String, Weak<NativeClass>>,
 }
 
 /// Resolve the bound engine for a callback and return its dispatch context.
@@ -234,61 +232,6 @@ pub(crate) fn input_ref<'a>(ctx: &CompatCtx) -> Result<&'a InputState, String> {
         .ok_or_else(|| "visual: no input state attached".to_string())?;
     // SAFETY: see above.
     Ok(unsafe { &*ptr })
-}
-
-/// Write a retained script object into `out` (the C++ trampoline consumes the
-/// retention). Falls back to `void` on the (unexpected) duplication failure.
-pub(crate) fn set_retained_out(_host: &Tjs2Engine, out: *mut Value, id: tjs::Tjs2ValueId) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id.as_ptr() as usize;
-    }
-}
-
-/// Duplicate a registry object into `out`; `None` writes TJS `null`.
-pub(crate) fn set_object_out(host: &Tjs2Engine, out: *mut Value, object: Option<&DetachedValue>) {
-    let Some(object) = object else {
-        set_null(out);
-        return;
-    };
-    match host.duplicate_retained(object.raw_id()) {
-        Ok(duplicate) => {
-            set_retained_out(host, out, duplicate.raw_id());
-            // The C++ conversion consumed the retention; the `DetachedValue`
-            // drop is a safe no-op.
-            std::mem::forget(duplicate);
-        }
-        Err(error) => {
-            log::warn!("visual: could not duplicate a retained object: {error}");
-            set_void(out);
-        }
-    }
-}
-
-/// Write a real result into `out`.
-pub(crate) fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
 }
 
 /// Write a string result into `out` using the visual family's scratch buffer.
@@ -357,10 +300,25 @@ pub(crate) enum ObjectKind {
     Layer,
 }
 
+impl ObjectKind {
+    /// The class name a registry kind holds, for a diagnostic.
+    const fn class(self) -> &'static str {
+        match self {
+            Self::Window => "Window",
+            Self::Layer => "Layer",
+        }
+    }
+}
+
 /// Return a handle to a registered object as an owned [`DetachedValue`].
 ///
 /// Both registries hold only a non-owning [`ObjectHandle`], so the object is
-/// retained here for the returned handle.
+/// retained here for the returned handle: an engine-held object through the
+/// engine's own retention, a runtime-held one through the runtime's.
+///
+/// `None` is an ordinary miss (no registration, or the object was released);
+/// a retention that fails is reported and answers `None` too, because the
+/// caller has no object to hand back either way.
 pub(crate) fn duplicate_object(
     ctx: &CompatCtx,
     host: &Tjs2Engine,
@@ -369,50 +327,157 @@ pub(crate) fn duplicate_object(
 ) -> Option<DetachedValue> {
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
-    let raw = {
+    let handle = {
         let state = services.state::<VisualState>();
         let registry = match kind {
             ObjectKind::Window => &state.objects.windows,
             ObjectKind::Layer => &state.objects.layers,
         };
-        registry.get(&id).map(ObjectHandle::as_ptr)
-    };
-    host.retain_object_detached(raw?).ok()
-}
-
-/// The scene id reader for one of the classes whose native-instance payload
-/// carries it, keyed by the name L3 registers the class with (`Window`,
-/// `Layer`, `Bitmap`, `Font`).
-fn payload_id_reader(class: &str) -> Option<fn(*mut c_void) -> Option<u32>> {
-    match class {
-        "Window" => Some(super::window::window_payload_id),
-        "Layer" => Some(super::layer::layer_payload_id),
-        "Bitmap" => Some(super::bitmap::bitmap_payload_id),
-        "Font" => Some(super::font::font_payload_id),
-        _ => None,
+        registry.get(&id).cloned()
+    }?;
+    match handle {
+        ObjectHandle::Runtime(object) => {
+            let Some(object) = object.upgrade() else {
+                log::debug!(
+                    "compat.layer: the {} object {id} was released",
+                    kind.class()
+                );
+                return None;
+            };
+            match host.retain_rust_object(Rc::clone(&object)) {
+                Ok(RetainedValue::Object(value)) => Some(value),
+                Ok(RetainedValue::Value(_)) => {
+                    log::error!(
+                        "compat.layer: the {} object {id} retained as a scalar",
+                        kind.class()
+                    );
+                    None
+                }
+                Err(error) => {
+                    log::warn!(
+                        "compat.layer: cannot retain the {} object {id}: {error}",
+                        kind.class()
+                    );
+                    None
+                }
+            }
+        }
     }
 }
 
-/// The scene id of `object` as an instance of one of `classes` (the first
-/// class that matches wins), resolved through the VM's native-instance
-/// lookup — the reference `NativeInstanceSupport(TJS_NIS_GETINSTANCE,
-/// classid)` behind `TJS_GET_NATIVE_INSTANCE`.
-///
-/// `Ok(None)` is an ordinary miss (the `tjs2_get_native_instance` NULL
-/// contract): TJS `null`, a plain script object, an instance of another
-/// native class, or an instance whose payload carries no scene id yet —
-/// never an error. A `classes` entry that is not one of the
-/// scene-id-bearing class names is a caller mistake and returns `Err`.
-fn native_instance_id(
+/// The two payload shapes a scene-id-bearing class can have. An instance
+/// built through the runtime seam keeps its payload in an `Any` cell; an
+/// instance built by the engine hands out a raw pointer for the call.
+struct PayloadReaders {
+    seam: Option<fn(&dyn Any) -> Option<u32>>,
+    engine: Option<fn(*mut c_void) -> Option<u32>>,
+}
+
+/// The readers for one class, keyed by the name the family registers it with.
+fn payload_readers(class: &str) -> Result<PayloadReaders, String> {
+    match class {
+        "Window" => Ok(PayloadReaders {
+            seam: Some(super::window::window_seam_payload_id),
+            engine: None,
+        }),
+        "Layer" => Ok(PayloadReaders {
+            seam: Some(super::layer::layer_seam_payload_id),
+            engine: Some(super::layer::layer_payload_id),
+        }),
+        "Bitmap" => Ok(PayloadReaders {
+            seam: Some(super::bitmap::bitmap_seam_payload_id),
+            engine: Some(super::bitmap::bitmap_payload_id),
+        }),
+        "Font" => Ok(PayloadReaders {
+            seam: Some(super::font::font_seam_payload_id),
+            engine: None,
+        }),
+        _ => Err(format!("native_instance_id: unknown class {class:?}")),
+    }
+}
+
+/// Publish a class that indexes its own instances and record it for the
+/// object-to-instance resolver.
+pub(crate) fn register_seam_class(
+    ctx: &CompatCtx,
+    class: Rc<NativeClass>,
+) -> Result<(), crate::CompatError> {
+    crate::native_util::services(ctx)
+        .state::<VisualState>()
+        .seam_classes
+        .insert(class.name().to_string(), Rc::downgrade(&class));
+    ctx.register_rust_class(class)
+}
+
+/// The Rust-held instance behind `object`, when `class` indexes its own
+/// instances. An object that crossed the engine keeps its instance as the
+/// receiver of the class-named constructor the bridge publishes, so the
+/// lookup uses that receiver when the object itself is only a proxy.
+fn seam_instance(
     host: &Tjs2Engine,
     object: Tjs2ValueId,
+    class: &str,
+) -> Result<Option<Rc<dyn NativeObject>>, String> {
+    let Some(resolved) = crate::binding::resolve(host.raw()) else {
+        return Ok(None);
+    };
+    let ctx = resolved.ctx();
+    let class = {
+        let state = crate::native_util::services(&ctx).state::<VisualState>();
+        let Some(weak) = state.seam_classes.get(class) else {
+            return Ok(None);
+        };
+        let Some(class) = weak.upgrade() else {
+            return Ok(None);
+        };
+        class
+    };
+    let globals = crate::native_util::services(&ctx).script_globals();
+    let retained = host.duplicate_retained(object)?;
+    let handle = CHandle::with_context(Rc::new(host.share()), retained, globals)
+        .map_err(|error| format!("native_instance_id: {error:?}"))?;
+    if let Some(instance) = class.instance_for_lookup(Some(&handle)) {
+        return Ok(Some(instance));
+    }
+    let Some(Variant::Object(constructor)) = handle.rust_member(&TjsString::from(class.name()))
+    else {
+        return Ok(None);
+    };
+    let Some(receiver) = constructor.objthis() else {
+        return Ok(None);
+    };
+    Ok(class.instance_for_lookup(Some(receiver.as_ref())))
+}
+
+/// The scene id of `object` as an instance of one of `classes` (the first
+/// class that matches wins), resolved through the class's own instance index
+/// when it has one and through the engine's native-instance lookup otherwise.
+///
+/// `Ok(None)` is an ordinary miss: TJS `null`, a plain script object, an
+/// instance of another native class, or an instance whose payload carries no
+/// scene id yet — never an error. A `classes` entry that is not one of the
+/// scene-id-bearing class names is a caller mistake and returns `Err`.
+pub(crate) fn seam_dispatch_id(
+    ctx: &CompatCtx,
+    host: &Tjs2Engine,
+    object: &std::rc::Rc<dyn tjs::vm::runtime::object::Dispatch>,
     classes: &[&str],
 ) -> Result<Option<u32>, String> {
-    for class in classes {
-        let reader = payload_id_reader(class)
-            .ok_or_else(|| format!("native_instance_id: unknown class {class:?}"))?;
-        if let Some(payload) = host.native_instance_payload(object, class)?
-            && let Some(id) = reader(payload.as_ptr())
+    if let Some(id) = object.engine_id() {
+        return native_instance_id(host, id, classes);
+    }
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let state = services.state::<VisualState>();
+    for class_name in classes {
+        let readers = payload_readers(class_name)?;
+        if let Some(read) = readers.seam
+            && let Some(class) = state
+                .seam_classes
+                .get(*class_name)
+                .and_then(std::rc::Weak::upgrade)
+            && let Some(instance) = class.instance_for_lookup(Some(object.as_ref()))
+            && let Some(id) = read(instance.payload())
         {
             return Ok(Some(id));
         }
@@ -420,49 +485,34 @@ fn native_instance_id(
     Ok(None)
 }
 
-/// Resolve a script object argument to a scene id.
-///
-/// Integers and reals pass through unchanged; anything that is neither an
-/// object nor a number keeps the `-1` fallback. A non-null object is resolved
-/// through [`native_instance_id`] for each expected class in `classes` — the
-/// reference object → native-instance mechanism. An object that matches none
-/// of `classes` is a typed error, never a silent sentinel: the reference
-/// `NativeInstanceSupport(TJS_NIS_GETINSTANCE, classid)` rejects it.
-pub(crate) fn resolve_object_id(
+pub(crate) fn native_instance_id(
     host: &Tjs2Engine,
-    value: &Value,
+    object: Tjs2ValueId,
     classes: &[&str],
-) -> Result<i64, String> {
-    match value.ty {
-        VAL_INTEGER => Ok(value.integer),
-        VAL_REAL => Ok(value.real as i64),
-        VAL_OBJECT => {
-            let object = host.retain_object_arg(value)?;
-            match native_instance_id(host, object.raw_id(), classes)? {
-                Some(id) => Ok(i64::from(id)),
-                None => Err(format!("expected a native {} object", classes.join("/"))),
-            }
+) -> Result<Option<u32>, String> {
+    for class in classes {
+        let readers = payload_readers(class)?;
+        if let Some(read) = readers.seam
+            && let Some(instance) = seam_instance(host, object, class)?
+            && let Some(id) = read(instance.payload())
+        {
+            return Ok(Some(id));
         }
-        _ => Ok(-1),
+        if let Some(read) = readers.engine
+            && let Some(payload) = host.native_instance_payload(object, class)?
+            && let Some(id) = read(payload.as_ptr())
+        {
+            return Ok(Some(id));
+        }
     }
+    Ok(None)
 }
 
 impl CompatCtx {
-    /// Cross-family entry point for [`resolve_object_id`]: the object →
-    /// scene-id resolution through the VM native-instance lookup, used by
-    /// the `video` and plugin natives, which cannot name this module directly.
-    pub(crate) fn resolve_object_id(
-        host: &Tjs2Engine,
-        value: &Value,
-        classes: &[&str],
-    ) -> Result<i64, String> {
-        super::common::resolve_object_id(host, value, classes)
-    }
-
     /// Cross-family entry point for [`native_instance_id`]: the scene id of
-    /// a retained object as an instance of one of `classes` via
-    /// [`Tjs2Engine::native_instance_payload`], `Ok(None)` on an ordinary
-    /// miss (the reference `TJS_GET_NATIVE_INSTANCE` lookup).
+    /// a retained object as an instance of one of `classes`, `Ok(None)` on an
+    /// ordinary miss. The class's own instance index is consulted before the
+    /// engine's native-instance lookup.
     pub(crate) fn native_instance_id(
         host: &Tjs2Engine,
         object: Tjs2ValueId,

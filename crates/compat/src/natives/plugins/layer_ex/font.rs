@@ -9,18 +9,22 @@
 //! cannot be loaded is a typed error, never a fabricated metric.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::{BitmapState, StorageReadError};
 use crate::engine_api::{FontId, TextEngine, TextStyle};
-use tjs::{
-    NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef, NativeMethodDef,
-    Tjs2Engine, TjsValue, Value,
-};
+use tjs::TjsValue;
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use super::appearance::{Paint, paint_color_at};
-use super::{set_real, value_as_f64};
-use crate::native_util::{args, report_error, set_void};
+use super::appearance::{
+    Paint, class_only, engine_error, loose_string, paint_color_at, strict_integer, strict_real,
+};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
@@ -75,27 +79,43 @@ pub(super) fn ensure_face(
 }
 
 /// Read a `FontInfo` argument's public properties.
-pub(super) fn read_font(host: &Tjs2Engine, value: &Value, what: &str) -> Result<FontData, String> {
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("{what}: the font argument is not an object: {error}"))?;
-    let family = match host.member(object.raw_id(), "familyName") {
-        Ok(TjsValue::String(value)) => value,
+pub(super) fn read_font(value: &Variant, what: &str) -> Result<FontData, String> {
+    let object = match value {
+        Variant::Object(closure) => closure
+            .object()
+            .ok_or_else(|| format!("{what}: the font argument is not an object"))?,
+        Variant::Void
+        | Variant::Integer(_)
+        | Variant::Real(_)
+        | Variant::String(_)
+        | Variant::Octet(_) => {
+            return Err(format!("{what}: the font argument is not an object"));
+        }
+    };
+    let member = |name: &str| {
+        object.prop_get(
+            &TjsString::from(name),
+            MemberFlags::NONE,
+            Some(object.as_ref()),
+        )
+    };
+    let family = match member("familyName") {
+        Ok(Variant::String(value)) => value.to_string(),
         _ => String::new(),
     };
-    let em_size = match host.member(object.raw_id(), "emSize") {
-        Ok(TjsValue::Integer(value)) => value as f64,
-        Ok(TjsValue::Real(value)) => value,
+    let em_size = match member("emSize") {
+        Ok(Variant::Integer(value)) => value as f64,
+        Ok(Variant::Real(value)) => value,
         _ => 12.0,
     };
-    let style = match host.member(object.raw_id(), "style") {
-        Ok(TjsValue::Integer(value)) => value as i32,
-        Ok(TjsValue::Real(value)) => value as i32,
+    let style = match member("style") {
+        Ok(Variant::Integer(value)) => value as i32,
+        Ok(Variant::Real(value)) => value as i32,
         _ => 0,
     };
-    let force_self_path_draw = match host.member(object.raw_id(), "forceSelfPathDraw") {
-        Ok(TjsValue::Integer(value)) => value != 0,
-        Ok(TjsValue::Real(value)) => value != 0.0,
+    let force_self_path_draw = match member("forceSelfPathDraw") {
+        Ok(Variant::Integer(value)) => value != 0,
+        Ok(Variant::Real(value)) => value != 0.0,
         _ => false,
     };
     Ok(FontData {
@@ -223,69 +243,41 @@ pub(super) struct FontInst {
     pub(super) data: FontData,
 }
 
-extern "C" fn create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(FontInst {
-        data: FontData::default(),
-    })) as *mut c_void
-}
-
-extern "C" fn destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
+/// The components a construction installs on a new `FontInfo`.
+fn make_payload(arguments: &[Variant]) -> Result<FontInst, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("FontInfo requires 3 arguments"));
     }
-    // SAFETY: every payload came from `create`'s `Box::into_raw`.
-    drop(unsafe { Box::from_raw(instance as *mut FontInst) });
+    Ok(FontInst {
+        data: FontData {
+            family: loose_string(&arguments[0]),
+            em_size: strict_real(&arguments[1], "FontInfo.emSize")?,
+            style: i32::try_from(strict_integer(&arguments[2], "FontInfo.style")?)
+                .map_err(|_| engine_error("FontInfo.style is out of range"))?,
+            force_self_path_draw: false,
+        },
+    })
 }
 
-/// `FontInfo(familyName, emSize, style)`.
-///
-/// Reference arity 3: `NCB_CONSTRUCTOR((const tjs_char *, tjs_real,
-/// tjs_int))` (`reference/cpp/plugins/layerex_draw/windows/main.cpp:584`,
-/// blend2d `LayerExDraw.cpp:3419`), so a shorter call raises NCB's
-/// `TJS_E_BADPARAMCOUNT` (`reference/cpp/core/plugin/ncbind.hpp:1178`).
-/// The parameter conversions are `AsReal` for `emSize` and `AsInteger` for
-/// `style`, both of which raise on object arguments
-/// (`reference/cpp/core/tjs2/tjsVariant.h:865, 953-954`).
-extern "C" fn ctor(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 3 {
-        return report_error(out_error, "FontInfo requires 3 arguments");
-    }
-    let em_size = match strict_real(&a[1]) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("FontInfo: emSize: {error}")),
-    };
-    let style = match crate::natives::system::try_value_as_i64(&a[2]) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("FontInfo: style: {error}")),
-    };
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
-    inst.data.family = crate::native_util::value_as_string(&a[0]);
-    inst.data.em_size = em_size;
-    inst.data.style = style as i32;
-    set_void(out);
-    0
+/// The payload cell behind an instance of this class.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<FontInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<FontInst>>()
+        .ok_or(ObjectError::InvalidObject)
 }
 
-/// The reference `AsReal` conversion (`reference/cpp/core/tjs2/tjsVariant.h:
-/// 947-966`) for the `REAL` parameters: `void`/strings coerce, objects and
-/// octets raise a conversion error.
-fn strict_real(value: &Value) -> Result<f64, String> {
-    match value.ty {
-        tjs::VAL_INTEGER | tjs::VAL_REAL | tjs::VAL_STRING | tjs::VAL_VOID => {
-            Ok(value_as_f64(value))
+/// The `operator bool` conversion.
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => {
+            crate::natives::system::tjs_string_to_integer(&text.to_string()) != 0
         }
-        _ => Err("the argument is not a number".to_string()),
+        Variant::Void => false,
+        Variant::Object(closure) => !closure.is_null(),
+        Variant::Octet(_) => true,
     }
 }
 
@@ -335,231 +327,119 @@ fn metrics(ctx: &CompatCtx, data: &FontData) -> Metrics {
     }
 }
 
-extern "C" fn em_size_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `em_size_get`.
-    let inst = unsafe { &*(instance as *const FontInst) };
-    set_real(out, inst.data.em_size);
-    0
-}
+/// One metric the class computes from the L2 text service.
+type MetricGet = fn(&Metrics) -> f64;
 
-extern "C" fn em_size_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let raw = unsafe { &*value };
-    let em_size = match strict_real(raw) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("FontInfo.emSize: {error}")),
-    };
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `em_size_set` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
-    inst.data.em_size = em_size;
-    0
-}
-
-/// `style` — the reference getter returns `INT`
-/// (`reference/cpp/plugins/layerex_draw/windows/LayerExDraw.hpp:81`,
-/// registered at `windows/main.cpp:587`), so the value is a TJS integer,
-/// not a real.
-extern "C" fn style_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `style_get`.
-    let inst = unsafe { &*(instance as *const FontInst) };
-    crate::native_util::set_int(out, i64::from(inst.data.style));
-    0
-}
-
-/// `style = n` — `setStyle(INT)` converts with `AsInteger`
-/// (`reference/cpp/core/tjs2/tjsVariant.h:862-877`), which raises on
-/// object/null/octet arguments.
-extern "C" fn style_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let raw = unsafe { &*value };
-    let style = match crate::natives::system::try_value_as_i64(raw) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("FontInfo.style: {error}")),
-    };
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `style_set` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
-    inst.data.style = style as i32;
-    0
-}
-
-extern "C" fn force_self_path_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `force_self_path_get`.
-    let inst = unsafe { &*(instance as *const FontInst) };
-    crate::native_util::set_bool(out, inst.data.force_self_path_draw);
-    0
-}
-
-extern "C" fn force_self_path_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `force_self_path_set` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    inst.data.force_self_path_draw = crate::natives::system::value_as_bool(unsafe { &*value });
-    0
-}
-
-extern "C" fn family_name_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `family_name_get`.
-    let inst = unsafe { &*(instance as *const FontInst) };
-    if let Err(error) = super::set_string_out(engine, out, &inst.data.family) {
-        return report_error(out_error, &error);
+/// The one member table `FontInfo` publishes.
+fn font_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "familyName",
+            native_seam::property::<FontInst>(
+                |data| Ok(Variant::String(TjsString::from(data.data.family.as_str()))),
+                Some(|data: &mut FontInst, value: &Variant| {
+                    data.data.family = loose_string(value);
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "emSize",
+            native_seam::property::<FontInst>(
+                |data| Ok(Variant::Real(data.data.em_size)),
+                Some(|data: &mut FontInst, value: &Variant| {
+                    data.data.em_size = strict_real(value, "FontInfo.emSize")?;
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "style",
+            native_seam::property::<FontInst>(
+                |data| Ok(Variant::Integer(i64::from(data.data.style))),
+                Some(|data: &mut FontInst, value: &Variant| {
+                    let style = strict_integer(value, "FontInfo.style")?;
+                    data.data.style = i32::try_from(style)
+                        .map_err(|_| engine_error("FontInfo.style is out of range"))?;
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "forceSelfPathDraw",
+            native_seam::property::<FontInst>(
+                |data| Ok(Variant::Integer(i64::from(data.data.force_self_path_draw))),
+                Some(|data: &mut FontInst, value: &Variant| {
+                    data.data.force_self_path_draw = variant_bool(value);
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+    ];
+    let metric_fields: [(&'static str, MetricGet); 5] = [
+        ("ascent", |m| m.ascent),
+        ("descent", |m| m.descent),
+        ("ascentLeading", |m| m.ascent_leading),
+        ("descentLeading", |m| m.descent_leading),
+        ("lineSpacing", |m| m.line_spacing),
+    ];
+    for (name, get) in metric_fields {
+        let local_engine = engine;
+        table.push((
+            name,
+            native_seam::property::<FontInst>(
+                move |data| {
+                    let (_host, ctx) = super::bound(local_engine)
+                        .map_err(|error| engine_error(format!("FontInfo: {error}")))?;
+                    Ok(Variant::Real(get(&metrics(&ctx, &data.data))))
+                },
+                None::<fn(&mut FontInst, &Variant) -> Result<Variant, ObjectError>>,
+                class_only,
+            ),
+        ));
     }
-    0
-}
+    table.push(("finalize", native_seam::finalizer()));
 
-extern "C" fn family_name_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `family_name_set` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    inst.data.family = crate::native_util::value_as_string(unsafe { &*value });
-    0
-}
-
-macro_rules! font_metric_getter {
-    ($name:ident, $field:ident) => {
-        extern "C" fn $name(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let Ok((_host, ctx)) = super::bound(engine) else {
-                return report_error(out_error, "FontInfo: compat context is not bound");
-            };
-            // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live during this callback.
-            let inst = unsafe { &*(instance as *const FontInst) };
-            let m = metrics(&ctx, &inst.data);
-            set_real(out, m.$field);
-            0
-        }
-    };
-}
-
-font_metric_getter!(ascent_get, ascent);
-font_metric_getter!(descent_get, descent);
-font_metric_getter!(ascent_leading_get, ascent_leading);
-font_metric_getter!(descent_leading_get, descent_leading);
-font_metric_getter!(line_spacing_get, line_spacing);
-
-/// The method table.
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    Vec::new()
-}
-
-/// The property table.
-pub(super) fn property_defs() -> Vec<NativeInstancePropertyDef> {
-    vec![
-        NativeInstancePropertyDef {
-            name: "familyName",
-            get: Some(family_name_get),
-            set: Some(family_name_set),
-        },
-        NativeInstancePropertyDef {
-            name: "emSize",
-            get: Some(em_size_get),
-            set: Some(em_size_set),
-        },
-        NativeInstancePropertyDef {
-            name: "style",
-            get: Some(style_get),
-            set: Some(style_set),
-        },
-        NativeInstancePropertyDef {
-            name: "forceSelfPathDraw",
-            get: Some(force_self_path_get),
-            set: Some(force_self_path_set),
-        },
-        NativeInstancePropertyDef {
-            name: "ascent",
-            get: Some(ascent_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "descent",
-            get: Some(descent_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "ascentLeading",
-            get: Some(ascent_leading_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "descentLeading",
-            get: Some(descent_leading_get),
-            set: None,
-        },
-        NativeInstancePropertyDef {
-            name: "lineSpacing",
-            get: Some(line_spacing_get),
-            set: None,
-        },
-    ]
+    let class = NativeClass::new(
+        "FontInfo",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, arguments| {
+            let receiver: Rc<dyn Dispatch> =
+                NativeInstance::new(class, "FontInfo", make_payload(arguments)?);
+            native_seam::class_named_constructor(class, &receiver, make_payload)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance = NativeInstance::new(
+            class,
+            "FontInfo",
+            FontInst {
+                data: FontData::default(),
+            },
+        );
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |arguments, instance| {
+            let cell = payload_cell(instance.as_ref())?;
+            *cell.borrow_mut() = make_payload(arguments)?;
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 /// Register the `FontInfo` class.
 pub(super) fn register_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let mut methods = vec![NativeInstanceMethodDef {
-        name: "FontInfo",
-        f: ctor,
-    }];
-    methods.extend(method_defs());
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "FontInfo",
-        create,
-        destroy,
-        invalidate: None,
-        methods,
-        properties: property_defs(),
-    })
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(font_class(engine))
 }
 
 // ---------------------------------------------------------------------------
@@ -622,32 +502,21 @@ fn register_private_font(ctx: &CompatCtx, name: &str) -> Result<(), String> {
 /// `GdiPlus.addPrivateFont(fontFileName)` — reference arity 1
 /// (`static void addPrivateFont(const tjs_char *)`,
 /// `reference/cpp/plugins/layerex_draw/blend2d/LayerExDraw.hpp:780`).
-extern "C" fn add_private_font(
+pub(super) fn add_private_font(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.is_empty() {
-        return report_error(out_error, "GdiPlus.addPrivateFont requires 1 argument");
-    }
-    let Ok((_resolved, ctx)) = super::bound(engine) else {
-        return report_error(
-            out_error,
-            "GdiPlus.addPrivateFont: compat context is not bound",
-        );
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("GdiPlus.addPrivateFont requires 1 argument"));
     };
-    let name = crate::native_util::value_as_string(&a[0]);
-    match register_private_font(&ctx, &name) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let Ok((_resolved, ctx)) = super::bound(engine) else {
+        return Err(engine_error(
+            "GdiPlus.addPrivateFont: compat context is not bound",
+        ));
+    };
+    let name = loose_string(first);
+    register_private_font(&ctx, &name).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `GdiPlus.getFontList(privateOnly)`.
@@ -657,25 +526,19 @@ extern "C" fn add_private_font(
 /// is false, then the private faces; empty names are skipped. The port's
 /// core list is the [`ResourceResolver`] registered-face set (the same list
 /// `Font.getList` reports).
-extern "C" fn get_font_list(
+pub(super) fn get_font_list(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.is_empty() {
-        return report_error(out_error, "GdiPlus.getFontList requires 1 argument");
-    }
-    let Ok((_resolved, ctx)) = super::bound(engine) else {
-        return report_error(
-            out_error,
-            "GdiPlus.getFontList: compat context is not bound",
-        );
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("GdiPlus.getFontList requires 1 argument"));
     };
-    let private_only = crate::natives::system::value_as_bool(&a[0]);
+    let Ok((resolved, ctx)) = super::bound(engine) else {
+        return Err(engine_error(
+            "GdiPlus.getFontList: compat context is not bound",
+        ));
+    };
+    let private_only = variant_bool(first);
     let mut names = Vec::new();
     if !private_only {
         let mut resolver = crate::resource::resource_state(&ctx);
@@ -689,20 +552,9 @@ extern "C" fn get_font_list(
             }
         }
     }
-    super::set_string_array_out(&ctx, out, &names);
-    0
-}
-
-/// The two `GdiPlus` static members.
-pub(super) fn static_method_defs() -> Vec<NativeMethodDef> {
-    vec![
-        NativeMethodDef {
-            name: "addPrivateFont",
-            f: add_private_font,
-        },
-        NativeMethodDef {
-            name: "getFontList",
-            f: get_font_list,
-        },
-    ]
+    let values: Vec<TjsValue> = names.into_iter().map(TjsValue::String).collect();
+    let array = crate::natives::construct::array_of(resolved.engine(), &values)
+        .map_err(|error| engine_error(format!("GdiPlus.getFontList: {error}")))?;
+    let handle = CHandle::new(Rc::new(resolved.engine().share()), array)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
 }

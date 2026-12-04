@@ -24,7 +24,9 @@ How it works (short version)
   regions disabled in a normal build (``#if 0``) are ignored, as are
   ``#define`` bodies (so the macros themselves are not mistaken for uses).
 * Rust surface: every ``.rs`` file under ``crates/compat/src/natives/plugins``
-  is parsed with ``krkr-gate native-parity`` helpers.  A class is declared by
+  is parsed with the shared extractors.  A class is declared by ``NativeClass::new``
+  with one Rust member table (read by the same seam extractor ``native-parity``
+  uses), or by a builder:
   ``ctx.register_instance(&NativeInstanceBuilder { name: "X", .. })`` and
   attached members by ``ctx.register_static_members(&NativeStaticMembers {
   class_name: "X", .. })`` / ``ctx.register_instance_members(&
@@ -72,6 +74,7 @@ Usage
     uv run --project scripts krkr-gate plugin-parity --no-doc        # skip docs/plugin_parity.md
     uv run --project scripts krkr-gate plugin-parity --quiet         # only print failures
     uv run --project scripts krkr-gate plugin-parity --self-test     # extractor fixture self-test
+    uv run --project scripts krkr-gate plugin-parity --seam-proof    # compare seam classes to the runtime dump
     uv run --project scripts krkr-gate plugin-parity --runtime target/runtime_surface.json \
         --no-doc                                     # check the live VM surface
 
@@ -105,6 +108,7 @@ from ..framework import (
 )
 
 from . import native_parity as np
+from . import seam_extract as seam
 
 #: Where the reference's plugin sources live, under the resolved checkout.
 REFERENCE_SUBDIR = ("cpp", "plugins")
@@ -1123,8 +1127,12 @@ def _class_object_bindings(code: str, raw: str) -> dict[str, set[str]]:
     the namespace-alias logic.
     """
     bindings: dict[str, set[str]] = {}
-    for m in re.finditer(r'eval_retained\s*\(\s*"([^"]+)"', raw):
-        cls = m.group(1)
+    for m in re.finditer(
+        r'(?:eval_retained\s*\(\s*"([^"]+)"'
+        r'|run_text\s*\(\s*[^,]+,\s*"([^"]+)")\s*,',
+        raw,
+    ):
+        cls = m.group(1) or m.group(2)
         # A class name is an identifier (possibly dotted); ``global`` and
         # literals such as ``%[]`` name an object, not a class.
         if cls == "global" or not re.fullmatch(r"[A-Za-z_][\w.]*", cls):
@@ -1299,10 +1307,15 @@ def _parse_rust_file(
     strings: dict[int, tuple[int, str, int]],
     local_defs: dict[str, set[str]],
     global_defs: dict[tuple[str, str], set[str]],
-) -> tuple[dict[str, set[str]], list[tuple[str, int, "int | None", set[str], set[str]]]]:
+    class_name_resolver,
+) -> tuple[
+    dict[str, set[str]],
+    list[tuple[str, int, "int | None", set[str], set[str]]],
+    set[str],
+]:
     """Parse one Rust file.
 
-    Returns ``(class_members, dynamic_builders)`` where each dynamic builder is
+    Returns ``(class_members, dynamic_builders, seam_classes)`` where each dynamic builder is
     ``(fn_name, class_param_index, emote_param_index, base_members,
     emote_members)``: the class name is supplied by the call site rather than a
     literal in the builder.
@@ -1408,6 +1421,20 @@ def _parse_rust_file(
             (fname, class_idx, emote_idx, members | base_macros, emote_macros)
         )
 
+    # A converted class owns its members in a Rust table, and a converted
+    # plugin adds members to a class built in another module.  Both are read
+    # by the shared seam extractor; an unknown shape raises there.
+    seam_classes: set[str] = set()
+    for cls, names in seam.parse_seam_file(
+        raw, code, strings, path, class_name_resolver
+    )[0].items():
+        result.setdefault(cls, set()).update(names)
+        seam_classes.add(cls)
+    for cls, names in seam.parse_class_member_additions(
+        raw, code, strings, path
+    ).items():
+        result.setdefault(cls, set()).update(names)
+
     # ``for x in NAMES`` loops append a string array to a member vector.
     classes = list(result)
     if classes:
@@ -1443,7 +1470,7 @@ def _parse_rust_file(
     if script_globals:
         result.setdefault("__script__", set()).update(script_globals)
 
-    return result, dynamic
+    return result, dynamic, seam_classes
 
 
 def _resolve_str_array(
@@ -1478,8 +1505,34 @@ def _is_plugin_file(path: Path) -> bool:
         return False
 
 
+def _seam_class_name_resolver(files, nested_by_ns):
+    """Map a bare seam class name onto the dotted name a namespace publishes.
+
+    The alias tables in the Rust source name the internal registration class;
+    the reference model says which namespace owns the public name.  Both are
+    data, not a per-class case.
+    """
+    internal_to_dotted: dict[str, str] = {}
+    for _path, raw, code, _strings, _local in files:
+        for public, internal, keeps_global in _rust_aliases(code, raw):
+            if keeps_global:
+                continue
+            ns = next(
+                (n for n, mapping in (nested_by_ns or {}).items() if public in mapping),
+                None,
+            )
+            if ns is not None:
+                internal_to_dotted[internal] = f"{ns}.{public}"
+
+    def resolver(name: str) -> str:
+        return internal_to_dotted.get(name, name)
+
+    return resolver
+
+
 def parse_rust(
     global_names: "set[str] | None" = None,
+    nested_by_ns: "dict[str, dict[str, str]] | None" = None,
 ) -> tuple[
     dict[str, set[str]],
     dict[str, list[str]],
@@ -1516,6 +1569,8 @@ def parse_rust(
             global_defs[(path.stem, name)] = mem
         files.append((path, raw, code, strings, local))
 
+    class_name_resolver = _seam_class_name_resolver(files, nested_by_ns)
+
     members: dict[str, set[str]] = {}
     sources: dict[str, list[str]] = {}
     plugin_members: dict[str, set[str]] = {}
@@ -1525,14 +1580,16 @@ def parse_rust(
     core_classes: set[str] = set()
     dynamic: list[tuple[str, int, "int | None", set[str], set[str], Path]] = []
     for path, raw, code, strings, local in files:
-        res, dyn = _parse_rust_file(path, raw, code, strings, local, global_defs)
+        res, dyn, seam_classes = _parse_rust_file(
+            path, raw, code, strings, local, global_defs, class_name_resolver
+        )
         script_members = res.pop("__script__", set())
         if global_names is not None:
             res.setdefault(GLOBAL_CLASS, set()).update(script_members & global_names)
         rel = str(path.relative_to(REPO_ROOT))
         is_plugin = _is_plugin_file(path)
         target = plugin_members if is_plugin else core_members
-        registered = _class_registration_names(code, raw, strings)
+        registered = _class_registration_names(code, raw, strings) | seam_classes
         (plugin_classes if is_plugin else core_classes).update(registered)
         aliases.extend(_rust_aliases(code, raw))
         for cls, mset in res.items():
@@ -1678,6 +1735,10 @@ def build_report(
     lines.append("uv run --project scripts krkr-gate plugin-parity --no-doc        # check only")
     lines.append("uv run --project scripts krkr-gate plugin-parity --update-allow  # accept current gaps after review")
     lines.append("uv run --project scripts krkr-gate plugin-parity --self-test     # extractor fixture self-test")
+    lines.append(
+        "uv run --project scripts krkr-gate plugin-parity --seam-proof    "
+        "# compare seam classes to the runtime dump"
+    )
     lines.append("```")
     lines.append("")
     lines.append(
@@ -1856,6 +1917,11 @@ def build_report(
 
     lines.append("## Extraction notes")
     lines.append("")
+    lines.append(
+        "- Rust classes built by `NativeClass::new` and members added with "
+        "`registry::add_member` are read by the shared seam extractor that "
+        "`native-parity` uses; one member/shape table serves both checks."
+    )
     lines.append(
         "- Core native classes (`Storages`, `System`, `Scripts`, ...) are read "
         "from `crates/compat/src/natives/*.rs` as well as the plugin tree, so "
@@ -2052,6 +2118,7 @@ def self_test(verbose: bool = True) -> int:
     model = parse_reference([fixture])
 
     problems: list[str] = []
+    problems.extend(seam.seam_self_test())
 
     def diff_map(label: str, got: dict, want: dict) -> None:
         for key in sorted(set(got) | set(want)):
@@ -2148,7 +2215,9 @@ def _check_runtime(args: argparse.Namespace) -> int:
         source_aliases,
         plugin_classes,
         core_classes,
-    ) = parse_rust(reference.classes.get(GLOBAL_CLASS, set()))
+    ) = parse_rust(
+        reference.classes.get(GLOBAL_CLASS, set()), reference.nested_by_ns
+    )
     alias_visible = {
         f"{ns}.{public}"
         for public, _internal, _keeps in source_aliases
@@ -2203,6 +2272,14 @@ def main(argv: list[str] | None = None) -> int:
         help="run the extractor self-test against scripts/fixtures/parity and exit",
     )
     parser.add_argument(
+        "--seam-proof",
+        action="store_true",
+        help=(
+            "report every parsed Rust member-table class against "
+            "docs/surface/runtime_surface.json and exit"
+        ),
+    )
+    parser.add_argument(
         "--runtime",
         metavar="PATH",
         help="compare the parsed reference plugin surface against a "
@@ -2218,6 +2295,16 @@ def main(argv: list[str] | None = None) -> int:
         return selftest
     if args.self_test:
         return 0
+    if args.seam_proof:
+        reference = parse_reference()
+        files = []
+        for path in _iter_rust_files():
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            code, strings = np._lex_rust(raw)
+            files.append((path, raw, code, strings, {}))
+        return seam.print_seam_proof(
+            _seam_class_name_resolver(files, reference.nested_by_ns)
+        )
 
     if args.runtime:
         return _check_runtime(args)
@@ -2234,7 +2321,9 @@ def main(argv: list[str] | None = None) -> int:
         aliases,
         plugin_classes,
         core_classes,
-    ) = parse_rust(reference.classes.get(GLOBAL_CLASS, set()))
+    ) = parse_rust(
+        reference.classes.get(GLOBAL_CLASS, set()), reference.nested_by_ns
+    )
 
     # Rust classes that are the port of a reference class under another name
     # (``Motion.Rect`` -> ``MotionRect``).  Drop the alias's own name from the
@@ -2361,7 +2450,10 @@ def main(argv: list[str] | None = None) -> int:
         reference, top_level_plugin, set(alias_visible)
     )
     port_only_failures = _port_only_class_failures(
-        reference, set(plugin_classes), set(core_classes), set(alias_visible)
+        reference,
+        set(plugin_classes),
+        set(core_classes),
+        set(alias_visible) | set(alias_visible.values()),
     )
 
     if not args.no_doc:

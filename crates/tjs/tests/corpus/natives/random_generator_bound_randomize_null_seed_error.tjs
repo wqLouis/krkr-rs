@@ -1,0 +1,9 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-309
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-106
+// reference/krkr2/cpp/core/tjs2/tjsRandomGenerator.cpp:262-268
+// reference/krkr2/cpp/core/tjs2/tjsRandomGenerator.cpp:68-90
+// reference/krkr2/cpp/core/tjs2/tjsError.h:310
+// The receiver is present, so a failed seed keeps the generator's own error.
+var r = new Math.RandomGenerator(12345);
+var randomize = r.randomize;
+try { randomize(null, 1); } catch (e) { out = e.message; }

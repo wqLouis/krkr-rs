@@ -2228,10 +2228,10 @@ fn generate(seed: u64, index: u64, max_depth: usize) -> Result<Program, Generato
     let steps = 2 + rng.below(7)?;
     let kind = *rng.pick(KINDS)?;
     let pool = match kind {
-        "regexp-state" => &REGEXP_STEPS[..],
-        "date-state" => &DATE_STEPS[..],
-        "random-state" => &RANDOM_STEPS[..],
-        "sort-state" => &SORT_STEPS[..],
+        "regexp-state" => REGEXP_STEPS,
+        "date-state" => DATE_STEPS,
+        "random-state" => RANDOM_STEPS,
+        "sort-state" => SORT_STEPS,
         _ => &[][..],
     };
     let mut ops: Vec<Operation> = Vec::with_capacity(steps);
@@ -2432,12 +2432,7 @@ fn generator_digest() -> String {
             feed(&mut hash, expression.as_bytes());
         }
     }
-    for table in [
-        &REGEXP_STEPS[..],
-        &DATE_STEPS[..],
-        &RANDOM_STEPS[..],
-        &SORT_STEPS[..],
-    ] {
+    for table in [REGEXP_STEPS, DATE_STEPS, RANDOM_STEPS, SORT_STEPS] {
         for step in table {
             feed(&mut hash, step.tag.as_bytes());
             feed(&mut hash, step.shape.as_bytes());
@@ -2934,18 +2929,18 @@ fn stage(path: &Path, groups: &[Group<'_>], max_depth: usize) -> Result<(), Stri
     let mut text = String::new();
     for group in groups {
         let first = group.members[0];
-        let _ = write!(
+        let _ = writeln!(
             text,
-            "=== {} group, {} case(s), seed:index {}:{}, generator {} ===\n",
+            "=== {} group, {} case(s), seed:index {}:{}, generator {} ===",
             verdict_word(first.run.verdict),
             group.members.len(),
             first.seed,
             first.index,
             generator_digest()
         );
-        let _ = write!(
+        let _ = writeln!(
             text,
-            "replay: native_fuzz --replay {}:{}:{} --max-depth {}\n",
+            "replay: native_fuzz --replay {}:{}:{} --max-depth {}",
             first.seed,
             first.index,
             generator_digest(),

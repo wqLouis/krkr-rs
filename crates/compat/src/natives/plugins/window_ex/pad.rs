@@ -1,44 +1,29 @@
 //! `Pad` member added by `windowEx.dll` (`struct PadEx`).
 //!
-//! The reference attaches `registerExEvent` to `Pad`; its implementation is
-//! empty (the native pad window does not exist on this host). We register the
-//! member so the surface matches and the call is accepted.
+//! The plugin attaches `registerExEvent` to the `Pad` class, which is built
+//! from a Rust member table. The member is added to that table through the
+//! scope's native registry. Its body is empty, so the call takes any
+//! arguments and returns void.
 
-use std::ffi::{c_char, c_int, c_void};
+use tjs::native_seam;
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::variant::Variant;
 
-use tjs::{Engine, NativeInstanceMembers, NativeObjThisMethodDef, Value};
-
-use crate::CompatCtx;
-use crate::CompatError;
-use crate::binding;
-use crate::native_util::{report_error, set_void};
-
-extern "C" fn pad_register_ex_event(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if binding::resolve(engine as *mut Engine).is_none() {
-        return report_error(
-            out_error,
-            "Pad.registerExEvent: compat context is not bound",
-        );
-    }
-    set_void(out);
-    0
-}
+use crate::native_util::services;
+use crate::{CompatCtx, CompatError};
 
 /// Register the `Pad` member added by `windowEx.dll`.
 pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Pad",
-        methods: vec![NativeObjThisMethodDef {
-            name: "registerExEvent",
-            f: pad_register_ex_event,
-        }],
-        properties: vec![],
+    let globals = services(ctx).script_globals();
+    registry::add_member(
+        &globals,
+        "Pad",
+        "registerExEvent",
+        native_seam::hidden_member(|_class, _arguments, _objthis| Ok(Variant::Void)),
+    )
+    .map_err(|error| {
+        CompatError::Register(format!(
+            "windowEx: could not add Pad.registerExEvent: {error}"
+        ))
     })
 }

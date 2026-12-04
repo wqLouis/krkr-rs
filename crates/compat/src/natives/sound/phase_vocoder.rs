@@ -18,9 +18,9 @@
 //!
 //! # DSP application
 //!
-//! [`PhaseVocoderDsp`] is a faithful port of the reference analysis /
-//! frequency-resampling / synthesis pipeline (Vorbis-I window, Ooura-style
-//! unnormalised real FFT, per-bin phase propagation, overlap-add). It is
+//! [`PhaseVocoderDsp`] implements the analysis / frequency-resampling /
+//! synthesis pipeline (Vorbis-I window, Ooura-style unnormalised real FFT,
+//! per-bin phase propagation, overlap-add). It is
 //! applied by [`super::sound_play`] to the decoded source through the
 //! `WaveSoundBuffer.filters` chain, so `pitch` and `time` actually alter the
 //! rendered audio rather than only round-tripping.
@@ -28,13 +28,18 @@
 
 use std::f64::consts::PI;
 use std::ffi::{c_char, c_int, c_void};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::engine_api::{AudioStream, LoopInfo, LoopLink, SoundError, SoundLabel, SoundSource};
 use api::media::AudioSpec;
-use tjs::{NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef, Value};
+use tjs::Value;
+use tjs::native_seam::{self, MemberFn, NativeObject};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use crate::native_util::{report_error, set_int, set_void, value_ref};
+use crate::engine_api::{AudioStream, LoopInfo, LoopLink, SoundError, SoundLabel, SoundSource};
+use crate::native_util::{getter, method, report_error, set_int, set_void, value_ref};
 use crate::{CompatCtx, CompatError};
 
 /// A validated `PhaseVocoder` configuration, mirrored into
@@ -64,42 +69,9 @@ impl Default for VocoderConfig {
 }
 
 /// Payload of one `WaveSoundBuffer.PhaseVocoder` filter object.
+#[derive(Clone)]
 struct PhaseVocoderInst {
     config: VocoderConfig,
-}
-
-extern "C" fn pv_create(engine: *mut c_void) -> *mut c_void {
-    let instance = Box::into_raw(Box::new(PhaseVocoderInst {
-        config: VocoderConfig::default(),
-    })) as *mut c_void;
-    // Publish the config so `sound_play` can resolve the `interface` token.
-    if let Some(resolved) = super::resolve(engine) {
-        let ctx = resolved.ctx();
-        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-        let services = unsafe { ctx.services() };
-        services
-            .state::<super::SoundState>()
-            .vocoders
-            .insert(instance as usize, VocoderConfig::default());
-    }
-    instance
-}
-
-extern "C" fn pv_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    if let Some(resolved) = super::resolve(engine) {
-        let ctx = resolved.ctx();
-        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-        let services = unsafe { ctx.services() };
-        services
-            .state::<super::SoundState>()
-            .vocoders
-            .remove(&(instance as usize));
-    }
-    // SAFETY: `instance` came from `pv_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut PhaseVocoderInst) });
 }
 
 /// Run `f` with the payload of a `PhaseVocoder` instance.
@@ -281,43 +253,196 @@ extern "C" fn pv_ctor(
 /// aliasing after this call so scripts use `new WaveSoundBuffer.PhaseVocoder()`
 /// while the global namespace stays clean.
 pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "__TvpPhaseVocoder",
-        create: pv_create,
-        destroy: pv_destroy,
-        invalidate: None,
-        methods: vec![NativeInstanceMethodDef {
-            name: "__TvpPhaseVocoder",
-            f: pv_ctor,
-        }],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "interface",
-                get: Some(pv_interface_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "window",
-                get: Some(pv_window_get),
-                set: Some(pv_window_set),
-            },
-            NativeInstancePropertyDef {
-                name: "overlap",
-                get: Some(pv_overlap_get),
-                set: Some(pv_overlap_set),
-            },
-            NativeInstancePropertyDef {
-                name: "pitch",
-                get: Some(pv_pitch_get),
-                set: Some(pv_pitch_set),
-            },
-            NativeInstancePropertyDef {
-                name: "time",
-                get: Some(pv_time_get),
-                set: Some(pv_time_set),
-            },
-        ],
-    })
+    // SAFETY: a `CompatCtx` is only created for the bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let class = rust_class(engine);
+    {
+        // SAFETY: a `CompatCtx` is only created for the bound, live engine.
+        let services = unsafe { ctx.services() };
+        services.state::<NestedClassState>().class = Some(class.clone());
+    }
+    // SAFETY: a `CompatCtx` is only created for the bound, live engine.
+    unsafe { ctx.engine() }
+        .register_rust_class(class)
+        .map_err(CompatError::Register)?;
+    Ok(())
+}
+
+/// The one class object the `WaveSoundBuffer.PhaseVocoder` member answers.
+#[derive(Default)]
+struct NestedClassState {
+    /// The registered class the member's class object is built from.
+    class: Option<Rc<tjs::NativeClass>>,
+    /// The class object, built on the member's first read.
+    value: Option<Variant>,
+}
+
+/// The class-object property the nested class is read through.
+///
+/// The class object is built on the first read and kept, so every read answers
+/// one object and the publication needs no script scope: the class is
+/// registered here, and its class object is the registry's value for it.
+pub(super) fn nested_class_property(engine: *mut c_void) -> MemberFn {
+    native_seam::class_property(
+        move || {
+            let (_resolved, ctx) = super::bound(engine)?;
+            // SAFETY: `resolve` matched the installed binding; the host keeps
+            // the boxed services alive until uninstall.
+            let services = unsafe { ctx.services() };
+            let mut state = services.state::<NestedClassState>();
+            if let Some(value) = state.value.as_ref() {
+                return Ok(value.clone());
+            }
+            let class = state.class.clone().ok_or_else(|| {
+                ObjectError::Engine(TjsString::from("PhaseVocoder: the class is not registered"))
+            })?;
+            let value = tjs::vm::runtime::natives::registry::rust_class_object(class);
+            state.value = Some(value.clone());
+            Ok(value)
+        },
+        None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+    )
+}
+
+/// The class object's one Rust member table. The `extern "C"` callbacks are
+/// implementations reached through this table, not a second registration.
+fn rust_class(engine: *mut c_void) -> Rc<tjs::NativeClass> {
+    let table = vec![
+        (
+            "__TvpPhaseVocoder",
+            method::<PhaseVocoderInst>(engine, pv_ctor),
+        ),
+        (
+            "interface",
+            getter::<PhaseVocoderInst>(engine, pv_interface_get),
+        ),
+        (
+            "window",
+            native_seam::property::<PhaseVocoderInst>(
+                getter_body(engine, pv_window_get),
+                Some(setter_body(engine, pv_window_set)),
+                not_served,
+            ),
+        ),
+        (
+            "overlap",
+            native_seam::property::<PhaseVocoderInst>(
+                getter_body(engine, pv_overlap_get),
+                Some(setter_body(engine, pv_overlap_set)),
+                not_served,
+            ),
+        ),
+        (
+            "pitch",
+            native_seam::property::<PhaseVocoderInst>(
+                getter_body(engine, pv_pitch_get),
+                Some(setter_body(engine, pv_pitch_set)),
+                not_served,
+            ),
+        ),
+        (
+            "time",
+            native_seam::property::<PhaseVocoderInst>(
+                getter_body(engine, pv_time_get),
+                Some(setter_body(engine, pv_time_set)),
+                not_served,
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    tjs::NativeClass::new(
+        "__TvpPhaseVocoder",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, _arguments| {
+            let payload = PhaseVocoderInst {
+                config: VocoderConfig::default(),
+            };
+            let instance = native_seam::NativeInstance::new(class, "__TvpPhaseVocoder", payload);
+            // The interface token and the registry key are the payload's
+            // address, which the property callbacks also receive.
+            let key = {
+                let cell = instance
+                    .payload()
+                    .downcast_ref::<std::cell::RefCell<PhaseVocoderInst>>()
+                    .expect("the instance holds the payload its table declares");
+                let payload = cell.borrow();
+                &*payload as *const PhaseVocoderInst as usize
+            };
+            instance.set_cleanup(Rc::new(move |_payload: &mut PhaseVocoderInst| {
+                unpublish_config(engine, key)
+            }));
+            publish_config(engine, key, VocoderConfig::default());
+            let receiver: Rc<dyn Dispatch> = instance;
+            native_seam::class_named_constructor(class, &receiver, move |_arguments| {
+                publish_config(engine, key, VocoderConfig::default());
+                Ok(PhaseVocoderInst {
+                    config: VocoderConfig::default(),
+                })
+            })?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    )
+}
+
+fn getter_body(
+    engine: *mut c_void,
+    f: tjs::NativeInstancePropertyGetFn,
+) -> impl Fn(&PhaseVocoderInst) -> Result<Variant, ObjectError> + 'static {
+    move |payload| {
+        // The callback reads only the payload's fields; its key is stable for
+        // the instance's lifetime.
+        crate::native_util::get_body(engine, f, payload as *const PhaseVocoderInst as *mut c_void)
+    }
+}
+
+fn setter_body(
+    engine: *mut c_void,
+    f: tjs::NativeInstancePropertySetFn,
+) -> impl Fn(&mut PhaseVocoderInst, &Variant) -> Result<Variant, ObjectError> + 'static {
+    move |payload, value| {
+        crate::native_util::set_body(
+            engine,
+            f,
+            payload as *mut PhaseVocoderInst as *mut c_void,
+            value,
+        )
+    }
+}
+
+fn publish_config(engine: *mut c_void, key: usize, config: VocoderConfig) {
+    let Some(resolved) = super::resolve(engine) else {
+        return;
+    };
+    // SAFETY: a `CompatCtx` is only created for the bound, live engine.
+    let ctx = resolved.ctx();
+    // SAFETY: `resolve` matched this engine against the installed binding, so
+    // `ctx` carries the address of the host's boxed `CompatServices`; that box
+    // keeps its address until `uninstall` clears the binding before the host
+    // drops it. The callback runs on the VM thread, `CompatCtx` cannot cross
+    // threads, and `services()` lends a shared borrow whose `RefMut` from
+    // `state` ends at the insert below.
+    let services = unsafe { ctx.services() };
+    services
+        .state::<super::SoundState>()
+        .vocoders
+        .insert(key, config);
+}
+
+fn unpublish_config(engine: *mut c_void, key: usize) {
+    let Some(resolved) = super::resolve(engine) else {
+        return;
+    };
+    // SAFETY: a `CompatCtx` is only created for the bound, live engine.
+    let ctx = resolved.ctx();
+    // SAFETY: `resolve` matched this engine against the installed binding, so
+    // `ctx` carries the address of the host's boxed `CompatServices`; that box
+    // keeps its address until `uninstall` clears the binding before the host
+    // drops it. The callback runs on the VM thread, `CompatCtx` cannot cross
+    // threads, and `services()` lends a shared borrow whose `RefMut` from
+    // `state` ends at the remove below.
+    let services = unsafe { ctx.services() };
+    services.state::<super::SoundState>().vocoders.remove(&key);
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,4 +1167,9 @@ fn scale_loops(info: Option<&LoopInfo>, time_scale: f32) -> Option<LoopInfo> {
             .collect();
         LoopInfo::new(links, labels)
     })
+}
+
+/// The write a class object answers for an instance property.
+fn not_served() -> ObjectError {
+    ObjectError::CallNotServed
 }

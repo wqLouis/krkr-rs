@@ -334,7 +334,14 @@ pub(super) fn operate(
     let mut answer = Variant::Void;
     apply_operation(what, &current, parameter, &mut answer)?;
     machine
-        .member_set(holder.as_ref(), &text, MemberFlags::NONE, &answer, receiver)
+        .member_set(
+            holder.as_ref(),
+            &text,
+            MemberFlags::NONE,
+            &answer,
+            receiver,
+            None,
+        )
         .map_err(|fault| surface_fault(fault, &text))?;
     frame.store(target, answer);
     Ok(())
@@ -551,11 +558,15 @@ fn object_get(
     let closure = as_closure(value)?;
     let object = closure.object().ok_or_else(null_object)?;
     let objthis = closure.objthis().or_else(|| frame.receiver_ref());
+    if let Some(text) = name.text_ref() {
+        return Ok(machine
+            .member_get(object.as_ref(), text, flags, objthis, site)?
+            .value);
+    }
     match (form, name.value()) {
         // the indirect form takes an integer subscript to the by-number entry
-        (Form::Indirect, Some(value @ Variant::Integer(_))) => {
-            let index =
-                crate::vm::runtime::natives::index_of(value).map_err(op::refused_conversion)?;
+        (Form::Indirect, Some(Variant::Integer(number))) => {
+            let index = i64::from(*number as i32);
             object
                 .prop_get_by_num(index, flags, objthis.map(|handle| &**handle))
                 .map_err(MemberFault::Surface)
@@ -613,114 +624,20 @@ fn object_set(
         receiver,
         site,
     } = write;
+    if let Some(text) = name.text_ref() {
+        return machine.member_set(object, text, flags, value, receiver, site);
+    }
     match (form, name.value()) {
-        (Form::Indirect, Some(number @ Variant::Integer(_))) => {
-            let index =
-                crate::vm::runtime::natives::index_of(number).map_err(op::refused_conversion)?;
+        (Form::Indirect, Some(Variant::Integer(number))) => {
+            let index = i64::from(*number as i32);
             object
                 .prop_set_by_num(index, flags, value, receiver.map(|handle| &**handle))
                 .map_err(MemberFault::Surface)
         }
         _ => {
             let text = name.text()?;
-            match site {
-                Some(site) => {
-                    machine.member_set(&SiteWrite { object, site }, &text, flags, value, receiver)
-                }
-                None => machine.member_set(object, &text, flags, value, receiver),
-            }
+            machine.member_set(object, &text, flags, value, receiver, site)
         }
-    }
-}
-
-/// A write target that carries an instruction's site through the one member
-/// write path.
-///
-/// The machine owns base-class traversal and property dispatch. This view leaves
-/// both in place and changes only the store call, which receives the site.
-struct SiteWrite<'a> {
-    object: &'a dyn Dispatch,
-    site: &'a MemberSite,
-}
-
-impl Dispatch for SiteWrite<'_> {
-    fn object_id(&self) -> Option<u64> {
-        self.object.object_id()
-    }
-
-    fn prop_get(
-        &self,
-        name: &TjsString,
-        flags: MemberFlags,
-        objthis: Option<&dyn Dispatch>,
-    ) -> Result<Variant, ObjectError> {
-        self.object.prop_get(name, flags, objthis)
-    }
-
-    fn prop_set(
-        &self,
-        name: &TjsString,
-        flags: MemberFlags,
-        value: &Variant,
-        objthis: Option<&dyn Dispatch>,
-    ) -> Result<(), ObjectError> {
-        self.object.prop_set(name, flags, value, objthis)
-    }
-
-    fn prop_set_through(
-        &self,
-        name: &TjsString,
-        flags: MemberFlags,
-        value: &Variant,
-        objthis: Option<&dyn Dispatch>,
-    ) -> Result<Option<Closure>, ObjectError> {
-        self.object
-            .prop_set_through_with(Some(self.site), name, flags, value, objthis)
-    }
-
-    fn delete_member(
-        &self,
-        name: &TjsString,
-        flags: MemberFlags,
-        objthis: Option<&dyn Dispatch>,
-    ) -> Result<(), ObjectError> {
-        self.object.delete_member(name, flags, objthis)
-    }
-
-    fn enum_members(
-        &self,
-        flags: MemberFlags,
-        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
-    ) -> Result<(), ObjectError> {
-        self.object.enum_members(flags, callback)
-    }
-
-    fn is_instance_of(
-        &self,
-        class: &TjsString,
-        objthis: Option<&dyn Dispatch>,
-    ) -> Result<bool, ObjectError> {
-        self.object.is_instance_of(class, objthis)
-    }
-
-    fn class_names(&self) -> Vec<TjsString> {
-        self.object.class_names()
-    }
-
-    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
-        self.object.add_class_name(name)
-    }
-
-    fn is_valid(&self) -> bool {
-        self.object.is_valid()
-    }
-
-    fn invalidate(&self) -> bool {
-        self.object.invalidate()
-    }
-
-    fn context(&self) -> Option<&crate::vm::runtime::exec::ContextObject> {
-        self.object.context()
     }
 }
 
@@ -851,7 +768,7 @@ fn index_of(name: MemberName<'_>) -> Result<Option<i64>, Unwind> {
 /// diversion asks the name for its text, which an object refuses.
 fn diversion_name(name: MemberName<'_>) -> Result<Cow<'_, TjsString>, Unwind> {
     match name {
-        MemberName::Empty(text) => Ok(Cow::Borrowed(text)),
+        MemberName::Text(text) | MemberName::Empty(text) => Ok(Cow::Borrowed(text)),
         MemberName::Value(Variant::String(text)) => Ok(Cow::Borrowed(text)),
         MemberName::Value(value @ (Variant::Integer(_) | Variant::Real(_))) => text_of(value),
         MemberName::Value(value) => Err(throw::conversion_refused("string", value)),
@@ -867,6 +784,8 @@ fn diversion_name(name: MemberName<'_>) -> Result<Cow<'_, TjsString>, Unwind> {
 /// instruction that names no member at all reaches for the empty name.
 #[derive(Clone, Copy)]
 enum MemberName<'a> {
+    /// A name the constant area already holds as text.
+    Text(&'a TjsString),
     /// The value the instruction names the member with.
     Value(&'a Variant),
     /// No member is named: the empty name.
@@ -874,12 +793,22 @@ enum MemberName<'a> {
 }
 
 impl<'a> MemberName<'a> {
-    /// The value the instruction names the member with, or none when it names
-    /// no member at all.
+    /// The value the instruction names the member with, or none when the name
+    /// is already text or names no member at all.
     fn value(self) -> Option<&'a Variant> {
         match self {
+            Self::Text(_) | Self::Empty(_) => None,
             Self::Value(value) => Some(value),
-            Self::Empty(_) => None,
+        }
+    }
+
+    /// The name as text, when it is one: a constant's or an empty name is read
+    /// where it lies, and a text in a register is read from the value.
+    fn text_ref(self) -> Option<&'a TjsString> {
+        match self {
+            Self::Text(text) | Self::Empty(text) => Some(text),
+            Self::Value(Variant::String(text)) => Some(text),
+            Self::Value(_) => None,
         }
     }
 
@@ -887,8 +816,8 @@ impl<'a> MemberName<'a> {
     /// value needs.
     fn text(self) -> Result<Cow<'a, TjsString>, Unwind> {
         match self {
+            Self::Text(text) | Self::Empty(text) => Ok(Cow::Borrowed(text)),
             Self::Value(value) => text_of(value),
-            Self::Empty(text) => Ok(Cow::Borrowed(text)),
         }
     }
 }
@@ -902,7 +831,12 @@ fn name_of<'a>(
     name: &Name,
 ) -> MemberName<'a> {
     match name {
-        Name::Constant(index) => MemberName::Value(code.value(*index)),
+        // the name a direct instruction names is in the constant area as
+        // text: it was built when the block was compiled, not when it runs
+        Name::Constant(index) => match code.value(*index) {
+            Variant::String(text) => MemberName::Text(text),
+            value => MemberName::Value(value),
+        },
         Name::Register(slot) => MemberName::Value(frame.slot(*slot)),
         Name::None => MemberName::Empty(machine.empty_name()),
     }
@@ -1021,9 +955,10 @@ pub(super) fn surface_fault(fault: MemberFault, name: &TjsString) -> Unwind {
 /// message names the name. The null member name is not a name a value could
 /// hold: a value that declares no default member is not a function, which the
 /// language reports as its own type failure rather than as a name it could not
-/// find. Every other refusal is the surface's own, and a surface that reports
-/// the engine's message travels with that message, which is the text a script
-/// reads.
+/// find. A surface that refuses the operation on a name it does hold is the
+/// same type failure. Every other refusal is the surface's own, and a surface
+/// that reports the engine's message travels with that message, which is the
+/// text a script reads.
 #[cold]
 #[inline(never)]
 fn member_fault(error: ObjectError, name: &TjsString) -> Unwind {
@@ -1031,7 +966,7 @@ fn member_fault(error: ObjectError, name: &TjsString) -> Unwind {
         ObjectError::MemberNotFound | ObjectError::MemberMustExist => {
             Unwind::raised(Raise::MemberNotFound).with_text(name.clone())
         }
-        ObjectError::InvalidType => Unwind::raised(Raise::NotCallable),
+        ObjectError::InvalidType | ObjectError::CallNotServed => Unwind::raised(Raise::NotCallable),
         other => Unwind::from(other),
     }
 }
@@ -1259,6 +1194,7 @@ mod tests {
                 &name,
                 MemberFlags::ENSURE,
                 &integer(7),
+                None,
                 None
             ),
             Err(MemberFault::Surface(ObjectError::InvalidType))
@@ -1281,7 +1217,7 @@ mod tests {
 
         let engine = Tjs2Engine::new().expect("the Rust engine starts");
         let rust = engine
-            .exec_script_rust(script, "compound_member")
+            .exec_script(script, "compound_member")
             .map_err(|error| error.to_string());
         assert_eq!(rust, compiled, "the Rust executor's live answer");
     }

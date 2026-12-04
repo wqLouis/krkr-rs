@@ -4,8 +4,8 @@
 //!
 //! * `NCB_ATTACH_CLASS(StoragesFstat, Storages)` extends the core `Storages`
 //!   class with file-statistics, directory, copy/move/delete and path helpers;
-//! * `NCB_REGISTER_CLASS(TemporaryFiles)` registers a small instance class
-//!   whose `entry` / `entryFolder` members validate a temporary file/folder.
+//! * `TemporaryFiles` is a small instance class built by the Rust member
+//!   table, whose `entry` / `entryFolder` members validate a file/folder.
 //!
 //! Every member of the reference attach list is registered here. The Rust
 //! port attaches the `Storages` members as **static** members (the same shape
@@ -46,9 +46,8 @@
 //!
 //! # Instance state
 //!
-//! `TemporaryFiles` follows the reference's implementation (which validates
-//! but does not record entries): its native payload is a unit value. The
-//! reference's `~TemporaryFiles` has nothing to release either.
+//! `TemporaryFiles` validates names without recording them, so each object's
+//! payload is a unit value held by the Rust member table.
 #![allow(unsafe_code)]
 
 use super::md5::md5_hex;
@@ -56,15 +55,19 @@ use super::md5::md5_hex;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::engine_api::{Location, Storage, normalize_in_archive_name};
 use api::error::FsError;
 use api::fs::{FsPath, OpenMode};
+use tjs::native_seam::{self, MemberFn, NativeInstance};
+use tjs::vm::runtime::object::Dispatch;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeMethodDef,
-    NativePropertyDef, NativeStaticMembers, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue,
-    VAL_OBJECT, VAL_RETAINED, Value,
+    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, ObjectError, RetainedValue,
+    Tjs2Engine, Tjs2ValueId, TjsValue, VAL_OBJECT, VAL_RETAINED, Value,
 };
 
 use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
@@ -1770,29 +1773,162 @@ extern "C" fn storages_current_path_set(
 // `TemporaryFiles` instance class
 // ---------------------------------------------------------------------------
 
-/// Payload for [`TemporaryFiles`]. The reference class validates but records
-/// no entries, so this is a unit value.
+/// The payload a `TemporaryFiles` object carries. Validation reads the
+/// argument and the attached storage, so no names are recorded here.
 struct TemporaryFilesInst;
 
-/// `new TemporaryFiles()` — reference `Constructor()`.
+/// The text a validator argument has in the compiled member's string form.
+fn variant_as_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
+    }
+}
+
+/// A native failure with the text its member raises.
+fn temporary_files_error(method: &str, text: &str) -> ObjectError {
+    ObjectError::Engine(TjsString::from(format!("TemporaryFiles.{method}: {text}")))
+}
+
+/// One validator, reachable on an instance and on a receiver that inherited
+/// the class through a script subclass.
+fn temporary_files_member(engine: *mut c_void, method: &'static str, folder: bool) -> MemberFn {
+    let class_call: Rc<native_seam::StaticFn> = Rc::new(move |_class, arguments, _objthis| {
+        temporary_files_check(engine, method, folder, arguments)
+    });
+    let payload_call: Rc<native_seam::InstanceFn> =
+        Rc::new(move |_payload, arguments, _objthis| {
+            temporary_files_check(engine, method, folder, arguments)
+        });
+    MemberFn::Both(class_call, payload_call)
+}
+
+/// The one class object and member table this class publishes.
+fn temporary_files_class(engine: *mut c_void) -> Rc<tjs::NativeClass> {
+    let class = tjs::NativeClass::new(
+        "TemporaryFiles",
+        Rc::new(()),
+        vec![
+            ("entry", temporary_files_member(engine, "entry", false)),
+            (
+                "entryFolder",
+                temporary_files_member(engine, "entryFolder", true),
+            ),
+            ("finalize", native_seam::finalizer()),
+        ],
+        Some(Rc::new(|class, _arguments| {
+            let instance = NativeInstance::new(class, "TemporaryFiles", TemporaryFilesInst);
+            let receiver: Rc<dyn Dispatch> = instance;
+            native_seam::class_named_constructor(class, &receiver, |_arguments| {
+                Ok(TemporaryFilesInst)
+            })?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance = NativeInstance::new(class, "TemporaryFiles", TemporaryFilesInst);
+        let native: Rc<dyn native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
+}
+
+/// Both validators' body: true for an existing readable regular file or an
+/// existing directory, without changing the attached storage.
+fn temporary_files_check_name(
+    engine: *mut c_void,
+    folder: bool,
+    name: &str,
+) -> Result<bool, String> {
+    let Some(resolved) = resolve(engine) else {
+        return Err("compat context is not bound".to_string());
+    };
+    let ctx = resolved.ctx();
+    // SAFETY: only succeeds for the installed, live binding.
+    let services = unsafe { ctx.services() };
+    let Some(storage) = services.storage() else {
+        return Err("no storage attached".to_string());
+    };
+    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
+    let storage = unsafe { &*storage };
+    let Ok(path) = local_path(storage, name) else {
+        return Ok(false);
+    };
+    let file_system = host_file_system();
+    if !fs::exists(&file_system, &FsPath::host(&path)) {
+        return Ok(false);
+    }
+    Ok(if folder {
+        is_existing_dir(&file_system, &path)
+    } else {
+        is_existing_file(&file_system, &path)
+            && fs::open(&file_system, &FsPath::host(&path), OpenMode::Read).is_ok()
+    })
+}
+
+/// The member-table validator's argument and result marshalling.
+fn temporary_files_check(
+    engine: *mut c_void,
+    method: &str,
+    folder: bool,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(name) = arguments.first() else {
+        return Err(ObjectError::Engine(TjsString::from(format!(
+            "TemporaryFiles.{method} requires 1 argument"
+        ))));
+    };
+    temporary_files_check_name(engine, folder, &variant_as_string(name))
+        .map(|valid| Variant::Integer(i64::from(valid)))
+        .map_err(|text| temporary_files_error(method, &text))
+}
+
+/// One validator reached through a native callback.
+fn temporary_files_abi_check(
+    engine: *mut c_void,
+    method: &str,
+    folder: bool,
+    argc: c_int,
+    argv: *const Value,
+    out: *mut Value,
+    out_error: *mut *mut c_char,
+) -> c_int {
+    // SAFETY: the callback hands `argc` valid `Value` entries in `argv`.
+    let arguments = unsafe { args(argv, argc) };
+    let Some(name) = arguments.first() else {
+        return report_error(
+            out_error,
+            &format!("TemporaryFiles.{method} requires 1 argument"),
+        );
+    };
+    match temporary_files_check_name(engine, folder, &value_as_string(name)) {
+        Ok(valid) => {
+            set_bool(out, valid);
+            0
+        }
+        Err(text) => report_error(out_error, &format!("TemporaryFiles.{method}: {text}")),
+    }
+}
+
+/// Allocates the payload of an engine-owned `TemporaryFiles` object.
 extern "C" fn temporary_files_create(_engine: *mut c_void) -> *mut c_void {
     Box::into_raw(Box::new(TemporaryFilesInst)) as *mut c_void
 }
 
-/// Reference `~TemporaryFiles`: nothing to release.
+/// Releases the payload of an engine-owned `TemporaryFiles` object.
 extern "C" fn temporary_files_destroy(_engine: *mut c_void, instance: *mut c_void) {
     if instance.is_null() {
         return;
     }
-    // SAFETY: `instance` came from `temporary_files_create` and is freed once.
+    // SAFETY: the instance came from `temporary_files_create` and is freed once.
     drop(unsafe { Box::from_raw(instance as *mut TemporaryFilesInst) });
 }
 
-/// `TemporaryFiles.TemporaryFiles()` — the reference `Constructor()`.
-///
-/// Registering the class-name member is what lets a script subclass reach the
-/// native instance through `super.TemporaryFiles()`; the ABI installs the
-/// constructor dispatch only for a class-named method.
+/// The class-named constructor a subclass reaches as `super.TemporaryFiles()`.
 extern "C" fn temporary_files_ctor(
     engine: *mut c_void,
     _instance: *mut c_void,
@@ -1809,8 +1945,7 @@ extern "C" fn temporary_files_ctor(
     0
 }
 
-/// `TemporaryFiles.entry(filename)` — true for an existing readable regular
-/// file.
+/// The engine-owned class object's file validator.
 extern "C" fn temporary_files_entry(
     engine: *mut c_void,
     _instance: *mut c_void,
@@ -1820,17 +1955,10 @@ extern "C" fn temporary_files_entry(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let valid = temporary_files_check(engine, argc, argv, out_error, "entry", false);
-    match valid {
-        Ok(valid) => {
-            set_bool(out, valid);
-            0
-        }
-        Err(code) => code,
-    }
+    temporary_files_abi_check(engine, "entry", false, argc, argv, out, out_error)
 }
 
-/// `TemporaryFiles.entryFolder(foldername)` — true for an existing directory.
+/// The engine-owned class object's folder validator.
 extern "C" fn temporary_files_entry_folder(
     engine: *mut c_void,
     _instance: *mut c_void,
@@ -1840,63 +1968,7 @@ extern "C" fn temporary_files_entry_folder(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let valid = temporary_files_check(engine, argc, argv, out_error, "entryFolder", true);
-    match valid {
-        Ok(valid) => {
-            set_bool(out, valid);
-            0
-        }
-        Err(code) => code,
-    }
-}
-
-/// Shared body of the two `TemporaryFiles` validators.
-fn temporary_files_check(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out_error: *mut *mut c_char,
-    method: &str,
-    folder: bool,
-) -> Result<bool, c_int> {
-    let Some(resolved) = resolve(engine) else {
-        return Err(report_error(
-            out_error,
-            &format!("TemporaryFiles.{method}: compat context is not bound"),
-        ));
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let Some(storage) = services.storage() else {
-        return Err(report_error(
-            out_error,
-            &format!("TemporaryFiles.{method}: no storage attached"),
-        ));
-    };
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return Err(report_error(
-            out_error,
-            &format!("TemporaryFiles.{method} requires 1 argument"),
-        ));
-    };
-    let name = value_as_string(name);
-    let Ok(path) = local_path(storage, &name) else {
-        return Ok(false);
-    };
-    let file_system = host_file_system();
-    if !fs::exists(&file_system, &FsPath::host(&path)) {
-        return Ok(false);
-    }
-    if folder {
-        return Ok(is_existing_dir(&file_system, &path));
-    }
-    Ok(is_existing_file(&file_system, &path)
-        && fs::open(&file_system, &FsPath::host(&path), OpenMode::Read).is_ok())
+    temporary_files_abi_check(engine, "entryFolder", true, argc, argv, out, out_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,142 +1977,19 @@ fn temporary_files_check(
 
 /// Register the plugin's native surface on the VM.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    // SAFETY: `ctx` is only created for a bound, live engine.
-    ScriptScope::new(unsafe { ctx.engine() }, ctx)
-        .run(FILE_ATTRIBUTE_PRE_SCRIPT, "fstat", ScriptOptions::default())
-        .map_err(|error| {
-            CompatError::Register(format!(
-                "fstat: could not install FILE_ATTRIBUTE_* globals: {error}"
-            ))
-        })?;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    unsafe { ctx.engine() }
+        .register_rust_class(temporary_files_class(engine))
+        .map_err(CompatError::Register)?;
 
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Storages",
-        methods: vec![
-            NativeMethodDef {
-                name: "clearStorageCaches",
-                f: storages_clear_storage_caches,
-            },
-            NativeMethodDef {
-                name: "fstat",
-                f: storages_fstat,
-            },
-            NativeMethodDef {
-                name: "getTime",
-                f: storages_get_time,
-            },
-            NativeMethodDef {
-                name: "setTime",
-                f: storages_set_time,
-            },
-            NativeMethodDef {
-                name: "getLastModifiedFileTime",
-                f: storages_get_last_modified_file_time,
-            },
-            NativeMethodDef {
-                name: "setLastModifiedFileTime",
-                f: storages_set_last_modified_file_time,
-            },
-            NativeMethodDef {
-                name: "exportFile",
-                f: storages_export_file,
-            },
-            NativeMethodDef {
-                name: "deleteFile",
-                f: storages_delete_file,
-            },
-            NativeMethodDef {
-                name: "truncateFile",
-                f: storages_truncate_file,
-            },
-            NativeMethodDef {
-                name: "moveFile",
-                f: storages_move_file,
-            },
-            NativeMethodDef {
-                name: "dirlist",
-                f: storages_dirlist,
-            },
-            NativeMethodDef {
-                name: "dirlistEx",
-                f: storages_dirlist_ex,
-            },
-            NativeMethodDef {
-                name: "dirtree",
-                f: storages_dirtree,
-            },
-            NativeMethodDef {
-                name: "removeDirectory",
-                f: storages_remove_directory,
-            },
-            NativeMethodDef {
-                name: "createDirectory",
-                f: storages_create_directory,
-            },
-            NativeMethodDef {
-                name: "createDirectoryNoNormalize",
-                f: storages_create_directory_no_normalize,
-            },
-            NativeMethodDef {
-                name: "changeDirectory",
-                f: storages_change_directory,
-            },
-            NativeMethodDef {
-                name: "setFileAttributes",
-                f: storages_set_file_attributes,
-            },
-            NativeMethodDef {
-                name: "resetFileAttributes",
-                f: storages_reset_file_attributes,
-            },
-            NativeMethodDef {
-                name: "getFileAttributes",
-                f: storages_get_file_attributes,
-            },
-            NativeMethodDef {
-                name: "selectDirectory",
-                f: storages_select_directory,
-            },
-            NativeMethodDef {
-                name: "isExistentDirectory",
-                f: storages_is_existent_directory,
-            },
-            NativeMethodDef {
-                name: "copyFile",
-                f: storages_copy_file,
-            },
-            NativeMethodDef {
-                name: "copyFileNoNormalize",
-                f: storages_copy_file_no_normalize,
-            },
-            NativeMethodDef {
-                name: "isExistentStorageNoSearchNoNormalize",
-                f: storages_is_existent_storage_no_search_no_normalize,
-            },
-            NativeMethodDef {
-                name: "getDisplayName",
-                f: storages_get_display_name,
-            },
-            NativeMethodDef {
-                name: "getMD5HashString",
-                f: storages_get_md5_hash_string,
-            },
-            NativeMethodDef {
-                name: "searchPath",
-                f: storages_search_path,
-            },
-            NativeMethodDef {
-                name: "getTemporaryName",
-                f: storages_get_temporary_name,
-            },
-        ],
-        properties: vec![NativePropertyDef {
-            name: "currentPath",
-            get: Some(storages_current_path_get),
-            set: Some(storages_current_path_set),
-        }],
-    })?;
-
+    // The engine reads a class from its own global, where a subclass's
+    // `super.TemporaryFiles()` resolves the class-named member on the base
+    // class object. Publishing that member here makes it a callable that runs
+    // base construction; the member table registered above keeps the
+    // instance-side constructor for scripts driven by the Rust executor. Both
+    // surfaces reach the same validators.
     ctx.register_instance(&NativeInstanceBuilder {
         name: "TemporaryFiles",
         create: temporary_files_create,
@@ -2061,7 +2010,89 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
             },
         ],
         properties: vec![],
-    })
+    })?;
+
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    ScriptScope::new(unsafe { ctx.engine() }, ctx)
+        .run(FILE_ATTRIBUTE_PRE_SCRIPT, "fstat", ScriptOptions::default())
+        .map_err(|error| {
+            CompatError::Register(format!(
+                "fstat: could not install FILE_ATTRIBUTE_* globals: {error}"
+            ))
+        })?;
+
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let globals = unsafe { ctx.services() }.script_globals();
+    let storages_methods: [(&'static str, tjs::NativeMethodFn); 29] = [
+        ("clearStorageCaches", storages_clear_storage_caches),
+        ("fstat", storages_fstat),
+        ("getTime", storages_get_time),
+        ("setTime", storages_set_time),
+        (
+            "getLastModifiedFileTime",
+            storages_get_last_modified_file_time,
+        ),
+        (
+            "setLastModifiedFileTime",
+            storages_set_last_modified_file_time,
+        ),
+        ("exportFile", storages_export_file),
+        ("deleteFile", storages_delete_file),
+        ("truncateFile", storages_truncate_file),
+        ("moveFile", storages_move_file),
+        ("dirlist", storages_dirlist),
+        ("dirlistEx", storages_dirlist_ex),
+        ("dirtree", storages_dirtree),
+        ("removeDirectory", storages_remove_directory),
+        ("createDirectory", storages_create_directory),
+        (
+            "createDirectoryNoNormalize",
+            storages_create_directory_no_normalize,
+        ),
+        ("changeDirectory", storages_change_directory),
+        ("setFileAttributes", storages_set_file_attributes),
+        ("resetFileAttributes", storages_reset_file_attributes),
+        ("getFileAttributes", storages_get_file_attributes),
+        ("selectDirectory", storages_select_directory),
+        ("isExistentDirectory", storages_is_existent_directory),
+        ("copyFile", storages_copy_file),
+        ("copyFileNoNormalize", storages_copy_file_no_normalize),
+        (
+            "isExistentStorageNoSearchNoNormalize",
+            storages_is_existent_storage_no_search_no_normalize,
+        ),
+        ("getDisplayName", storages_get_display_name),
+        ("getMD5HashString", storages_get_md5_hash_string),
+        ("searchPath", storages_search_path),
+        ("getTemporaryName", storages_get_temporary_name),
+    ];
+    for (name, f) in storages_methods {
+        tjs::vm::runtime::natives::registry::add_member(
+            &globals,
+            "Storages",
+            name,
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                crate::native_util::invoke_static_c_abi(engine, f, arguments)
+            }),
+        )
+        .map_err(|error| CompatError::Register(format!("fstat: Storages.{name}: {error}")))?;
+    }
+    tjs::vm::runtime::natives::registry::add_member(
+        &globals,
+        "Storages",
+        "currentPath",
+        native_seam::class_property(
+            move || crate::native_util::invoke_static_get_c_abi(engine, storages_current_path_get),
+            Some(move |value: &Variant| {
+                crate::native_util::invoke_static_set_c_abi(
+                    engine,
+                    storages_current_path_set,
+                    value,
+                )
+            }),
+        ),
+    )
+    .map_err(|error| CompatError::Register(format!("fstat: Storages.currentPath: {error}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -2160,9 +2191,11 @@ mod tests {
                 .expect("set mtime");
         }
 
+        /// Evaluate an expression through the engine's own script entry, on
+        /// the same grounds as [`Harness::run`].
         fn eval(&self, expression: &str) -> TjsValue {
             self.engine
-                .eval(expression, "fstat-unit")
+                .exec_script(&format!("return ({expression});"), "fstat-unit")
                 .unwrap_or_else(|error| panic!("eval {expression:?} failed: {error}"))
         }
 
@@ -2174,6 +2207,13 @@ mod tests {
             }
         }
 
+        /// Run a script through the engine's own script entry.
+        ///
+        /// This is the entry the engine and every game use. The compiled entry
+        /// cannot be evidence for a class's surface: it reads the engine's
+        /// publication of a Rust-authored class, which is a callable and answers
+        /// no members — `typeof Storages.dirlist` there is `undefined` even
+        /// though the class table holds it.
         fn run(&self, script: &str) {
             self.engine
                 .exec_script(script, "fstat-unit")

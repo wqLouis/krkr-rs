@@ -549,6 +549,85 @@ pub enum Op {
         /// The instruction index the flag's falsity jumps to.
         target: usize,
     },
+    /// `%tmp = %src`, `%tmp op= %rhs`, `%out = %tmp` as one instruction for the
+    /// hot arithmetic operators.
+    CopyOpCopy {
+        /// The temporary register written first.
+        tmp: Slot,
+        /// The final destination register.
+        out: Slot,
+        /// The left operand register.
+        source: Slot,
+        /// The operator (`Add`, `Sub`, `Mul`, or `Mod`).
+        operator: Operator,
+        /// The right operand register.
+        operand: Slot,
+    },
+    /// `%c = #v`, `%dst = %src`, `%dst op= %c` as one instruction.
+    ConstCopyOp {
+        /// The register the constant is stored in.
+        const_dst: Slot,
+        /// The constant-area index.
+        value: u32,
+        /// The result register.
+        dst: Slot,
+        /// The left operand register.
+        source: Slot,
+        /// The operator (`Add`, `Sub`, `Mul`, or `Mod`).
+        operator: Operator,
+    },
+    /// `%c = #v`, `%tmp = %src`, `%tmp op= %c`, `%out = %tmp` as one instruction.
+    ConstCopyOpCopy {
+        /// The register the constant is stored in.
+        const_dst: Slot,
+        /// The constant-area index.
+        value: u32,
+        /// The temporary register.
+        tmp: Slot,
+        /// The final destination register.
+        out: Slot,
+        /// The left operand register.
+        source: Slot,
+        /// The operator (`Add` or `Sub`).
+        operator: Operator,
+    },
+    /// `%dst = #v`, `%dst += %src`, `%out = %dst` as one instruction.
+    ConstAddCopy {
+        /// The register holding the constant and intermediate sum.
+        dst: Slot,
+        /// The constant-area index.
+        value: u32,
+        /// The right operand register.
+        source: Slot,
+        /// The final destination register.
+        out: Slot,
+    },
+    /// `%d = #v`, a comparison (`<`, `>`, `==`) with optional flag inversion,
+    /// and a conditional jump as one instruction.
+    ConstCmpJump {
+        /// Packed comparison mode (`kind | invert<<2 | jump_on<<3 | const_is_left<<4`).
+        mode: u8,
+        /// The register the constant is stored in.
+        dst: Slot,
+        /// The constant-area index.
+        value: u32,
+        /// The non-constant register operand.
+        other: Slot,
+        /// The instruction index the jump lands on.
+        target: usize,
+    },
+    /// A comparison (`<`, `>`, `==`) with optional flag inversion and a
+    /// conditional jump as one instruction.
+    CmpJump {
+        /// Packed comparison mode (`kind | invert<<2 | jump_on<<3`).
+        mode: u8,
+        /// The left operand.
+        left: Slot,
+        /// The right operand.
+        right: Slot,
+        /// The instruction index the jump lands on.
+        target: usize,
+    },
 }
 
 impl Op {
@@ -565,7 +644,9 @@ impl Op {
             | Self::LessJumpIfNotFlag { target, .. }
             | Self::StepRegJump { target, .. }
             | Self::FlagJumpIfNotFlag { target, .. }
-            | Self::ConstLessJumpIfNotFlag { target, .. } => Some(*target),
+            | Self::ConstLessJumpIfNotFlag { target, .. }
+            | Self::ConstCmpJump { target, .. }
+            | Self::CmpJump { target, .. } => Some(*target),
             Self::Enter(entry) => Some(entry.target),
             _ => None,
         }
@@ -580,7 +661,9 @@ impl Op {
             | Self::LessJumpIfNotFlag { target, .. }
             | Self::StepRegJump { target, .. }
             | Self::FlagJumpIfNotFlag { target, .. }
-            | Self::ConstLessJumpIfNotFlag { target, .. } => *target = map[*target],
+            | Self::ConstLessJumpIfNotFlag { target, .. }
+            | Self::ConstCmpJump { target, .. }
+            | Self::CmpJump { target, .. } => *target = map[*target],
             Self::Enter(entry) => entry.target = map[entry.target],
             _ => {}
         }
@@ -791,6 +874,29 @@ pub mod tag {
         89 FALSITY_JNF      SIZE_FALSITY_JNF       "FalsityJumpIfNotFlag"     5,
         90 TRUTH_JNF_WIDE   SIZE_TRUTH_JNF_WIDE    "TruthJumpIfNotFlagWide"   7,
         91 FALSITY_JNF_WIDE SIZE_FALSITY_JNF_WIDE  "FalsityJumpIfNotFlagWide" 7,
+        // fused three-address arithmetic and copy
+        92 COPY_ADD_COPY    SIZE_COPY_ADD_COPY     "CopyAddCopy"              9,
+        93 COPY_SUB_COPY    SIZE_COPY_SUB_COPY     "CopySubCopy"              9,
+        94 COPY_MUL_COPY    SIZE_COPY_MUL_COPY     "CopyMulCopy"              9,
+        95 COPY_MOD_COPY    SIZE_COPY_MOD_COPY     "CopyModCopy"              9,
+        // fused constant + copy + arithmetic
+        96 CONST_COPY_ADD   SIZE_CONST_COPY_ADD    "ConstCopyAdd"            11,
+        97 CONST_COPY_SUB   SIZE_CONST_COPY_SUB    "ConstCopySub"            11,
+        98 CONST_COPY_MUL   SIZE_CONST_COPY_MUL    "ConstCopyMul"            11,
+        99 CONST_COPY_MOD   SIZE_CONST_COPY_MOD    "ConstCopyMod"            11,
+        // fused constant + copy + add/sub + copy
+        100 CONST_COPY_ADD_COPY SIZE_CONST_COPY_ADD_COPY "ConstCopyAddCopy"  13,
+        101 CONST_COPY_SUB_COPY SIZE_CONST_COPY_SUB_COPY "ConstCopySubCopy"  13,
+        // fused constant + add + copy
+        102 CONST_ADD_COPY  SIZE_CONST_ADD_COPY    "ConstAddCopy"            11,
+        // fused comparison + optional invert + conditional jump
+        103 CONST_CMP_JMP   SIZE_CONST_CMP_JMP     "ConstCmpJump"            12,
+        104 CONST_CMP_JMP_WIDE SIZE_CONST_CMP_JMP_WIDE "ConstCmpJumpWide"    14,
+        105 CMP_JMP         SIZE_CMP_JMP           "CmpJump"                  8,
+        106 CMP_JMP_WIDE    SIZE_CMP_JMP_WIDE      "CmpJumpWide"             10,
+        // sentinel appended after the last instruction so the dispatch loop
+        // detects stream end without per-instruction slice bounds checks
+        107 END_STREAM      SIZE_END_STREAM        "EndStream"                1,
     ];
 
     // a family's tags are a run whose width is the packing its encoder uses, so
@@ -951,6 +1057,8 @@ pub struct Stream {
     arguments: Vec<Argument>,
     /// Every call of the stream, in one table.
     calls: Vec<Call>,
+    /// Inline call-site caches, one per entry in [`Self::calls`].
+    call_sites: Vec<super::call::CallSite>,
     /// Every member read's or write's site, in one table.
     sites: Vec<MemberSite>,
     /// The word of the code area each instruction was decoded from, in order.
@@ -960,9 +1068,21 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// The encoded instructions, in the order they run.
+    /// The encoded instructions, in the order they run (without the trailing
+    /// end-of-stream sentinel).
     #[inline]
     pub fn bytes(&self) -> &[u8] {
+        if self.bytes.is_empty() {
+            &[]
+        } else {
+            &self.bytes[..self.bytes.len() - 1]
+        }
+    }
+
+    /// The encoded instructions with the trailing [`tag::END_STREAM`] sentinel
+    /// byte included, for the dispatch loop.
+    #[inline]
+    pub(super) fn raw_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
@@ -1000,6 +1120,7 @@ impl Stream {
     }
 
     /// The entries of one argument list.
+    #[inline(always)]
     pub fn entries(&self, start: u32, count: u32) -> Result<&[Argument], Fault> {
         let start = start as usize;
         let end = start
@@ -1011,10 +1132,17 @@ impl Stream {
     }
 
     /// The call an instruction names.
+    #[inline(always)]
     pub fn call(&self, index: u16) -> Result<&Call, Fault> {
         self.calls
             .get(usize::from(index))
             .ok_or(Fault::Broken("a call instruction names no call"))
+    }
+
+    /// The inline call site for the call instruction at `index`.
+    #[inline(always)]
+    pub(super) fn call_site(&self, index: u16) -> &super::call::CallSite {
+        &self.call_sites[usize::from(index)]
     }
 
     /// The member site of the read or write instruction at `index`.
@@ -1185,7 +1313,11 @@ impl Stream {
                 out[jump.operand..jump.operand + 2].copy_from_slice(&distance.to_le_bytes());
             }
         }
+        if !out.is_empty() {
+            out.push(tag::END_STREAM);
+        }
         self.bytes = out;
+        self.call_sites = vec![super::call::CallSite::default(); calls.len()];
         self.calls = calls;
         self.sites = sites;
         Ok(offsets)
@@ -1571,13 +1703,29 @@ fn fused(planned: Vec<Planned>) -> (Vec<Planned>, Vec<usize>) {
     let mut cursor = 0;
     while cursor < planned.len() {
         let first = planned[cursor];
-        let third = match planned.get(cursor + 2) {
-            Some(next) if !targeted[cursor + 2] => Some(&next.op),
+        let next1 = match planned.get(cursor + 1) {
+            Some(next) if !targeted[cursor + 1] => Some(&next.op),
             _ => None,
         };
-        let run = match planned.get(cursor + 1) {
-            Some(next) if !targeted[cursor + 1] => fused_run(&first.op, &next.op, third),
-            _ => None,
+        let next2 = if next1.is_some() {
+            match planned.get(cursor + 2) {
+                Some(next) if !targeted[cursor + 2] => Some(&next.op),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let next3 = if next2.is_some() {
+            match planned.get(cursor + 3) {
+                Some(next) if !targeted[cursor + 3] => Some(&next.op),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let run = match next1 {
+            Some(second) => fused_run(&first.op, second, next2, next3),
+            None => None,
         };
         match run {
             Some((op, width)) => {
@@ -1600,9 +1748,318 @@ fn fused(planned: Vec<Planned>) -> (Vec<Planned>, Vec<usize>) {
     (out, map)
 }
 
-/// The one instruction a run of two or three instructions becomes, when the run
+/// Packed comparison kind bits for [`Op::ConstCmpJump`] and [`Op::CmpJump`].
+fn cmp_kind(op: &Op) -> Option<(u8, Slot, Slot)> {
+    match *op {
+        Op::Less { left, right } => Some((0, left, right)),
+        Op::Greater { left, right } => Some((1, left, right)),
+        Op::Equal { left, right } => Some((2, left, right)),
+        _ => None,
+    }
+}
+
+/// Conditional jump target and `jump_on` bit (`false` for `JNF`, `true` for `JF`).
+fn cond_jump(op: &Op) -> Option<(bool, usize)> {
+    match *op {
+        Op::JumpIfNotFlag { target } => Some((false, target)),
+        Op::JumpIfFlag { target } => Some((true, target)),
+        _ => None,
+    }
+}
+
+/// Whether `operator` is one of the four hot arithmetic operators with
+/// dedicated fused tags.
+fn is_hot_arith(operator: Operator) -> bool {
+    matches!(
+        operator,
+        Operator::Add | Operator::Sub | Operator::Mul | Operator::Mod
+    )
+}
+
+/// The one instruction a run of two to four instructions becomes, when the run
 /// is one the encoding carries, and how many instructions the run consumes.
-fn fused_run(first: &Op, second: &Op, third: Option<&Op>) -> Option<(Op, usize)> {
+fn fused_run(
+    first: &Op,
+    second: &Op,
+    third: Option<&Op>,
+    fourth: Option<&Op>,
+) -> Option<(Op, usize)> {
+    // 4-instruction patterns first
+    if let (Some(third), Some(fourth)) = (third, fourth) {
+        // `Copy(tmp, src); Const(c, v); Add/Sub(tmp, c); Copy(out, tmp)`
+        if let (
+            Op::Copy { dst: tmp, source },
+            Op::Const {
+                dst: const_dst,
+                value,
+            },
+            Op::OperateReg {
+                operator,
+                target,
+                source: operand,
+            },
+            Op::Copy {
+                dst: out,
+                source: copied,
+            },
+        ) = (first, second, third, fourth)
+            && matches!(operator, Operator::Add | Operator::Sub)
+            && tmp == target
+            && const_dst == operand
+            && tmp == copied
+            && const_dst != source
+            && const_dst != tmp
+            && const_dst != out
+            && tmp != source
+        {
+            return Some((
+                Op::ConstCopyOpCopy {
+                    const_dst: *const_dst,
+                    value: *value,
+                    tmp: *tmp,
+                    out: *out,
+                    source: *source,
+                    operator: *operator,
+                },
+                4,
+            ));
+        }
+        // `Const(c, v); Copy(tmp, src); Add/Sub(tmp, c); Copy(out, tmp)`
+        if let (
+            Op::Const {
+                dst: const_dst,
+                value,
+            },
+            Op::Copy { dst: tmp, source },
+            Op::OperateReg {
+                operator,
+                target,
+                source: operand,
+            },
+            Op::Copy {
+                dst: out,
+                source: copied,
+            },
+        ) = (first, second, third, fourth)
+            && matches!(operator, Operator::Add | Operator::Sub)
+            && tmp == target
+            && const_dst == operand
+            && tmp == copied
+            && const_dst != source
+            && const_dst != tmp
+            && const_dst != out
+            && tmp != source
+        {
+            return Some((
+                Op::ConstCopyOpCopy {
+                    const_dst: *const_dst,
+                    value: *value,
+                    tmp: *tmp,
+                    out: *out,
+                    source: *source,
+                    operator: *operator,
+                },
+                4,
+            ));
+        }
+        // `Const(dst, v); Cmp(l, r); NotFlag; JNF/JF(target)`
+        if let Op::Const { dst, value } = first
+            && let Some((kind, left, right)) = cmp_kind(second)
+            && matches!(third, Op::NotFlag)
+            && let Some((jump_on, target)) = cond_jump(fourth)
+            && (*dst == left || *dst == right)
+            && left != right
+        {
+            let const_is_left = *dst == left;
+            let other = if const_is_left { right } else { left };
+            let mode = kind | (1 << 2) | (u8::from(jump_on) << 3) | (u8::from(const_is_left) << 4);
+            return Some((
+                Op::ConstCmpJump {
+                    mode,
+                    dst: *dst,
+                    value: *value,
+                    other,
+                    target,
+                },
+                4,
+            ));
+        }
+    }
+
+    // 3-instruction patterns
+    if let Some(third) = third {
+        // `Copy(dst, src); Const(c, v); Add/Sub/Mul/Mod(dst, c)`
+        if let (
+            Op::Copy { dst, source },
+            Op::Const {
+                dst: const_dst,
+                value,
+            },
+            Op::OperateReg {
+                operator,
+                target,
+                source: operand,
+            },
+        ) = (first, second, third)
+            && is_hot_arith(*operator)
+            && dst == target
+            && const_dst == operand
+            && const_dst != source
+            && const_dst != dst
+            && dst != source
+        {
+            return Some((
+                Op::ConstCopyOp {
+                    const_dst: *const_dst,
+                    value: *value,
+                    dst: *dst,
+                    source: *source,
+                    operator: *operator,
+                },
+                3,
+            ));
+        }
+        // `Const(c, v); Copy(dst, src); Add/Sub/Mul/Mod(dst, c)`
+        if let (
+            Op::Const {
+                dst: const_dst,
+                value,
+            },
+            Op::Copy { dst, source },
+            Op::OperateReg {
+                operator,
+                target,
+                source: operand,
+            },
+        ) = (first, second, third)
+            && is_hot_arith(*operator)
+            && dst == target
+            && const_dst == operand
+            && const_dst != source
+            && const_dst != dst
+            && dst != source
+        {
+            return Some((
+                Op::ConstCopyOp {
+                    const_dst: *const_dst,
+                    value: *value,
+                    dst: *dst,
+                    source: *source,
+                    operator: *operator,
+                },
+                3,
+            ));
+        }
+        // `Const(dst, v); Add(dst, src); Copy(out, dst)`
+        if let (
+            Op::Const { dst, value },
+            Op::OperateReg {
+                operator: Operator::Add,
+                target,
+                source,
+            },
+            Op::Copy {
+                dst: out,
+                source: copied,
+            },
+        ) = (first, second, third)
+            && dst == target
+            && dst == copied
+            && dst != source
+        {
+            return Some((
+                Op::ConstAddCopy {
+                    dst: *dst,
+                    value: *value,
+                    source: *source,
+                    out: *out,
+                },
+                3,
+            ));
+        }
+        // `Copy(tmp, src); Add/Sub/Mul/Mod(tmp, rhs); Copy(out, tmp)`
+        if let (
+            Op::Copy { dst: tmp, source },
+            Op::OperateReg {
+                operator,
+                target,
+                source: operand,
+            },
+            Op::Copy {
+                dst: out,
+                source: copied,
+            },
+        ) = (first, second, third)
+            && is_hot_arith(*operator)
+            && tmp == target
+            && tmp == copied
+            && tmp != source
+            && tmp != operand
+        {
+            return Some((
+                Op::CopyOpCopy {
+                    tmp: *tmp,
+                    out: *out,
+                    source: *source,
+                    operator: *operator,
+                    operand: *operand,
+                },
+                3,
+            ));
+        }
+        // `Const(dst, v); Cmp(l, r); JNF/JF(target)`
+        if let Op::Const { dst, value } = first
+            && let Some((kind, left, right)) = cmp_kind(second)
+            && let Some((jump_on, target)) = cond_jump(third)
+            && (*dst == left || *dst == right)
+        {
+            if kind == 0 && !jump_on {
+                return Some((
+                    Op::ConstLessJumpIfNotFlag {
+                        dst: *dst,
+                        value: *value,
+                        left,
+                        right,
+                        target,
+                    },
+                    3,
+                ));
+            }
+            if left != right {
+                let const_is_left = *dst == left;
+                let other = if const_is_left { right } else { left };
+                let mode = kind | (u8::from(jump_on) << 3) | (u8::from(const_is_left) << 4);
+                return Some((
+                    Op::ConstCmpJump {
+                        mode,
+                        dst: *dst,
+                        value: *value,
+                        other,
+                        target,
+                    },
+                    3,
+                ));
+            }
+        }
+        // `Cmp(l, r); NotFlag; JNF/JF(target)`
+        if let Some((kind, left, right)) = cmp_kind(first)
+            && matches!(second, Op::NotFlag)
+            && let Some((jump_on, target)) = cond_jump(third)
+        {
+            let mode = kind | (1 << 2) | (u8::from(jump_on) << 3);
+            return Some((
+                Op::CmpJump {
+                    mode,
+                    left,
+                    right,
+                    target,
+                },
+                3,
+            ));
+        }
+    }
+
+    // 2-instruction patterns
     match (first, second) {
         // the copy writes the register the operator reads first
         (
@@ -1630,28 +2087,31 @@ fn fused_run(first: &Op, second: &Op, third: Option<&Op>) -> Option<(Op, usize)>
             },
             2,
         )),
-        // the constant is one of the comparison's operands, and the jump reads
-        // the flag the comparison sets when the run is three long
+        (first, second) if cmp_kind(first).is_some() && cond_jump(second).is_some() => {
+            let (kind, left, right) = cmp_kind(first)?;
+            let (jump_on, target) = cond_jump(second)?;
+            let mode = kind | (u8::from(jump_on) << 3);
+            Some((
+                Op::CmpJump {
+                    mode,
+                    left,
+                    right,
+                    target,
+                },
+                2,
+            ))
+        }
+        // the constant is one of the comparison's operands
         (Op::Const { dst, value }, Op::Less { left, right }) if dst == left || dst == right => {
-            let less = Op::ConstLess {
-                dst: *dst,
-                value: *value,
-                left: *left,
-                right: *right,
-            };
-            match third {
-                Some(Op::JumpIfNotFlag { target }) => Some((
-                    Op::ConstLessJumpIfNotFlag {
-                        dst: *dst,
-                        value: *value,
-                        left: *left,
-                        right: *right,
-                        target: *target,
-                    },
-                    3,
-                )),
-                _ => Some((less, 2)),
-            }
+            Some((
+                Op::ConstLess {
+                    dst: *dst,
+                    value: *value,
+                    left: *left,
+                    right: *right,
+                },
+                2,
+            ))
         }
         // the step writes the register, then the jump runs with no condition
         (
@@ -2084,6 +2544,114 @@ fn encode(
             let code = u8::from(!*truth) + if wide { 2 } else { 0 };
             push_tag(out, tag::TRUTH_JNF + code);
             push_slot(out, *source);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::CopyOpCopy {
+            tmp,
+            out: final_dst,
+            source,
+            operator,
+            operand,
+        } => {
+            let tag = match operator {
+                Operator::Add => tag::COPY_ADD_COPY,
+                Operator::Sub => tag::COPY_SUB_COPY,
+                Operator::Mul => tag::COPY_MUL_COPY,
+                Operator::Mod => tag::COPY_MOD_COPY,
+                _ => return Err(Fault::Broken("unsupported fused arithmetic operator")),
+            };
+            push_tag(out, tag);
+            push_slot(out, *tmp);
+            push_slot(out, *final_dst);
+            push_slot(out, *source);
+            push_slot(out, *operand);
+        }
+        Op::ConstCopyOp {
+            const_dst,
+            value,
+            dst,
+            source,
+            operator,
+        } => {
+            let tag = match operator {
+                Operator::Add => tag::CONST_COPY_ADD,
+                Operator::Sub => tag::CONST_COPY_SUB,
+                Operator::Mul => tag::CONST_COPY_MUL,
+                Operator::Mod => tag::CONST_COPY_MOD,
+                _ => return Err(Fault::Broken("unsupported fused const arithmetic operator")),
+            };
+            push_tag(out, tag);
+            push_slot(out, *const_dst);
+            push_word(out, *value);
+            push_slot(out, *dst);
+            push_slot(out, *source);
+        }
+        Op::ConstCopyOpCopy {
+            const_dst,
+            value,
+            tmp,
+            out: final_dst,
+            source,
+            operator,
+        } => {
+            let tag = match operator {
+                Operator::Add => tag::CONST_COPY_ADD_COPY,
+                Operator::Sub => tag::CONST_COPY_SUB_COPY,
+                _ => return Err(Fault::Broken("unsupported fused const copy operator")),
+            };
+            push_tag(out, tag);
+            push_slot(out, *const_dst);
+            push_word(out, *value);
+            push_slot(out, *tmp);
+            push_slot(out, *final_dst);
+            push_slot(out, *source);
+        }
+        Op::ConstAddCopy {
+            dst,
+            value,
+            source,
+            out: final_dst,
+        } => {
+            push_tag(out, tag::CONST_ADD_COPY);
+            push_slot(out, *dst);
+            push_word(out, *value);
+            push_slot(out, *source);
+            push_slot(out, *final_dst);
+        }
+        Op::ConstCmpJump {
+            mode,
+            dst,
+            value,
+            other,
+            target,
+        } => {
+            let tag = if wide {
+                tag::CONST_CMP_JMP_WIDE
+            } else {
+                tag::CONST_CMP_JMP
+            };
+            push_tag(out, tag);
+            push_byte(out, *mode);
+            push_slot(out, *dst);
+            push_word(out, *value);
+            push_slot(out, *other);
+            jumps.push(push_distance(out, wide, *target));
+        }
+        Op::CmpJump {
+            mode,
+            left,
+            right,
+            target,
+        } => {
+            let tag = if wide {
+                tag::CMP_JMP_WIDE
+            } else {
+                tag::CMP_JMP
+            };
+            push_tag(out, tag);
+            push_byte(out, *mode);
+            push_slot(out, *left);
+            push_slot(out, *right);
             jumps.push(push_distance(out, wide, *target));
         }
         Op::Throw { value, at } => {

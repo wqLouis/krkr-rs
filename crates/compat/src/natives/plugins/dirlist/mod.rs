@@ -63,7 +63,7 @@ function getDirList(dir) {
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
     unsafe { ctx.engine() }
-        .exec_script_rust(GET_DIR_LIST_SCRIPT, "dirlist")
+        .exec_script(GET_DIR_LIST_SCRIPT, "dirlist")
         .map_err(|error| {
             CompatError::Register(format!("dirlist: cannot install getDirList: {error}"))
         })?;

@@ -37,30 +37,121 @@ mod alpha;
 mod province;
 mod rect;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
 use api::blend::BlendMode;
 use api::geometry::PixelRegion;
-use tjs::{
-    NativeInstanceMembers, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_OCTET,
-    VAL_REAL, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{Tjs2Engine, TjsValue};
 
 use crate::engine_api::Scene;
-use crate::native_util::{args, report_error, set_void, value_as_string};
-use crate::natives::system::{resolve, value_as_i64};
+use crate::native_util::services;
+use crate::natives::visual::LayerInst;
 use crate::{CompatCtx, CompatError};
+
+use super::layer_ex::{bound, engine_error, loose_integer, object_result, scene_mut};
 
 /// Register the eight `Layer` members.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let mut methods = alpha::method_defs();
-    methods.extend(province::method_defs());
-    methods.extend(rect::method_defs());
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Layer",
-        methods,
-        properties: Vec::new(),
-    })?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
+    };
+    add_member(
+        "copyRightBlueToLeftAlpha",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                alpha::copy_right_blue_to_left_alpha_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "copyBottomBlueToTopAlpha",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                alpha::copy_bottom_blue_to_top_alpha_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "fillAlpha",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                alpha::fill_alpha_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "copyAlphaToProvince",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                province::copy_alpha_to_province_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "fillByProvince",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                province::fill_by_province_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "fillToProvince",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                province::fill_to_province_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "clipAlphaRect",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                rect::clip_alpha_rect_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "overwrapRect",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("layerExBTOA: the receiver is not a Layer"))?;
+                rect::overwrap_rect_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
     Ok(())
 }
 
@@ -68,87 +159,50 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// The installed engine → context binding for a native callback.
-pub(super) fn bound(
-    engine: *mut c_void,
-) -> Option<(crate::natives::system::EngineBinding, CompatCtx)> {
-    let resolved = resolve(engine)?;
-    let ctx = resolved.ctx();
-    Some((resolved, ctx))
-}
-
-/// The attached scene, mutably.
-pub(super) fn scene_mut<'a>(ctx: &CompatCtx) -> Result<&'a mut Scene, String> {
-    // SAFETY: the host keeps the attached scene alive for the binding's
-    // lifetime and the VM is single-threaded.
-    let ptr = unsafe { ctx.services() }
-        .scene()
-        .ok_or_else(|| "layerExBTOA: no scene attached".to_string())?;
-    // SAFETY: see above.
-    Ok(unsafe { &mut *ptr })
-}
-
 /// The value's readable form, the way the engine spells a value inside a
 /// conversion error.
-fn readable_value(value: &Value) -> String {
-    match value.ty {
-        VAL_VOID => "()".to_string(),
-        VAL_INTEGER => format!("(int){}", value.integer),
-        VAL_REAL => format!("(real){}", value.real),
-        VAL_STRING => format!("(string)\"{}\"", value_as_string(value)),
-        VAL_OCTET => "(octet)".to_string(),
-        _ => "(object)".to_string(),
+fn readable_value(value: &Variant) -> String {
+    match value {
+        Variant::Void => "()".to_string(),
+        Variant::Integer(number) => format!("(int){number}"),
+        Variant::Real(number) => format!("(real){number}"),
+        Variant::String(text) => format!("(string)\"{text}\""),
+        Variant::Octet(_) => "(octet)".to_string(),
+        Variant::Object(_) => "(object)".to_string(),
     }
 }
 
 /// The engine's conversion error for a value that cannot become `target`.
-pub(super) fn convert_error(value: &Value, target: &str) -> String {
-    format!(
+pub(super) fn convert_error(value: &Variant, target: &str) -> ObjectError {
+    engine_error(format!(
         "Cannot convert the variable type ({} to {})",
         readable_value(value),
         target
-    )
+    ))
 }
 
 /// The value as an integer, the engine's integer conversion.
 ///
 /// A value that is not a number and not a string cannot become one, so the
 /// engine's conversion error is raised instead of a silent zero.
-pub(super) fn integer_value(value: &Value) -> Result<i64, String> {
-    match value.ty {
-        VAL_INTEGER | VAL_REAL | VAL_STRING | VAL_VOID => Ok(value_as_i64(value)),
-        _ => Err(convert_error(value, "int")),
+pub(super) fn integer_value(value: &Variant) -> Result<i64, ObjectError> {
+    match value {
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Void => {
+            Ok(loose_integer(value))
+        }
+        Variant::Octet(_) | Variant::Object(_) => Err(convert_error(value, "int")),
     }
 }
 
 /// The argument at `index`, when the script passed it and it is not `void`.
 ///
 /// A `void` argument counts as not passed: the member keeps its default.
-pub(super) fn optional_argument(arguments: &[Value], index: usize) -> Option<&Value> {
+pub(super) fn optional_argument(arguments: &[Variant], index: usize) -> Option<&Variant> {
     let value = arguments.get(index)?;
-    if value.ty == VAL_VOID {
+    if matches!(value, Variant::Void) {
         None
     } else {
         Some(value)
-    }
-}
-
-/// The scene id of the layer a member was called on.
-///
-/// The member is a `Layer` method, so the receiver names a layer; a receiver
-/// that does not carries the member's own "must be a layer" message.
-pub(super) fn receiver_id(
-    host: &Tjs2Engine,
-    objthis: *mut c_void,
-    message: &str,
-) -> Result<u32, String> {
-    if objthis.is_null() {
-        return Err(message.to_string());
-    }
-    let object = host.retain_object_detached(objthis)?;
-    match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"])? {
-        Some(id) => Ok(id),
-        None => Err(message.to_string()),
     }
 }
 
@@ -159,22 +213,42 @@ pub(super) fn receiver_id(
 /// member's own "must be a layer" message.
 pub(super) fn layer_argument(
     host: &Tjs2Engine,
-    value: &Value,
+    value: &Variant,
     message: &str,
-) -> Result<u32, String> {
-    match value.ty {
-        VAL_OBJECT => {
-            let object = host.retain_object_arg(value)?;
-            match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"])? {
-                Some(id) => Ok(id),
-                None => Err(message.to_string()),
-            }
-        }
+) -> Result<u32, ObjectError> {
+    let object = match value {
         // A null is an object without a payload, so it names no layer.
-        VAL_NULL => Err(message.to_string()),
-        _ => Err(convert_error(value, "Object")),
-    }
+        Variant::Object(closure) if closure.is_null() => return Err(engine_error(message)),
+        Variant::Object(closure) => closure.object().cloned(),
+        Variant::Void
+        | Variant::Integer(_)
+        | Variant::Real(_)
+        | Variant::String(_)
+        | Variant::Octet(_) => return Err(convert_error(value, "Object")),
+    };
+    let Some(object) = object else {
+        return Err(convert_error(value, "Object"));
+    };
+    super::layer_ex::argument_id(host, &object, &["Layer"], message)?
+        .ok_or_else(|| engine_error(message))
 }
+
+/// The integer array a member answers with.
+pub(super) fn integer_array_result(
+    host: &Tjs2Engine,
+    values: &[i64],
+) -> Result<Variant, ObjectError> {
+    let array = host.new_array().map_err(engine_error)?;
+    for value in values {
+        host.array_add(array.raw_id(), &TjsValue::Integer(*value))
+            .map_err(engine_error)?;
+    }
+    object_result(host, array)
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
 
 /// A script coordinate as the geometry's own number.
 ///
@@ -370,51 +444,4 @@ pub(super) fn mark_region(scene: &mut Scene, bitmap_id: u32, region: PixelRegion
     if let Some(bitmap) = scene.bitmap_mut(bitmap_id) {
         bitmap.mark_dirty_rect(region);
     }
-}
-
-/// Write an array of integers into a native callback's out slot.
-pub(super) fn set_integer_array_out(
-    host: &Tjs2Engine,
-    out: *mut Value,
-    values: &[i64],
-) -> Result<(), String> {
-    let array = host.new_array()?;
-    for value in values {
-        host.array_add(array.raw_id(), &TjsValue::Integer(*value))?;
-    }
-    if out.is_null() {
-        return Ok(());
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = array.raw_id().as_ptr() as usize;
-    }
-    // The out slot owns the array now: the conversion copies the value and
-    // releases the retention, so the handle must not release it as well.
-    std::mem::forget(array);
-    Ok(())
-}
-
-/// The arguments of a native callback, as a slice.
-pub(super) fn callback_args<'a>(argv: *const Value, argc: c_int) -> &'a [Value] {
-    // SAFETY: the trampoline passes `argc` valid values in `argv` for the
-    // duration of the callback.
-    unsafe { args(argv, argc) }
-}
-
-/// Report a failure through the callback's error slot.
-pub(super) fn fail(out_error: *mut *mut c_char, message: &str) -> c_int {
-    report_error(out_error, message)
-}
-
-/// Finish a member that returns nothing.
-pub(super) fn done(out: *mut Value) -> c_int {
-    set_void(out);
-    0
 }

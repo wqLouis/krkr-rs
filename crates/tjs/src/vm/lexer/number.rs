@@ -22,6 +22,57 @@ impl Cursor {
     /// an operator and a word is a name, so neither begins a literal.
     pub(super) fn scan_number(&mut self) -> Option<Value> {
         let start = self.position();
+        if !self.has_skip {
+            let rest = &self.text[start..];
+            if let Some(&first) = rest.first() {
+                if first == u16::from(b'0') {
+                    let next_special = rest.get(1).copied().is_some_and(|next| {
+                        matches!(
+                            next,
+                            0x30..=0x37
+                                | 0x2e /* . */
+                                | 0x42 /* B */
+                                | 0x45 /* E */
+                                | 0x50 /* P */
+                                | 0x58 /* X */
+                                | 0x62 /* b */
+                                | 0x65 /* e */
+                                | 0x70 /* p */
+                                | 0x78 /* x */
+                        )
+                    });
+                    if !next_special {
+                        self.position = start + 1;
+                        return Some(Value::Integer(0));
+                    }
+                } else if (0x31..=0x39).contains(&first) {
+                    let mut value = u64::from(first - 0x30);
+                    let mut len = 1usize;
+                    while len < rest.len() && len < 18 {
+                        let unit = rest[len];
+                        if (0x30..=0x39).contains(&unit) {
+                            value = value * 10 + u64::from(unit - 0x30);
+                            len += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let clean_int = match rest.get(len).copied() {
+                        None => true,
+                        Some(next) => {
+                            len < 18
+                                && next != u16::from(b'.')
+                                && next != u16::from(b'e')
+                                && next != u16::from(b'E')
+                        }
+                    };
+                    if clean_int {
+                        self.position = start + len;
+                        return Some(Value::Integer(value as i64));
+                    }
+                }
+            }
+        }
         if self.current() == Some(u16::from(b'0')) {
             if !self.advance() {
                 return Some(Value::Integer(0));

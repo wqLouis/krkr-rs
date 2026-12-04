@@ -85,11 +85,37 @@ impl StringMember {
     ];
 
     /// The member `name` denotes, or `None` when it names no member.
+    #[inline]
     pub fn lookup(name: &TjsString) -> Option<Self> {
-        TEXT_MEMBERS
-            .iter()
-            .find(|spec| name.len() == spec.name.len() && name.eq_str(spec.name))
-            .map(|spec| spec.member)
+        let units = name.as_utf16();
+        let first = *units.first()?;
+        let candidate = match (units.len(), first) {
+            (4, 0x74) => Self::Trim,    // "trim"
+            (5, 0x73) => Self::Split,   // "split"
+            (6, 0x63) => Self::CharAt,  // "charAt"
+            (6, 0x65) => Self::Escape,  // "escape"
+            (6, 0x72) => Self::Repeat,  // "repeat"
+            (6, 0x73) => Self::Substr,  // "substr"
+            (7, 0x69) => Self::IndexOf, // "indexOf"
+            (7, 0x72) => {
+                if units[2] == u16::from(b'p') {
+                    Self::Replace // "replace"
+                } else {
+                    Self::Reverse // "reverse"
+                }
+            }
+            (7, 0x73) => Self::Sprintf,   // "sprintf"
+            (9, 0x73) => Self::Substring, // "substring"
+            (11, 0x74) => {
+                if units[2] == u16::from(b'U') {
+                    Self::ToUpperCase // "toUpperCase"
+                } else {
+                    Self::ToLowerCase // "toLowerCase"
+                }
+            }
+            _ => return None,
+        };
+        name.eq_str(candidate.name()).then_some(candidate)
     }
 
     /// The name the member is published under.
@@ -112,12 +138,16 @@ impl StringMember {
     }
 
     /// How many parameters a call to the member accepts.
-    pub fn arity(self) -> Arity {
-        TEXT_MEMBERS
-            .iter()
-            .find(|spec| spec.member == self)
-            .map(|spec| spec.arity)
-            .unwrap_or(Arity::AtLeast(0))
+    #[inline(always)]
+    pub const fn arity(self) -> Arity {
+        match self {
+            Self::CharAt | Self::Repeat => Arity::Exactly(1),
+            Self::IndexOf | Self::Substring | Self::Substr => Arity::Between(1, 2),
+            Self::ToUpperCase | Self::ToLowerCase | Self::Trim | Self::Reverse => Arity::Exactly(0),
+            Self::Sprintf | Self::Escape => Arity::AtLeast(0),
+            Self::Replace => Arity::AtLeast(2),
+            Self::Split => Arity::AtLeast(1),
+        }
     }
 
     /// Calls the member on `target` with `parameters`.
@@ -228,80 +258,8 @@ struct MemberSpec<T> {
     arity: Arity,
 }
 
-/// One text member's row.
-type TextSpec = MemberSpec<StringMember>;
-
 /// One byte-string member's row.
 type OctetSpec = MemberSpec<OctetMember>;
-
-/// The text's table, in the order the engine's own name list has the names.
-const TEXT_MEMBERS: &[TextSpec] = &[
-    TextSpec {
-        member: StringMember::CharAt,
-        name: "charAt",
-        arity: Arity::Exactly(1),
-    },
-    TextSpec {
-        member: StringMember::IndexOf,
-        name: "indexOf",
-        arity: Arity::Between(1, 2),
-    },
-    TextSpec {
-        member: StringMember::ToUpperCase,
-        name: "toUpperCase",
-        arity: Arity::Exactly(0),
-    },
-    TextSpec {
-        member: StringMember::ToLowerCase,
-        name: "toLowerCase",
-        arity: Arity::Exactly(0),
-    },
-    TextSpec {
-        member: StringMember::Substring,
-        name: "substring",
-        arity: Arity::Between(1, 2),
-    },
-    TextSpec {
-        member: StringMember::Substr,
-        name: "substr",
-        arity: Arity::Between(1, 2),
-    },
-    TextSpec {
-        member: StringMember::Sprintf,
-        name: "sprintf",
-        arity: Arity::AtLeast(0),
-    },
-    TextSpec {
-        member: StringMember::Replace,
-        name: "replace",
-        arity: Arity::AtLeast(2),
-    },
-    TextSpec {
-        member: StringMember::Escape,
-        name: "escape",
-        arity: Arity::AtLeast(0),
-    },
-    TextSpec {
-        member: StringMember::Split,
-        name: "split",
-        arity: Arity::AtLeast(1),
-    },
-    TextSpec {
-        member: StringMember::Trim,
-        name: "trim",
-        arity: Arity::Exactly(0),
-    },
-    TextSpec {
-        member: StringMember::Reverse,
-        name: "reverse",
-        arity: Arity::Exactly(0),
-    },
-    TextSpec {
-        member: StringMember::Repeat,
-        name: "repeat",
-        arity: Arity::Exactly(1),
-    },
-];
 
 /// The byte string's table, in the order the engine's own name list has the
 /// names.
@@ -439,31 +397,44 @@ fn char_at(target: &TjsString, index: &Variant) -> Result<Variant, StringError> 
 /// A start below zero is outside the text. The engine's search reads before the
 /// text then, which has no defined answer; this reads from the front, and a
 /// script whose start is inside `0 …= length` reads the engine's answer exactly.
+#[inline]
 fn index_of(
     target: &TjsString,
     parameters: &[Variant],
     arity: Arity,
 ) -> Result<Variant, StringError> {
-    let needle = text_of(parameter(parameters, 0, arity)?)?;
+    let needle_arg = parameter(parameters, 0, arity)?;
+    let owned_needle;
+    let needle = match needle_arg {
+        Variant::String(text) => text,
+        other => {
+            owned_needle = text_of(other)?;
+            &owned_needle
+        }
+    };
     // an empty text has no haystack and an empty needle has no length to find;
     // both answer the missing position
-    if target.is_empty() || needle.is_empty() {
+    let hay = target.as_utf16();
+    let pat = needle.as_utf16();
+    if hay.is_empty() || pat.is_empty() {
         return Ok(Variant::Integer(-1));
     }
     let start = match parameters.get(1) {
-        Some(value) => index_value(value)?,
+        Some(value) => {
+            let start = index_value(value)?;
+            let length = i64::try_from(hay.len()).map_err(|_| StringError::LengthOutOfRange)?;
+            if start >= length {
+                return Ok(Variant::Integer(-1));
+            }
+            if start < 0 {
+                0
+            } else {
+                usize::try_from(start).map_err(|_| StringError::LengthOutOfRange)?
+            }
+        }
         None => 0,
     };
-    let length = i64::try_from(target.len()).map_err(|_| StringError::LengthOutOfRange)?;
-    if start >= length {
-        return Ok(Variant::Integer(-1));
-    }
-    let start = if start < 0 {
-        0
-    } else {
-        usize::try_from(start).map_err(|_| StringError::LengthOutOfRange)?
-    };
-    match find_from(target.as_utf16(), needle.as_utf16(), start) {
+    match find_from(hay, pat, start) {
         Some(position) => {
             let position = i64::try_from(position).map_err(|_| StringError::LengthOutOfRange)?;
             Ok(Variant::Integer(position))
@@ -474,18 +445,47 @@ fn index_of(
 
 /// The position of the first `needle` in `haystack` at or after `start`.
 ///
-/// A position is a candidate by its first unit, and only a candidate reads the
-/// rest of the needle, so the units a needle cannot start at cost one
-/// comparison each.
+/// Scans eight code units per step so vector instructions filter non-matching
+/// blocks before verifying the needle's tail.
+#[inline]
 fn find_from(haystack: &[u16], needle: &[u16], start: usize) -> Option<usize> {
     let (&first, rest) = needle.split_first()?;
     if needle.len() > haystack.len() {
         return None;
     }
-    let last = haystack.len() - needle.len();
-    (start..=last).find(|&position| {
-        haystack[position] == first && haystack[position + 1..position + needle.len()] == *rest
-    })
+    let end = haystack.len() - needle.len() + 1;
+    if start >= end {
+        return None;
+    }
+    let search = &haystack[start..end];
+    let mut offset = 0usize;
+    let (chunks, remainder) = search.as_chunks::<8>();
+    for chunk in chunks {
+        let mut hit = false;
+        for &unit in chunk {
+            hit |= unit == first;
+        }
+        if hit {
+            for (lane, &unit) in chunk.iter().enumerate() {
+                if unit == first {
+                    let pos = start + offset + lane;
+                    if haystack[pos + 1..pos + needle.len()] == *rest {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+        offset += 8;
+    }
+    for (lane, &unit) in remainder.iter().enumerate() {
+        if unit == first {
+            let pos = start + offset + lane;
+            if haystack[pos + 1..pos + needle.len()] == *rest {
+                return Some(pos);
+            }
+        }
+    }
+    None
 }
 
 /// `substring` and `substr`: the text from a position, or from it for a count.

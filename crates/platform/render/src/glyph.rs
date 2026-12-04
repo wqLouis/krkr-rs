@@ -69,6 +69,8 @@ pub struct Font {
     collection_index: u32,
     os2: Option<Os2Metrics>,
     names: Vec<String>,
+    units_per_em: f32,
+    scale_factor: f32,
 }
 
 /// The OS/2 metrics the outline-text-metric interface reads, in design units.
@@ -144,11 +146,17 @@ pub fn load_font(fs: &FontSystem, bytes: &[u8], index: u32) -> Result<Font, Glyp
             message: error.to_string(),
         }
     })?;
+    let units_per_em = face.units_per_em().unwrap_or(1000.0);
+    let extent = face.height_unscaled();
+    let extent = if extent > 0.0 { extent } else { units_per_em };
+    let scale_factor = extent / units_per_em;
     Ok(Font {
         face,
         collection_index: index,
         os2,
         names,
+        units_per_em,
+        scale_factor,
     })
 }
 
@@ -247,7 +255,7 @@ pub fn rasterize_glyph(
         return Ok(GlyphBitmap::default());
     }
 
-    let scale = px_scale_for_height(font.face(), size_px);
+    let scale = px_scale_for_height(font, size_px);
     let scaled = font.face().as_scaled(scale);
     let id = scaled.glyph_id(glyph);
     if id == GlyphId(0) {
@@ -290,7 +298,7 @@ pub fn rasterize_default_glyph(
             codepoint: glyph as u32,
         });
     }
-    let scale = px_scale_for_height(font.face(), size_px);
+    let scale = px_scale_for_height(font, size_px);
     Ok(rasterize_outline(font, scale, GlyphId(0), style))
 }
 
@@ -339,9 +347,16 @@ fn rasterize_outline(font: &Font, scale: PxScale, id: GlyphId, style: GlyphStyle
     let h = height as usize;
     let mut coverage = vec![0u8; w * h];
     outline.draw(|dx, dy, value| {
+        if value <= 0.0 {
+            return;
+        }
         let index = dy as usize * w + dx as usize;
         if let Some(slot) = coverage.get_mut(index) {
-            let alpha = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let alpha = if value >= 1.0 {
+                255
+            } else {
+                (value * 255.0 + 0.5) as u8
+            };
             *slot = (*slot).max(alpha);
         }
     });
@@ -416,7 +431,7 @@ pub fn glyph_advance(
     if glyph.is_control() {
         return Ok(0.0);
     }
-    let scale = px_scale_for_height(font.face(), size_px);
+    let scale = px_scale_for_height(font, size_px);
     let scaled = font.face().as_scaled(scale);
     let id = scaled.glyph_id(glyph);
     if id == GlyphId(0) {
@@ -443,9 +458,9 @@ pub fn font_metrics(fs: &FontSystem, font: &Font, size_px: f32) -> FontMetrics {
     if size_px <= 0.0 || !size_px.is_finite() {
         return FontMetrics::default();
     }
-    let scale = px_scale_for_height(font.face(), size_px);
+    let scale = px_scale_for_height(font, size_px);
     let scaled = font.face().as_scaled(scale);
-    let units_per_em = font.face().units_per_em().unwrap_or(1000.0);
+    let units_per_em = font.units_per_em;
     let mut metrics = FontMetrics {
         ascent: scaled.ascent(),
         descent: -scaled.descent(),
@@ -474,15 +489,12 @@ pub fn font_metrics(fs: &FontSystem, font: &Font, size_px: f32) -> FontMetrics {
 /// descent`), whereas a font height here is the em size. Rescaling by
 /// `height / units_per_em` makes a full-width CJK glyph exactly `size_px`
 /// pixels wide.
-fn px_scale_for_height(font: &FontVec, size_px: f32) -> PxScale {
+fn px_scale_for_height(font: &Font, size_px: f32) -> PxScale {
     // `rasterize_glyph`, `glyph_advance` and `font_metrics` all reject a
     // non-positive or non-finite `size_px` before they call this, so the scale
     // factor is positive here.
     debug_assert!(size_px > 0.0, "pixel size must be positive");
-    let units_per_em = font.units_per_em().unwrap_or(1000.0);
-    let extent = font.height_unscaled();
-    let extent = if extent > 0.0 { extent } else { units_per_em };
-    PxScale::from(size_px * extent / units_per_em)
+    PxScale::from(size_px * font.scale_factor)
 }
 
 /// Rounds a pixel-space advance: round-half-up for positive values
@@ -493,18 +505,25 @@ fn round_advance(advance: f32) -> i32 {
 
 /// Dilates `coverage` one pixel to the right (synthetic bold).
 ///
-/// Returns a buffer one column wider; a callback reading `value` from the
-/// original slice means the shift never cascades beyond one pixel.
+/// Returns a buffer one column wider; each output pixel is the maximum of the
+/// source pixel and its left neighbour, so the shift never cascades beyond one
+/// pixel.
 fn dilate_right(coverage: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut out = vec![0u8; (width + 1) * height];
-    for y in 0..height {
-        let src = y * width;
-        let dst = y * (width + 1);
-        for x in 0..width {
-            let value = coverage[src + x];
-            out[dst + x] = out[dst + x].max(value);
-            out[dst + x + 1] = out[dst + x + 1].max(value);
+    let out_w = width + 1;
+    let mut out = vec![0u8; out_w * height];
+    if width == 0 {
+        return out;
+    }
+    for (src_row, dst_row) in coverage
+        .chunks_exact(width)
+        .zip(out.chunks_exact_mut(out_w))
+        .take(height)
+    {
+        dst_row[0] = src_row[0];
+        for x in 1..width {
+            dst_row[x] = src_row[x - 1].max(src_row[x]);
         }
+        dst_row[width] = src_row[width - 1];
     }
     out
 }
@@ -522,22 +541,16 @@ fn shear_coverage(coverage: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, f3
     if w == 0 || h == 0 {
         return (coverage.to_vec(), width, 0.0);
     }
-    let shifts: Vec<i32> = (0..h)
-        .map(|y| (ITALIC_SLANT * (h as f32 / 2.0 - y as f32)).round() as i32)
-        .collect();
-    let min_shift = shifts.iter().copied().min().unwrap_or(0);
-    let max_shift = shifts.iter().copied().max().unwrap_or(0);
+    let half_h = h as f32 / 2.0;
+    // `ITALIC_SLANT * (half_h - y)` is monotonically non-increasing in `y`.
+    let max_shift = (ITALIC_SLANT * half_h).round() as i32;
+    let min_shift = (ITALIC_SLANT * (half_h - (h - 1) as f32)).round() as i32;
     let new_w = w + (max_shift - min_shift) as usize;
     let mut out = vec![0u8; new_w * h];
-    for (y, shift) in shifts.iter().enumerate() {
-        let offset = (*shift - min_shift) as usize;
-        let src = y * w;
-        let dst = y * new_w + offset;
-        for x in 0..w {
-            let value = coverage[src + x];
-            let slot = &mut out[dst + x];
-            *slot = (*slot).max(value);
-        }
+    for (y, src_row) in coverage.chunks_exact(w).take(h).enumerate() {
+        let shift = (ITALIC_SLANT * (half_h - y as f32)).round() as i32;
+        let offset = (shift - min_shift) as usize;
+        out[y * new_w + offset..][..w].copy_from_slice(src_row);
     }
     (out, new_w as u32, min_shift as f32)
 }

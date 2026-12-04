@@ -17,24 +17,27 @@
 //! reference's disabled host-selection call.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::any::Any;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::FontState;
 use crate::engine_api::{FontId, TextEngine, TextError, TextStyle};
-use tjs::{
-    NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef, NativeMethodDef,
-    NativePropertyDef, NativeStaticMembers, Tjs2Engine, Tjs2ValueId, Value,
-};
+use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object, scope_global};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Tjs2Engine, TjsValue};
 
 use super::common::{
-    DEFAULT_FONT_COLOR, DEFAULT_FONT_FACE, DEFAULT_FONT_HEIGHT, argb_to_rgba, bound, scene_mut,
-    scene_ref, set_real, set_visual_string_out,
+    DEFAULT_FONT_COLOR, DEFAULT_FONT_FACE, DEFAULT_FONT_HEIGHT, VisualState, argb_to_rgba, bound,
+    register_seam_class, scene_mut, scene_ref,
 };
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
-use crate::natives::system::{value_as_bool, value_as_i64};
+use crate::natives::system::tjs_string_to_integer;
 use crate::resource::{PrerenderedBody, PrerenderedKey};
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
 /// `Font` payload: the scene font id. `owns_state` is true while this object
@@ -53,9 +56,49 @@ struct FontInst {
 /// The scene id a `Font` payload carries — the reader behind the VM's
 /// native-instance lookup (`native_instance_payload("Font")`), replacing
 /// the removed `id` script member for engine call sites.
-pub(super) fn font_payload_id(payload: *mut c_void) -> Option<u32> {
-    // SAFETY: `native_instance_payload("Font")` only hands out Font payloads.
-    unsafe { &*(payload as *const FontInst) }.id
+pub(super) fn font_seam_payload_id(payload: &dyn Any) -> Option<u32> {
+    payload
+        .downcast_ref::<RefCell<FontInst>>()?
+        .try_borrow()
+        .ok()?
+        .id
+}
+
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) if closure.is_null() => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
+    }
+}
+
+fn variant_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
 }
 
 /// Explicit `Font` dispatch state, keyed by type inside
@@ -91,9 +134,9 @@ pub(crate) struct MeasuredFont {
     pub(crate) angle: f64,
 }
 
-/// Read the measured font fields from the scene for `instance`.
-fn measured_font(engine: *mut c_void, instance: *mut c_void) -> Result<MeasuredFont, String> {
-    with_font_read(engine, instance, |f| MeasuredFont {
+/// Read the measured font fields from the scene for `inst`.
+fn measured_font(engine: *mut c_void, inst: &FontInst) -> Result<MeasuredFont, String> {
+    with_font_read(engine, inst, |f| MeasuredFont {
         face: f.face.clone(),
         size_px: f.height.unsigned_abs() as f32,
         height: f.height.unsigned_abs() as i32,
@@ -104,11 +147,8 @@ fn measured_font(engine: *mut c_void, instance: *mut c_void) -> Result<MeasuredF
 }
 
 /// The pre-rendered-font map key for this `Font` instance.
-fn font_prerendered_key(
-    engine: *mut c_void,
-    instance: *mut c_void,
-) -> Result<PrerenderedKey, String> {
-    let font = measured_font(engine, instance)?;
+fn font_prerendered_key(engine: *mut c_void, inst: &FontInst) -> Result<PrerenderedKey, String> {
+    let font = measured_font(engine, inst)?;
     Ok(PrerenderedKey {
         face: font.face,
         height: font.height,
@@ -130,18 +170,15 @@ fn font_prerendered_key(
 /// is returned unchanged for the `getEsc*` callers, which apply the rotation.
 fn measure_text(
     engine: *mut c_void,
-    instance: *mut c_void,
+    inst: &FontInst,
     text: &str,
 ) -> Result<(f64, f64, f64), String> {
-    let font = measured_font(engine, instance)?;
+    let font = measured_font(engine, inst)?;
     // The reference only consults the pre-rendered font through a layer-bound
     // font; a standalone `new Font()` measures directly
     // (`reference/cpp/core/visual/LayerIntf.cpp:11716-11731`). `owns_state`
     // is true for `new Font()` and false for the `Layer.font` wrapper.
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `measure_text`.
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this callback; no `&mut` to it is live here.
-    let standalone = unsafe { &*(instance as *const FontInst) }.owns_state;
-    let (width, height) = measure_text_with(engine, &font, text, !standalone, "Font")?;
+    let (width, height) = measure_text_with(engine, &font, text, !inst.owns_state, "Font")?;
     Ok((width, f64::from(height), font.angle))
 }
 
@@ -237,7 +274,7 @@ fn angle_radians(angle_tenths: f64) -> f64 {
 // Font
 // ---------------------------------------------------------------------------
 
-extern "C" fn font_create(engine: *mut c_void) -> *mut c_void {
+fn font_create_default(engine: *mut c_void) -> FontInst {
     // The reference's `CreateNativeInstance` returns a font whose fields are
     // usable; `Construct` only binds it to a layer or resets it to the default
     // font. A script subclass may touch a member before `super.Font(...)`, so
@@ -254,78 +291,61 @@ extern "C" fn font_create(engine: *mut c_void) -> *mut c_void {
         inst.id = Some(id);
         inst.owns_state = true;
     }
-    Box::into_raw(Box::new(inst)) as *mut c_void
+    inst
 }
 
-extern "C" fn font_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `font_destroy` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
-    if let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let services = unsafe { ctx.services() };
-        services
-            .state::<FontMetricsState>()
-            .face_is_file_name
-            .remove(&id);
-        if inst.owns_state {
-            let scene = services.scene();
-            if let Some(scene) = scene {
+fn font_cleanup(engine: *mut c_void) -> DropHook<FontInst> {
+    Rc::new(move |inst: &mut FontInst| {
+        if let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) {
+            // SAFETY: the caller resolved `ctx` from the installed binding.
+            let services = unsafe { ctx.services() };
+            services
+                .state::<FontMetricsState>()
+                .face_is_file_name
+                .remove(&id);
+            if inst.owns_state
+                && let Some(scene) = services.scene()
+            {
                 // SAFETY: the scene is live for the binding's lifetime.
                 let scene = unsafe { &mut *scene };
                 scene.fonts.retain(|font| font.id != id);
             }
         }
-    }
-    // SAFETY: instance came from `font_create`'s `Box::into_raw` and is freed
-    // exactly once by the VM.
-    drop(unsafe { Box::from_raw(instance as *mut FontInst) });
+    })
 }
 
 /// `Font([face, height, color])` — create a font and return its id.
-extern "C" fn font_ctor(
+fn font_ctor(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+    inst: &mut FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Font: compat context is not bound");
+        return Err(engine_error("Font: compat context is not bound"));
     };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let face = a
+    let face = arguments
         .first()
-        .filter(|v| v.ty == tjs::VAL_STRING)
-        .map(value_as_string)
+        .and_then(|v| match v {
+            Variant::String(text) => Some(text.to_string()),
+            _ => None,
+        })
         .unwrap_or_else(|| DEFAULT_FONT_FACE.to_string());
-    let height = a
+    let height = arguments
         .get(1)
-        .map(value_as_i64)
+        .map(variant_i64)
         .unwrap_or(i64::from(DEFAULT_FONT_HEIGHT))
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     // A negative height is normalized to positive (`SetFontHeight`,
     // `reference/cpp/core/visual/LayerIntf.cpp:5962-5969`).
     let height = height.saturating_abs();
-    let color = a.get(2).map(value_as_i64).unwrap_or(DEFAULT_FONT_COLOR);
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; `font_ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut FontInst) };
+    let color = arguments
+        .get(2)
+        .map(variant_i64)
+        .unwrap_or(DEFAULT_FONT_COLOR);
     if inst.attached {
-        return report_error(out_error, "Font: this font is already constructed");
+        return Err(engine_error("Font: this font is already constructed"));
     }
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // `font_create` already registered a default font; the constructor
-    // resets it to the default style with the constructor's face/height/color,
-    // matching the reference `Construct`, which replaces the native font
-    // rather than preserving a pre-constructor write.
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let id = match inst.id {
         Some(id) if scene.font(id).is_some() => {
             scene.reset_font(id, face, height, argb_to_rgba(color));
@@ -339,40 +359,37 @@ extern "C" fn font_ctor(
         }
     };
     inst.attached = true;
-    set_int(out, i64::from(id));
-    0
+    Ok(Variant::Integer(i64::from(id)))
 }
 
-/// Point an existing `Font` object at a scene font id, taking ownership of
-/// the wrapper's previous font. The `Layer.font` getter uses this to bind the
-/// wrapper it creates to the layer-owned font state.
-pub(super) fn bind_font_object(
+/// Create a `Font` wrapper bound to a layer-owned scene font id.
+pub(super) fn create_bound_font(
     host: &Tjs2Engine,
     ctx: &CompatCtx,
-    object: Tjs2ValueId,
     font_id: u32,
-) -> Result<(), String> {
-    let payload = host
-        .native_instance_payload(object, "Font")?
-        .ok_or_else(|| "Font: the wrapper is not a Font instance".to_string())?;
-    // SAFETY: `native_instance_payload("Font")` only hands out `Font` payloads
-    // and `object` keeps the payload alive for the call.
-    let inst = unsafe { &mut *(payload.as_ptr() as *mut FontInst) };
-    let owned = inst.owns_state;
-    let previous = inst.id.replace(font_id);
-    inst.owns_state = false;
-    // SAFETY: the caller resolved `ctx` from the installed binding.
+) -> Result<(Variant, DetachedValue), ObjectError> {
+    // SAFETY: `ctx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    if owned
-        && let Some(previous) = previous
-        && previous != font_id
-        && let Some(scene) = services.scene()
-    {
-        // SAFETY: the scene is live for the binding's lifetime.
-        let scene = unsafe { &mut *scene };
-        scene.fonts.retain(|font| font.id != previous);
-    }
-    Ok(())
+    let class = services
+        .state::<VisualState>()
+        .seam_classes
+        .get("Font")
+        .and_then(std::rc::Weak::upgrade)
+        .ok_or_else(|| engine_error("Font: class is not registered"))?;
+    let raw = host.raw() as *mut c_void;
+    let instance = NativeInstance::with_drop(
+        &class,
+        "Font",
+        FontInst {
+            id: Some(font_id),
+            attached: false,
+            owns_state: false,
+        },
+        Some(font_cleanup(raw)),
+    );
+    let receiver: Rc<dyn Dispatch> = instance.clone();
+    let retained = retain_host_object(host, &receiver, &services.script_globals())?;
+    Ok((Variant::Object(Closure::bound(receiver)), retained))
 }
 
 // --- Font properties -------------------------------------------------------
@@ -380,11 +397,9 @@ pub(super) fn bind_font_object(
 /// Read a font field from the scene.
 fn with_font_read<R>(
     engine: *mut c_void,
-    instance: *mut c_void,
+    inst: &FontInst,
     f: impl FnOnce(&FontState) -> R,
 ) -> Result<R, String> {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_font_read`.
-    let inst = unsafe { &*(instance as *const FontInst) };
     let id = inst
         .id
         .ok_or_else(|| "Font: this font is not constructed".to_string())?;
@@ -399,12 +414,9 @@ fn with_font_read<R>(
 /// Mutate a font field in the scene.
 fn with_font_write(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: &Value,
-    f: impl FnOnce(&mut FontState, &Value),
+    inst: &FontInst,
+    f: impl FnOnce(&mut FontState),
 ) -> Result<(), String> {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_font_write`.
-    let inst = unsafe { &*(instance as *const FontInst) };
     let id = inst
         .id
         .ok_or_else(|| "Font: this font is not constructed".to_string())?;
@@ -415,86 +427,27 @@ fn with_font_write(
         .iter_mut()
         .find(|font| font.id == id)
         .ok_or_else(|| "Font: font no longer exists".to_string())?;
-    f(font, value);
+    f(font);
     Ok(())
 }
 
-/// Define a read/write `Font` integer property.
-macro_rules! font_int_prop {
-    ($get:ident, $set:ident, $getter:expr, $setter:expr) => {
-        extern "C" fn $get(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            match with_font_read(engine, instance, $getter) {
-                Ok(value) => {
-                    set_int(out, value);
-                    0
-                }
-                Err(error) => report_error(out_error, &error),
-            }
-        }
-        extern "C" fn $set(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `value` is the valid `Value` the caller holds for this call.
-            let value = unsafe { &*value };
-            match with_font_write(engine, instance, value, $setter) {
-                Ok(()) => 0,
-                Err(error) => report_error(out_error, &error),
-            }
-        }
-    };
+fn font_int_prop(
+    engine: *mut c_void,
+    getter: fn(&FontState) -> i64,
+    setter: fn(&mut FontState, &Variant),
+) -> MemberFn {
+    native_seam::property::<FontInst>(
+        move |inst| {
+            let value = with_font_read(engine, inst, getter).map_err(engine_error)?;
+            Ok(Variant::Integer(value))
+        },
+        Some(move |inst: &mut FontInst, value: &Variant| {
+            with_font_write(engine, inst, |font| setter(font, value)).map_err(engine_error)?;
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
-
-font_int_prop!(
-    font_height_get,
-    font_height_set,
-    |f: &FontState| i64::from(f.height),
-    |f: &mut FontState, v: &Value| {
-        // A negative height is normalized to positive
-        // (`reference/cpp/core/visual/LayerIntf.cpp:5962-5969`).
-        let height = value_as_i64(v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        f.height = height.saturating_abs();
-    }
-);
-font_int_prop!(
-    font_bold_get,
-    font_bold_set,
-    |f: &FontState| i64::from(f.bold),
-    |f: &mut FontState, v: &Value| f.bold = value_as_bool(v)
-);
-font_int_prop!(
-    font_italic_get,
-    font_italic_set,
-    |f: &FontState| i64::from(f.italic),
-    |f: &mut FontState, v: &Value| f.italic = value_as_bool(v)
-);
-font_int_prop!(
-    font_strikeout_get,
-    font_strikeout_set,
-    |f: &FontState| i64::from(f.strikeout),
-    |f: &mut FontState, v: &Value| f.strikeout = value_as_bool(v)
-);
-font_int_prop!(
-    font_underline_get,
-    font_underline_set,
-    |f: &FontState| i64::from(f.underline),
-    |f: &mut FontState, v: &Value| f.underline = value_as_bool(v)
-);
-font_int_prop!(
-    font_angle_get,
-    font_angle_set,
-    |f: &FontState| f.angle.round() as i64,
-    |f: &mut FontState, v: &Value| f.angle = normalize_angle(value_as_i64(v)) as f64
-);
 
 /// Normalize an angle in tenths of a degree to `0..3600`, the reference's
 /// `SetFontAngle` (`reference/cpp/core/visual/LayerIntf.cpp:5975-5988`).
@@ -505,716 +458,552 @@ fn normalize_angle(angle: i64) -> i64 {
 /// `font.faceIsFileName` (get) — the reference stores it in `Font.Flags`
 /// (`tTJSNI_Font::GetFontFaceIsFileName`,
 /// `reference/cpp/core/visual/LayerIntf.cpp:11688-11693`).
-extern "C" fn font_face_is_file_name_get(
+fn font_face_is_file_name_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `font_face_is_file_name_get`.
-    let inst = unsafe { &*(instance as *const FontInst) };
+    inst: &FontInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Font.faceIsFileName: this font is not constructed",
-        );
+        ));
     };
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Font.faceIsFileName: compat context is not bound",
-        );
+        ));
     };
     let flag = font_state(&ctx)
         .face_is_file_name
         .get(&id)
         .copied()
         .unwrap_or(false);
-    set_int(out, i64::from(flag));
-    0
+    Ok(Variant::Integer(i64::from(flag)))
 }
 
 /// `font.faceIsFileName` (set) — see [`font_face_is_file_name_get`].
-extern "C" fn font_face_is_file_name_set(
+fn font_face_is_file_name_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `font_face_is_file_name_set`.
-    let inst = unsafe { &*(instance as *const FontInst) };
+    inst: &mut FontInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Font.faceIsFileName: this font is not constructed",
-        );
+        ));
     };
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Font.faceIsFileName: compat context is not bound",
-        );
+        ));
     };
     font_state(&ctx)
         .face_is_file_name
-        // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-        .insert(id, value_as_bool(unsafe { &*value }));
-    0
+        .insert(id, variant_bool(value));
+    Ok(Variant::Void)
 }
 
 /// `font.face`.
-extern "C" fn font_face_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Font.face: compat context is not bound");
-    };
-    let face = match with_font_read(engine, instance, |f| f.face.clone()) {
-        Ok(face) => face,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_visual_string_out(&ctx, out, &face);
-    0
+fn font_face_get(engine: *mut c_void, inst: &FontInst) -> Result<Variant, ObjectError> {
+    let face = with_font_read(engine, inst, |f| f.face.clone()).map_err(engine_error)?;
+    Ok(Variant::String(TjsString::from(face)))
 }
 
-extern "C" fn font_face_set(
+fn font_face_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let text = value_as_string(unsafe { &*value });
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    match with_font_write(engine, instance, unsafe { &*value }, |f, _| f.face = text) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    inst: &mut FontInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let text = variant_string(value);
+    with_font_write(engine, inst, |f| f.face = text).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 // --- Font text metrics -----------------------------------------------------
 
 /// `font.getTextWidth(text)` — the pre-rendered `Inc` sum or shaped width in
 /// pixels.
-extern "C" fn font_get_text_width(
+fn font_get_text_width(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getTextWidth requires a string argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let text = value_as_string(&unsafe { args(argv, argc) }[0]);
-    match measure_text(engine, instance, &text) {
-        Ok((width, _, _)) => {
-            set_int(out, width.round() as i64);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Font.getTextWidth requires a string argument"));
+    };
+    let text = variant_string(first);
+    let (width, _, _) = measure_text(engine, inst, &text).map_err(engine_error)?;
+    Ok(Variant::Integer(width.round() as i64))
 }
 
 /// `font.getTextHeight(text)` — `abs(Font.Height)` in pixels
 /// (`reference/cpp/core/visual/LayerIntf.cpp:11724-11731`).
-extern "C" fn font_get_text_height(
+fn font_get_text_height(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getTextHeight requires a string argument");
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error(
+            "Font.getTextHeight requires a string argument",
+        ));
     }
-    // A standalone font answers from its own height without applying the
-    // face. A layer-bound font goes through the layer's `GetTextSize`, whose
-    // `ApplyFont` can still raise for an unusable face, so resolve it here.
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for
-    // this callback; no `&mut` to it is live here.
-    let standalone = unsafe { &*(instance as *const FontInst) }.owns_state;
-    let result: Result<i32, String> = (|| {
-        let height = with_font_read(engine, instance, |font| {
-            i32::try_from(font.height.unsigned_abs())
-                .map_err(|_| "Font.getTextHeight: the font height is out of range".to_string())
-        })??;
-        if !standalone {
-            let font = measured_font(engine, instance)?;
-            let (_resolved, ctx) = bound(engine)?;
-            let mut resolver = crate::resource::resource_state(&ctx);
-            resolver.resolve_face(&ctx, &font.face)?;
-        }
-        Ok(height)
-    })();
-    match result {
-        Ok(height) => {
-            set_int(out, i64::from(height));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
+    let standalone = inst.owns_state;
+    let height = with_font_read(engine, inst, |font| {
+        i32::try_from(font.height.unsigned_abs())
+            .map_err(|_| "Font.getTextHeight: the font height is out of range".to_string())
+    })
+    .map_err(engine_error)?
+    .map_err(engine_error)?;
+    if !standalone {
+        let font = measured_font(engine, inst).map_err(engine_error)?;
+        let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+        let mut resolver = crate::resource::resource_state(&ctx);
+        resolver
+            .resolve_face(&ctx, &font.face)
+            .map_err(engine_error)?;
     }
+    Ok(Variant::Integer(i64::from(height)))
 }
 
 /// `font.getEscWidthX(text)` — the text width projected onto the x axis.
-extern "C" fn font_get_esc_width_x(
+fn font_get_esc_width_x(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getEscWidthX requires a string argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let text = value_as_string(&unsafe { args(argv, argc) }[0]);
-    match measure_text(engine, instance, &text) {
-        Ok((width, _, angle)) => {
-            set_real(out, angle_radians(angle).cos() * width);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Font.getEscWidthX requires a string argument"));
+    };
+    let text = variant_string(first);
+    let (width, _, angle) = measure_text(engine, inst, &text).map_err(engine_error)?;
+    Ok(Variant::Real(angle_radians(angle).cos() * width))
 }
 
 /// `font.getEscWidthY(text)` — the text width projected onto the y axis.
-extern "C" fn font_get_esc_width_y(
+fn font_get_esc_width_y(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getEscWidthY requires a string argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let text = value_as_string(&unsafe { args(argv, argc) }[0]);
-    match measure_text(engine, instance, &text) {
-        Ok((width, _, angle)) => {
-            set_real(out, angle_radians(angle).sin() * -width);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Font.getEscWidthY requires a string argument"));
+    };
+    let text = variant_string(first);
+    let (width, _, angle) = measure_text(engine, inst, &text).map_err(engine_error)?;
+    Ok(Variant::Real(angle_radians(angle).sin() * -width))
 }
 
 /// `font.getEscHeightX(text)` — the text height projected onto the x axis.
-extern "C" fn font_get_esc_height_x(
+fn font_get_esc_height_x(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getEscHeightX requires a string argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let text = value_as_string(&unsafe { args(argv, argc) }[0]);
-    match measure_text(engine, instance, &text) {
-        Ok((_, height, angle)) => {
-            set_real(out, angle_radians(angle).sin() * height);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
+            "Font.getEscHeightX requires a string argument",
+        ));
+    };
+    let text = variant_string(first);
+    let (_, height, angle) = measure_text(engine, inst, &text).map_err(engine_error)?;
+    Ok(Variant::Real(angle_radians(angle).sin() * height))
 }
 
 /// `font.getEscHeightY(text)` — the text height projected onto the y axis.
-extern "C" fn font_get_esc_height_y(
+fn font_get_esc_height_y(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getEscHeightY requires a string argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let text = value_as_string(&unsafe { args(argv, argc) }[0]);
-    match measure_text(engine, instance, &text) {
-        Ok((_, height, angle)) => {
-            set_real(out, angle_radians(angle).cos() * height);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
+            "Font.getEscHeightY requires a string argument",
+        ));
+    };
+    let text = variant_string(first);
+    let (_, height, angle) = measure_text(engine, inst, &text).map_err(engine_error)?;
+    Ok(Variant::Real(angle_radians(angle).cos() * height))
 }
 
 /// `font.getGlyphDrawRect(text)` — the rasterized glyphs' bounding rectangle
 /// in the text's local coordinate space.
-extern "C" fn font_get_glyph_draw_rect(
+fn font_get_glyph_draw_rect(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(
-            out_error,
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
             "Font.getGlyphDrawRect requires a string argument",
-        );
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let text = value_as_string(&unsafe { args(argv, argc) }[0]);
-    let font = match measured_font(engine, instance) {
-        Ok(font) => font,
-        Err(error) => return report_error(out_error, &error),
+        ));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Font.getGlyphDrawRect: compat context is not bound",
-        );
-    };
-    let result = {
-        let service = match crate::resource::text_service(&ctx) {
-            Ok(service) => service,
-            Err(error) => return report_error(out_error, &error),
-        };
-        let id = match crate::resource::resolve_face(&ctx, service, &font.face) {
-            Ok(id) => id,
-            Err(error) => return report_error(out_error, &error),
-        };
+    let text = variant_string(first);
+    let font = measured_font(engine, inst).map_err(engine_error)?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let rect = {
+        let service = crate::resource::text_service(&ctx).map_err(engine_error)?;
+        let id = crate::resource::resolve_face(&ctx, service, &font.face).map_err(engine_error)?;
         let mut style = TextStyle::new(font.size_px);
         style.bold = font.bold;
         style.italic = font.italic;
-        service.glyph_draw_rect(id, &text, &style, None)
+        service
+            .glyph_draw_rect(id, &text, &style, None)
+            .map_err(|error| engine_error(format!("Font.getGlyphDrawRect: {error}")))?
     };
-    match result {
-        Ok(rect) => {
-            set_glyph_rect_out(&ctx, out, rect.unwrap_or((0, 0, 0, 0)));
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Font.getGlyphDrawRect: {error}")),
-    }
+    glyph_rect_variant(&ctx, rect.unwrap_or((0, 0, 0, 0)))
 }
 
 /// `font.doUserSelect(flags, caption, prompt, samplestring)` — the reference
 /// reads the four arguments, disables the host font-selection call with
 /// `#if 0`, and returns `0` without touching the font
 /// (`reference/cpp/core/visual/LayerIntf.cpp:11931-11956`).
-extern "C" fn font_do_user_select(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 4 {
-        return report_error(
-            out_error,
+fn font_do_user_select(arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.len() < 4 {
+        return Err(engine_error(
             "Font.doUserSelect requires flags, caption, prompt and samplestring",
-        );
+        ));
     }
-    set_int(out, 0);
-    0
+    Ok(Variant::Integer(0))
 }
 
 /// `font.getList(flags)` — the registered face family names as a TJS array
 /// (reference `LayerIntf.cpp:11958-11985`).
-extern "C" fn font_get_list(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Font.getList requires a flags argument");
+fn font_get_list(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Font.getList requires a flags argument"));
     }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Font.getList: compat context is not bound");
-    };
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
     let names = {
         let mut resolver = crate::resource::resource_state(&ctx);
         resolver.face_names(&ctx)
     };
-    set_string_array_out(&ctx, out, &names);
-    0
+    let values: Vec<TjsValue> = names.into_iter().map(TjsValue::String).collect();
+    let array = crate::natives::construct::array_of(resolved.engine(), &values)
+        .map_err(|error| engine_error(format!("Font.getList: {error}")))?;
+    let handle = CHandle::new(Rc::new(resolved.engine().share()), array)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
 }
 
 /// `font.mapPrerenderedFont(storage)` — load the storage and map this font
 /// value to it. A missing or malformed storage raises, matching the reference
 /// `tTJSNI_Font::MapPrerenderedFont` → `TVPMapPrerenderedFont`
 /// (`reference/cpp/core/visual/LayerIntf.cpp:11790-11796`).
-extern "C" fn font_map_prerendered_font(
+fn font_map_prerendered_font(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(
-            out_error,
+    inst: &FontInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
             "Font.mapPrerenderedFont requires a storage argument",
-        );
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let storage = value_as_string(&unsafe { args(argv, argc) }[0]);
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `font_map_prerendered_font`.
-    let inst = unsafe { &*(instance as *const FontInst) };
-    if inst.id.is_none() {
-        return report_error(
-            out_error,
-            "Font.mapPrerenderedFont: this font is not constructed",
-        );
-    }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Font.mapPrerenderedFont: compat context is not bound",
-        );
+        ));
     };
+    let storage = variant_string(first);
+    if inst.id.is_none() {
+        return Err(engine_error(
+            "Font.mapPrerenderedFont: this font is not constructed",
+        ));
+    }
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     // SAFETY: only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let _timing = crate::natives::NativeTimer::start(services, "Font.mapPrerenderedFont");
-    let key = match font_prerendered_key(engine, instance) {
-        Ok(key) => key,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let key = font_prerendered_key(engine, inst).map_err(engine_error)?;
     let mut resolver = crate::resource::resource_state(&ctx);
-    if let Err(error) = resolver.map_prerendered(&ctx, key, &storage) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
+    resolver
+        .map_prerendered(&ctx, key, &storage)
+        .map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `font.unmapPrerenderedFont()` — drop the prerendered-font registration.
-extern "C" fn font_unmap_prerendered_font(
+fn font_unmap_prerendered_font(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `FontInst` payload the VM allocated for this script object; no `&mut` to it is live in `font_unmap_prerendered_font`.
-    let inst = unsafe { &*(instance as *const FontInst) };
+    inst: &FontInst,
+) -> Result<Variant, ObjectError> {
     if inst.id.is_none() {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Font.unmapPrerenderedFont: this font is not constructed",
-        );
+        ));
     }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Font.unmapPrerenderedFont: compat context is not bound",
-        );
-    };
-    let key = match font_prerendered_key(engine, instance) {
-        Ok(key) => key,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let key = font_prerendered_key(engine, inst).map_err(engine_error)?;
     crate::resource::resource_state(&ctx).unmap_prerendered(&key);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 // --- Font static members ---------------------------------------------------
 
 /// Marshal a glyph bounding rectangle into a fresh `Rect` object.
-fn set_glyph_rect_out(ctx: &CompatCtx, out: *mut Value, rect: (i32, i32, i32, i32)) {
-    if out.is_null() {
-        return;
-    }
+fn glyph_rect_variant(ctx: &CompatCtx, rect: (i32, i32, i32, i32)) -> Result<Variant, ObjectError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
-    let host = unsafe { ctx.engine() };
-    let (left, top, right, bottom) = rect;
-    let object = match ScriptScope::new(host, ctx).evaluate(
-        "new Rect()",
-        "Font.rect",
-        ScriptOptions::default(),
-    ) {
-        Ok(tjs::RetainedValue::Object(object)) => object,
-        Ok(tjs::RetainedValue::Value(_)) => {
-            log::warn!("Font: `new Rect()` did not return an object");
-            set_void(out);
-            return;
-        }
-        Err(error) => {
-            log::warn!("Font: cannot create the result Rect: {error}");
-            set_void(out);
-            return;
-        }
+    let globals = unsafe { ctx.services() }.script_globals();
+    let scope = scope_global(&globals)
+        .ok_or_else(|| engine_error("Font.getGlyphDrawRect: script scope is not installed"))?;
+    let Variant::Object(rect_class) = scope.prop_get(
+        &TjsString::from("Rect"),
+        tjs::vm::runtime::object::MemberFlags::default(),
+        None,
+    )?
+    else {
+        return Err(engine_error("Font.getGlyphDrawRect: Rect is not a class"));
     };
-    for (name, value) in [
-        ("left", left),
-        ("top", top),
-        ("right", right),
-        ("bottom", bottom),
-    ] {
-        if let Err(error) = host.set_member(
-            object.raw_id(),
-            name,
-            &tjs::TjsValue::Integer(i64::from(value)),
-        ) {
-            log::warn!("Font: cannot set the result Rect.{name}: {error}");
-            set_void(out);
-            return;
-        }
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = object.raw_id().as_ptr() as usize;
-    }
-    std::mem::forget(object);
-}
-
-/// Write a TJS string array into `out` (the `Font.getList` result).
-fn set_string_array_out(ctx: &CompatCtx, out: *mut Value, values: &[String]) {
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let mut slot = services.linked_array_scratch();
-    slot.1.clear();
-    slot.0.clear();
-    for value in values {
-        let mut bytes = value.as_bytes().to_vec();
-        bytes.push(0);
-        slot.1.push(bytes);
-    }
-    let pointers: Vec<*const c_char> = slot
-        .1
-        .iter()
-        .map(|bytes| bytes.as_ptr() as *const c_char)
-        .collect();
-    slot.0 = pointers;
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = tjs::VAL_ARRAY;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = std::ptr::null();
-            (*out).array = slot.0.as_ptr();
-            (*out).array_count = slot.0.len() as c_int;
-            (*out).retained = 0;
-        }
-    }
+    let Some(rect_obj) = rect_class.object() else {
+        return Err(engine_error("Font.getGlyphDrawRect: Rect is null"));
+    };
+    let (left, top, right, bottom) = rect;
+    rect_obj.create_new(
+        &TjsString::new(),
+        Some(&[
+            Variant::Integer(i64::from(left)),
+            Variant::Integer(i64::from(top)),
+            Variant::Integer(i64::from(right)),
+            Variant::Integer(i64::from(bottom)),
+        ]),
+        Some(rect_obj.as_ref()),
+    )
 }
 
 /// `Font.rasterizer` (get) — the active rasterizer index.
-extern "C" fn font_rasterizer_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Font.rasterizer: compat context is not bound");
-    };
-    set_int(out, font_state(&ctx).rasterizer);
-    0
+fn font_rasterizer_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    Ok(Variant::Integer(font_state(&ctx).rasterizer))
 }
 
 /// `Font.rasterizer` (set) — only index `0`, the single L1 `render`
 /// rasterizer, is available; anything else is a typed error.
-extern "C" fn font_rasterizer_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let index = value_as_i64(unsafe { &*value });
+fn font_rasterizer_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
+    let index = variant_i64(value);
     if index != 0 {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Font.rasterizer: only rasterizer 0 (the platform render rasterizer) is available",
-        );
+        ));
     }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Font.rasterizer: compat context is not bound");
-    };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     font_state(&ctx).rasterizer = index;
-    0
+    Ok(Variant::Void)
 }
 
 /// `Font.defaultFaceName` (get) — the default face name, or the empty string
 /// when no face is registered (reference `LayerIntf.cpp:12177`).
-extern "C" fn font_default_face_name_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Font.defaultFaceName: compat context is not bound",
-        );
-    };
+fn font_default_face_name_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let name = {
         let mut resolver = crate::resource::resource_state(&ctx);
         resolver.default_face_name(&ctx)
     };
-    set_visual_string_out(&ctx, out, &name);
-    0
+    Ok(Variant::String(TjsString::from(name)))
 }
 
-/// `Font.defaultFaceName` (set) — the reference deliberately ignores writes
-/// (the value comes from the preference/enumeration), so this is a no-op.
-extern "C" fn font_default_face_name_set(
-    _engine: *mut c_void,
-    _value: *const Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
-    0
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<FontInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<FontInst>>()
+        .ok_or_else(|| engine_error("Font: invalid native instance"))
+}
+
+fn font_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "Font",
+            native_seam::instance::<FontInst>(|_inst, _arguments, _objthis| Ok(Variant::Void)),
+        ),
+        (
+            "getTextWidth",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_text_width(engine, inst, arguments)
+            }),
+        ),
+        (
+            "getTextHeight",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_text_height(engine, inst, arguments)
+            }),
+        ),
+        (
+            "getEscWidthX",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_esc_width_x(engine, inst, arguments)
+            }),
+        ),
+        (
+            "getEscWidthY",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_esc_width_y(engine, inst, arguments)
+            }),
+        ),
+        (
+            "getEscHeightX",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_esc_height_x(engine, inst, arguments)
+            }),
+        ),
+        (
+            "getEscHeightY",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_esc_height_y(engine, inst, arguments)
+            }),
+        ),
+        (
+            "getGlyphDrawRect",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_get_glyph_draw_rect(engine, inst, arguments)
+            }),
+        ),
+        (
+            "doUserSelect",
+            native_seam::instance::<FontInst>(move |_inst, arguments, _objthis| {
+                font_do_user_select(arguments)
+            }),
+        ),
+        (
+            "getList",
+            native_seam::instance::<FontInst>(move |_inst, arguments, _objthis| {
+                font_get_list(engine, arguments)
+            }),
+        ),
+        (
+            "mapPrerenderedFont",
+            native_seam::instance::<FontInst>(move |inst, arguments, _objthis| {
+                font_map_prerendered_font(engine, inst, arguments)
+            }),
+        ),
+        (
+            "unmapPrerenderedFont",
+            native_seam::instance::<FontInst>(move |inst, _arguments, _objthis| {
+                font_unmap_prerendered_font(engine, inst)
+            }),
+        ),
+        (
+            "face",
+            native_seam::property::<FontInst>(
+                move |inst| font_face_get(engine, inst),
+                Some(move |inst: &mut FontInst, value: &Variant| {
+                    font_face_set(engine, inst, value)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "height",
+            font_int_prop(
+                engine,
+                |f: &FontState| i64::from(f.height),
+                |f: &mut FontState, v: &Variant| {
+                    let height =
+                        variant_i64(v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    f.height = height.saturating_abs();
+                },
+            ),
+        ),
+        (
+            "bold",
+            font_int_prop(
+                engine,
+                |f: &FontState| i64::from(f.bold),
+                |f: &mut FontState, v: &Variant| f.bold = variant_bool(v),
+            ),
+        ),
+        (
+            "italic",
+            font_int_prop(
+                engine,
+                |f: &FontState| i64::from(f.italic),
+                |f: &mut FontState, v: &Variant| f.italic = variant_bool(v),
+            ),
+        ),
+        (
+            "strikeout",
+            font_int_prop(
+                engine,
+                |f: &FontState| i64::from(f.strikeout),
+                |f: &mut FontState, v: &Variant| f.strikeout = variant_bool(v),
+            ),
+        ),
+        (
+            "underline",
+            font_int_prop(
+                engine,
+                |f: &FontState| i64::from(f.underline),
+                |f: &mut FontState, v: &Variant| f.underline = variant_bool(v),
+            ),
+        ),
+        (
+            "angle",
+            font_int_prop(
+                engine,
+                |f: &FontState| f.angle.round() as i64,
+                |f: &mut FontState, v: &Variant| f.angle = normalize_angle(variant_i64(v)) as f64,
+            ),
+        ),
+        (
+            "faceIsFileName",
+            native_seam::property::<FontInst>(
+                move |inst| font_face_is_file_name_get(engine, inst),
+                Some(move |inst: &mut FontInst, value: &Variant| {
+                    font_face_is_file_name_set(engine, inst, value)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "rasterizer",
+            native_seam::class_property(
+                move || font_rasterizer_get(engine),
+                Some(move |value: &Variant| font_rasterizer_set(engine, value)),
+            ),
+        ),
+        (
+            "defaultFaceName",
+            native_seam::class_property(
+                move || font_default_face_name_get(engine),
+                Some(move |_value: &Variant| Ok(Variant::Void)),
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "Font",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = NativeInstance::with_drop(
+                class,
+                "Font",
+                font_create_default(engine),
+                Some(font_cleanup(engine)),
+            );
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            {
+                let cell = payload_cell(instance.as_ref())?;
+                let mut payload = cell.borrow_mut();
+                font_ctor(engine, &mut payload, arguments)?;
+            }
+            native_seam::class_named_constructor(class, &receiver, |_arguments| Ok(()))?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::with_drop(
+            class,
+            "Font",
+            font_create_default(engine),
+            Some(font_cleanup(engine)),
+        );
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, move |arguments, instance| {
+            let cell = payload_cell(instance.as_ref())?;
+            let mut payload = cell.borrow_mut();
+            font_ctor(engine, &mut payload, arguments)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 pub(super) fn register_font_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Font",
-        create: font_create,
-        destroy: font_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Font",
-                f: font_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "getTextWidth",
-                f: font_get_text_width,
-            },
-            NativeInstanceMethodDef {
-                name: "getTextHeight",
-                f: font_get_text_height,
-            },
-            NativeInstanceMethodDef {
-                name: "getEscWidthX",
-                f: font_get_esc_width_x,
-            },
-            NativeInstanceMethodDef {
-                name: "getEscWidthY",
-                f: font_get_esc_width_y,
-            },
-            NativeInstanceMethodDef {
-                name: "getEscHeightX",
-                f: font_get_esc_height_x,
-            },
-            NativeInstanceMethodDef {
-                name: "getEscHeightY",
-                f: font_get_esc_height_y,
-            },
-            NativeInstanceMethodDef {
-                name: "getGlyphDrawRect",
-                f: font_get_glyph_draw_rect,
-            },
-            NativeInstanceMethodDef {
-                name: "doUserSelect",
-                f: font_do_user_select,
-            },
-            NativeInstanceMethodDef {
-                name: "getList",
-                f: font_get_list,
-            },
-            NativeInstanceMethodDef {
-                name: "mapPrerenderedFont",
-                f: font_map_prerendered_font,
-            },
-            NativeInstanceMethodDef {
-                name: "unmapPrerenderedFont",
-                f: font_unmap_prerendered_font,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "face",
-                get: Some(font_face_get),
-                set: Some(font_face_set),
-            },
-            NativeInstancePropertyDef {
-                name: "height",
-                get: Some(font_height_get),
-                set: Some(font_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "bold",
-                get: Some(font_bold_get),
-                set: Some(font_bold_set),
-            },
-            NativeInstancePropertyDef {
-                name: "italic",
-                get: Some(font_italic_get),
-                set: Some(font_italic_set),
-            },
-            NativeInstancePropertyDef {
-                name: "strikeout",
-                get: Some(font_strikeout_get),
-                set: Some(font_strikeout_set),
-            },
-            NativeInstancePropertyDef {
-                name: "underline",
-                get: Some(font_underline_get),
-                set: Some(font_underline_set),
-            },
-            NativeInstancePropertyDef {
-                name: "angle",
-                get: Some(font_angle_get),
-                set: Some(font_angle_set),
-            },
-            NativeInstancePropertyDef {
-                name: "faceIsFileName",
-                get: Some(font_face_is_file_name_get),
-                set: Some(font_face_is_file_name_set),
-            },
-        ],
-    })?;
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Font",
-        methods: Vec::<NativeMethodDef>::new(),
-        properties: vec![
-            NativePropertyDef {
-                name: "rasterizer",
-                get: Some(font_rasterizer_get),
-                set: Some(font_rasterizer_set),
-            },
-            NativePropertyDef {
-                name: "defaultFaceName",
-                get: Some(font_default_face_name_get),
-                set: Some(font_default_face_name_set),
-            },
-        ],
-    })?;
-    Ok(())
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    register_seam_class(ctx, font_class(engine))
 }

@@ -2,37 +2,6 @@
 
 use super::{Comment, Cursor, LexError};
 
-/// The text a literal scan builds.
-///
-/// It is the scanner's own buffer: the analyser copies the text into its
-/// own string buffer once the literal is complete.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Text {
-    units: Vec<u16>,
-}
-
-impl Text {
-    /// An empty text.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Append one code unit.
-    pub fn push(&mut self, unit: u16) {
-        self.units.push(unit);
-    }
-
-    /// The code units of the text.
-    pub fn units(&self) -> &[u16] {
-        &self.units
-    }
-
-    /// Whether the text holds no code unit.
-    pub fn is_empty(&self) -> bool {
-        self.units.is_empty()
-    }
-}
-
 /// How a string literal ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringEnd {
@@ -44,52 +13,84 @@ pub(crate) enum StringEnd {
     Dollar,
 }
 
-/// What a string scan produced.
-pub(crate) struct StringScan {
-    /// The text of the literal, with the escapes decoded.
-    pub text: Text,
-    /// How the literal ended.
-    pub end: StringEnd,
-}
-
 impl Cursor {
-    /// The string literal that starts at the current position.
+    /// The string literal that starts at the current position, appended into `out`.
     ///
     /// The cursor is at the opening delimiter; it is left after the literal.
     ///
     /// # Errors
     ///
     /// A literal that is not terminated is a [`LexError`].
-    pub fn scan_string(
+    pub fn scan_string_into(
         &mut self,
         delimiter: u16,
         embeddable: bool,
-    ) -> Result<StringScan, LexError> {
+        out: &mut Vec<u16>,
+    ) -> Result<StringEnd, LexError> {
         if self.current().is_none() {
             return Err(self.unterminated_literal());
         }
         self.advance();
-        self.scan_string_content(delimiter, embeddable)
+        self.scan_string_content_into(delimiter, embeddable, out)
     }
 
-    /// The content of a string literal, with the escapes decoded.
+    /// The content of a string literal, with the escapes decoded, appended into `out`.
     ///
     /// The cursor is at the first code unit after the opening delimiter.
     ///
     /// # Errors
     ///
     /// A literal that is not terminated is a [`LexError`].
-    pub fn scan_string_content(
+    pub fn scan_string_content_into(
         &mut self,
         delimiter: u16,
         embeddable: bool,
-    ) -> Result<StringScan, LexError> {
-        let mut text = Text::new();
+        out: &mut Vec<u16>,
+    ) -> Result<StringEnd, LexError> {
         loop {
+            let units = &self.text;
+            let start = self.position;
+            if start >= units.len() {
+                return Err(self.unterminated_literal());
+            }
+            let backslash = u16::from(b'\\');
+            let amp = u16::from(b'&');
+            let dollar = u16::from(b'$');
+            let skip = super::SKIP_CODE;
+            let mut pos = start;
+            if !self.has_skip && !embeddable {
+                while pos < units.len() {
+                    let u = units[pos];
+                    if u == delimiter || u == backslash {
+                        break;
+                    }
+                    pos += 1;
+                }
+            } else {
+                while pos < units.len() {
+                    let u = units[pos];
+                    if u == delimiter
+                        || u == backslash
+                        || (self.has_skip && u == skip)
+                        || (embeddable && (u == amp || u == dollar))
+                    {
+                        break;
+                    }
+                    pos += 1;
+                }
+            }
+            if pos > start {
+                out.extend_from_slice(&units[start..pos]);
+                self.position = pos;
+            }
             let Some(character) = self.current() else {
                 return Err(self.unterminated_literal());
             };
-            if character == u16::from(b'\\') {
+            if self.has_skip && character == skip {
+                self.advance();
+                continue;
+            }
+            if character == backslash {
                 // an escape
                 if !self.advance() {
                     return Err(self.unterminated_literal());
@@ -119,7 +120,7 @@ impl Cursor {
                     }
                     // the escape is one code unit wide, so a value that does
                     // not fit keeps its low half
-                    text.push(code as u16);
+                    out.push(code as u16);
                 } else if escaped == u16::from(b'0') {
                     // an octal escape
                     if !self.advance() {
@@ -135,41 +136,32 @@ impl Cursor {
                     if self.current().is_none() {
                         return Err(self.unterminated_literal());
                     }
-                    text.push(code as u16);
+                    out.push(code as u16);
                 } else {
-                    text.push(unescape(escaped));
+                    out.push(unescape(escaped));
                     self.advance();
                 }
             } else if character == delimiter {
                 // the closing delimiter, unless another literal follows
                 if !self.advance() {
-                    return Ok(StringScan {
-                        text,
-                        end: StringEnd::Delimiter,
-                    });
+                    return Ok(StringEnd::Delimiter);
                 }
                 let next = self.skip_space_at(self.position());
                 if self.unit_at(next) == Some(delimiter) {
                     self.move_to(next);
                     self.advance();
                 } else {
-                    return Ok(StringScan {
-                        text,
-                        end: StringEnd::Delimiter,
-                    });
+                    return Ok(StringEnd::Delimiter);
                 }
-            } else if embeddable && character == u16::from(b'&') {
+            } else if embeddable && character == amp {
                 if !self.advance() {
                     return Err(self.unterminated_literal());
                 }
-                return Ok(StringScan {
-                    text,
-                    end: StringEnd::Ampersand,
-                });
-            } else if embeddable && character == u16::from(b'$') {
+                return Ok(StringEnd::Ampersand);
+            } else if embeddable && character == dollar {
                 // a dollar sign starts an embedded expression only when a
                 // brace follows it
-                let start = self.position();
+                let saved = self.position();
                 if !self.advance() {
                     return Err(self.unterminated_literal());
                 }
@@ -177,22 +169,17 @@ impl Cursor {
                     if !self.advance() {
                         return Err(self.unterminated_literal());
                     }
-                    return Ok(StringScan {
-                        text,
-                        end: StringEnd::Dollar,
-                    });
+                    return Ok(StringEnd::Dollar);
                 }
-                self.move_to(start);
-                text.push(character);
-                self.advance();
-            } else {
-                text.push(character);
+                self.move_to(saved);
+                out.push(character);
                 self.advance();
             }
         }
     }
 
-    /// The regular expression literal that starts at the current position.
+    /// The regular expression literal that starts at the current position,
+    /// written into `out`.
     ///
     /// The cursor is at the opening slash; it is left after the literal.
     /// The text is the internal form the regular expression compiler reads:
@@ -201,53 +188,87 @@ impl Cursor {
     /// # Errors
     ///
     /// A literal that is not terminated is a [`LexError`].
-    pub fn scan_regexp(&mut self) -> Result<Text, LexError> {
-        let mut pattern = Text::new();
+    pub fn scan_regexp_into(&mut self, out: &mut Vec<u16>) -> Result<(), LexError> {
+        let pattern_start = out.len();
         let mut escaped = false;
+        let slash = u16::from(b'/');
+        let backslash = u16::from(b'\\');
         loop {
+            if !self.has_skip && !escaped {
+                let units = &self.text;
+                let start = self.position;
+                let mut pos = start;
+                while pos < units.len() {
+                    let u = units[pos];
+                    if u == slash || u == backslash {
+                        break;
+                    }
+                    pos += 1;
+                }
+                if pos > start {
+                    out.extend_from_slice(&units[start..pos]);
+                    self.position = pos;
+                }
+            }
             let Some(character) = self.current() else {
+                out.truncate(pattern_start);
                 return Err(self.unterminated_literal());
             };
-            if character == u16::from(b'\\') {
-                pattern.push(character);
+            if character == backslash {
+                out.push(character);
                 escaped = !escaped;
-            } else if character == u16::from(b'/') && !escaped {
+            } else if character == slash && !escaped {
                 // the closing slash, then the flags
                 if !self.advance() {
                     // the text ended at the closing slash: the value is the
                     // pattern
-                    return Ok(pattern);
+                    return Ok(());
                 }
-                let mut flags = Text::new();
+                let mut flags = [0u16; 16];
+                let mut flag_len = 0usize;
+                let mut extra_flags: Option<Vec<u16>> = None;
                 while let Some(flag) = self.current() {
-                    if flag < u16::from(b'a') || flag > u16::from(b'z') {
+                    if !(0x61..=0x7a).contains(&flag) {
                         break;
                     }
-                    flags.push(flag);
+                    if let Some(ref mut extra) = extra_flags {
+                        extra.push(flag);
+                    } else if flag_len < flags.len() {
+                        flags[flag_len] = flag;
+                        flag_len += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(flag_len + 4);
+                        v.extend_from_slice(&flags);
+                        v.push(flag);
+                        extra_flags = Some(v);
+                    }
                     if !self.advance() {
                         break;
                     }
                 }
-                let mut literal = Text::new();
-                literal.push(u16::from(b'/'));
-                literal.push(u16::from(b'/'));
-                for unit in flags.units() {
-                    literal.push(*unit);
-                }
-                literal.push(u16::from(b'/'));
-                for unit in pattern.units() {
-                    literal.push(*unit);
-                }
-                return Ok(literal);
+                let prefix_len = 3 + extra_flags.as_ref().map_or(flag_len, Vec::len);
+                let pattern_len = out.len() - pattern_start;
+                out.resize(pattern_start + prefix_len + pattern_len, 0);
+                out.copy_within(
+                    pattern_start..pattern_start + pattern_len,
+                    pattern_start + prefix_len,
+                );
+                out[pattern_start] = slash;
+                out[pattern_start + 1] = slash;
+                let flag_slice = extra_flags.as_deref().unwrap_or(&flags[..flag_len]);
+                out[pattern_start + 2..pattern_start + 2 + flag_slice.len()]
+                    .copy_from_slice(flag_slice);
+                out[pattern_start + 2 + flag_slice.len()] = slash;
+                return Ok(());
             } else {
                 escaped = false;
-                pattern.push(character);
+                out.push(character);
             }
             self.advance();
         }
     }
 
-    /// The binary literal that starts at the current position.
+    /// The binary literal that starts at the current position, appended into `out`.
     ///
     /// The cursor is at the opening angle bracket; it is left after the
     /// literal. The literal holds the bytes between the angle bracket and
@@ -256,20 +277,25 @@ impl Cursor {
     /// # Errors
     ///
     /// A literal that is not terminated is a [`LexError`].
-    pub fn scan_octet(&mut self) -> Result<Vec<u8>, LexError> {
+    pub fn scan_octet_into(&mut self, out: &mut Vec<u8>) -> Result<(), LexError> {
         self.advance();
         self.advance();
-        let mut bytes: Vec<u8> = Vec::new();
+        let start_len = out.len();
         let mut leading = true;
         let mut current: u8 = 0;
         loop {
             let Some(character) = self.current() else {
+                out.truncate(start_len);
                 return Err(self.unterminated_literal());
             };
             match self.skip_comment() {
                 Comment::Skipped => continue,
-                Comment::Ended => return Err(self.unterminated_literal()),
+                Comment::Ended => {
+                    out.truncate(start_len);
+                    return Err(self.unterminated_literal());
+                }
                 Comment::Unterminated => {
+                    out.truncate(start_len);
                     return Err(LexError::UnterminatedComment {
                         position: self.position(),
                     });
@@ -282,9 +308,9 @@ impl Cursor {
                 self.move_to(next);
                 self.advance();
                 if !leading {
-                    bytes.push(current);
+                    out.push(current);
                 }
-                return Ok(bytes);
+                return Ok(());
             }
             if let Some(digit) = hex_digit(character) {
                 if leading {
@@ -292,12 +318,12 @@ impl Cursor {
                     leading = false;
                 } else {
                     current = (current << 4).wrapping_add(digit);
-                    bytes.push(current);
+                    out.push(current);
                     leading = true;
                 }
             }
             if !leading && character == u16::from(b',') {
-                bytes.push(current);
+                out.push(current);
                 leading = true;
             }
             self.move_to(next);

@@ -1,0 +1,9 @@
+// reference/krkr2/cpp/core/tjs2/tjsNative.h:298-309
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:87-106
+// reference/krkr2/cpp/core/tjs2/tjsRandomGenerator.cpp:131-139
+// reference/krkr2/cpp/core/tjs2/tjsError.h:251-253
+// The non-object seed branch converts its argument to an integer and keeps
+// the conversion error when the receiver is present.
+var r = new Math.RandomGenerator(12345);
+var randomize = r.randomize;
+try { randomize(<% 41 42 %>, 1); } catch (e) { out = e.message; }

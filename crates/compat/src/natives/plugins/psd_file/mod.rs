@@ -18,32 +18,37 @@
 //!   `clearStorageCache`.
 //!
 //! A `psd://` storage media would let a layer image be opened as
-//! `psd://file.psd/root/folder/layer.bmp`; no `psd://` provider is
-//! registered, so that part is missing (the PSD class surface is complete).
-//! The `loadMemory`/`loadStream` helpers are native helpers rather than TJS
-//! members, so they are not registered.
+//! `psd://file.psd/root/folder/layer.bmp`. The engine owns the media-provider
+//! seam, and nothing here registers a `psd://` provider, so that part of the
+//! plugin is a deliberate no-op and the class surface is what the module
+//! serves. The `loadMemory`/`loadStream` helpers are native helpers rather
+//! than TJS members, so they are not registered.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::{Scene, StorageReadError};
 use api::blend::BlendMode as SceneBlend;
 use api::fs::FsPath;
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    NativeMethodDef, NativePropertyDef, NativeStaticMembers, Tjs2Engine, Tjs2ValueId, TjsValue,
-    VAL_INTEGER, VAL_OBJECT, VAL_REAL, VAL_RETAINED, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
+use crate::native_util::services as bound_services;
 use crate::natives::construct;
-use crate::natives::system::{resolve, set_string_out, value_as_i64};
+use crate::natives::system::{EngineBinding, resolve};
 use crate::natives::visual::from_native;
 use crate::storage::strip_file_media;
-use crate::{CompatCtx, CompatError};
+use crate::{CompatCtx, CompatError, CompatServices};
 
 use psd::decode;
-use psd::parse::{BlendMode, ImageMode, LayerInfo, LayerType, PsdFile};
+use psd::parse::{
+    BlendMode, GridGuideResource, ImageMode, LayerInfo, LayerType, PsdFile, SliceResource,
+};
 
 // ---------------------------------------------------------------------------
 // Per-instance payload
@@ -103,76 +108,9 @@ const LAYER_TYPE_FOLDER: i64 = 2;
 const LAYER_TYPE_ADJUST: i64 = 3;
 const LAYER_TYPE_FILL: i64 = 4;
 
-/// Generate one read-only static property per PSD constant.
-macro_rules! psd_constant_properties {
-    ($($name:ident = $value:expr;)*) => {
-        $(
-            extern "C" fn $name(
-                _engine: *mut c_void,
-                out: *mut Value,
-                _out_error: *mut *mut c_char,
-            ) -> c_int {
-                set_int(out, $value);
-                0
-            }
-        )*
-
-        fn constant_properties() -> Vec<NativePropertyDef> {
-            vec![
-                $(NativePropertyDef {
-                    name: stringify!($name),
-                    get: Some($name),
-                    set: None,
-                },)*
-            ]
-        }
-    };
-}
-
-psd_constant_properties! {
-    color_mode_bitmap = COLOR_MODE_BITMAP;
-    color_mode_grayscale = COLOR_MODE_GRAYSCALE;
-    color_mode_indexed = COLOR_MODE_INDEXED;
-    color_mode_rgb = COLOR_MODE_RGB;
-    color_mode_cmyk = COLOR_MODE_CMYK;
-    color_mode_multichannel = COLOR_MODE_MULTICHANNEL;
-    color_mode_duotone = COLOR_MODE_DUOTONE;
-    color_mode_lab = COLOR_MODE_LAB;
-
-    blend_mode_normal = BLEND_MODE_NORMAL;
-    blend_mode_dissolve = BLEND_MODE_DISSOLVE;
-    blend_mode_darken = BLEND_MODE_DARKEN;
-    blend_mode_multiply = BLEND_MODE_MULTIPLY;
-    blend_mode_color_burn = BLEND_MODE_COLOR_BURN;
-    blend_mode_linear_burn = BLEND_MODE_LINEAR_BURN;
-    blend_mode_lighten = BLEND_MODE_LIGHTEN;
-    blend_mode_screen = BLEND_MODE_SCREEN;
-    blend_mode_color_dodge = BLEND_MODE_COLOR_DODGE;
-    blend_mode_linear_dodge = BLEND_MODE_LINEAR_DODGE;
-    blend_mode_overlay = BLEND_MODE_OVERLAY;
-    blend_mode_soft_light = BLEND_MODE_SOFT_LIGHT;
-    blend_mode_hard_light = BLEND_MODE_HARD_LIGHT;
-    blend_mode_vivid_light = BLEND_MODE_VIVID_LIGHT;
-    blend_mode_linear_light = BLEND_MODE_LINEAR_LIGHT;
-    blend_mode_pin_light = BLEND_MODE_PIN_LIGHT;
-    blend_mode_hard_mix = BLEND_MODE_HARD_MIX;
-    blend_mode_difference = BLEND_MODE_DIFFERENCE;
-    blend_mode_exclusion = BLEND_MODE_EXCLUSION;
-    blend_mode_hue = BLEND_MODE_HUE;
-    blend_mode_saturation = BLEND_MODE_SATURATION;
-    blend_mode_color = BLEND_MODE_COLOR;
-    blend_mode_luminosity = BLEND_MODE_LUMINOSITY;
-    blend_mode_pass_through = BLEND_MODE_PASS_THROUGH;
-    blend_mode_darker_color = BLEND_MODE_DARKER_COLOR;
-    blend_mode_lighter_color = BLEND_MODE_LIGHTER_COLOR;
-    blend_mode_subtract = BLEND_MODE_SUBTRACT;
-    blend_mode_divide = BLEND_MODE_DIVIDE;
-
-    layer_type_normal = LAYER_TYPE_NORMAL;
-    layer_type_hidden = LAYER_TYPE_HIDDEN;
-    layer_type_folder = LAYER_TYPE_FOLDER;
-    layer_type_adjust = LAYER_TYPE_ADJUST;
-    layer_type_fill = LAYER_TYPE_FILL;
+/// A read-only integer constant on the class object.
+fn constant(value: i64) -> MemberFn {
+    native_seam::value(move |_class| Variant::Integer(value))
 }
 
 // ---------------------------------------------------------------------------
@@ -216,21 +154,60 @@ fn set_obj_member(
     Ok(())
 }
 
-/// Write a retained object into a native callback's out slot.
-fn set_retained_out(out: *mut Value, object: DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = std::ptr::null();
-            (*out).array = std::ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = object.raw_id().as_ptr() as usize;
-        }
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The write a class object answers for an instance property it has no
+/// instance for.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The engine binding a member runs on.
+fn bound(engine: *mut c_void, member: &str) -> Result<EngineBinding, ObjectError> {
+    resolve(engine)
+        .ok_or_else(|| engine_error(format!("PSD.{member}: compat context is not bound")))
+}
+
+/// A retained engine object as a variant, owning the scope that keeps it
+/// alive.
+fn object_variant(host: &Tjs2Engine, object: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), object)
+        .map_err(|error| engine_error(format!("PSD: the object was refused: {error}")))?;
+    let object: Rc<dyn Dispatch> = Rc::new(handle);
+    Ok(Variant::Object(Closure::bound(object)))
+}
+
+/// The parsed document the members read.
+fn file_of(payload: &PsdInst) -> Result<&PsdFile, ObjectError> {
+    payload
+        .file
+        .as_ref()
+        .ok_or_else(|| engine_error("PSD: no data"))
+}
+
+/// The text form the members read an argument in: a text, and the decimal form
+/// of a number; every other kind is empty.
+fn loose_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
     }
-    std::mem::forget(object);
+}
+
+/// The integer form the members read an argument in: a number, the numeric form
+/// of a text, and zero for every other kind.
+fn loose_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => crate::natives::system::tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -384,26 +361,45 @@ fn place_layer_image(
 /// Read a scene layer id out of a layer object argument (reference
 /// `ncbPropAccessor`-based `Layer` downcast): the VM's native-instance
 /// lookup for the `Layer` class. A non-`Layer` object is an error.
-fn resolve_layer_id(host: &Tjs2Engine, value: &Value) -> Result<u32, String> {
-    let id = match value.ty {
-        VAL_INTEGER => value.integer,
-        VAL_REAL => value.real as i64,
-        VAL_OBJECT => {
-            let object = host
-                .retain_object_arg(value)
-                .map_err(|error| error.to_string())?;
-            match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"]) {
+fn resolve_layer_id(
+    host: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+) -> Result<u32, String> {
+    let id = match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::Object(closure) => {
+            let keepalive = retain_object(host, services, closure)?;
+            match crate::CompatCtx::native_instance_id(host, keepalive.raw_id(), &["Layer"]) {
                 Ok(Some(id)) => i64::from(id),
                 Ok(None) => return Err("PSD: not a layer".to_string()),
                 Err(error) => return Err(error),
             }
         }
-        _ => return Err("PSD: not a layer".to_string()),
+        Variant::Void | Variant::String(_) | Variant::Octet(_) => {
+            return Err("PSD: not a layer".to_string());
+        }
     };
-    if id < 0 {
-        return Err("PSD: not a layer".to_string());
+    u32::try_from(id).map_err(|_| "PSD: not a layer".to_string())
+}
+
+/// Retain an object argument for the duration of the lookup that names it.
+fn retain_object(
+    host: &Tjs2Engine,
+    services: &CompatServices,
+    closure: &Closure,
+) -> Result<DetachedValue, String> {
+    let object = closure
+        .object()
+        .ok_or_else(|| "PSD: not a layer".to_string())?;
+    match object.engine_id() {
+        Some(id) => host
+            .duplicate_retained(id)
+            .map_err(|error| error.to_string()),
+        None => retain_host_object(host, object, &services.script_globals())
+            .map_err(|error| format!("PSD: {error}")),
     }
-    Ok(id as u32)
 }
 
 /// The script-visible layer name, preferring the Unicode name.
@@ -421,44 +417,6 @@ fn layer_at(file: &PsdFile, no: i64) -> Result<&LayerInfo, String> {
         return Err("PSD: not such layer".to_string());
     }
     Ok(&file.layers[no as usize])
-}
-
-// ---------------------------------------------------------------------------
-// Lifecycle
-// ---------------------------------------------------------------------------
-
-extern "C" fn psd_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(PsdInst::default())) as *mut c_void
-}
-
-extern "C" fn psd_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `psd_create` and is freed exactly once.
-    drop(unsafe { Box::from_raw(instance as *mut PsdInst) });
-}
-
-extern "C" fn psd_invalidate(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live payload for the call.
-    unsafe { &mut *(instance as *mut PsdInst) }.file = None;
-}
-
-/// `new PSD()` — the reference `Factory`.
-extern "C" fn psd_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -487,46 +445,34 @@ fn read_psd_bytes(ctx: &CompatCtx, filename: &str) -> Result<Vec<u8>, String> {
 }
 
 /// `load()` — read the file, parse it and store the result on the instance.
-extern "C" fn psd_load(
+fn load(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.load: compat context is not bound");
+    payload: &mut PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "load")?;
+    let ctx = resolved.ctx();
+    let Some(filename) = arguments.first() else {
+        return Err(engine_error("PSD.load requires 1 argument"));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(filename) = argv.first() else {
-        return report_error(out_error, "PSD.load requires 1 argument");
-    };
-    let filename = value_as_string(filename);
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut PsdInst) };
+    let filename = loose_string(filename);
 
-    match read_psd_bytes(&binding.ctx(), &filename) {
+    match read_psd_bytes(&ctx, &filename) {
         Ok(bytes) => match psd::parse::parse(&bytes) {
             Ok(file) => {
-                inst.file = Some(file);
-                set_bool(out, true);
-                0
+                payload.file = Some(file);
+                Ok(Variant::Integer(1))
             }
             Err(error) => {
-                inst.file = None;
+                payload.file = None;
                 log::warn!("PSD.load({filename:?}): {error}");
-                set_bool(out, false);
-                0
+                Ok(Variant::Integer(0))
             }
         },
         Err(error) => {
-            inst.file = None;
+            payload.file = None;
             log::warn!("PSD.load({filename:?}): {error}");
-            set_bool(out, false);
-            0
+            Ok(Variant::Integer(0))
         }
     }
 }
@@ -536,49 +482,22 @@ extern "C" fn psd_load(
 // ---------------------------------------------------------------------------
 
 /// A read-only integer property over the parsed header.
-macro_rules! psd_header_prop {
-    ($get:ident, $field:ident) => {
-        extern "C" fn $get(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload for the call.
-            let inst = unsafe { &*(instance as *const PsdInst) };
-            let value = inst
-                .file
-                .as_ref()
-                .map_or(-1, |file| file.header.$field as i64);
-            set_int(out, value);
-            0
-        }
-    };
+fn header_property(get: fn(&PsdInst) -> i64) -> MemberFn {
+    native_seam::property(
+        move |payload: &PsdInst| Ok(Variant::Integer(get(payload))),
+        Some(|_payload: &mut PsdInst, _value: &Variant| {
+            Err(engine_error("PSD: the member is read-only"))
+        }),
+        class_only,
+    )
 }
 
-psd_header_prop!(psd_width_get, width);
-psd_header_prop!(psd_height_get, height);
-psd_header_prop!(psd_channels_get, channels);
-psd_header_prop!(psd_depth_get, depth);
-psd_header_prop!(psd_color_mode_get, mode);
-
-/// `layer_count` — the number of layer records.
-extern "C" fn psd_layer_count_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let value = inst
+/// The number of layer records, or `-1` when nothing is loaded.
+fn layer_count(payload: &PsdInst) -> i64 {
+    payload
         .file
         .as_ref()
-        .map_or(-1, |file| file.layers.len() as i64);
-    set_int(out, value);
-    0
+        .map_or(-1, |file| file.layers.len() as i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,67 +505,33 @@ extern "C" fn psd_layer_count_get(
 // ---------------------------------------------------------------------------
 
 /// `getLayerType(no)`.
-extern "C" fn psd_get_layer_type(
+fn get_layer_type(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "PSD.getLayerType: compat context is not bound");
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    bound(engine, "getLayerType")?;
+    let file = file_of(payload)?;
+    let Some(no) = arguments.first() else {
+        return Err(engine_error("PSD.getLayerType requires 1 argument"));
     };
-    let Some(no) = argv.first() else {
-        return report_error(out_error, "PSD.getLayerType requires 1 argument");
-    };
-    match layer_at(file, value_as_i64(no)) {
-        Ok(layer) => {
-            set_int(out, i64::from(layer.layer_type.as_i32()));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let layer = layer_at(file, loose_integer(no)).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(layer.layer_type.as_i32())))
 }
 
 /// `getLayerName(no)`.
-extern "C" fn psd_get_layer_name(
+fn get_layer_name(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.getLayerName: compat context is not bound");
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    bound(engine, "getLayerName")?;
+    let file = file_of(payload)?;
+    let Some(no) = arguments.first() else {
+        return Err(engine_error("PSD.getLayerName requires 1 argument"));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
-    let Some(no) = argv.first() else {
-        return report_error(out_error, "PSD.getLayerName requires 1 argument");
-    };
-    match layer_at(file, value_as_i64(no)) {
-        Ok(layer) => {
-            set_string_out(&binding.ctx(), out, &layer_name(layer));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let layer = layer_at(file, loose_integer(no)).map_err(engine_error)?;
+    Ok(Variant::String(TjsString::from(layer_name(layer))))
 }
 
 /// Build the `getLayerInfo` dictionary for one layer.
@@ -720,129 +605,78 @@ fn build_layer_info(
 }
 
 /// `getLayerInfo(no)`.
-extern "C" fn psd_get_layer_info(
+fn get_layer_info(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.getLayerInfo: compat context is not bound");
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getLayerInfo")?;
+    let host = resolved.engine();
+    let file = file_of(payload)?;
+    let Some(no) = arguments.first() else {
+        return Err(engine_error("PSD.getLayerInfo requires 1 argument"));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
-    let Some(no) = argv.first() else {
-        return report_error(out_error, "PSD.getLayerInfo requires 1 argument");
-    };
-    let layer = match layer_at(file, value_as_i64(no)) {
-        Ok(layer) => layer,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match build_layer_info(binding.engine(), file, layer) {
-        Ok(dict) => {
-            set_retained_out(out, dict);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let layer = layer_at(file, loose_integer(no)).map_err(engine_error)?;
+    let dict = build_layer_info(host, file, layer).map_err(engine_error)?;
+    object_variant(host, dict)
 }
 
 // ---------------------------------------------------------------------------
 // Layer data
 // ---------------------------------------------------------------------------
 
-/// The shared body of the three `getLayerData*` methods.
-struct LayerDatum<'a> {
+/// The mode one of the three `getLayerData*` methods decodes.
+struct LayerDatum {
     mode: ImageMode,
-    method: &'a str,
+    method: &'static str,
 }
 
-fn get_layer_data_impl(
+fn get_layer_data(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    datum: LayerDatum<'_>,
-) -> c_int {
+    payload: &PsdInst,
+    arguments: &[Variant],
+    datum: LayerDatum,
+) -> Result<Variant, ObjectError> {
     let LayerDatum { mode, method } = datum;
-    let Some(binding) = resolve(engine) else {
-        return report_error(
-            out_error,
-            &format!("PSD.{method}: compat context is not bound"),
-        );
-    };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.len() < 2 {
-        return report_error(out_error, &format!("PSD.{method} requires 2 arguments"));
+    let resolved = bound(engine, method)?;
+    let host = resolved.engine();
+    let ctx = resolved.ctx();
+    let services = bound_services(&ctx);
+    if arguments.len() < 2 {
+        return Err(engine_error(format!("PSD.{method} requires 2 arguments")));
     }
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
-    let no = value_as_i64(&argv[1]);
-    let layer = match layer_at(file, no) {
-        Ok(layer) => layer,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let file = file_of(payload)?;
+    let layer = layer_at(file, loose_integer(&arguments[1])).map_err(engine_error)?;
     if layer.layer_type != LayerType::Normal
         && !(layer.layer_type == LayerType::Folder && mode == ImageMode::Mask)
     {
-        return report_error(out_error, "PSD: invalid layer type");
+        return Err(engine_error("PSD: invalid layer type"));
     }
-    let layer_id = match resolve_layer_id(binding.engine(), &argv[0]) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let layer_id = resolve_layer_id(host, services, &arguments[0]).map_err(engine_error)?;
     let image = match decode::layer_image(file, layer, mode) {
         Ok(Some(image)) => image,
-        Ok(None) => {
-            set_void(out);
-            return 0;
-        }
-        Err(error) => return report_error(out_error, &format!("PSD: {error}")),
+        Ok(None) => return Ok(Variant::Void),
+        Err(error) => return Err(engine_error(format!("PSD: {error}"))),
     };
-    let scene = match scene_mut(&binding.ctx()) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if scene.layer(layer_id).is_none() {
-        return report_error(out_error, "PSD: not a layer");
+        return Err(engine_error("PSD: not a layer"));
     }
     let name = layer_name(layer);
     place_layer_image(scene, layer_id, image, layer.is_visible(), &name);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `getLayerData(layer, no)` — image with the mask folded into alpha.
-extern "C" fn psd_get_layer_data(
+fn get_layer_data_masked(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    get_layer_data_impl(
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    get_layer_data(
         engine,
-        instance,
-        argc,
-        argv,
-        out,
-        out_error,
+        payload,
+        arguments,
         LayerDatum {
             mode: ImageMode::MaskedImage,
             method: "getLayerData",
@@ -851,22 +685,15 @@ extern "C" fn psd_get_layer_data(
 }
 
 /// `getLayerDataRaw(layer, no)` — the image without its mask.
-extern "C" fn psd_get_layer_data_raw(
+fn get_layer_data_raw(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    get_layer_data_impl(
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    get_layer_data(
         engine,
-        instance,
-        argc,
-        argv,
-        out,
-        out_error,
+        payload,
+        arguments,
         LayerDatum {
             mode: ImageMode::Image,
             method: "getLayerDataRaw",
@@ -875,22 +702,15 @@ extern "C" fn psd_get_layer_data_raw(
 }
 
 /// `getLayerDataMask(layer, no)` — the mask only, as grayscale.
-extern "C" fn psd_get_layer_data_mask(
+fn get_layer_data_mask(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    get_layer_data_impl(
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    get_layer_data(
         engine,
-        instance,
-        argc,
-        argv,
-        out,
-        out_error,
+        payload,
+        arguments,
         LayerDatum {
             mode: ImageMode::Mask,
             method: "getLayerDataMask",
@@ -899,46 +719,28 @@ extern "C" fn psd_get_layer_data_mask(
 }
 
 /// `getBlend(layer)` — the stored composite image.
-extern "C" fn psd_get_blend(
+fn get_blend(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.getBlend: compat context is not bound");
+    payload: &PsdInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getBlend")?;
+    let host = resolved.engine();
+    let ctx = resolved.ctx();
+    let services = bound_services(&ctx);
+    let Some(layer_value) = arguments.first() else {
+        return Err(engine_error("PSD.getBlend requires 1 argument"));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(layer_value) = argv.first() else {
-        return report_error(out_error, "PSD.getBlend requires 1 argument");
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
+    let file = file_of(payload)?;
     let (width, height, pixels) = match decode::merged_image(file) {
         Ok(Some(image)) => image,
-        Ok(None) => {
-            set_bool(out, false);
-            return 0;
-        }
-        Err(error) => return report_error(out_error, &format!("PSD.getBlend: {error}")),
+        Ok(None) => return Ok(Variant::Integer(0)),
+        Err(error) => return Err(engine_error(format!("PSD.getBlend: {error}"))),
     };
-    let layer_id = match resolve_layer_id(binding.engine(), layer_value) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let scene = match scene_mut(&binding.ctx()) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let layer_id = resolve_layer_id(host, services, layer_value).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if scene.layer(layer_id).is_none() {
-        return report_error(out_error, "PSD: not a layer");
+        return Err(engine_error("PSD: not a layer"));
     }
     write_layer_pixels(scene, layer_id, width, height, pixels);
     if let Some(layer) = scene.layer_mut(layer_id) {
@@ -950,229 +752,174 @@ extern "C" fn psd_get_blend(
         layer.image_height = height;
         layer.image_modified = true;
     }
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 // ---------------------------------------------------------------------------
 // Resources
 // ---------------------------------------------------------------------------
 
-/// `getSlices()`.
-extern "C" fn psd_get_slices(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.getSlices: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
-    let Some(slice) = file.slice.as_ref() else {
-        set_void(out);
-        return 0;
-    };
-    let host = binding.engine();
-    let result = (|| -> Result<DetachedValue, String> {
-        let dict = construct::dictionary(host)?;
-        let id = dict.raw_id();
-        set_int_member(host, id, "top", i64::from(slice.bounding_top))?;
-        set_int_member(host, id, "left", i64::from(slice.bounding_left))?;
-        set_int_member(host, id, "bottom", i64::from(slice.bounding_bottom))?;
-        set_int_member(host, id, "right", i64::from(slice.bounding_right))?;
-        set_str_member(host, id, "name", &slice.group_name)?;
-        let array = construct::array(host)?;
-        for (index, item) in slice.slices.iter().enumerate() {
-            let entry = construct::dictionary(host)?;
-            let entry_id = entry.raw_id();
-            set_int_member(host, entry_id, "id", i64::from(item.id))?;
-            set_int_member(host, entry_id, "group_id", i64::from(item.group_id))?;
-            set_int_member(host, entry_id, "origin", i64::from(item.origin))?;
-            set_int_member(host, entry_id, "type", i64::from(item.slice_type))?;
-            set_int_member(host, entry_id, "left", i64::from(item.left))?;
-            set_int_member(host, entry_id, "top", i64::from(item.top))?;
-            set_int_member(host, entry_id, "right", i64::from(item.right))?;
-            set_int_member(host, entry_id, "bottom", i64::from(item.bottom))?;
-            let color = (i64::from(item.color_a) << 24)
-                | (i64::from(item.color_r) << 16)
-                | (i64::from(item.color_g) << 8)
-                | i64::from(item.color_b);
-            set_int_member(host, entry_id, "color", color)?;
-            set_int_member(
-                host,
-                entry_id,
-                "cell_text_is_html",
-                i64::from(item.cell_text_is_html),
-            )?;
-            set_int_member(
-                host,
-                entry_id,
-                "horizontal_alignment",
-                i64::from(item.horizontal_align),
-            )?;
-            set_int_member(
-                host,
-                entry_id,
-                "vertical_alignment",
-                i64::from(item.vertical_align),
-            )?;
-            set_int_member(
-                host,
-                entry_id,
-                "associated_layer_id",
-                i64::from(item.associated_layer_id),
-            )?;
-            set_str_member(host, entry_id, "name", &item.name)?;
-            set_str_member(host, entry_id, "url", &item.url)?;
-            set_str_member(host, entry_id, "target", &item.target)?;
-            set_str_member(host, entry_id, "message", &item.message)?;
-            set_str_member(host, entry_id, "alt_tag", &item.alt_tag)?;
-            set_str_member(host, entry_id, "cell_text", &item.cell_text)?;
-            set_obj_member(host, array.raw_id(), &index.to_string(), entry)?;
-        }
-        set_obj_member(host, id, "slices", array)?;
-        Ok(dict)
-    })();
-    match result {
-        Ok(dict) => {
-            set_retained_out(out, dict);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
+/// The `getSlices` dictionary of one document.
+fn build_slices(host: &Tjs2Engine, slice: &SliceResource) -> Result<DetachedValue, String> {
+    let dict = construct::dictionary(host)?;
+    let id = dict.raw_id();
+    set_int_member(host, id, "top", i64::from(slice.bounding_top))?;
+    set_int_member(host, id, "left", i64::from(slice.bounding_left))?;
+    set_int_member(host, id, "bottom", i64::from(slice.bounding_bottom))?;
+    set_int_member(host, id, "right", i64::from(slice.bounding_right))?;
+    set_str_member(host, id, "name", &slice.group_name)?;
+    let array = construct::array(host)?;
+    for (index, item) in slice.slices.iter().enumerate() {
+        let entry = construct::dictionary(host)?;
+        let entry_id = entry.raw_id();
+        set_int_member(host, entry_id, "id", i64::from(item.id))?;
+        set_int_member(host, entry_id, "group_id", i64::from(item.group_id))?;
+        set_int_member(host, entry_id, "origin", i64::from(item.origin))?;
+        set_int_member(host, entry_id, "type", i64::from(item.slice_type))?;
+        set_int_member(host, entry_id, "left", i64::from(item.left))?;
+        set_int_member(host, entry_id, "top", i64::from(item.top))?;
+        set_int_member(host, entry_id, "right", i64::from(item.right))?;
+        set_int_member(host, entry_id, "bottom", i64::from(item.bottom))?;
+        let color = (i64::from(item.color_a) << 24)
+            | (i64::from(item.color_r) << 16)
+            | (i64::from(item.color_g) << 8)
+            | i64::from(item.color_b);
+        set_int_member(host, entry_id, "color", color)?;
+        set_int_member(
+            host,
+            entry_id,
+            "cell_text_is_html",
+            i64::from(item.cell_text_is_html),
+        )?;
+        set_int_member(
+            host,
+            entry_id,
+            "horizontal_alignment",
+            i64::from(item.horizontal_align),
+        )?;
+        set_int_member(
+            host,
+            entry_id,
+            "vertical_alignment",
+            i64::from(item.vertical_align),
+        )?;
+        set_int_member(
+            host,
+            entry_id,
+            "associated_layer_id",
+            i64::from(item.associated_layer_id),
+        )?;
+        set_str_member(host, entry_id, "name", &item.name)?;
+        set_str_member(host, entry_id, "url", &item.url)?;
+        set_str_member(host, entry_id, "target", &item.target)?;
+        set_str_member(host, entry_id, "message", &item.message)?;
+        set_str_member(host, entry_id, "alt_tag", &item.alt_tag)?;
+        set_str_member(host, entry_id, "cell_text", &item.cell_text)?;
+        set_obj_member(host, array.raw_id(), &index.to_string(), entry)?;
     }
+    set_obj_member(host, id, "slices", array)?;
+    Ok(dict)
+}
+
+/// The `getGuides` dictionary of one document.
+fn build_guides(host: &Tjs2Engine, grid: &GridGuideResource) -> Result<DetachedValue, String> {
+    let dict = construct::dictionary(host)?;
+    let id = dict.raw_id();
+    set_int_member(host, id, "horz_grid", i64::from(grid.horizontal_grid))?;
+    set_int_member(host, id, "vert_grid", i64::from(grid.vertical_grid))?;
+    let vertical = construct::array(host)?;
+    let horizontal = construct::array(host)?;
+    let mut v = 0usize;
+    let mut h = 0usize;
+    for guide in &grid.guides {
+        if guide.direction == 0 {
+            set_obj_element(host, vertical.raw_id(), v, i64::from(guide.location))?;
+            v += 1;
+        } else {
+            set_obj_element(host, horizontal.raw_id(), h, i64::from(guide.location))?;
+            h += 1;
+        }
+    }
+    set_obj_member(host, id, "vertical", vertical)?;
+    set_obj_member(host, id, "horizontal", horizontal)?;
+    Ok(dict)
+}
+
+/// The `getLayerComp` dictionary of one document.
+fn build_layer_comps(host: &Tjs2Engine, file: &PsdFile) -> Result<DetachedValue, String> {
+    let dict = construct::dictionary(host)?;
+    let id = dict.raw_id();
+    set_int_member(
+        host,
+        id,
+        "last_applied_id",
+        i64::from(file.last_applied_comp_id),
+    )?;
+    let array = construct::array(host)?;
+    for (index, comp) in file.layer_comps.iter().enumerate() {
+        let entry = construct::dictionary(host)?;
+        let entry_id = entry.raw_id();
+        set_int_member(host, entry_id, "id", i64::from(comp.id))?;
+        set_int_member(
+            host,
+            entry_id,
+            "record_visibility",
+            i64::from(comp.record_visibility),
+        )?;
+        set_int_member(
+            host,
+            entry_id,
+            "record_position",
+            i64::from(comp.record_position),
+        )?;
+        set_int_member(
+            host,
+            entry_id,
+            "record_appearance",
+            i64::from(comp.record_appearance),
+        )?;
+        set_str_member(host, entry_id, "name", &comp.name)?;
+        set_str_member(host, entry_id, "comment", &comp.comment)?;
+        set_obj_member(host, array.raw_id(), &index.to_string(), entry)?;
+    }
+    set_obj_member(host, id, "comps", array)?;
+    Ok(dict)
+}
+
+/// `getSlices()`.
+fn get_slices(engine: *mut c_void, payload: &PsdInst) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getSlices")?;
+    let host = resolved.engine();
+    let file = file_of(payload)?;
+    let Some(slice) = file.slice.as_ref() else {
+        return Ok(Variant::Void);
+    };
+    let dict = build_slices(host, slice).map_err(engine_error)?;
+    object_variant(host, dict)
 }
 
 /// `getGuides()`.
-extern "C" fn psd_get_guides(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.getGuides: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
+fn get_guides(engine: *mut c_void, payload: &PsdInst) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getGuides")?;
+    let host = resolved.engine();
+    let file = file_of(payload)?;
     let Some(grid) = file.grid_guide.as_ref() else {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     };
-    let host = binding.engine();
-    let result = (|| -> Result<DetachedValue, String> {
-        let dict = construct::dictionary(host)?;
-        let id = dict.raw_id();
-        set_int_member(host, id, "horz_grid", i64::from(grid.horizontal_grid))?;
-        set_int_member(host, id, "vert_grid", i64::from(grid.vertical_grid))?;
-        let vertical = construct::array(host)?;
-        let horizontal = construct::array(host)?;
-        let mut v = 0usize;
-        let mut h = 0usize;
-        for guide in &grid.guides {
-            if guide.direction == 0 {
-                set_obj_element(host, vertical.raw_id(), v, i64::from(guide.location))?;
-                v += 1;
-            } else {
-                set_obj_element(host, horizontal.raw_id(), h, i64::from(guide.location))?;
-                h += 1;
-            }
-        }
-        set_obj_member(host, id, "vertical", vertical)?;
-        set_obj_member(host, id, "horizontal", horizontal)?;
-        Ok(dict)
-    })();
-    match result {
-        Ok(dict) => {
-            set_retained_out(out, dict);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let dict = build_guides(host, grid).map_err(engine_error)?;
+    object_variant(host, dict)
 }
 
 /// `getLayerComp()`.
-extern "C" fn psd_get_layer_comp(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(binding) = resolve(engine) else {
-        return report_error(out_error, "PSD.getLayerComp: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const PsdInst) };
-    let Some(file) = inst.file.as_ref() else {
-        return report_error(out_error, "PSD: no data");
-    };
+fn get_layer_comp(engine: *mut c_void, payload: &PsdInst) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getLayerComp")?;
+    let host = resolved.engine();
+    let file = file_of(payload)?;
     if file.layer_comps.is_empty() {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     }
-    let host = binding.engine();
-    let result = (|| -> Result<DetachedValue, String> {
-        let dict = construct::dictionary(host)?;
-        let id = dict.raw_id();
-        set_int_member(
-            host,
-            id,
-            "last_applied_id",
-            i64::from(file.last_applied_comp_id),
-        )?;
-        let array = construct::array(host)?;
-        for (index, comp) in file.layer_comps.iter().enumerate() {
-            let entry = construct::dictionary(host)?;
-            let entry_id = entry.raw_id();
-            set_int_member(host, entry_id, "id", i64::from(comp.id))?;
-            set_int_member(
-                host,
-                entry_id,
-                "record_visibility",
-                i64::from(comp.record_visibility),
-            )?;
-            set_int_member(
-                host,
-                entry_id,
-                "record_position",
-                i64::from(comp.record_position),
-            )?;
-            set_int_member(
-                host,
-                entry_id,
-                "record_appearance",
-                i64::from(comp.record_appearance),
-            )?;
-            set_str_member(host, entry_id, "name", &comp.name)?;
-            set_str_member(host, entry_id, "comment", &comp.comment)?;
-            set_obj_member(host, array.raw_id(), &index.to_string(), entry)?;
-        }
-        set_obj_member(host, id, "comps", array)?;
-        Ok(dict)
-    })();
-    match result {
-        Ok(dict) => {
-            set_retained_out(out, dict);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let dict = build_layer_comps(host, file).map_err(engine_error)?;
+    object_variant(host, dict)
 }
 
 /// Append an integer to a TJS array.
@@ -1185,17 +932,203 @@ fn set_obj_element(
     set_int_member(host, object, &index.to_string(), value)
 }
 
-/// `clearStorageCache()` — the static cache clear (a no-op: the compat port
-/// keeps no process-global PSD storage cache).
-extern "C" fn psd_clear_storage_cache(
-    _engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
-    set_void(out);
-    0
+// ---------------------------------------------------------------------------
+// The class
+// ---------------------------------------------------------------------------
+
+/// One `getLayerData*` entry of the member table.
+fn layer_data_member(
+    engine: *mut c_void,
+    call: fn(*mut c_void, &PsdInst, &[Variant]) -> Result<Variant, ObjectError>,
+) -> MemberFn {
+    native_seam::instance(move |payload: &mut PsdInst, arguments, _objthis| {
+        call(engine, payload, arguments)
+    })
+}
+
+/// The one member table the `PSD` class publishes.
+fn psd_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "PSD",
+            native_seam::instance(|payload: &mut PsdInst, _arguments, _objthis| {
+                *payload = PsdInst::default();
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "load",
+            native_seam::instance(move |payload: &mut PsdInst, arguments, _objthis| {
+                load(engine, payload, arguments)
+            }),
+        ),
+        ("getLayerType", layer_data_member(engine, get_layer_type)),
+        ("getLayerName", layer_data_member(engine, get_layer_name)),
+        ("getLayerInfo", layer_data_member(engine, get_layer_info)),
+        (
+            "getLayerData",
+            layer_data_member(engine, get_layer_data_masked),
+        ),
+        (
+            "getLayerDataRaw",
+            layer_data_member(engine, get_layer_data_raw),
+        ),
+        (
+            "getLayerDataMask",
+            layer_data_member(engine, get_layer_data_mask),
+        ),
+        (
+            "getSlices",
+            native_seam::instance(move |payload: &mut PsdInst, _arguments, _objthis| {
+                get_slices(engine, payload)
+            }),
+        ),
+        (
+            "getGuides",
+            native_seam::instance(move |payload: &mut PsdInst, _arguments, _objthis| {
+                get_guides(engine, payload)
+            }),
+        ),
+        (
+            "getBlend",
+            native_seam::instance(move |payload: &mut PsdInst, arguments, _objthis| {
+                get_blend(engine, payload, arguments)
+            }),
+        ),
+        (
+            "getLayerComp",
+            native_seam::instance(move |payload: &mut PsdInst, _arguments, _objthis| {
+                get_layer_comp(engine, payload)
+            }),
+        ),
+        (
+            "width",
+            header_property(|payload: &PsdInst| {
+                payload
+                    .file
+                    .as_ref()
+                    .map_or(-1, |file| i64::from(file.header.width))
+            }),
+        ),
+        (
+            "height",
+            header_property(|payload: &PsdInst| {
+                payload
+                    .file
+                    .as_ref()
+                    .map_or(-1, |file| i64::from(file.header.height))
+            }),
+        ),
+        (
+            "channels",
+            header_property(|payload: &PsdInst| {
+                payload
+                    .file
+                    .as_ref()
+                    .map_or(-1, |file| i64::from(file.header.channels))
+            }),
+        ),
+        (
+            "depth",
+            header_property(|payload: &PsdInst| {
+                payload
+                    .file
+                    .as_ref()
+                    .map_or(-1, |file| i64::from(file.header.depth))
+            }),
+        ),
+        (
+            "color_mode",
+            header_property(|payload: &PsdInst| {
+                payload
+                    .file
+                    .as_ref()
+                    .map_or(-1, |file| i64::from(file.header.mode))
+            }),
+        ),
+        ("layer_count", header_property(layer_count)),
+        ("finalize", native_seam::finalizer()),
+        (
+            // The static cache clear, a no-op: no process-global PSD storage
+            // cache is kept.
+            "clearStorageCache",
+            native_seam::static_member(|_class, _arguments, _objthis| Ok(Variant::Void)),
+        ),
+    ];
+    table.extend([
+        ("color_mode_bitmap", constant(COLOR_MODE_BITMAP)),
+        ("color_mode_grayscale", constant(COLOR_MODE_GRAYSCALE)),
+        ("color_mode_indexed", constant(COLOR_MODE_INDEXED)),
+        ("color_mode_rgb", constant(COLOR_MODE_RGB)),
+        ("color_mode_cmyk", constant(COLOR_MODE_CMYK)),
+        ("color_mode_multichannel", constant(COLOR_MODE_MULTICHANNEL)),
+        ("color_mode_duotone", constant(COLOR_MODE_DUOTONE)),
+        ("color_mode_lab", constant(COLOR_MODE_LAB)),
+        ("blend_mode_normal", constant(BLEND_MODE_NORMAL)),
+        ("blend_mode_dissolve", constant(BLEND_MODE_DISSOLVE)),
+        ("blend_mode_darken", constant(BLEND_MODE_DARKEN)),
+        ("blend_mode_multiply", constant(BLEND_MODE_MULTIPLY)),
+        ("blend_mode_color_burn", constant(BLEND_MODE_COLOR_BURN)),
+        ("blend_mode_linear_burn", constant(BLEND_MODE_LINEAR_BURN)),
+        ("blend_mode_lighten", constant(BLEND_MODE_LIGHTEN)),
+        ("blend_mode_screen", constant(BLEND_MODE_SCREEN)),
+        ("blend_mode_color_dodge", constant(BLEND_MODE_COLOR_DODGE)),
+        ("blend_mode_linear_dodge", constant(BLEND_MODE_LINEAR_DODGE)),
+        ("blend_mode_overlay", constant(BLEND_MODE_OVERLAY)),
+        ("blend_mode_soft_light", constant(BLEND_MODE_SOFT_LIGHT)),
+        ("blend_mode_hard_light", constant(BLEND_MODE_HARD_LIGHT)),
+        ("blend_mode_vivid_light", constant(BLEND_MODE_VIVID_LIGHT)),
+        ("blend_mode_linear_light", constant(BLEND_MODE_LINEAR_LIGHT)),
+        ("blend_mode_pin_light", constant(BLEND_MODE_PIN_LIGHT)),
+        ("blend_mode_hard_mix", constant(BLEND_MODE_HARD_MIX)),
+        ("blend_mode_difference", constant(BLEND_MODE_DIFFERENCE)),
+        ("blend_mode_exclusion", constant(BLEND_MODE_EXCLUSION)),
+        ("blend_mode_hue", constant(BLEND_MODE_HUE)),
+        ("blend_mode_saturation", constant(BLEND_MODE_SATURATION)),
+        ("blend_mode_color", constant(BLEND_MODE_COLOR)),
+        ("blend_mode_luminosity", constant(BLEND_MODE_LUMINOSITY)),
+        ("blend_mode_pass_through", constant(BLEND_MODE_PASS_THROUGH)),
+        ("blend_mode_darker_color", constant(BLEND_MODE_DARKER_COLOR)),
+        (
+            "blend_mode_lighter_color",
+            constant(BLEND_MODE_LIGHTER_COLOR),
+        ),
+        ("blend_mode_subtract", constant(BLEND_MODE_SUBTRACT)),
+        ("blend_mode_divide", constant(BLEND_MODE_DIVIDE)),
+        ("layer_type_normal", constant(LAYER_TYPE_NORMAL)),
+        ("layer_type_hidden", constant(LAYER_TYPE_HIDDEN)),
+        ("layer_type_folder", constant(LAYER_TYPE_FOLDER)),
+        ("layer_type_adjust", constant(LAYER_TYPE_ADJUST)),
+        ("layer_type_fill", constant(LAYER_TYPE_FILL)),
+    ]);
+    let class = NativeClass::new(
+        "PSD",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, _arguments| {
+            let instance = NativeInstance::new(class, "PSD", PsdInst::default());
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            native_seam::class_named_constructor(class, &receiver, |_arguments| {
+                Ok(PsdInst::default())
+            })?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance = NativeInstance::new(class, "PSD", PsdInst::default());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, instance| {
+            let cell = instance
+                .payload()
+                .downcast_ref::<std::cell::RefCell<PsdInst>>()
+                .ok_or(ObjectError::InvalidObject)?;
+            *cell.borrow_mut() = PsdInst::default();
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,102 +1137,9 @@ extern "C" fn psd_clear_storage_cache(
 
 /// Register the `PSD` native class on the VM.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "PSD",
-        create: psd_create,
-        destroy: psd_destroy,
-        invalidate: Some(psd_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "PSD",
-                f: psd_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "load",
-                f: psd_load,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerType",
-                f: psd_get_layer_type,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerName",
-                f: psd_get_layer_name,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerInfo",
-                f: psd_get_layer_info,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerData",
-                f: psd_get_layer_data,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerDataRaw",
-                f: psd_get_layer_data_raw,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerDataMask",
-                f: psd_get_layer_data_mask,
-            },
-            NativeInstanceMethodDef {
-                name: "getSlices",
-                f: psd_get_slices,
-            },
-            NativeInstanceMethodDef {
-                name: "getGuides",
-                f: psd_get_guides,
-            },
-            NativeInstanceMethodDef {
-                name: "getBlend",
-                f: psd_get_blend,
-            },
-            NativeInstanceMethodDef {
-                name: "getLayerComp",
-                f: psd_get_layer_comp,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "width",
-                get: Some(psd_width_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "height",
-                get: Some(psd_height_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "channels",
-                get: Some(psd_channels_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "depth",
-                get: Some(psd_depth_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "color_mode",
-                get: Some(psd_color_mode_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "layer_count",
-                get: Some(psd_layer_count_get),
-                set: None,
-            },
-        ],
-    })?;
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "PSD",
-        methods: vec![NativeMethodDef {
-            name: "clearStorageCache",
-            f: psd_clear_storage_cache,
-        }],
-        properties: constant_properties(),
-    })
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(psd_class(engine))
 }
 
 #[cfg(test)]

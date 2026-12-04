@@ -1,47 +1,52 @@
-//! `Rect` native class (geometry value object).
+//! The `Rect` value class.
 //!
-//! Behavioral reference: `reference/cpp/core/visual/RectItf.cpp` (the
-//! reference `tTJSNC_Rect` class and `tTJSNI_Rect` instance) and the
-//! `tTVPRect` geometry in `reference/cpp/core/visual/ComplexRect.h`.
+//! A rectangle owns four signed 32-bit edges. One Rust member table supplies
+//! its properties, geometry helpers and class-named constructor, and every
+//! object carries its own edges in a payload.
 //!
-//! `Rect` is a small script value object: its entire state is the four
-//! 32-bit edges stored in the per-object [`RectData`] payload. It composes
-//! no engine or scene state — the members are plain integer accessors and
-//! the intersection/union helpers are pure functions over the four edges.
-//!
-//! Cross-object methods (`clip`, `union`, `intersects`, `included`, `equal`,
-//! the one-argument copy constructor) receive another *script object*, not
-//! another payload: they resolve the argument through the engine's
-//! cross-object native-instance lookup
-//! ([`Tjs2Engine::native_instance_payload`]), which is the exact counterpart
-//! of the reference's `NativeInstanceSupport(TJS_NIS_GETINSTANCE,
-//! tTJSNC_Rect::ClassID, ...)` (`visual/RectItf.cpp:14`, `135`, …): only a
-//! live native `Rect` is accepted, `null` follows the reference
-//! `clo.Object == nullptr` branch, and a plain script object — even one with
-//! `left`/`top`/`right`/`bottom` members — is the reference's
-//! `TJS_E_INVALIDPARAM` error rather than a duck-typed success.
-#![allow(unsafe_code)]
+//! A method that names another rectangle resolves both objects through this
+//! class's instance index. A null object is the absent argument the binary
+//! helpers skip; every other value that is not a live rectangle raises.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use tjs::{
-    NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef, Tjs2Engine,
-    VAL_NULL, VAL_OBJECT, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use crate::native_util::{args, report_error, set_bool, set_int, set_void};
-use crate::natives::system::{resolve, try_value_as_i64};
 use crate::{CompatCtx, CompatError};
 
-// ---------------------------------------------------------------------------
-// Per-object payload
-// ---------------------------------------------------------------------------
+/// The number of values in the 32-bit edge range.
+const EDGE_WIDTH: i64 = 1_i64 << 32;
 
-/// Per-object `Rect` payload: the reference `tTVPRect` — four 32-bit edges.
-///
-/// `#[repr(C)]` keeps the fields contiguous and in reference order so the
-/// `nativeArray` property can hand out the address of the first edge, just
-/// like the reference `tTVPRect::array` union member.
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The failure for an argument that is not a rectangle.
+fn not_rect() -> ObjectError {
+    engine_error("Rect: argument is not a Rect object")
+}
+
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// One script value as a 32-bit rectangle field.
+fn edge(value: &Variant, what: &str) -> Result<i32, ObjectError> {
+    let number = value
+        .to_integer()
+        .map_err(|error| engine_error(format!("Rect.{what}: {error}")))?;
+    let low = number.rem_euclid(EDGE_WIDTH);
+    let bits = u32::try_from(low).expect("a remainder below 2^32 fits in a u32");
+    Ok(i32::from_ne_bytes(bits.to_ne_bytes()))
+}
+
+/// One set of four edges.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RectData {
@@ -52,28 +57,27 @@ struct RectData {
 }
 
 impl RectData {
-    /// `right - left` (reference `tTVPRect::get_width`).
+    /// The right edge minus the left edge.
     fn width(self) -> i32 {
         self.right.wrapping_sub(self.left)
     }
 
-    /// `bottom - top` (reference `tTVPRect::get_height`).
+    /// The bottom edge minus the top edge.
     fn height(self) -> i32 {
         self.bottom.wrapping_sub(self.top)
     }
 
-    /// Set the width, keeping `left` fixed (reference `set_width`).
+    /// Set the width, keeping the left edge fixed.
     fn set_width(&mut self, width: i32) {
         self.right = self.left.wrapping_add(width);
     }
 
-    /// Set the height, keeping `top` fixed (reference `set_height`).
+    /// Set the height, keeping the top edge fixed.
     fn set_height(&mut self, height: i32) {
         self.bottom = self.top.wrapping_add(height);
     }
 
-    /// Move the rectangle to `(x, y)`, preserving its size (reference
-    /// `set_offsets`).
+    /// Move the rectangle to `(x, y)`, preserving its size.
     fn set_offsets(&mut self, x: i32, y: i32) {
         let width = self.width();
         let height = self.height();
@@ -83,7 +87,7 @@ impl RectData {
         self.bottom = y.wrapping_add(height);
     }
 
-    /// Translate the rectangle by `(x, y)` (reference `add_offsets`).
+    /// Translate the rectangle by `(x, y)`.
     fn add_offsets(&mut self, x: i32, y: i32) {
         self.left = self.left.wrapping_add(x);
         self.right = self.right.wrapping_add(x);
@@ -91,26 +95,25 @@ impl RectData {
         self.bottom = self.bottom.wrapping_add(y);
     }
 
-    /// Set the size, keeping `(left, top)` fixed (reference `set_size`).
+    /// Set the size, keeping the top-left corner fixed.
     fn set_size(&mut self, width: i32, height: i32) {
         self.set_width(width);
         self.set_height(height);
     }
 
-    /// Reset every edge to zero (reference `clear`).
+    /// Set every edge to zero.
     fn clear(&mut self) {
         *self = Self::default();
     }
 
-    /// `left >= right || top >= bottom` (reference `is_empty`).
+    /// Whether either dimension is empty.
     fn is_empty(self) -> bool {
         self.left >= self.right || self.top >= self.bottom
     }
 
-    /// Intersect in place with `other`; returns whether a non-empty
-    /// intersection remains (reference `TVPIntersectRect`).
+    /// Intersect in place, answering whether a non-empty intersection remains.
     ///
-    /// On an empty intersection `self` is left unchanged.
+    /// An empty intersection leaves the edges unchanged.
     fn clip(&mut self, other: Self) -> bool {
         let left = self.left.max(other.left);
         let top = self.top.max(other.top);
@@ -127,10 +130,9 @@ impl RectData {
         }
     }
 
-    /// Union in place with `other`; returns whether the union is non-empty
-    /// (reference `TVPUnionRect`).
+    /// Union in place, answering whether the union is non-empty.
     ///
-    /// On an empty union (both rectangles empty) `self` is left unchanged.
+    /// An empty union leaves the edges unchanged.
     fn union(&mut self, other: Self) -> bool {
         let left = self.left.min(other.left);
         let top = self.top.min(other.top);
@@ -147,7 +149,7 @@ impl RectData {
         }
     }
 
-    /// Whether `self` and `other` overlap (reference `intersects_with`).
+    /// Whether the two rectangles overlap.
     fn intersects(self, other: Self) -> bool {
         if other.is_empty() || self.is_empty() {
             return false;
@@ -158,7 +160,7 @@ impl RectData {
             || self.bottom <= other.top)
     }
 
-    /// Whether `self` lies entirely inside `other` (reference `included_in`).
+    /// Whether this rectangle lies entirely inside `other`.
     fn included(self, other: Self) -> bool {
         if other.is_empty() || self.is_empty() {
             return false;
@@ -169,660 +171,306 @@ impl RectData {
             && other.bottom >= self.bottom
     }
 
-    /// Half-open point containment: `left <= x < right && top <= y < bottom`
-    /// (reference `tTJSNI_Rect::Included(tjs_int, tjs_int)`).
+    /// Half-open point containment.
     fn contains_pos(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 }
 
-/// Borrow the live payload behind a native-instance pointer.
-///
-/// # Safety
-/// `instance` must be the non-null payload the VM passed to a `Rect`
-/// callback (allocated by [`rect_create`]) and must stay live for the
-/// returned borrow.
-unsafe fn payload(instance: *mut c_void) -> &'static mut RectData {
-    // SAFETY: the caller guarantees `instance` is a live `RectData`.
-    unsafe { &mut *(instance as *mut RectData) }
-}
-
 /// Resolve a script argument to another rectangle's edges.
-///
-/// Reference semantics (`visual/RectItf.cpp`):
-///
-/// * `null` (a `tvtObject` with a null pointer, `tjs2_abi.cpp:525-527`)
-///   yields `Ok(None)`: the binary methods reach `if(clo.Object)` and skip
-///   silently (`RectItf.cpp:129-131`), while the copy constructor reports
-///   `TJS_E_INVALIDPARAM` (`RectItf.cpp:12-13`) — the callers split on it.
-/// * A non-object argument is the reference's `AsObjectClosureNoAddRef`
-///   conversion throw (`tjsVariant.h:728-736`) — a typed error.
-/// * An object argument must be a live native `Rect`
-///   (`NativeInstanceSupport`); anything else — including a plain dictionary
-///   that happens to carry `left`/`top`/`right`/`bottom` — is the
-///   reference's `TJS_E_INVALIDPARAM` (`RectItf.cpp:14-16`).
-fn rect_arg(host: &Tjs2Engine, value: &Value) -> Result<Option<RectData>, String> {
-    if value.ty == VAL_NULL {
+fn rect_arg(
+    value: &Variant,
+    objthis: Option<&dyn Dispatch>,
+    receiver: Option<RectData>,
+) -> Result<Option<RectData>, ObjectError> {
+    let Variant::Object(closure) = value else {
+        return Err(not_rect());
+    };
+    if closure.is_null() {
         return Ok(None);
     }
-    if value.ty != VAL_OBJECT || value.object_handle().is_null() {
-        return Err("Rect: argument is not a Rect object".into());
+    let object = closure.object().ok_or_else(not_rect)?;
+    if let (Some(receiver), Some(current)) = (receiver, objthis)
+        && std::ptr::eq(object.as_ref(), current)
+    {
+        return Ok(Some(receiver));
     }
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("Rect: argument cannot be retained: {error}"))?;
-    let payload = host
-        .native_instance_payload(object.raw_id(), "Rect")
-        .map_err(|error| format!("Rect: argument lookup failed: {error}"))?;
-    let Some(payload) = payload else {
-        return Err("Rect: argument is not a Rect object".into());
+    let class_name = TjsString::from("Rect");
+    let rect = object.as_ref();
+    let belongs = rect
+        .is_instance_of(&class_name, objthis)
+        .map_err(|error| engine_error(format!("Rect: argument lookup failed: {error}")))?;
+    if !belongs {
+        return Err(not_rect());
+    }
+    let read = |name: &str| {
+        let key = TjsString::from(name);
+        let value = rect
+            .prop_get(&key, MemberFlags::MUST_EXIST, objthis)
+            .map_err(|error| engine_error(format!("Rect: argument read failed: {error}")))?;
+        edge(&value, name)
     };
-    // SAFETY: the payload is the engine-owned `RectData` allocated by
-    // `rect_create`; it stays valid while `object` holds the retained id and
-    // the single-threaded VM runs (no re-entry between the lookup and this
-    // copy).
-    Ok(Some(unsafe { *(payload.as_ptr() as *const RectData) }))
+    Ok(Some(RectData {
+        left: read("left")?,
+        top: read("top")?,
+        right: read("right")?,
+        bottom: read("bottom")?,
+    }))
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle
-// ---------------------------------------------------------------------------
-
-/// `AsInteger`-strict numeric argument read: converts like the reference
-/// `operator tjs_int` (`tjsVariant.h:933-935`), which raises on objects
-/// instead of silently reading `0`, and reports the typed callback error.
-macro_rules! rect_int_arg {
-    ($out_error:expr, $what:expr, $value:expr) => {
-        match try_value_as_i64($value) {
-            Ok(value) => value as i32,
-            Err(error) => return report_error($out_error, &format!("Rect.{}: {error}", $what)),
-        }
-    };
-}
-
-/// Allocate the default (all-zero) `Rect` payload.
-extern "C" fn rect_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(RectData::default())) as *mut c_void
-}
-
-/// Free a payload created by [`rect_create`].
-extern "C" fn rect_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if !instance.is_null() {
-        // SAFETY: `instance` came from `rect_create` and is released once.
-        drop(unsafe { Box::from_raw(instance as *mut RectData) });
+/// The payload a construction installs on a new instance.
+fn payload(arguments: &[Variant]) -> Result<RectData, ObjectError> {
+    match arguments.len() {
+        1 => rect_arg(&arguments[0], None, None)?.ok_or_else(not_rect),
+        4 => Ok(RectData {
+            left: edge(&arguments[0], "edge 0")?,
+            top: edge(&arguments[1], "edge 1")?,
+            right: edge(&arguments[2], "edge 2")?,
+            bottom: edge(&arguments[3], "edge 3")?,
+        }),
+        _ => Ok(RectData::default()),
     }
 }
 
-/// `new Rect()` / `new Rect(src)` / `new Rect(left, top, right, bottom)`.
-///
-/// Argument counts other than 0, 1 and 4 are ignored, matching the
-/// reference `Construct` (the fresh payload keeps its all-zero default,
-/// `visual/RectItf.cpp:7-32`). Numeric arguments use the reference
-/// `operator tjs_int` → `AsInteger` conversion, which raises on objects
-/// (`tjsVariant.h:862-877`) instead of silently reading `0`.
-extern "C" fn rect_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Rect: compat context is not bound");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries and a
-    // live payload for this constructor call.
-    let arguments = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for this constructor call.
-    let data = unsafe { payload(instance) };
-    match argc {
-        // `new Rect()` leaves the all-zero default.
-        0 => {}
-        // Copy constructor: `new Rect(src)`.
-        1 => match rect_arg(resolved.engine(), &arguments[0]) {
-            Ok(Some(source)) => *data = source,
-            // `null` and non-Rect objects are the reference's
-            // `TJS_E_INVALIDPARAM` (`RectItf.cpp:12-16`); non-objects are
-            // its conversion throw.
-            Ok(None) | Err(_) => {
-                return report_error(out_error, "Rect: argument is not a Rect object");
-            }
-        },
-        // `new Rect(left, top, right, bottom)`.
-        4 => {
-            let edges = [
-                try_value_as_i64(&arguments[0]),
-                try_value_as_i64(&arguments[1]),
-                try_value_as_i64(&arguments[2]),
-                try_value_as_i64(&arguments[3]),
-            ];
-            let mut values = [0_i32; 4];
-            for (index, edge) in edges.into_iter().enumerate() {
-                match edge {
-                    Ok(value) => values[index] = value as i32,
-                    Err(error) => {
-                        return report_error(out_error, &format!("Rect: edge {index}: {error}"));
-                    }
-                }
-            }
-            *data = RectData {
-                left: values[0],
-                top: values[1],
-                right: values[2],
-                bottom: values[3],
-            };
-        }
-        _ => {}
+/// Require the named number of arguments.
+fn require(arguments: &[Variant], count: usize, method: &str) -> Result<(), ObjectError> {
+    if arguments.len() < count {
+        return Err(engine_error(format!(
+            "Rect.{method}: {count} arguments required"
+        )));
     }
-    set_void(out);
-    0
+    Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Methods
-// ---------------------------------------------------------------------------
-
-/// Shared body of the binary rectangle methods.
-///
-/// `op` receives the receiver payload and the resolved argument rectangle.
-/// `null` matches the reference's silent `if(clo.Object)` skip (void
-/// result); every other failed resolution raises like the reference
-/// (`AsObjectClosureNoAddRef` throw / `TJS_E_INVALIDPARAM`).
-fn binary_rect_op(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+/// The shared body of the binary rectangle methods.
+fn binary_op(
+    data: &mut RectData,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
     op: fn(&mut RectData, RectData) -> bool,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Rect: compat context is not bound");
-    };
-    if argc < 1 {
-        return report_error(out_error, "Rect: method requires 1 argument");
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    match rect_arg(resolved.engine(), &arguments[0]) {
-        Ok(Some(source)) => {
-            // SAFETY: `instance` is the live receiver payload.
-            let data = unsafe { payload(instance) };
-            set_bool(out, op(data, source));
-            0
-        }
-        Ok(None) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
+) -> Result<Variant, ObjectError> {
+    let receiver = *data;
+    let value = arguments
+        .first()
+        .ok_or_else(|| engine_error("Rect: method requires 1 argument"))?;
+    match rect_arg(value, objthis, Some(receiver))? {
+        Some(other) => Ok(Variant::Integer(i64::from(op(data, other)))),
+        None => Ok(Variant::Void),
     }
 }
 
-/// `Rect.isEmpty()` → bool.
-extern "C" fn rect_is_empty(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live receiver payload.
-    set_bool(out, unsafe { payload(instance) }.is_empty());
-    0
+/// A property backed by one edge.
+fn edge_property(
+    name: &'static str,
+    get: fn(&RectData) -> i32,
+    set: fn(&mut RectData, i32),
+) -> MemberFn {
+    native_seam::property(
+        move |data: &RectData| Ok(Variant::Integer(i64::from(get(data)))),
+        Some(move |data: &mut RectData, value: &Variant| {
+            set(data, edge(value, name)?);
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-/// `Rect.setSize(width, height)`.
-extern "C" fn rect_set_size(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 2 {
-        return report_error(out_error, "Rect.setSize: 2 arguments required");
+/// The address of the first edge.
+fn native_array(data: &RectData) -> Result<Variant, ObjectError> {
+    let address = std::ptr::from_ref(data) as usize;
+    let address = i64::try_from(address)
+        .map_err(|_| engine_error("Rect.nativeArray: address is out of range"))?;
+    Ok(Variant::Integer(address))
+}
+
+/// The class this module publishes, with its one Rust member table.
+fn rect_class() -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+
+    table.push((
+        "width",
+        native_seam::property(
+            |data: &RectData| Ok(Variant::Integer(i64::from(data.width()))),
+            Some(|data: &mut RectData, value: &Variant| {
+                data.set_width(edge(value, "width")?);
+                Ok(Variant::Void)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "height",
+        native_seam::property(
+            |data: &RectData| Ok(Variant::Integer(i64::from(data.height()))),
+            Some(|data: &mut RectData, value: &Variant| {
+                data.set_height(edge(value, "height")?);
+                Ok(Variant::Void)
+            }),
+            class_only,
+        ),
+    ));
+    table.push((
+        "left",
+        edge_property("left", |data| data.left, |data, value| data.left = value),
+    ));
+    table.push((
+        "top",
+        edge_property("top", |data| data.top, |data, value| data.top = value),
+    ));
+    table.push((
+        "right",
+        edge_property("right", |data| data.right, |data, value| data.right = value),
+    ));
+    table.push((
+        "bottom",
+        edge_property(
+            "bottom",
+            |data| data.bottom,
+            |data, value| data.bottom = value,
+        ),
+    ));
+    table.push((
+        "nativeArray",
+        native_seam::property(
+            |data: &RectData| native_array(data),
+            Some(|_: &mut RectData, _: &Variant| {
+                Err(engine_error("Rect.nativeArray: the member is read-only"))
+            }),
+            class_only,
+        ),
+    ));
+    table.push(("finalize", native_seam::finalizer()));
+
+    table.push((
+        "isEmpty",
+        native_seam::refused_instance(|data: &mut RectData, _arguments, _objthis| {
+            Ok(Variant::Integer(i64::from(data.is_empty())))
+        }),
+    ));
+    table.push((
+        "setSize",
+        native_seam::refused_instance(|data: &mut RectData, arguments, _objthis| {
+            require(arguments, 2, "setSize")?;
+            let width = edge(&arguments[0], "setSize")?;
+            let height = edge(&arguments[1], "setSize")?;
+            data.set_size(width, height);
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "setOffset",
+        native_seam::refused_instance(|data: &mut RectData, arguments, _objthis| {
+            require(arguments, 2, "setOffset")?;
+            let x = edge(&arguments[0], "setOffset")?;
+            let y = edge(&arguments[1], "setOffset")?;
+            data.set_offsets(x, y);
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "addOffset",
+        native_seam::refused_instance(|data: &mut RectData, arguments, _objthis| {
+            require(arguments, 2, "addOffset")?;
+            let x = edge(&arguments[0], "addOffset")?;
+            let y = edge(&arguments[1], "addOffset")?;
+            data.add_offsets(x, y);
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "clear",
+        native_seam::refused_instance(|data: &mut RectData, _arguments, _objthis| {
+            data.clear();
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "set",
+        native_seam::refused_instance(|data: &mut RectData, arguments, _objthis| {
+            require(arguments, 4, "set")?;
+            *data = RectData {
+                left: edge(&arguments[0], "set")?,
+                top: edge(&arguments[1], "set")?,
+                right: edge(&arguments[2], "set")?,
+                bottom: edge(&arguments[3], "set")?,
+            };
+            Ok(Variant::Void)
+        }),
+    ));
+
+    type BinaryOp = fn(&mut RectData, RectData) -> bool;
+
+    let binary_ops: [(&'static str, BinaryOp); 4] = [
+        ("clip", |data, other| data.clip(other)),
+        ("union", |data, other| data.union(other)),
+        ("intersects", |data, other| data.intersects(other)),
+        ("included", |data, other| data.included(other)),
+    ];
+    for (name, op) in binary_ops {
+        table.push((
+            name,
+            native_seam::refused_instance(move |data, arguments, objthis| {
+                binary_op(data, arguments, objthis, op)
+            }),
+        ));
     }
-    let width = rect_int_arg!(out_error, "setSize", &arguments[0]);
-    let height = rect_int_arg!(out_error, "setSize", &arguments[1]);
-    // SAFETY: `instance` is the live receiver payload.
-    unsafe { payload(instance) }.set_size(width, height);
-    set_void(out);
-    0
+    table.push((
+        "equal",
+        native_seam::refused_instance(|data, arguments, objthis| {
+            binary_op(data, arguments, objthis, |this, other| *this == other)
+        }),
+    ));
+    table.push((
+        "includedPos",
+        native_seam::refused_instance(|data: &mut RectData, arguments, _objthis| {
+            require(arguments, 2, "includedPos")?;
+            let x = edge(&arguments[0], "includedPos")?;
+            let y = edge(&arguments[1], "includedPos")?;
+            Ok(Variant::Integer(i64::from(data.contains_pos(x, y))))
+        }),
+    ));
+
+    let class = NativeClass::new(
+        "Rect",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, arguments| {
+            let data = payload(arguments)?;
+            let instance: Rc<dyn Dispatch> = NativeInstance::new(class, "Rect", data);
+            native_seam::class_named_constructor(class, &instance, payload)?;
+            Ok(Variant::Object(Closure::bound(instance)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let typed = NativeInstance::new(class, "Rect", RectData::default());
+        let native: Rc<dyn NativeObject> = typed.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |arguments, instance| {
+            let cell = instance
+                .payload()
+                .downcast_ref::<RefCell<RectData>>()
+                .ok_or(ObjectError::InvalidObject)?;
+            *cell.borrow_mut() = payload(arguments)?;
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(typed))
+    });
+    class
 }
 
-/// `Rect.setOffset(x, y)`.
-extern "C" fn rect_set_offset(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 2 {
-        return report_error(out_error, "Rect.setOffset: 2 arguments required");
-    }
-    let x = rect_int_arg!(out_error, "setOffset", &arguments[0]);
-    let y = rect_int_arg!(out_error, "setOffset", &arguments[1]);
-    // SAFETY: `instance` is the live receiver payload.
-    unsafe { payload(instance) }.set_offsets(x, y);
-    set_void(out);
-    0
-}
-
-/// `Rect.addOffset(x, y)`.
-extern "C" fn rect_add_offset(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 2 {
-        return report_error(out_error, "Rect.addOffset: 2 arguments required");
-    }
-    let x = rect_int_arg!(out_error, "addOffset", &arguments[0]);
-    let y = rect_int_arg!(out_error, "addOffset", &arguments[1]);
-    // SAFETY: `instance` is the live receiver payload.
-    unsafe { payload(instance) }.add_offsets(x, y);
-    set_void(out);
-    0
-}
-
-/// `Rect.clear()`.
-extern "C" fn rect_clear(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live receiver payload.
-    unsafe { payload(instance) }.clear();
-    set_void(out);
-    0
-}
-
-/// `Rect.set(left, top, right, bottom)`.
-extern "C" fn rect_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 4 {
-        return report_error(out_error, "Rect.set: 4 arguments required");
-    }
-    // SAFETY: `instance` is the live receiver payload.
-    *unsafe { payload(instance) } = RectData {
-        left: rect_int_arg!(out_error, "set", &arguments[0]),
-        top: rect_int_arg!(out_error, "set", &arguments[1]),
-        right: rect_int_arg!(out_error, "set", &arguments[2]),
-        bottom: rect_int_arg!(out_error, "set", &arguments[3]),
-    };
-    set_void(out);
-    0
-}
-
-/// `Rect.clip(src)` → bool.
-extern "C" fn rect_clip(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    binary_rect_op(engine, instance, argc, argv, out, out_error, |this, src| {
-        this.clip(src)
-    })
-}
-
-/// `Rect.union(src)` → bool.
-extern "C" fn rect_union(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    binary_rect_op(engine, instance, argc, argv, out, out_error, |this, src| {
-        this.union(src)
-    })
-}
-
-/// `Rect.intersects(src)` → bool.
-extern "C" fn rect_intersects(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    binary_rect_op(engine, instance, argc, argv, out, out_error, |this, src| {
-        this.intersects(src)
-    })
-}
-
-/// `Rect.included(src)` → bool.
-extern "C" fn rect_included(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    binary_rect_op(engine, instance, argc, argv, out, out_error, |this, src| {
-        this.included(src)
-    })
-}
-
-/// `Rect.equal(src)` → bool.
-extern "C" fn rect_equal(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    binary_rect_op(engine, instance, argc, argv, out, out_error, |this, src| {
-        *this == src
-    })
-}
-
-/// `Rect.includedPos(x, y)` → bool.
-extern "C" fn rect_included_pos(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 2 {
-        return report_error(out_error, "Rect.includedPos: 2 arguments required");
-    }
-    let x = rect_int_arg!(out_error, "includedPos", &arguments[0]);
-    let y = rect_int_arg!(out_error, "includedPos", &arguments[1]);
-    // SAFETY: `instance` is the live receiver payload.
-    set_bool(out, unsafe { payload(instance) }.contains_pos(x, y));
-    0
-}
-
-// ---------------------------------------------------------------------------
-// Properties
-// ---------------------------------------------------------------------------
-
-/// Generate an integer edge getter reading `RectData::$field`.
-macro_rules! rect_edge_getter {
-    ($name:ident, $field:ident) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live receiver payload.
-            set_int(out, i64::from(unsafe { payload(instance) }.$field));
-            0
-        }
-    };
-}
-
-/// Generate an integer edge setter writing `RectData::$field`.
-macro_rules! rect_edge_setter {
-    ($name:ident, $field:ident) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `value` is the valid setter argument for this call.
-            let value = unsafe { &*value };
-            let edge = rect_int_arg!(out_error, stringify!($field), value);
-            // SAFETY: `instance` is the live receiver payload.
-            unsafe { payload(instance) }.$field = edge;
-            0
-        }
-    };
-}
-
-rect_edge_getter!(rect_get_left, left);
-rect_edge_getter!(rect_get_top, top);
-rect_edge_getter!(rect_get_right, right);
-rect_edge_getter!(rect_get_bottom, bottom);
-rect_edge_setter!(rect_set_left, left);
-rect_edge_setter!(rect_set_top, top);
-rect_edge_setter!(rect_set_right, right);
-rect_edge_setter!(rect_set_bottom, bottom);
-
-/// `Rect.width` getter.
-extern "C" fn rect_get_width(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live receiver payload.
-    set_int(out, i64::from(unsafe { payload(instance) }.width()));
-    0
-}
-
-/// `Rect.width` setter (keeps `left` fixed).
-extern "C" fn rect_set_width(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid setter argument for this call.
-    let width = rect_int_arg!(out_error, "width", unsafe { &*value });
-    // SAFETY: `instance` is the live receiver payload.
-    unsafe { payload(instance) }.set_width(width);
-    0
-}
-
-/// `Rect.height` getter.
-extern "C" fn rect_get_height(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live receiver payload.
-    set_int(out, i64::from(unsafe { payload(instance) }.height()));
-    0
-}
-
-/// `Rect.height` setter (keeps `top` fixed).
-extern "C" fn rect_set_height(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid setter argument for this call.
-    let height = rect_int_arg!(out_error, "height", unsafe { &*value });
-    // SAFETY: `instance` is the live receiver payload.
-    unsafe { payload(instance) }.set_height(height);
-    0
-}
-
-/// `Rect.nativeArray` getter: the address of the first edge, matching the
-/// reference `tTVPRect::array` pointer. Read-only.
-extern "C" fn rect_get_native_array(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, instance as usize as i64);
-    0
-}
-
-/// The `Rect` instance property list (reference `width`, `height`, `left`,
-/// `top`, `right`, `bottom`, `nativeArray`).
-fn rect_properties() -> Vec<NativeInstancePropertyDef> {
-    vec![
-        NativeInstancePropertyDef {
-            name: "width",
-            get: Some(rect_get_width),
-            set: Some(rect_set_width),
-        },
-        NativeInstancePropertyDef {
-            name: "height",
-            get: Some(rect_get_height),
-            set: Some(rect_set_height),
-        },
-        NativeInstancePropertyDef {
-            name: "left",
-            get: Some(rect_get_left),
-            set: Some(rect_set_left),
-        },
-        NativeInstancePropertyDef {
-            name: "top",
-            get: Some(rect_get_top),
-            set: Some(rect_set_top),
-        },
-        NativeInstancePropertyDef {
-            name: "right",
-            get: Some(rect_get_right),
-            set: Some(rect_set_right),
-        },
-        NativeInstancePropertyDef {
-            name: "bottom",
-            get: Some(rect_get_bottom),
-            set: Some(rect_set_bottom),
-        },
-        NativeInstancePropertyDef {
-            name: "nativeArray",
-            get: Some(rect_get_native_array),
-            set: None,
-        },
-    ]
-}
-
-/// The `Rect` instance method list (the class-name member is the
-/// constructor).
-fn rect_methods() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        NativeInstanceMethodDef {
-            name: "Rect",
-            f: rect_ctor,
-        },
-        NativeInstanceMethodDef {
-            name: "isEmpty",
-            f: rect_is_empty,
-        },
-        NativeInstanceMethodDef {
-            name: "setSize",
-            f: rect_set_size,
-        },
-        NativeInstanceMethodDef {
-            name: "setOffset",
-            f: rect_set_offset,
-        },
-        NativeInstanceMethodDef {
-            name: "addOffset",
-            f: rect_add_offset,
-        },
-        NativeInstanceMethodDef {
-            name: "clear",
-            f: rect_clear,
-        },
-        NativeInstanceMethodDef {
-            name: "set",
-            f: rect_set,
-        },
-        NativeInstanceMethodDef {
-            name: "clip",
-            f: rect_clip,
-        },
-        NativeInstanceMethodDef {
-            name: "union",
-            f: rect_union,
-        },
-        NativeInstanceMethodDef {
-            name: "intersects",
-            f: rect_intersects,
-        },
-        NativeInstanceMethodDef {
-            name: "included",
-            f: rect_included,
-        },
-        NativeInstanceMethodDef {
-            name: "includedPos",
-            f: rect_included_pos,
-        },
-        NativeInstanceMethodDef {
-            name: "equal",
-            f: rect_equal,
-        },
-    ]
-}
-
-/// Register the `Rect` class.
+/// Publish the `Rect` class through the Rust member-table seam.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Rect",
-        create: rect_create,
-        destroy: rect_destroy,
-        invalidate: None,
-        methods: rect_methods(),
-        properties: rect_properties(),
-    })
+    ctx.register_rust_class(rect_class())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // reference/krkr2/cpp/core/visual/ComplexRect.h:39-73
+    // reference/krkr2/cpp/core/visual/RectItf.cpp:64-100
     #[test]
-    fn geometry_matches_the_reference_tvprect() {
+    fn geometry_matches_the_rect_edges() {
         let mut r = RectData {
             left: 1,
             top: 2,
@@ -851,8 +499,10 @@ mod tests {
         assert_eq!(r, RectData::default());
     }
 
+    // reference/krkr2/cpp/core/visual/ComplexRect.cpp:12-78
+    // reference/krkr2/cpp/core/visual/RectItf.cpp:112-222
     #[test]
-    fn clip_union_and_relations_match_the_reference() {
+    fn clip_union_and_relations_match_the_rect_helpers() {
         let a = RectData {
             left: 0,
             top: 0,
@@ -878,7 +528,6 @@ mod tests {
             }
         );
 
-        // A disjoint clip leaves the receiver unchanged and returns false.
         let c = RectData {
             left: 20,
             top: 20,
@@ -901,7 +550,6 @@ mod tests {
             }
         );
 
-        // The union of two empty rectangles is empty and returns false.
         let mut empty = RectData::default();
         assert!(!empty.union(RectData::default()));
 

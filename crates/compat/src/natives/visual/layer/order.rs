@@ -14,12 +14,17 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::engine_api::Scene;
-use tjs::{NativeInstanceMethodDef, Value};
+use tjs::Value;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use super::super::common::{resolve_object_id, scene_mut, scene_ref};
-use super::{LayerExtras, LayerInst, bound, clear_domain_focus, focus_layer};
+use super::super::common::{scene_mut, scene_ref};
+use super::{
+    LayerExtras, LayerInst, bound, clear_domain_focus, engine_error, focus_layer, layer_id,
+    object_argument_id,
+};
 use crate::CompatCtx;
-use crate::native_util::{args, report_error, set_void};
+use crate::native_util::{report_error, set_void};
 
 /// Mutable access to the sibling order vector that holds `id`.
 fn siblings_mut(scene: &mut Scene, id: u32) -> Option<&mut Vec<u32>> {
@@ -109,7 +114,7 @@ fn move_relative(scene: &mut Scene, id: u32, target: u32, before: bool) -> Resul
 }
 
 /// `bringToBack()`.
-extern "C" fn layer_bring_to_back(
+pub(super) extern "C" fn layer_bring_to_back(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -142,81 +147,34 @@ extern "C" fn layer_bring_to_back(
     }
 }
 
-/// `moveBefore(sibling)`.
-extern "C" fn layer_move_before(
+/// `moveBefore(sibling)` / `moveBehind(sibling)`.
+///
+/// The sibling is resolved through the Layer instance index; a non-Layer
+/// argument is refused.
+pub(super) fn move_relative_member(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    move_from_script(engine, instance, argc, argv, out, out_error, true)
-}
-
-/// `moveBehind(sibling)`.
-extern "C" fn layer_move_behind(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    move_from_script(engine, instance, argc, argv, out, out_error, false)
-}
-
-fn move_from_script(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    payload: &LayerInst,
+    arguments: &[Variant],
     before: bool,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let method = if before { "moveBefore" } else { "moveBehind" };
-    if argc < 1 {
-        return report_error(out_error, &format!("Layer.{method} requires 1 argument"));
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `move_from_script`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            &format!("Layer.{method}: this layer is not constructed"),
-        );
+    let id = layer_id(payload, method)?;
+    let Some(value) = arguments.first() else {
+        return Err(engine_error(format!(
+            "Layer.{method}: the argument is not a Layer"
+        )));
     };
-    let Ok((host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            &format!("Layer.{method}: compat context is not bound"),
-        );
-    };
-    let target = match resolve_object_id(host.engine(), &a[0], &["Layer"]) {
-        Ok(value) if value >= 0 => value as u32,
-        _ => {
-            return report_error(
-                out_error,
-                &format!("Layer.{method}: the argument is not a Layer"),
-            );
-        }
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match move_relative(scene, id, target, before) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let (host, ctx) = bound(engine).map_err(engine_error)?;
+    let target = object_argument_id(
+        host.engine(),
+        value,
+        &["Layer"],
+        &format!("Layer.{method}: the argument is not a Layer"),
+    )?
+    .ok_or_else(|| engine_error(format!("Layer.{method}: the argument is not a Layer")))?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    move_relative(scene, id, target, before).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// Whether `ancestor` is `node` or one of its ancestors.
@@ -347,7 +305,7 @@ fn first_focusable_subtree(scene: &Scene, root: u32) -> Option<u32> {
 ///    (`SetFocusTo(layer->SearchFirstFocusable(), true)`), clearing focus
 ///    when the subtree has none;
 /// 5. only then is the layer pushed onto the modal stack.
-extern "C" fn layer_set_mode(
+pub(super) extern "C" fn layer_set_mode(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -435,7 +393,7 @@ extern "C" fn layer_set_mode(
 }
 
 /// `removeMode()`.
-extern "C" fn layer_remove_mode(
+pub(super) extern "C" fn layer_remove_mode(
     engine: *mut c_void,
     instance: *mut c_void,
     _argc: c_int,
@@ -491,19 +449,4 @@ extern "C" fn layer_remove_mode(
     }
     set_void(out);
     0
-}
-
-fn d(name: &'static str, f: tjs::NativeInstanceMethodFn) -> NativeInstanceMethodDef {
-    NativeInstanceMethodDef { name, f }
-}
-
-/// Every group-5 member as a `NativeInstanceMethodDef`.
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        d("moveBefore", layer_move_before),
-        d("moveBehind", layer_move_behind),
-        d("bringToBack", layer_bring_to_back),
-        d("setMode", layer_set_mode),
-        d("removeMode", layer_remove_mode),
-    ]
 }

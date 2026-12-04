@@ -27,6 +27,24 @@
 //! ./target/debug/examples/member_behaviour
 //! ```
 //!
+//! A recording keeps the compiled side's answer for every case. Writing one
+//! is an explicit command that needs the compiled engine; a normal run never
+//! writes it. Checking against a recording does not invoke the compiled side,
+//! and reports `recorded-differs` where a live run would report a difference
+//! between the two executors.
+//!
+//! ```sh
+//! cargo run -p tjs --example member_behaviour -- \
+//!     --record crates/tjs/tests/fixtures/member_behaviour_recorded.txt
+//! cargo run -p tjs --example member_behaviour -- \
+//!     --recorded crates/tjs/tests/fixtures/member_behaviour_recorded.txt
+//! ```
+//!
+//! `--no-engine` selects the same recorded mode with the committed fixture
+//! path. A missing record is a harness fault, not a pass, and a digest
+//! mismatch stops the survey before any case is compared. `--resign` re-digests
+//! a deliberately edited fixture for a negative control; it rewrites no answer.
+//!
 //! The report is `/tmp/c5-member-behaviour.md`. Every raw record is also
 //! printed on standard output, so two runs can be diffed without the tables.
 
@@ -41,6 +59,12 @@ const MATRIX: &str = "script_matrix";
 
 /// The report this survey writes.
 const REPORT: &str = "/tmp/c5-member-behaviour.md";
+
+/// The fixture written by `--no-engine`.
+const DEFAULT_RECORDED_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/member_behaviour_recorded.txt"
+);
 
 /// The declarations every case uses. `w` keeps a literal out of the constant
 /// folder, so the instruction under test actually runs.
@@ -518,10 +542,21 @@ struct Case {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(summary) => {
+    let options = match Options::parse() {
+        Ok(options) => options,
+        Err(message) => {
+            println!("member_behaviour: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(&options) {
+        Ok((summary, clean)) => {
             println!("{summary}");
-            ExitCode::SUCCESS
+            if clean {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(message) => {
             println!("member_behaviour: {message}");
@@ -530,7 +565,109 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<String, String> {
+/// Which comparison this survey performs.
+enum Mode {
+    /// Both executors, which is the live survey.
+    Live,
+    /// Write the compiled answers to a fixture.
+    Record(PathBuf),
+    /// Compare the Rust side with a fixture; never start the compiled side.
+    Recorded(PathBuf),
+    /// Re-digest a deliberately edited fixture.
+    Resign(PathBuf),
+}
+
+/// The command line.
+struct Options {
+    /// The comparison mode.
+    mode: Mode,
+    /// The generator name written to, and required of, a recording.
+    generator: String,
+}
+
+impl Options {
+    /// Reads the arguments, refusing an unknown one rather than guessing.
+    fn parse() -> Result<Self, String> {
+        let mut arguments = std::env::args().skip(1);
+        let mut options = Self {
+            mode: Mode::Live,
+            generator: String::from("member_behaviour"),
+        };
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "--record" => match arguments.next() {
+                    Some(value) => {
+                        if !matches!(options.mode, Mode::Live) {
+                            return Err(String::from(
+                                "--record cannot be combined with a recorded mode",
+                            ));
+                        }
+                        options.mode = Mode::Record(PathBuf::from(value));
+                    }
+                    None => return Err(String::from("--record needs a path")),
+                },
+                "--recorded" => match arguments.next() {
+                    Some(value) => {
+                        if !matches!(options.mode, Mode::Live) {
+                            return Err(String::from(
+                                "--recorded cannot be combined with another recording mode",
+                            ));
+                        }
+                        options.mode = Mode::Recorded(PathBuf::from(value));
+                    }
+                    None => return Err(String::from("--recorded needs a path")),
+                },
+                "--resign" => match arguments.next() {
+                    Some(value) => {
+                        if !matches!(options.mode, Mode::Live) {
+                            return Err(String::from(
+                                "--resign cannot be combined with another recording mode",
+                            ));
+                        }
+                        options.mode = Mode::Resign(PathBuf::from(value));
+                    }
+                    None => return Err(String::from("--resign needs a path")),
+                },
+                "--no-engine" => match &options.mode {
+                    Mode::Live => {
+                        options.mode = Mode::Recorded(PathBuf::from(DEFAULT_RECORDED_FIXTURE));
+                    }
+                    Mode::Recorded(path) if path == Path::new(DEFAULT_RECORDED_FIXTURE) => {}
+                    Mode::Recorded(_) => {
+                        return Err(String::from(
+                            "--no-engine uses the committed fixture; drop --recorded first",
+                        ));
+                    }
+                    Mode::Record(_) | Mode::Resign(_) => {
+                        return Err(String::from(
+                            "--no-engine cannot be combined with another recording mode",
+                        ));
+                    }
+                },
+                "--generator" => match arguments.next() {
+                    Some(value) => {
+                        if value.is_empty() || value.chars().any(char::is_control) {
+                            return Err(String::from("--generator needs a plain name"));
+                        }
+                        options.generator = value.to_owned();
+                    }
+                    None => return Err(String::from("--generator needs a name")),
+                },
+                "--help" | "-h" => {
+                    println!(
+                        "member_behaviour [--record <path> | --recorded <path> | --no-engine | \
+                         --resign <path>] [--generator <name>]"
+                    );
+                    std::process::exit(0);
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn run(options: &Options) -> Result<(String, bool), String> {
     let executable =
         std::env::current_exe().map_err(|error| format!("this binary has no path: {error}"))?;
     let directory = executable
@@ -543,11 +680,14 @@ fn run() -> Result<String, String> {
             matrix.display()
         ));
     }
+    if let Mode::Resign(path) = &options.mode {
+        return resign(&matrix, path, &options.generator);
+    }
     let corpus = PathBuf::from(format!("/tmp/member_behaviour-{}", std::process::id()));
     clear(&corpus)?;
     fs::create_dir_all(&corpus)
         .map_err(|error| format!("{} is not created: {error}", corpus.display()))?;
-    let result = sweep(&matrix, &corpus);
+    let result = sweep(&matrix, &corpus, options);
     let cleared = clear(&corpus);
     let records = result?;
     cleared?;
@@ -557,7 +697,28 @@ fn run() -> Result<String, String> {
     for record in &records {
         println!("{}", raw(record));
     }
-    Ok(summary(&records))
+    let clean = match &options.mode {
+        Mode::Recorded(_) => records.iter().all(|record| !record.verdict.differs()),
+        Mode::Live | Mode::Record(_) | Mode::Resign(_) => true,
+    };
+    Ok((summary(&records), clean))
+}
+
+/// Re-digests a deliberately edited fixture through the shared matrix.
+fn resign(matrix: &Path, path: &Path, generator: &str) -> Result<(String, bool), String> {
+    let status = Command::new(matrix)
+        .arg("--resign")
+        .arg(path)
+        .arg("--generator")
+        .arg(generator)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|error| format!("{} does not start: {error}", matrix.display()))?;
+    if status.success() {
+        Ok((format!("re-digested {}", path.display()), true))
+    } else {
+        Err(format!("the matrix could not re-digest {}", path.display()))
+    }
 }
 
 /// Removes a corpus this process owns.
@@ -580,7 +741,7 @@ fn put(corpus: &Path, case: &Case) -> Result<(), String> {
 }
 
 /// Generates all cases, runs one matrix over them and reads every answer.
-fn sweep(matrix: &Path, corpus: &Path) -> Result<Vec<Record>, String> {
+fn sweep(matrix: &Path, corpus: &Path, options: &Options) -> Result<Vec<Record>, String> {
     let mut cases: Vec<Case> = Vec::new();
     for surface in SURFACES {
         for member in surface.members {
@@ -606,13 +767,13 @@ fn sweep(matrix: &Path, corpus: &Path) -> Result<Vec<Record>, String> {
             }
         }
     }
-    let answers = drive(matrix, corpus)?;
+    let answers = drive(matrix, corpus, options)?;
     let mut records = Vec::with_capacity(cases.len());
     for case in &cases {
         let pair = answers
             .get(&case.name)
             .ok_or_else(|| format!("the matrix report has no answer for {}", case.name))?;
-        let verdict = compare(&pair.rust, &pair.engine);
+        let verdict = pair.verdict();
         records.push(Record {
             surface: case.surface,
             member: case.member,
@@ -707,12 +868,43 @@ fn destructive(surface: &Surface, member: &Member) -> String {
     text
 }
 
-/// One matrix run over the whole corpus, asking both sides for every case.
-fn drive(matrix: &Path, corpus: &Path) -> Result<BTreeMap<String, Pair>, String> {
-    let output = Command::new(matrix)
-        .arg("--corpus")
-        .arg(corpus)
-        .arg("--json")
+/// One matrix run over the whole corpus.
+///
+/// Live and recording runs ask both sides for every case. A recorded check
+/// passes the fixture to the matrix, which runs only the Rust side and puts
+/// the recorded answer in the report's engine field.
+fn drive(
+    matrix: &Path,
+    corpus: &Path,
+    options: &Options,
+) -> Result<BTreeMap<String, Pair>, String> {
+    let mut command = Command::new(matrix);
+    command.arg("--corpus").arg(corpus).arg("--json");
+    match &options.mode {
+        Mode::Live => {}
+        Mode::Record(path) => {
+            command
+                .arg("--record")
+                .arg(path)
+                .arg("--generator")
+                .arg(&options.generator);
+        }
+        Mode::Recorded(path) => {
+            command
+                .arg("--recorded")
+                .arg(path)
+                .arg("--generator")
+                .arg(&options.generator);
+        }
+        Mode::Resign(path) => {
+            command
+                .arg("--resign")
+                .arg(path)
+                .arg("--generator")
+                .arg(&options.generator);
+        }
+    }
+    let output = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -740,8 +932,22 @@ fn drive(matrix: &Path, corpus: &Path) -> Result<BTreeMap<String, Pair>, String>
 struct Pair {
     /// The Rust executor's answer.
     rust: Outcome,
-    /// The compiled engine's answer.
+    /// The compiled engine's answer, or the recorded one.
     engine: Outcome,
+    /// The matrix's verdict word for the pair.
+    status: String,
+}
+
+impl Pair {
+    /// The survey's verdict, taking a recorded verdict over a plain comparison.
+    fn verdict(&self) -> Verdict {
+        match self.status.as_str() {
+            "recorded-differs" => Verdict::RecordedDiffers,
+            "recorded-engine-only" => Verdict::RecordedEngineOnly,
+            "harness-fault" => Verdict::HarnessFault,
+            _ => compare(&self.rust, &self.engine),
+        }
+    }
 }
 
 /// One answer, as the matrix words it.
@@ -791,6 +997,12 @@ enum Verdict {
     OneSidedRaise,
     /// At least one side gave no answer.
     NoAnswer,
+    /// The Rust side disagrees with a recorded answer.
+    RecordedDiffers,
+    /// The recording says only the compiled side can produce the answer.
+    RecordedEngineOnly,
+    /// The fixture could not be used; the case was not compared.
+    HarnessFault,
 }
 
 impl Verdict {
@@ -804,6 +1016,9 @@ impl Verdict {
             Self::RaiseMessageDiffers => "raise-message-differs",
             Self::OneSidedRaise => "one-sided-raise",
             Self::NoAnswer => "no-answer",
+            Self::RecordedDiffers => "recorded-differs",
+            Self::RecordedEngineOnly => "recorded-engine-only",
+            Self::HarnessFault => "harness-fault",
         }
     }
 
@@ -897,7 +1112,18 @@ fn parse_answers(stdout: &str) -> Result<BTreeMap<String, Pair>, String> {
             .ok_or("a case has no name")?;
         let rust = read_outcome(case, "rust")?;
         let engine = read_outcome(case, "engine")?;
-        answers.insert(name.to_owned(), Pair { rust, engine });
+        let status = field(case, "status")
+            .and_then(as_text)
+            .ok_or("a case has no status")?
+            .to_owned();
+        answers.insert(
+            name.to_owned(),
+            Pair {
+                rust,
+                engine,
+                status,
+            },
+        );
     }
     if answers.is_empty() {
         return Err("the matrix's report holds no case".into());
@@ -1297,14 +1523,14 @@ fn report(records: &[Record]) -> String {
         text.push('\n');
     }
     text.push_str("## Summary\n\n");
-    text.push_str("| surface | cases | same | differing | value | kind | raise class | raise message | one-sided raise | no answer |\n");
-    text.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    text.push_str("| surface | cases | same | differing | value | kind | raise class | raise message | one-sided raise | no answer | recorded-differs | engine-only | harness-fault |\n");
+    text.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
     for surface in SURFACES {
         let counts = counts(records, surface.name);
         let differing = counts[0] - counts[1];
         let _ = writeln!(
             text,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             surface.name,
             counts[0],
             counts[1],
@@ -1314,13 +1540,16 @@ fn report(records: &[Record]) -> String {
             counts[4],
             counts[5],
             counts[6],
-            counts[7]
+            counts[7],
+            counts[8],
+            counts[9],
+            counts[10]
         );
     }
     let all = counts(records, "");
     let _ = writeln!(
         text,
-        "| **all** | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+        "| **all** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
         all[0],
         all[1],
         all[0] - all[1],
@@ -1329,7 +1558,10 @@ fn report(records: &[Record]) -> String {
         all[4],
         all[5],
         all[6],
-        all[7]
+        all[7],
+        all[8],
+        all[9],
+        all[10]
     );
     text.push_str("## Worst offenders\n\n");
     text.push_str("Ranked by the number of shapes that differ, then by name.\n\n");
@@ -1372,9 +1604,10 @@ fn report(records: &[Record]) -> String {
 }
 
 /// Counts in order: cases, same, value, kind, raise class, raise message,
-/// one-sided raise, no answer. An empty surface name means all records.
-fn counts(records: &[Record], surface: &str) -> [usize; 8] {
-    let mut counts = [0usize; 8];
+/// one-sided raise, no answer, recorded-differs, recorded-engine-only,
+/// harness-fault. An empty surface name means all records.
+fn counts(records: &[Record], surface: &str) -> [usize; 11] {
+    let mut counts = [0usize; 11];
     for record in records {
         if !surface.is_empty() && record.surface != surface {
             continue;
@@ -1388,6 +1621,9 @@ fn counts(records: &[Record], surface: &str) -> [usize; 8] {
             Verdict::RaiseMessageDiffers => 5,
             Verdict::OneSidedRaise => 6,
             Verdict::NoAnswer => 7,
+            Verdict::RecordedDiffers => 8,
+            Verdict::RecordedEngineOnly => 9,
+            Verdict::HarnessFault => 10,
         };
         counts[index] += 1;
     }
@@ -1420,7 +1656,8 @@ fn summary(records: &[Record]) -> String {
     let counts = counts(records, "");
     format!(
         "verdict counts: cases={}, same={}, differing={}, value={}, kind={}, \
-         raise-class={}, raise-message={}, one-sided-raise={}, no-answer={}",
+         raise-class={}, raise-message={}, one-sided-raise={}, no-answer={}, \
+         recorded-differs={}, recorded-engine-only={}, harness-fault={}",
         counts[0],
         counts[1],
         counts[0] - counts[1],
@@ -1429,6 +1666,9 @@ fn summary(records: &[Record]) -> String {
         counts[4],
         counts[5],
         counts[6],
-        counts[7]
+        counts[7],
+        counts[8],
+        counts[9],
+        counts[10]
     )
 }

@@ -137,6 +137,7 @@ impl Machine {
     /// has one: the object's own store answers the read from the site instead of
     /// the probe when the site names it, and the site is otherwise what the probe
     /// records. `None` is a read no instruction names, and it is the probe.
+    #[inline(always)]
     pub(crate) fn member_get(
         &self,
         object: &dyn Dispatch,
@@ -149,28 +150,51 @@ impl Machine {
             return self.default_member_get(object, receiver);
         }
         let objthis = receiver.map(|handle| &**handle);
-        let answer = match object.prop_get_with(site, name, flags, objthis) {
-            Ok(value) => Answer {
-                value,
-                objthis: None,
-            },
-            Err(absent) if is_absent(&absent) => match class_with_bases(object) {
-                Some(proxy) => self.base_answer(&proxy, &mut |base| {
-                    let held = base_object(base)?;
-                    // the base's own receiver wins, and the caller's applies
-                    // when the base carries none
-                    let reached = base.objthis().cloned().or_else(|| receiver.cloned());
-                    let mut answer = self.member_get(held, name, flags, reached.as_ref(), site)?;
-                    answer.objthis = answer.objthis.or(reached);
-                    Ok(answer)
-                })?,
-                None => return Err(MemberFault::Surface(absent)),
-            },
-            Err(error) => return Err(MemberFault::Surface(error)),
+        match object.prop_get_with(site, name, flags, objthis) {
+            Ok(value) => {
+                if !flags.contains(MemberFlags::IGNORE_PROPERTY)
+                    && let Variant::Object(closure) = &value
+                    && let Some(property) = closure
+                        .object()
+                        .and_then(|held| property_context(held.as_ref()))
+                {
+                    let reached = closure.objthis().cloned().or_else(|| receiver.cloned());
+                    return self.property_read(property, reached.as_ref());
+                }
+                Ok(Answer {
+                    value,
+                    objthis: None,
+                })
+            }
+            Err(error) => self.member_get_miss(object, name, flags, receiver, site, error),
+        }
+    }
+
+    /// Cold path for a member read that missed the object's own store.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn member_get_miss(
+        &self,
+        object: &dyn Dispatch,
+        name: &TjsString,
+        flags: MemberFlags,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        site: Option<&MemberSite>,
+        error: ObjectError,
+    ) -> Result<Answer, MemberFault> {
+        if !is_absent(&error) {
+            return Err(MemberFault::Surface(error));
+        }
+        let Some(proxy) = class_with_bases(object) else {
+            return Err(MemberFault::Surface(error));
         };
-        // a member whose value is a property object answers through it, and the
-        // receiver the value's own closure carries wins over the one the read was
-        // handed
+        let answer = self.base_answer(&proxy, &mut |base| {
+            let held = base_object(base)?;
+            let reached = base.objthis().cloned().or_else(|| receiver.cloned());
+            let mut answer = self.member_get(held, name, flags, reached.as_ref(), site)?;
+            answer.objthis = answer.objthis.or(reached);
+            Ok(answer)
+        })?;
         if !flags.contains(MemberFlags::IGNORE_PROPERTY)
             && let Variant::Object(closure) = &answer.value
             && let Some(property) = closure
@@ -199,6 +223,7 @@ impl Machine {
     ///
     /// The null member name is not a name: a write of it reaches the object's
     /// default member, and [`Self::default_member_set`] takes it.
+    #[inline(always)]
     pub(crate) fn member_set(
         &self,
         object: &dyn Dispatch,
@@ -206,32 +231,59 @@ impl Machine {
         flags: MemberFlags,
         value: &Variant,
         receiver: Option<&Rc<dyn Dispatch>>,
+        site: Option<&MemberSite>,
     ) -> Result<(), MemberFault> {
         if name.is_empty() {
             return self.default_member_set(object, receiver, value);
         }
-        let objthis = receiver.map(|handle| &**handle);
-        let Some(proxy) = class_with_bases(object) else {
-            return self.write_member(object, name, flags, value, receiver, objthis);
-        };
         let reach = reach_flags(flags);
-        match self.write_member(object, name, reach, value, receiver, objthis) {
-            Ok(()) => return Ok(()),
-            Err(fault) if fault.is_absent() => {}
-            Err(fault) => return Err(fault),
-        }
-        let taken = self.base_answer(&proxy, &mut |base| {
-            let held = base_object(base)?;
-            let reached = base.objthis().cloned().or_else(|| receiver.cloned());
-            self.member_set(held, name, reach, value, reached.as_ref())
-        });
-        match taken {
+        match self.write_member(object, site, name, reach, value, receiver) {
             Ok(()) => Ok(()),
-            Err(fault) if fault.is_absent() && flags.contains(MemberFlags::ENSURE) => object
-                .prop_set(name, flags, value, objthis)
-                .map_err(MemberFault::Surface),
-            Err(fault) => Err(fault),
+            Err(fault) => self.member_set_miss(object, name, flags, value, receiver, fault),
         }
+    }
+
+    /// Cold path for a member write that missed the object's own store.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn member_set_miss(
+        &self,
+        object: &dyn Dispatch,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        fault: MemberFault,
+    ) -> Result<(), MemberFault> {
+        if !fault.is_absent() {
+            return Err(fault);
+        }
+        let reach = reach_flags(flags);
+        let objthis = receiver.map(|handle| &**handle);
+        if let Some(proxy) = class_with_bases(object) {
+            let taken = self.base_answer(&proxy, &mut |base| {
+                let held = base_object(base)?;
+                let reached = base.objthis().cloned().or_else(|| receiver.cloned());
+                self.member_set(held, name, reach, value, reached.as_ref(), None)
+            });
+            match taken {
+                Ok(()) => return Ok(()),
+                Err(base_fault)
+                    if base_fault.is_absent() && flags.contains(MemberFlags::ENSURE) =>
+                {
+                    return object
+                        .prop_set(name, flags, value, objthis)
+                        .map_err(MemberFault::Surface);
+                }
+                Err(base_fault) => return Err(base_fault),
+            }
+        }
+        if flags.contains(MemberFlags::ENSURE) {
+            return object
+                .prop_set(name, flags, value, objthis)
+                .map_err(MemberFault::Surface);
+        }
+        Err(fault)
     }
 
     /// Writes `name` on `object`, and hands the write to the property object the
@@ -241,28 +293,39 @@ impl Machine {
     /// setter, which is what a plain write of a property is: the object answers
     /// the value it could not write, and the receiver it takes is the one its own
     /// closure carries, or the one the write was handed while it carries none.
-    #[inline]
+    /// Runs the setter of a property object returned by a through-write.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn write_held_property(
+        &self,
+        held: Closure,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        value: &Variant,
+    ) -> Result<(), MemberFault> {
+        let reached = held.objthis().cloned().or_else(|| receiver.cloned());
+        let Some(property) = held
+            .object()
+            .and_then(|object| property_context(object.as_ref()))
+        else {
+            return Err(not_a_property());
+        };
+        self.property_write(property, reached.as_ref(), value)
+    }
+
+    #[inline(always)]
     fn write_member(
         &self,
         object: &dyn Dispatch,
+        site: Option<&MemberSite>,
         name: &TjsString,
         flags: MemberFlags,
         value: &Variant,
         receiver: Option<&Rc<dyn Dispatch>>,
-        objthis: Option<&dyn Dispatch>,
     ) -> Result<(), MemberFault> {
-        match object.prop_set_through(name, flags, value, objthis) {
+        let objthis = receiver.map(|handle| &**handle);
+        match object.prop_set_through_with(site, name, flags, value, objthis) {
             Ok(None) => Ok(()),
-            Ok(Some(held)) => {
-                let reached = held.objthis().cloned().or_else(|| receiver.cloned());
-                let Some(property) = held
-                    .object()
-                    .and_then(|object| property_context(object.as_ref()))
-                else {
-                    return Err(not_a_property());
-                };
-                self.property_write(property, reached.as_ref(), value)
-            }
+            Ok(Some(held)) => self.write_held_property(held, receiver, value),
             Err(error) => Err(MemberFault::Surface(error)),
         }
     }
@@ -338,7 +401,7 @@ impl Machine {
     ///
     /// A property that declares no getter answers the language's access denial,
     /// which is not a miss: the property is there and the read is not allowed.
-    fn property_read(
+    pub(super) fn property_read(
         &self,
         property: &ContextObject,
         receiver: Option<&Rc<dyn Dispatch>>,

@@ -1,0 +1,77 @@
+{
+  "members": {
+    "SeamWidget": [
+      "classReadOnly",
+      "classWritable",
+      "constValue",
+      "constant",
+      "finalize",
+      "literal",
+      "loopFirst",
+      "loopSecond",
+      "method",
+      "receiverReadOnly",
+      "receiverWritable"
+    ],
+    "SeamGenerated": [
+      "generatedOne",
+      "generatedTwo"
+    ]
+  },
+  "additions": {
+    "FixtureAdded": [
+      "attached"
+    ]
+  },
+  "members-extra": {
+    "FixtureBase": [
+      "base",
+      "macroMethod",
+      "macroReadOnly",
+      "macroWritable"
+    ],
+    "FixtureEmote": [
+      "base",
+      "emoteOnly",
+      "macroMethod",
+      "macroReadOnly",
+      "macroWritable",
+      "specialEmote"
+    ]
+  },
+  "static": {
+    "SeamWidget": {
+      "classReadOnly": true,
+      "classWritable": true,
+      "constValue": true,
+      "constant": false,
+      "finalize": false,
+      "literal": false,
+      "loopFirst": false,
+      "loopSecond": false,
+      "method": false,
+      "receiverReadOnly": false,
+      "receiverWritable": false
+    },
+    "SeamGenerated": {
+      "generatedOne": true,
+      "generatedTwo": true
+    }
+  },
+  "accessors": {
+    "SeamWidget": {
+      "classReadOnly": [true, false],
+      "classWritable": [true, true],
+      "loopFirst": [true, false],
+      "loopSecond": [true, false],
+      "receiverReadOnly": [true, false],
+      "receiverWritable": [true, true]
+    },
+    "SeamGenerated": {}
+  },
+  "bad_constructor": "future_kind",
+  "missing_members": {
+    "literal": false,
+    "surprise": true
+  }
+}

@@ -3,13 +3,11 @@
 //! The operations that reach into an object: the member access, the
 //! call, the variable, the `this` and the inline arrays and dictionaries.
 
-use std::rc::Rc;
-
 use crate::vm::codegen::context::{ContextType, NestKind};
 use crate::vm::codegen::emit::{
     EmitError, RT_NEEDED, SubParam, is_frame, is_modify_sub_type, kind,
 };
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::codegen::opcode::{self, vm};
 use crate::vm::codegen::token;
 use crate::vm::codegen::value::Value;
@@ -54,17 +52,27 @@ fn is_arithmetic_kind(sub_type: i32) -> bool {
     )
 }
 
+/// Resolved target object register and key/register slot for member access emission.
+#[derive(Clone, Copy)]
+struct MemberTarget {
+    resaddr: i32,
+    is_this_proxy: bool,
+    direct: bool,
+    dp: i32,
+}
+
 impl crate::vm::codegen::emit::Emitter<'_> {
     /// The code of the operations that reach into an object.
+    /// Emits code for a node that reaches into an object.
     pub fn gen_remaining_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         param: SubParam,
     ) -> Result<i32, EmitError> {
-        let node_pos = node.position;
-        match node.opcode {
+        let node_pos = node.position();
+        match node.opcode() {
             token::T_TYPEOF => {
                 if is_modify_sub_type(param.sub_type) {
                     return Err(cannot_modify());
@@ -72,7 +80,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 let child = node.child(0);
                 let has_property = child.is_some_and(|child| {
                     matches!(
-                        child.opcode,
+                        child.opcode(),
                         token::T_DOT | token::T_LBRACKET | token::T_WITHDOT
                     )
                 });
@@ -108,7 +116,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                     return Err(cannot_modify());
                 }
                 let param2 = SubParam {
-                    sub_type: object_sub_type(node.opcode),
+                    sub_type: object_sub_type(node.opcode()),
                     sub_address: 0,
                 };
                 self.gen_node_code(frame, node.child(0), restype, param2)
@@ -116,12 +124,12 @@ impl crate::vm::codegen::emit::Emitter<'_> {
             token::T_LPARENTHESIS | token::T_NEW => {
                 // a call, or the making of an object
                 let child = node.child(0);
-                let has_property = node.opcode == token::T_LPARENTHESIS
+                let has_property = node.opcode() == token::T_LPARENTHESIS
                     && child.is_some_and(|child| {
-                        matches!(child.opcode, token::T_DOT | token::T_LBRACKET)
+                        matches!(child.opcode(), token::T_DOT | token::T_LBRACKET)
                     });
-                let has_non_local_symbol = node.opcode == token::T_LPARENTHESIS
-                    && child.is_some_and(|child| child.opcode == token::T_SYMBOL)
+                let has_non_local_symbol = node.opcode() == token::T_LPARENTHESIS
+                    && child.is_some_and(|child| child.opcode() == token::T_SYMBOL)
                     && child.is_some_and(|child| self.is_non_local_symbol(child));
                 let direct = has_property || has_non_local_symbol;
 
@@ -148,7 +156,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                     None => {
                         self.add_func_arg(0, crate::vm::codegen::context::FuncArgKind::Normal);
                     }
-                    Some(arg) if arg.opcode == token::T_EXPANDARG => {
+                    Some(arg) if arg.opcode() == token::T_EXPANDARG => {
                         // the argument collects the rest
                         match arg.child(0) {
                             Some(inner) => {
@@ -216,7 +224,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 };
                 let was_global = self.as_global_context_mode;
                 self.as_global_context_mode = true;
-                let result = self.gen_node_code(frame, Some(&source), restype, param);
+                let result = self.gen_node_code(frame, Some(source.root()), restype, param);
                 self.as_global_context_mode = was_global;
                 result
             }
@@ -229,26 +237,21 @@ impl crate::vm::codegen::emit::Emitter<'_> {
             token::T_THIS_PROXY => Ok(-self.context().kind.variable_reserve_count()),
             token::T_WITHDOT => {
                 // the dot without an object: the `with` block's object
-                let mut proxy = Node::new(token::T_DOT, node_pos);
-                let left = Node::new(token::T_WITHDOT_PROXY, node_pos);
-                crate::vm::codegen::node::add_child(&mut proxy, left.clone());
-                if let Some(child) = node.child(0) {
-                    crate::vm::codegen::node::add_child(&mut proxy, child.clone());
-                }
-                self.gen_node_code(frame, Some(&proxy), restype, param)
+                let resaddr =
+                    self.gen_withdot_proxy(frame, RT_NEEDED, SubParam::default(), node_pos)?;
+                let dp = match node.child(0).and_then(|child| child.value()) {
+                    Some(value) => self.context_mut().put_data_ref(value),
+                    None => self.context_mut().put_data_ref(&Value::Void),
+                };
+                let target = MemberTarget {
+                    resaddr,
+                    is_this_proxy: false,
+                    direct: true,
+                    dp,
+                };
+                self.emit_member_access(frame, target, restype, param, node_pos)
             }
-            token::T_WITHDOT_PROXY => {
-                // the object of the innermost `with` block
-                let nests = self.context().nest_len();
-                for index in (0..nests).rev() {
-                    let nest = self.context().nest_at(index);
-                    if nest.kind == NestKind::With {
-                        return Ok(nest.ref_register);
-                    }
-                }
-                // the `with` block is not here: the global object is
-                self.gen_global_code(frame, restype, param, node_pos)
-            }
+            token::T_WITHDOT_PROXY => self.gen_withdot_proxy(frame, restype, param, node_pos),
             token::T_GLOBAL => self.gen_global_code(frame, restype, param, node_pos),
             token::T_INLINEARRAY => self.gen_inline_array_code(frame, node, restype, node_pos),
             token::T_ARRAYARG => self.gen_array_arg_code(frame, node, node_pos),
@@ -270,9 +273,27 @@ impl crate::vm::codegen::emit::Emitter<'_> {
             }
             _ => Err(EmitError::Shape(format!(
                 "the operation {} has no code",
-                node.opcode
+                node.opcode()
             ))),
         }
+    }
+
+    /// The object of the innermost `with` block, or the global object when none is open.
+    fn gen_withdot_proxy(
+        &mut self,
+        frame: &mut i32,
+        restype: u32,
+        param: SubParam,
+        node_pos: i32,
+    ) -> Result<i32, EmitError> {
+        let nests = self.context().nest_len();
+        for index in (0..nests).rev() {
+            let nest = self.context().nest_at(index);
+            if nest.kind == NestKind::With {
+                return Ok(nest.ref_register);
+            }
+        }
+        self.gen_global_code(frame, restype, param, node_pos)
     }
 
     /// The code of the global object.
@@ -300,12 +321,12 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_call_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         direct: bool,
         frame_start: i32,
     ) -> Result<i32, EmitError> {
-        let node_pos = node.position;
+        let node_pos = node.position();
         // the arguments
         let arguments = node.child(1);
         let empty = match arguments {
@@ -327,18 +348,16 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         } else {
             0
         };
-        self.context_mut().put_code(
-            if node.opcode == token::T_NEW {
+        self.context_mut().put_code3(
+            if node.opcode() == token::T_NEW {
                 vm::NEW
             } else {
                 vm::CALL
             },
+            opcode::vm_reg_addr(result),
+            opcode::vm_reg_addr(resaddr),
             node_pos,
         );
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(result), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(resaddr), node_pos);
         self.generate_func_call_arg_code();
         let base = frame_start;
         self.clear_frame(frame, base);
@@ -349,25 +368,49 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_member_access_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         param: SubParam,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
-        let direct = node.opcode == token::T_DOT;
+        let direct = node.opcode() == token::T_DOT;
         let param2 = SubParam::default();
-        let resaddr = self.gen_node_code(frame, node.child(0), RT_NEEDED, param2)?;
+        let target_node = node.child(0);
+        let resaddr = self.gen_node_code(frame, target_node, RT_NEEDED, param2)?;
 
         let dp = if direct {
-            let value = node
-                .child(1)
-                .and_then(|child| child.value().cloned())
-                .unwrap_or(Value::Void);
-            self.context_mut().put_data(value)
+            match node.child(1).and_then(|child| child.value()) {
+                Some(value) => self.context_mut().put_data_ref(value),
+                None => self.context_mut().put_data_ref(&Value::Void),
+            }
         } else {
             self.gen_node_code(frame, node.child(1), RT_NEEDED, SubParam::default())?
         };
+        let is_this_proxy = target_node.is_some_and(|child| child.opcode() == token::T_THIS_PROXY);
+        let target = MemberTarget {
+            resaddr,
+            is_this_proxy,
+            direct,
+            dp,
+        };
+        self.emit_member_access(frame, target, restype, param, node_pos)
+    }
 
+    /// Emits direct or indirect member access instructions for a resolved target.
+    fn emit_member_access(
+        &mut self,
+        frame: &mut i32,
+        target: MemberTarget,
+        restype: u32,
+        param: SubParam,
+        node_pos: i32,
+    ) -> Result<i32, EmitError> {
+        let MemberTarget {
+            resaddr,
+            is_this_proxy,
+            direct,
+            dp,
+        } = target;
         match param.sub_type {
             kind::NONE | kind::IGNORE_PROP_GET => {
                 let code = match (direct, param.sub_type) {
@@ -376,21 +419,18 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                     (false, kind::NONE) => vm::GPI,
                     (false, _) => vm::GPIS,
                 };
-                self.context_mut().put_code(code, node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(*frame), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(dp), node_pos);
+                self.context_mut().put_code4(
+                    code,
+                    opcode::vm_reg_addr(*frame),
+                    opcode::vm_reg_addr(resaddr),
+                    opcode::vm_reg_addr(dp),
+                    node_pos,
+                );
                 *frame += 1;
                 Ok(*frame - 1)
             }
             kind::EQUAL | kind::IGNORE_PROP_SET => {
                 let code = if param.sub_type == kind::EQUAL {
-                    let is_this_proxy = node
-                        .child(0)
-                        .is_some_and(|child| child.opcode == token::T_THIS_PROXY);
                     match (direct, is_this_proxy) {
                         (true, true) => vm::SPD,
                         (true, false) => vm::SPDE,
@@ -402,13 +442,13 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                 } else {
                     vm::SPIS
                 };
-                self.context_mut().put_code(code, node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(resaddr), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(dp), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(param.sub_address), node_pos);
+                self.context_mut().put_code4(
+                    code,
+                    opcode::vm_reg_addr(resaddr),
+                    opcode::vm_reg_addr(dp),
+                    opcode::vm_reg_addr(param.sub_address),
+                    node_pos,
+                );
                 Ok(param.sub_address)
             }
             _ if is_arithmetic_kind(param.sub_type) => {
@@ -542,39 +582,41 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_symbol_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         param: SubParam,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
         let name = match node.value() {
-            Some(Value::String(name)) => name.clone(),
-            _ => String::new(),
+            Some(Value::String(name)) => name.as_str(),
+            _ => "",
         };
         let reserve = self.context().kind.variable_reserve_count();
         let index = if self.as_global_context_mode {
             // the global context cannot reach a local variable
             -1
         } else {
-            self.context().namespace.find(&name)
+            self.context().namespace.find(name)
         };
 
         if index == -1 {
-            // the variable is not a local one: it is a member of `this`
-            let mut member = Node::new(token::T_DOT, node_pos);
-            let object = Node::new(
-                if self.as_global_context_mode {
-                    token::T_GLOBAL
-                } else {
-                    token::T_THIS_PROXY
-                },
-                node_pos,
-            );
-            let mut member_name = Node::new(token::T_SYMBOL, node_pos);
-            crate::vm::codegen::node::set_value(&mut member_name, Value::String(name));
-            crate::vm::codegen::node::add_child(&mut member, object.clone());
-            crate::vm::codegen::node::add_child(&mut member, member_name.clone());
-            return self.gen_node_code(frame, Some(&member), restype, param);
+            // the variable is not a local one: it is a member of `this` or `global`
+            let (resaddr, is_this_proxy) = if self.as_global_context_mode {
+                (
+                    self.gen_global_code(frame, RT_NEEDED, SubParam::default(), node_pos)?,
+                    false,
+                )
+            } else {
+                (-reserve, true)
+            };
+            let dp = self.context_mut().put_data_str(name);
+            let target = MemberTarget {
+                resaddr,
+                is_this_proxy,
+                direct: true,
+                dp,
+            };
+            return self.emit_member_access(frame, target, restype, param, node_pos);
         }
 
         let register = -index - reserve - 1;
@@ -641,7 +683,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
                     return Ok(0);
                 }
                 kind::DELETE => {
-                    self.context_mut().namespace.remove(&name);
+                    self.context_mut().namespace.remove(name);
                     if restype & RT_NEEDED != 0 {
                         let dp = self.context_mut().put_data(Value::Integer(1));
                         self.context_mut().put_code(vm::CONST, node_pos);
@@ -666,12 +708,12 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_property_access_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         param: SubParam,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
-        let ignores_property = node.opcode == token::T_IGNOREPROP;
+        let ignores_property = node.opcode() == token::T_IGNOREPROP;
         if ignores_property {
             // the property access is ignored
             let mut param2 = param;
@@ -771,36 +813,34 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_inline_array_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
-        let array_data = self
-            .context_mut()
-            .put_data(Value::String("Array".to_string()));
+        let array_data = self.context_mut().put_data_str("Array");
         let frame0 = *frame;
-        self.context_mut().put_code(vm::GLOBAL, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame), node_pos);
-        self.context_mut().put_code(vm::GPD, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(array_data), node_pos);
-        self.context_mut().put_code(vm::NEW, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), node_pos);
-        self.context_mut().put_code(0, -1);
         let zero_data = self.context_mut().put_data(Value::Integer(0));
+        self.context_mut().put_code_slice(
+            &[
+                vm::GLOBAL,
+                opcode::vm_reg_addr(*frame),
+                vm::GPD,
+                opcode::vm_reg_addr(*frame + 1),
+                opcode::vm_reg_addr(*frame),
+                opcode::vm_reg_addr(array_data),
+                vm::NEW,
+                opcode::vm_reg_addr(*frame),
+                opcode::vm_reg_addr(*frame + 1),
+                0,
+            ],
+            node_pos,
+        );
         self.context_mut().put_code(vm::CONST, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(zero_data), node_pos);
+        self.context_mut().put_code2(
+            opcode::vm_reg_addr(*frame + 1),
+            opcode::vm_reg_addr(zero_data),
+            node_pos,
+        );
         *frame += 2;
 
         self.push_array_arg(frame0, frame0 + 1);
@@ -821,7 +861,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_array_arg_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
         let frame_start = *frame;
@@ -849,29 +889,26 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_inline_dic_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
-        let dic_data = self
-            .context_mut()
-            .put_data(Value::String("Dictionary".to_string()));
+        let dic_data = self.context_mut().put_data_str("Dictionary");
         let frame0 = *frame;
-        self.context_mut().put_code(vm::GLOBAL, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame), node_pos);
-        self.context_mut().put_code(vm::GPD, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(dic_data), node_pos);
-        self.context_mut().put_code(vm::NEW, node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame), node_pos);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), node_pos);
+        self.context_mut().put_code_slice(
+            &[
+                vm::GLOBAL,
+                opcode::vm_reg_addr(*frame),
+                vm::GPD,
+                opcode::vm_reg_addr(*frame + 1),
+                opcode::vm_reg_addr(*frame),
+                opcode::vm_reg_addr(dic_data),
+                vm::NEW,
+                opcode::vm_reg_addr(*frame),
+                opcode::vm_reg_addr(*frame + 1),
+            ],
+            node_pos,
+        );
         self.context_mut().put_code(0, -1);
         *frame += 2;
         self.clear_frame(frame, frame0 + 1);
@@ -889,7 +926,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_dic_elm_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
         let frame_start = *frame;
@@ -908,49 +945,44 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     fn gen_regexp_code(
         &mut self,
         frame: &mut i32,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
         restype: u32,
         node_pos: i32,
     ) -> Result<i32, EmitError> {
         if restype & RT_NEEDED == 0 {
             return Ok(0);
         }
-        let regexp_data = self
-            .context_mut()
-            .put_data(Value::String("RegExp".to_string()));
-        let pattern_data = self
-            .context_mut()
-            .put_data(node.value().cloned().unwrap_or(Value::Void));
-        let compile_data = self
-            .context_mut()
-            .put_data(Value::String("_compile".to_string()));
+        let regexp_data = self.context_mut().put_data_str("RegExp");
+        let pattern_data = match node.value() {
+            Some(value) => self.context_mut().put_data_ref(value),
+            None => self.context_mut().put_data_ref(&Value::Void),
+        };
+        let compile_data = self.context_mut().put_data_str("_compile");
         let frame0 = *frame;
         self.context_mut().put_code(vm::GLOBAL, node_pos);
-        self.context_mut().put_code(opcode::vm_reg_addr(*frame), -1);
-        self.context_mut().put_code(vm::GPD, -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), -1);
-        self.context_mut().put_code(opcode::vm_reg_addr(*frame), -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(regexp_data), -1);
-        self.context_mut().put_code(vm::CONST, -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 2), -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(pattern_data), -1);
-        self.context_mut().put_code(vm::NEW, -1);
-        self.context_mut().put_code(opcode::vm_reg_addr(*frame), -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 1), -1);
-        self.context_mut().put_code(0, -1);
-        self.context_mut().put_code(vm::CALLD, -1);
-        self.context_mut().put_code(opcode::vm_reg_addr(0), -1);
-        self.context_mut().put_code(opcode::vm_reg_addr(frame0), -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(compile_data), -1);
-        self.context_mut().put_code(1, -1);
-        self.context_mut()
-            .put_code(opcode::vm_reg_addr(*frame + 2), -1);
+        self.context_mut().put_code_slice(
+            &[
+                opcode::vm_reg_addr(*frame),
+                vm::GPD,
+                opcode::vm_reg_addr(*frame + 1),
+                opcode::vm_reg_addr(*frame),
+                opcode::vm_reg_addr(regexp_data),
+                vm::CONST,
+                opcode::vm_reg_addr(*frame + 2),
+                opcode::vm_reg_addr(pattern_data),
+                vm::NEW,
+                opcode::vm_reg_addr(*frame),
+                opcode::vm_reg_addr(*frame + 1),
+                0,
+                vm::CALLD,
+                opcode::vm_reg_addr(0),
+                opcode::vm_reg_addr(frame0),
+                opcode::vm_reg_addr(compile_data),
+                1,
+                opcode::vm_reg_addr(*frame + 2),
+            ],
+            -1,
+        );
         *frame += 3;
         self.clear_frame(frame, frame0 + 1);
         Ok(frame0)

@@ -119,6 +119,20 @@ impl FontRegistry {
 
     /// Returns the face registered under `name` (case-insensitive).
     pub fn by_name(&self, name: &str) -> Option<FontId> {
+        if name.is_ascii() {
+            if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                return self.by_name.get(name).copied();
+            }
+            if name.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf.iter_mut().zip(name.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                // `name` is ASCII, so lowercased ASCII bytes are valid UTF-8.
+                let lower = std::str::from_utf8(&buf[..name.len()]).ok()?;
+                return self.by_name.get(lower).copied();
+            }
+        }
         self.by_name.get(&name.to_lowercase()).copied()
     }
 

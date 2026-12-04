@@ -55,19 +55,21 @@
 //! because it has no JSON representation.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::ptr;
+use std::rc::Rc;
 
 use api::fs::FsPath;
 use serde_json::Value as Json;
-use tjs::{
-    DetachedValue, NativeMethodDef, NativeStaticMembers, RetainedValue, Tjs2Engine, TjsValue,
-    VAL_INTEGER, VAL_NULL, VAL_OBJECT, VAL_OCTET, VAL_REAL, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::native_seam;
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
 
-use super::super::system::{resolve, set_string_out, value_as_i64};
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
+use super::super::system::{resolve, tjs_string_to_integer};
 use crate::natives::construct;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -467,32 +469,34 @@ impl TjsOwned {
 }
 
 /// Read a callback argument into a [`TjsOwned`].
-fn owned_from_arg(
+fn owned_from_variant(
     engine: &Tjs2Engine,
     services: &CompatServices,
-    value: &Value,
+    value: &Variant,
 ) -> Result<TjsOwned, JsonError> {
-    Ok(match value.ty {
-        VAL_VOID | VAL_NULL => TjsOwned::Void,
-        VAL_INTEGER => TjsOwned::Integer(value.integer),
-        VAL_REAL => TjsOwned::Real(value.real),
-        VAL_STRING => TjsOwned::String(value_as_string(value)),
+    Ok(match value {
+        Variant::Void => TjsOwned::Void,
+        Variant::Integer(n) => TjsOwned::Integer(*n),
+        Variant::Real(r) => TjsOwned::Real(*r),
+        Variant::String(s) => TjsOwned::String(s.to_string()),
         // The reference's `getVariantString` default writes `null`; octets are
         // not part of the JSON value model.
-        VAL_OCTET => TjsOwned::Void,
-        VAL_OBJECT => {
-            let object = engine.retain_object_arg(value)?;
-            if is_null(engine, services, &object)? {
-                TjsOwned::Void
-            } else {
-                TjsOwned::Object(object)
+        Variant::Octet(_) => TjsOwned::Void,
+        Variant::Object(closure) => match closure.object() {
+            None => TjsOwned::Void,
+            Some(object) => {
+                let retained = match object.engine_id() {
+                    Some(id) => engine.duplicate_retained(id)?,
+                    None => retain_host_object(engine, object, &services.script_globals())
+                        .map_err(|e| JsonError::Engine(e.to_string()))?,
+                };
+                if is_null(engine, services, &retained)? {
+                    TjsOwned::Void
+                } else {
+                    TjsOwned::Object(retained)
+                }
             }
-        }
-        other => {
-            return Err(JsonError::Engine(format!(
-                "unsupported argument type {other}"
-            )));
-        }
+        },
     })
 }
 
@@ -791,54 +795,38 @@ fn quote_string(value: &str, out: &mut String) {
 // result / file marshalling
 // ---------------------------------------------------------------------------
 
-/// Write a real result into a native callback's out slot.
-fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-/// Hand a retained object to the C++ side as `VAL_RETAINED` (the retention is
-/// consumed by the result conversion).
-fn set_retained_out(out: *mut Value, object: DetachedValue) {
-    if out.is_null() {
-        // No result slot: the drop releases the retention.
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = object.raw_id().as_ptr() as usize;
-    }
-    std::mem::forget(object);
-}
-
-/// Write a parsed value into a native callback's out slot.
-///
-/// JSON `null` is mapped to TJS `void` (the reference's `var.Clear()`), so a
-/// `Void` result is written as `VAL_VOID`, not `VAL_NULL`.
-fn write_value_out(ctx: &CompatCtx, out: *mut Value, value: TjsOwned) {
+fn variant_string(value: &Variant) -> String {
     match value {
-        TjsOwned::Void => set_void(out),
-        TjsOwned::Integer(value) => set_int(out, value),
-        TjsOwned::Real(value) => set_real(out, value),
-        TjsOwned::String(value) => set_string_out(ctx, out, &value),
-        TjsOwned::Object(object) => set_retained_out(out, object),
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+fn variant_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
+}
+
+fn owned_to_variant(engine: &Tjs2Engine, value: TjsOwned) -> Result<Variant, ObjectError> {
+    match value {
+        TjsOwned::Void => Ok(Variant::Void),
+        TjsOwned::Integer(value) => Ok(Variant::Integer(value)),
+        TjsOwned::Real(value) => Ok(Variant::Real(value)),
+        TjsOwned::String(value) => Ok(Variant::String(TjsString::from(value))),
+        TjsOwned::Object(object) => {
+            let handle = CHandle::new(Rc::new(engine.share()), object)?;
+            Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+        }
     }
 }
 
@@ -915,161 +903,104 @@ fn encode_text(text: &str, utf8: bool) -> Result<Vec<u8>, String> {
 // native callbacks (`Scripts` static members)
 // ---------------------------------------------------------------------------
 
-extern "C" fn native_eval_json(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn native_eval_json(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Scripts.evalJSON: compat context is not bound");
+        return Err(engine_error(
+            "Scripts.evalJSON: compat context is not bound",
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(text) = arguments.first() else {
-        return report_error(out_error, "Scripts.evalJSON requires 1 argument");
+        return Err(engine_error("Scripts.evalJSON requires 1 argument"));
     };
-    let text = value_as_string(text);
-    match parse_json(&text).and_then(|json| json_to_owned(resolved.engine(), &json)) {
-        Ok(value) => {
-            write_value_out(&resolved.ctx(), out, value);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.evalJSON: {error}")),
-    }
+    let text = variant_string(text);
+    let value = parse_json(&text)
+        .and_then(|json| json_to_owned(resolved.engine(), &json))
+        .map_err(|error| engine_error(format!("Scripts.evalJSON: {error}")))?;
+    owned_to_variant(resolved.engine(), value)
 }
 
-extern "C" fn native_eval_json_storage(
+fn native_eval_json_storage(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.evalJSONStorage: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(name) = arguments.first() else {
-        return report_error(out_error, "Scripts.evalJSONStorage requires 1 argument");
+        return Err(engine_error("Scripts.evalJSONStorage requires 1 argument"));
     };
-    let name = value_as_string(name);
-    let utf8 = arguments.get(1).map(value_as_i64).unwrap_or(0) != 0;
+    let name = variant_string(name);
+    let utf8 = arguments.get(1).map(variant_i64).unwrap_or(0) != 0;
     let ctx = resolved.ctx();
-    let bytes = match read_input(&ctx, &name) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return report_error(out_error, &format!("Scripts.evalJSONStorage: {error}"));
-        }
-    };
-    // `utf8 = false` means the current code page (`anaul.tjs:16,19`, matching
-    // `encode_text` above). No current-code-page model exists, so name the
-    // documented CP932; detection would read CP932 `"あ"` as windows-1251.
+    let bytes = read_input(&ctx, &name)
+        .map_err(|error| engine_error(format!("Scripts.evalJSONStorage: {error}")))?;
     let encoding = if utf8 {
         crate::text::TextEncoding::Named("UTF-8")
     } else {
         crate::text::TextEncoding::Named("cp932")
     };
-    let text = match crate::text::decode_text(&bytes, encoding) {
-        Ok(text) => text,
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("Scripts.evalJSONStorage: '{name}': {error}"),
-            );
-        }
-    };
-    match parse_json(&text).and_then(|json| json_to_owned(resolved.engine(), &json)) {
-        Ok(value) => {
-            write_value_out(&ctx, out, value);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.evalJSONStorage: {error}")),
-    }
+    let text = crate::text::decode_text(&bytes, encoding)
+        .map_err(|error| engine_error(format!("Scripts.evalJSONStorage: '{name}': {error}")))?;
+    let value = parse_json(&text)
+        .and_then(|json| json_to_owned(resolved.engine(), &json))
+        .map_err(|error| engine_error(format!("Scripts.evalJSONStorage: {error}")))?;
+    owned_to_variant(resolved.engine(), value)
 }
 
-extern "C" fn native_save_json(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn native_save_json(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Scripts.saveJSON: compat context is not bound");
+        return Err(engine_error(
+            "Scripts.saveJSON: compat context is not bound",
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let (Some(filename), Some(value)) = (arguments.first(), arguments.get(1)) else {
-        return report_error(out_error, "Scripts.saveJSON requires 2 arguments");
+        return Err(engine_error("Scripts.saveJSON requires 2 arguments"));
     };
-    let filename = value_as_string(filename);
-    let utf8 = arguments.get(2).map(value_as_i64).unwrap_or(0) != 0;
-    let newline = arguments.get(3).map(value_as_i64).unwrap_or(0);
+    let filename = variant_string(filename);
+    let utf8 = arguments.get(2).map(variant_i64).unwrap_or(0) != 0;
+    let newline = arguments.get(3).map(variant_i64).unwrap_or(0);
     let ctx = resolved.ctx();
     // SAFETY: `resolved` is only produced for the installed, live binding.
     let services = unsafe { ctx.services() };
-    let owned = match owned_from_arg(resolved.engine(), services, value) {
-        Ok(owned) => owned,
-        Err(error) => return report_error(out_error, &format!("Scripts.saveJSON: {error}")),
-    };
+    let owned = owned_from_variant(resolved.engine(), services, value)
+        .map_err(|error| engine_error(format!("Scripts.saveJSON: {error}")))?;
     let mut writer = JsonWriter::new(resolved.engine(), services, newline);
-    if let Err(error) = writer.write_value(&owned) {
-        return report_error(out_error, &format!("Scripts.saveJSON: {error}"));
-    }
-    let bytes = match encode_text(&writer.out, utf8) {
-        Ok(bytes) => bytes,
-        Err(error) => return report_error(out_error, &format!("Scripts.saveJSON: {error}")),
-    };
-    if let Err(error) = write_output(&ctx, &filename, &bytes) {
-        return report_error(out_error, &format!("Scripts.saveJSON: {error}"));
-    }
-    // The reference's `saveJSON` always leaves `*result = true` (its `false`
-    // assignment in the `catch` is dead — `if(result) *result = true;` runs
-    // unconditionally afterwards, `reference/cpp/plugins/json/jsonPlugin.cpp:67-70`).
-    set_int(out, 1);
-    0
+    writer
+        .write_value(&owned)
+        .map_err(|error| engine_error(format!("Scripts.saveJSON: {error}")))?;
+    let bytes = encode_text(&writer.out, utf8)
+        .map_err(|error| engine_error(format!("Scripts.saveJSON: {error}")))?;
+    write_output(&ctx, &filename, &bytes)
+        .map_err(|error| engine_error(format!("Scripts.saveJSON: {error}")))?;
+    // `saveJSON` always returns `true`.
+    Ok(Variant::Integer(1))
 }
 
-extern "C" fn native_to_json_string(
+fn native_to_json_string(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.toJSONString: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(value) = arguments.first() else {
-        return report_error(out_error, "Scripts.toJSONString requires 1 argument");
+        return Err(engine_error("Scripts.toJSONString requires 1 argument"));
     };
-    let newline = arguments.get(1).map(value_as_i64).unwrap_or(0);
+    let newline = arguments.get(1).map(variant_i64).unwrap_or(0);
     let ctx = resolved.ctx();
     // SAFETY: `resolved` is only produced for the installed, live binding.
     let services = unsafe { ctx.services() };
-    let owned = match owned_from_arg(resolved.engine(), services, value) {
-        Ok(owned) => owned,
-        Err(error) => {
-            return report_error(out_error, &format!("Scripts.toJSONString: {error}"));
-        }
-    };
+    let owned = owned_from_variant(resolved.engine(), services, value)
+        .map_err(|error| engine_error(format!("Scripts.toJSONString: {error}")))?;
     let mut writer = JsonWriter::new(resolved.engine(), services, newline);
-    if let Err(error) = writer.write_value(&owned) {
-        return report_error(out_error, &format!("Scripts.toJSONString: {error}"));
-    }
-    set_string_out(&ctx, out, &writer.out);
-    0
+    writer
+        .write_value(&owned)
+        .map_err(|error| engine_error(format!("Scripts.toJSONString: {error}")))?;
+    Ok(Variant::String(TjsString::from(writer.out)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,13 +1009,10 @@ extern "C" fn native_to_json_string(
 
 /// Register the plugin's native surface on the VM.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    // Install the null-classification helper once per engine. It is defined
-    // as a script global in the Rust executor, retained there, and its global
-    // binding then removed, so no free function is left visible.
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
     engine
-        .exec_script_rust(NULL_HELPER_SOURCE, "json")
+        .exec_script(NULL_HELPER_SOURCE, "json")
         .map_err(|error| {
             CompatError::Register(format!("json: could not install the null helper: {error}"))
         })?;
@@ -1096,7 +1024,6 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         })? {
         RetainedValue::Object(object) => {
             let id = object.raw_id();
-            // The engine owns the C++ retention and frees it at destruction.
             std::mem::forget(object);
             id
         }
@@ -1118,30 +1045,28 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
             ))
         })?;
     // SAFETY: `ctx` is only created for a bound, live engine.
-    unsafe { ctx.services() }.state::<JsonState>().null_helper = Some(helper);
+    let services = unsafe { ctx.services() };
+    services.state::<JsonState>().null_helper = Some(helper);
 
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Scripts",
-        methods: vec![
-            NativeMethodDef {
-                name: "evalJSON",
-                f: native_eval_json,
-            },
-            NativeMethodDef {
-                name: "evalJSONStorage",
-                f: native_eval_json_storage,
-            },
-            NativeMethodDef {
-                name: "saveJSON",
-                f: native_save_json,
-            },
-            NativeMethodDef {
-                name: "toJSONString",
-                f: native_to_json_string,
-            },
-        ],
-        properties: vec![],
-    })?;
+    let raw = engine.raw() as *mut c_void;
+    let globals = services.script_globals();
+    for (name, f) in [
+        (
+            "evalJSON",
+            native_eval_json as fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>,
+        ),
+        ("evalJSONStorage", native_eval_json_storage),
+        ("saveJSON", native_save_json),
+        ("toJSONString", native_to_json_string),
+    ] {
+        registry::add_member(
+            &globals,
+            "Scripts",
+            name,
+            native_seam::static_member(move |_class, arguments, _objthis| f(raw, arguments)),
+        )
+        .map_err(|error| CompatError::Register(format!("json: Scripts.{name}: {error}")))?;
+    }
 
     Ok(())
 }

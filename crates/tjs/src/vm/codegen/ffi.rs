@@ -77,6 +77,7 @@ pub const TJS2_CG_VALUE_DICTIONARY: c_int = 9;
 ///
 /// The kind says which of the payload fields holds the value.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct tjs2_codegen_value {
     /// The kind of the value.
     pub kind: c_int,
@@ -138,32 +139,30 @@ pub struct tjs2_codegen_line {
 /// every line contributes its start offset and its length in code units,
 /// without the break.
 pub(crate) fn line_table(units: &[u16]) -> Vec<tjs2_codegen_line> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut index = 0;
-    while index < units.len() {
-        if units[index] == u16::from(b'\r') || units[index] == u16::from(b'\n') {
+    let mut lines = Vec::with_capacity(units.len() / 32 + 4);
+    let cr = u16::from(b'\r');
+    let nl = u16::from(b'\n');
+    let mut start = 0usize;
+    let len = units.len();
+    while start < len {
+        let rest = &units[start..];
+        let Some(rel) = rest.iter().position(|&unit| unit == nl || unit == cr) else {
             lines.push(tjs2_codegen_line {
                 position: start as c_int,
-                length: (index - start) as c_int,
+                length: (len - start) as c_int,
             });
-            if units[index] == u16::from(b'\r')
-                && index + 1 < units.len()
-                && units[index + 1] == u16::from(b'\n')
-            {
-                index += 1;
-            }
-            index += 1;
-            start = index;
-        } else {
-            index += 1;
-        }
-    }
-    if index != start {
+            break;
+        };
+        let end = start + rel;
         lines.push(tjs2_codegen_line {
             position: start as c_int,
-            length: (index - start) as c_int,
+            length: rel as c_int,
         });
+        let mut next = end + 1;
+        if units[end] == cr && next < len && units[next] == nl {
+            next += 1;
+        }
+        start = next;
     }
     lines
 }
@@ -297,18 +296,18 @@ pub struct Image {
     pub labels: Vec<tjs2_codegen_source_pos>,
     /// The lines of the image.
     pub lines: Vec<tjs2_codegen_line>,
-    /// The strings the image points at.
-    pub strings: Vec<Box<[u16]>>,
-    /// The byte strings the image points at.
-    pub octets: Vec<Box<[u8]>>,
-    /// The names the image points at.
-    pub names: Vec<Box<[u16]>>,
+    /// The strings the image points at, packed into one contiguous buffer.
+    pub strings: Box<[u16]>,
+    /// The byte strings the image points at, packed into one contiguous buffer.
+    pub octets: Box<[u8]>,
+    /// The names the image points at, packed into one contiguous buffer.
+    pub names: Box<[u16]>,
     /// The constant objects of the image.
     pub objects: Vec<tjs2_codegen_object>,
-    /// The values of the constant objects' elements.
-    pub object_values: Vec<Box<[tjs2_codegen_value]>>,
-    /// The keys of the constant objects' elements.
-    pub object_keys: Vec<Box<[tjs2_codegen_value]>>,
+    /// The values of the constant objects' elements, packed into one buffer.
+    pub object_values: Box<[tjs2_codegen_value]>,
+    /// The keys of the constant objects' elements, packed into one buffer.
+    pub object_keys: Box<[tjs2_codegen_value]>,
     /// The member registrations of the image.
     pub properties: Vec<tjs2_codegen_property>,
 }
@@ -322,12 +321,12 @@ impl Default for Image {
             constants: Vec::new(),
             labels: Vec::new(),
             lines: Vec::new(),
-            strings: Vec::new(),
-            octets: Vec::new(),
-            names: Vec::new(),
+            strings: Box::default(),
+            octets: Box::default(),
+            names: Box::default(),
             objects: Vec::new(),
-            object_values: Vec::new(),
-            object_keys: Vec::new(),
+            object_values: Box::default(),
+            object_keys: Box::default(),
             properties: Vec::new(),
         }
     }
@@ -356,6 +355,139 @@ pub(crate) fn c_string(text: &str) -> CString {
     unsafe { CString::from_vec_unchecked(bytes) }
 }
 
+/// Encodes UTF-8 `text` into `out` in UTF-16 code units, returning `(offset, len)`.
+#[inline]
+fn push_str_utf16(out: &mut Vec<u16>, text: &str) -> (usize, usize) {
+    let offset = out.len();
+    if text.is_ascii() {
+        out.reserve(text.len());
+        out.extend(text.bytes().map(u16::from));
+    } else {
+        out.extend(text.encode_utf16());
+    }
+    (offset, out.len() - offset)
+}
+
+#[derive(Clone, Copy)]
+enum ValueSlot {
+    Constant(usize),
+    ObjectValue(usize),
+    ObjectKey(usize),
+}
+
+struct ImageBuilder<'a> {
+    places: &'a [Option<usize>],
+    constants: Vec<tjs2_codegen_value>,
+    str_buf: Vec<u16>,
+    oct_buf: Vec<u8>,
+    objects: Vec<tjs2_codegen_object>,
+    obj_vals_buf: Vec<tjs2_codegen_value>,
+    obj_keys_buf: Vec<tjs2_codegen_value>,
+    str_fixups: Vec<(ValueSlot, usize)>,
+    oct_fixups: Vec<(ValueSlot, usize)>,
+    obj_ranges: Vec<(usize, bool, usize)>,
+}
+
+impl<'a> ImageBuilder<'a> {
+    fn zero_value() -> tjs2_codegen_value {
+        tjs2_codegen_value {
+            kind: TJS2_CG_VALUE_VOID,
+            integer: 0,
+            real: 0.0,
+            string: std::ptr::null(),
+            string_length: 0,
+            octet: std::ptr::null(),
+            octet_length: 0,
+            object: 0,
+        }
+    }
+
+    fn write_value(&mut self, value: &Value, slot: ValueSlot) {
+        let mut record = Self::zero_value();
+        match value {
+            Value::Void => {}
+            Value::Integer(number) => {
+                record.kind = TJS2_CG_VALUE_INTEGER;
+                record.integer = *number;
+            }
+            Value::Real(number) => {
+                record.kind = TJS2_CG_VALUE_REAL;
+                record.real = *number;
+            }
+            Value::String(text) => {
+                let (offset, len) = push_str_utf16(&mut self.str_buf, text);
+                record.kind = TJS2_CG_VALUE_STRING;
+                record.string_length = len as c_int;
+                self.str_fixups.push((slot, offset));
+            }
+            Value::Octet(bytes) => {
+                let offset = self.oct_buf.len();
+                self.oct_buf.extend_from_slice(bytes);
+                record.kind = TJS2_CG_VALUE_OCTET;
+                record.octet_length = bytes.len() as c_int;
+                self.oct_fixups.push((slot, offset));
+            }
+            Value::Object(id) => {
+                record.kind = TJS2_CG_VALUE_OBJECT;
+                record.object = id.0;
+            }
+            Value::Context(index) => {
+                record.kind = TJS2_CG_VALUE_CONTEXT;
+                record.object = self
+                    .places
+                    .get(*index)
+                    .and_then(|place| *place)
+                    .unwrap_or(*index) as u64;
+            }
+            Value::ConstArray {
+                elements: items, ..
+            } => {
+                record.kind = TJS2_CG_VALUE_ARRAY;
+                let obj_idx = self.objects.len();
+                let val_start = self.obj_vals_buf.len();
+                self.obj_vals_buf
+                    .resize(val_start + items.len(), Self::zero_value());
+                self.objects.push(tjs2_codegen_object {
+                    values: std::ptr::null(),
+                    element_count: items.len() as c_int,
+                    keys: std::ptr::null(),
+                });
+                self.obj_ranges.push((val_start, false, 0));
+                for (i, item) in items.iter().enumerate() {
+                    self.write_value(item, ValueSlot::ObjectValue(val_start + i));
+                }
+                record.object = obj_idx as u64;
+            }
+            Value::ConstDictionary { entries, .. } => {
+                record.kind = TJS2_CG_VALUE_DICTIONARY;
+                let obj_idx = self.objects.len();
+                let val_start = self.obj_vals_buf.len();
+                let key_start = self.obj_keys_buf.len();
+                self.obj_vals_buf
+                    .resize(val_start + entries.len(), Self::zero_value());
+                self.obj_keys_buf
+                    .resize(key_start + entries.len(), Self::zero_value());
+                self.objects.push(tjs2_codegen_object {
+                    values: std::ptr::null(),
+                    element_count: entries.len() as c_int,
+                    keys: std::ptr::null(),
+                });
+                self.obj_ranges.push((val_start, true, key_start));
+                for (i, (key, item)) in entries.iter().enumerate() {
+                    self.write_value(key, ValueSlot::ObjectKey(key_start + i));
+                    self.write_value(item, ValueSlot::ObjectValue(val_start + i));
+                }
+                record.object = obj_idx as u64;
+            }
+        }
+        match slot {
+            ValueSlot::Constant(idx) => self.constants[idx] = record,
+            ValueSlot::ObjectValue(idx) => self.obj_vals_buf[idx] = record,
+            ValueSlot::ObjectKey(idx) => self.obj_keys_buf[idx] = record,
+        }
+    }
+}
+
 /// Builds the image of the script block.
 ///
 /// The image holds the code stream of every context, the constant area,
@@ -364,51 +496,55 @@ pub(crate) fn c_string(text: &str) -> CString {
 /// A panic in the builder is caught, and the panic's text is the error.
 pub(crate) fn build_image(image: &mut Image) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(|| {
-        // the areas are built first, so that the contexts can point at
-        // them
-        let mut constants: Vec<tjs2_codegen_value> = Vec::new();
-        let mut labels: Vec<tjs2_codegen_source_pos> = Vec::new();
-        let mut strings: Vec<Box<[u16]>> = Vec::new();
-        let mut octets: Vec<Box<[u8]>> = Vec::new();
-        let mut names: Vec<Box<[u16]>> = Vec::new();
-        // the elements of the constant objects: one area per object, and
-        // the area does not move when the others grow
-        let mut objects: Vec<tjs2_codegen_object> = Vec::new();
-        let mut object_values: Vec<Box<[tjs2_codegen_value]>> = Vec::new();
-        let mut object_keys: Vec<Box<[tjs2_codegen_value]>> = Vec::new();
-        let mut context_constants: Vec<(usize, usize)> = Vec::new();
-        let mut context_labels: Vec<(usize, usize)> = Vec::new();
-
-        // the contexts that have left the block are not in the image, and
-        // the contexts after them move down
-        let mut places: Vec<Option<usize>> = Vec::with_capacity(image.generator.contexts().len());
-        let mut live = 0;
-        for context in image.generator.contexts() {
+        let gen_contexts = image.generator.contexts();
+        let mut places: Vec<Option<usize>> = Vec::with_capacity(gen_contexts.len());
+        let mut live = 0usize;
+        let mut total_constants = 0usize;
+        let mut total_labels = 0usize;
+        let mut total_properties = 0usize;
+        for context in gen_contexts {
             if context.removed {
                 places.push(None);
             } else {
                 places.push(Some(live));
                 live += 1;
+                total_constants += context.data().len();
+                total_labels += context.source_positions().len();
+                total_properties += context.properties().len();
             }
         }
 
-        for context in image.generator.contexts() {
+        let mut builder = ImageBuilder {
+            places: &places,
+            constants: vec![ImageBuilder::zero_value(); total_constants],
+            str_buf: Vec::with_capacity(total_constants * 8),
+            oct_buf: Vec::new(),
+            objects: Vec::new(),
+            obj_vals_buf: Vec::new(),
+            obj_keys_buf: Vec::new(),
+            str_fixups: Vec::new(),
+            oct_fixups: Vec::new(),
+            obj_ranges: Vec::new(),
+        };
+
+        let mut labels: Vec<tjs2_codegen_source_pos> = Vec::with_capacity(total_labels);
+        let mut context_constants: Vec<(usize, usize)> = Vec::with_capacity(gen_contexts.len());
+        let mut context_labels: Vec<(usize, usize)> = Vec::with_capacity(gen_contexts.len());
+        let mut next_constant = 0usize;
+
+        for context in gen_contexts {
             if context.removed {
+                context_constants.push((0, 0));
+                context_labels.push((0, 0));
                 continue;
             }
-            let constant_base = constants.len();
+            let constant_base = next_constant;
             for value in context.data() {
-                constants.push(build_value(
-                    value,
-                    &places,
-                    &mut strings,
-                    &mut octets,
-                    &mut objects,
-                    &mut object_values,
-                    &mut object_keys,
-                ));
+                let slot = next_constant;
+                next_constant += 1;
+                builder.write_value(value, ValueSlot::Constant(slot));
             }
-            context_constants.push((constant_base, constants.len() - constant_base));
+            context_constants.push((constant_base, next_constant - constant_base));
 
             let label_base = labels.len();
             for label in context.source_positions() {
@@ -420,45 +556,103 @@ pub(crate) fn build_image(image: &mut Image) -> Result<(), String> {
             context_labels.push((label_base, labels.len() - label_base));
         }
 
-        // the member registrations of every context
-        let mut properties: Vec<tjs2_codegen_property> = Vec::new();
-        let mut property_places: Vec<(usize, usize)> = Vec::new();
-        for context in image.generator.contexts() {
+        let strings = builder.str_buf.into_boxed_slice();
+        let octets = builder.oct_buf.into_boxed_slice();
+        let mut constants = builder.constants;
+        let mut objects = builder.objects;
+        let mut object_values = builder.obj_vals_buf.into_boxed_slice();
+        let mut object_keys = builder.obj_keys_buf.into_boxed_slice();
+
+        let str_base = strings.as_ptr();
+        for (slot, offset) in builder.str_fixups {
+            // SAFETY: `offset < strings.len()` or `len == 0` with `offset <= strings.len()`.
+            let ptr = unsafe { str_base.add(offset) };
+            match slot {
+                ValueSlot::Constant(i) => constants[i].string = ptr,
+                ValueSlot::ObjectValue(i) => object_values[i].string = ptr,
+                ValueSlot::ObjectKey(i) => object_keys[i].string = ptr,
+            }
+        }
+        let oct_base = octets.as_ptr();
+        for (slot, offset) in builder.oct_fixups {
+            // SAFETY: `offset <= octets.len()`.
+            let ptr = unsafe { oct_base.add(offset) };
+            match slot {
+                ValueSlot::Constant(i) => constants[i].octet = ptr,
+                ValueSlot::ObjectValue(i) => object_values[i].octet = ptr,
+                ValueSlot::ObjectKey(i) => object_keys[i].octet = ptr,
+            }
+        }
+        let val_base = object_values.as_ptr();
+        let key_base = object_keys.as_ptr();
+        for (obj_idx, (val_start, has_keys, key_start)) in
+            builder.obj_ranges.into_iter().enumerate()
+        {
+            // SAFETY: `val_start` stays within the frozen `object_values` buffer.
+            objects[obj_idx].values = unsafe { val_base.add(val_start) };
+            if has_keys {
+                // SAFETY: `key_start` stays within the frozen `object_keys` buffer.
+                objects[obj_idx].keys = unsafe { key_base.add(key_start) };
+            }
+        }
+
+        // Pack member property names and context names into one contiguous `names` buffer.
+        let mut name_buf: Vec<u16> = Vec::with_capacity((total_properties + live) * 12);
+        let mut properties: Vec<tjs2_codegen_property> = Vec::with_capacity(total_properties);
+        let mut prop_name_offsets: Vec<usize> = Vec::with_capacity(total_properties);
+        let mut property_places: Vec<(usize, usize)> = Vec::with_capacity(gen_contexts.len());
+
+        for context in gen_contexts {
             if context.removed {
+                property_places.push((0, 0));
                 continue;
             }
             let base = properties.len();
             for property in context.properties() {
-                let units: Vec<u16> = property.name.encode_utf16().collect();
-                let length = units.len() as c_int;
-                names.push(units.into_boxed_slice());
+                let (offset, len) = push_str_utf16(&mut name_buf, &property.name);
+                prop_name_offsets.push(offset);
                 properties.push(tjs2_codegen_property {
                     name: std::ptr::null(),
-                    name_length: length,
+                    name_length: len as c_int,
                     member: places[property.member].unwrap_or(0) as c_int,
                 });
             }
             property_places.push((base, properties.len() - base));
         }
 
-        // the pointers of the areas that the values hold are set when the
-        // values are made; the names of the members are set once the
-        // names area holds them all
-        for (index, property) in properties.iter_mut().enumerate() {
-            property.name = names[index].as_ptr();
+        let mut ctx_name_offsets: Vec<usize> = Vec::with_capacity(live);
+        let mut ctx_name_lengths: Vec<c_int> = Vec::with_capacity(live);
+        for context in gen_contexts {
+            if context.removed {
+                continue;
+            }
+            let (offset, len) = match context.name.as_deref() {
+                Some(name) => push_str_utf16(&mut name_buf, name),
+                None => (name_buf.len(), 0),
+            };
+            ctx_name_offsets.push(offset);
+            ctx_name_lengths.push(len as c_int);
         }
 
-        let mut contexts = Vec::new();
-        for (index, context) in image.generator.contexts().iter().enumerate() {
+        let names = name_buf.into_boxed_slice();
+        let name_base = names.as_ptr();
+        for (i, property) in properties.iter_mut().enumerate() {
+            // SAFETY: `prop_name_offsets[i] <= names.len()`.
+            property.name = unsafe { name_base.add(prop_name_offsets[i]) };
+        }
+
+        let mut contexts = Vec::with_capacity(live);
+        let mut live_idx = 0usize;
+        for (index, context) in gen_contexts.iter().enumerate() {
             if context.removed {
                 continue;
             }
             let (constant_base, constant_count) = context_constants[index];
             let (label_base, label_count) = context_labels[index];
-            let name = context.name.clone().unwrap_or_default();
-            let name_units: Vec<u16> = name.encode_utf16().collect();
-            let name_length = name_units.len() as c_int;
-            names.push(name_units.into_boxed_slice());
+            // SAFETY: `ctx_name_offsets[live_idx] <= names.len()`.
+            let name_ptr = unsafe { name_base.add(ctx_name_offsets[live_idx]) };
+            let name_length = ctx_name_lengths[live_idx];
+            live_idx += 1;
             contexts.push(tjs2_codegen_context {
                 code: context.code().as_ptr(),
                 code_size: context.code().len() as c_int,
@@ -473,10 +667,7 @@ pub(crate) fn build_image(image: &mut Image) -> Result<(), String> {
                 labels: labels.as_ptr().wrapping_add(label_base),
                 label_count: label_count as c_int,
                 kind: context_kind(context.kind),
-                name: names
-                    .last()
-                    .map(|name| name.as_ptr())
-                    .unwrap_or(std::ptr::null()),
+                name: name_ptr,
                 name_length,
                 parent: context
                     .parent
@@ -539,141 +730,6 @@ pub(crate) fn build_image(image: &mut Image) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(payload) => Err(panic_message(payload)),
     }
-}
-
-/// The image of one value.
-///
-/// The value's string, when it has one, is in the string area; the
-/// place of the string is remembered beside the value, so that a value
-/// that is not a string does not shift the ones that are.
-fn build_value(
-    value: &Value,
-    places: &[Option<usize>],
-    strings: &mut Vec<Box<[u16]>>,
-    octets: &mut Vec<Box<[u8]>>,
-    objects: &mut Vec<tjs2_codegen_object>,
-    object_values: &mut Vec<Box<[tjs2_codegen_value]>>,
-    object_keys: &mut Vec<Box<[tjs2_codegen_value]>>,
-) -> tjs2_codegen_value {
-    let mut image = tjs2_codegen_value {
-        kind: TJS2_CG_VALUE_VOID,
-        integer: 0,
-        real: 0.0,
-        string: std::ptr::null(),
-        string_length: 0,
-        octet: std::ptr::null(),
-        octet_length: 0,
-        object: 0,
-    };
-    match value {
-        Value::Void => {}
-        Value::Integer(number) => {
-            image.kind = TJS2_CG_VALUE_INTEGER;
-            image.integer = *number;
-        }
-        Value::Real(number) => {
-            image.kind = TJS2_CG_VALUE_REAL;
-            image.real = *number;
-        }
-        Value::String(text) => {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            image.kind = TJS2_CG_VALUE_STRING;
-            image.string_length = units.len() as c_int;
-            let units = units.into_boxed_slice();
-            image.string = units.as_ptr();
-            strings.push(units);
-        }
-        Value::Octet(bytes) => {
-            image.kind = TJS2_CG_VALUE_OCTET;
-            image.octet_length = bytes.len() as c_int;
-            let bytes = bytes.clone().into_boxed_slice();
-            image.octet = bytes.as_ptr();
-            octets.push(bytes);
-        }
-        Value::Object(id) => {
-            image.kind = TJS2_CG_VALUE_OBJECT;
-            image.object = id.0;
-        }
-        Value::Context(index) => {
-            // the context is named by its index in the block; the side
-            // that has the object resolves the index
-            image.kind = TJS2_CG_VALUE_CONTEXT;
-            image.object = places
-                .get(*index)
-                .and_then(|place| *place)
-                .unwrap_or(*index) as u64;
-        }
-        Value::ConstArray {
-            elements: items, ..
-        } => {
-            // the array the `(const)` form builds at compile time; the side
-            // that has the object builds it from the elements
-            image.kind = TJS2_CG_VALUE_ARRAY;
-            let mut values: Vec<tjs2_codegen_value> = Vec::new();
-            for item in items {
-                values.push(build_value(
-                    item,
-                    places,
-                    strings,
-                    octets,
-                    objects,
-                    object_values,
-                    object_keys,
-                ));
-            }
-            let count = values.len() as c_int;
-            let values = values.into_boxed_slice();
-            let pointer = values.as_ptr();
-            object_values.push(values);
-            image.object = objects.len() as u64;
-            objects.push(tjs2_codegen_object {
-                values: pointer,
-                element_count: count,
-                keys: std::ptr::null(),
-            });
-        }
-        Value::ConstDictionary { entries, .. } => {
-            // the dictionary the `(const)` form builds at compile time; the
-            // side that has the object builds it from the entries
-            image.kind = TJS2_CG_VALUE_DICTIONARY;
-            let mut values: Vec<tjs2_codegen_value> = Vec::new();
-            let mut keys: Vec<tjs2_codegen_value> = Vec::new();
-            for (key, item) in entries {
-                keys.push(build_value(
-                    key,
-                    places,
-                    strings,
-                    octets,
-                    objects,
-                    object_values,
-                    object_keys,
-                ));
-                values.push(build_value(
-                    item,
-                    places,
-                    strings,
-                    octets,
-                    objects,
-                    object_values,
-                    object_keys,
-                ));
-            }
-            let count = values.len() as c_int;
-            let values = values.into_boxed_slice();
-            let value_pointer = values.as_ptr();
-            object_values.push(values);
-            let keys = keys.into_boxed_slice();
-            let key_pointer = keys.as_ptr();
-            object_keys.push(keys);
-            image.object = objects.len() as u64;
-            objects.push(tjs2_codegen_object {
-                values: value_pointer,
-                element_count: count,
-                keys: key_pointer,
-            });
-        }
-    }
-    image
 }
 
 /// The number of a kind of context.

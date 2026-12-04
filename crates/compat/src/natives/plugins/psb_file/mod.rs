@@ -83,22 +83,24 @@ pub(crate) mod media;
 
 use psd::error::PsbError;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    Tjs2Engine, TjsValue, VAL_STRING, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Tjs2Engine, TjsValue};
 
 use psd::container::PsbValue;
 
-use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
+use crate::native_util::services as bound_services;
 use crate::natives::construct;
 use crate::natives::plugins::var_file;
 use crate::natives::storages::extract_storage_name;
-use crate::natives::system::resolve;
+use crate::natives::system::{EngineBinding, resolve};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -114,36 +116,34 @@ struct PsbFileInst {
     path: Option<String>,
 }
 
-fn instance_mut<'a>(instance: *mut c_void) -> &'a mut PsbFileInst {
-    // SAFETY: the trampoline passes the live payload created by `psb_create`.
-    unsafe { &mut *(instance as *mut PsbFileInst) }
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-fn instance_ref<'a>(instance: *mut c_void) -> &'a PsbFileInst {
-    // SAFETY: the trampoline passes the live payload created by `psb_create`.
-    unsafe { &*(instance as *const PsbFileInst) }
+/// The write a class object answers for an instance property it has no
+/// instance for.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The engine binding a member runs on.
+fn bound(engine: *mut c_void, member: &str) -> Result<EngineBinding, ObjectError> {
+    resolve(engine)
+        .ok_or_else(|| engine_error(format!("PSBFile.{member}: compat context is not bound")))
 }
 
 // ---------------------------------------------------------------------------
 // Result marshalling
 // ---------------------------------------------------------------------------
 
-/// Write a retained object into `out`, consuming the retention (the C++
-/// trampoline copies the value before returning).
-fn set_retained_out(out: *mut Value, object: DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = tjs::VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = std::ptr::null();
-            (*out).array = std::ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = object.raw_id().as_ptr() as usize;
-        }
-    }
-    std::mem::forget(object);
+/// A retained engine object as a variant, owning the scope that keeps it
+/// alive.
+fn object_variant(host: &Tjs2Engine, object: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), object)
+        .map_err(|error| engine_error(format!("PSBFile: the object was refused: {error}")))?;
+    let object: Rc<dyn Dispatch> = Rc::new(handle);
+    Ok(Variant::Object(Closure::bound(object)))
 }
 
 // ---------------------------------------------------------------------------
@@ -387,29 +387,8 @@ fn report_slow_root(services: &CompatServices, path: &str, elapsed: Duration) {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle
+// The container load
 // ---------------------------------------------------------------------------
-
-extern "C" fn psb_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(PsbFileInst::default())) as *mut c_void
-}
-
-extern "C" fn psb_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `psb_create` and is released exactly once.
-    drop(unsafe { Box::from_raw(instance as *mut PsbFileInst) });
-}
-
-extern "C" fn psb_invalidate(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    let inst = instance_mut(instance);
-    inst.container = None;
-    inst.path = None;
-}
 
 /// Load `path` through the attached storage and parse it.
 ///
@@ -507,81 +486,56 @@ fn publish_to_var_media(services: &CompatServices, path: &str, container: Rc<med
 // Constructor and `load`
 // ---------------------------------------------------------------------------
 
-/// `new PSBFile()` / `new PSBFile(path)` — reference `PSBFileFactory`
-/// (`psbfile/main.cpp:119-131`): zero arguments, or exactly one string;
-/// anything else is `TJS_E_INVALIDPARAM`. The reference discards the
-/// `loadPSBFile` result in the factory (`main.cpp:127`), so a parse failure
-/// leaves an empty instance — only storage/header failures raise.
-extern "C" fn psb_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "PSBFile: compat context is not bound");
+/// The payload `new PSBFile()` / `new PSBFile(path)` installs: zero arguments,
+/// or exactly one string; anything else is `TJS_E_INVALIDPARAM`. The factory
+/// discards the load's result, so a parse failure leaves an empty instance —
+/// only storage/header failures raise.
+fn make_payload(engine: *mut c_void, arguments: &[Variant]) -> Result<PsbFileInst, ObjectError> {
+    let invalid =
+        || engine_error("PSBFile: invalid parameters (expected PSBFile() or PSBFile(path))");
+    let Some(first) = arguments.first() else {
+        return Ok(PsbFileInst::default());
     };
-    let ctx = resolved.ctx();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if !arguments.is_empty() {
-        if arguments.len() != 1 || arguments[0].ty != VAL_STRING {
-            return report_error(
-                out_error,
-                "PSBFile: invalid parameters (expected PSBFile() or PSBFile(path))",
-            );
-        }
-        let path = value_as_string(&arguments[0]);
-        let inst = instance_mut(instance);
-        if let Err(error) = load_document(&ctx, inst, &path) {
-            return report_error(out_error, &format!("PSBFile: {error}"));
-        }
+    if arguments.len() != 1 {
+        return Err(invalid());
     }
-    set_void(out);
-    0
+    let Variant::String(text) = first else {
+        return Err(invalid());
+    };
+    let path = text.to_string();
+    let ctx = bound(engine, "PSBFile")?.ctx();
+    let mut payload = PsbFileInst::default();
+    if let Err(error) = load_document(&ctx, &mut payload, &path) {
+        return Err(engine_error(format!("PSBFile: {error}")));
+    }
+    Ok(payload)
 }
 
 /// `load(path)` — reference `load` (`psbfile/main.cpp:46-79`): exactly one
 /// argument (`:51`), a string loads (`:54-68`), an octet returns `false`
 /// (`:70-72`), any other type is `TJS_E_INVALIDPARAM` (`:74`).
-extern "C" fn psb_load(
+fn load(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "PSBFile.load: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
+    payload: &mut PsbFileInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let ctx = bound(engine, "load")?.ctx();
     if arguments.len() != 1 {
-        return report_error(out_error, "PSBFile.load requires exactly 1 argument");
+        return Err(engine_error("PSBFile.load requires exactly 1 argument"));
     }
-    let path_value = &arguments[0];
-    if path_value.ty == tjs::VAL_OCTET {
+    match &arguments[0] {
         // `LOGGER->critical("PSBFile::load stream no implement!");
         //  loadSuccess = false;` — `main.cpp:70-72`.
-        set_bool(out, false);
-        return 0;
+        Variant::Octet(_) => Ok(Variant::Integer(0)),
+        Variant::String(text) => {
+            let path = text.to_string();
+            match load_document(&ctx, payload, &path) {
+                Ok(result) => Ok(Variant::Integer(i64::from(result))),
+                Err(error) => Err(engine_error(format!("PSBFile.load: {error}"))),
+            }
+        }
+        _ => Err(engine_error("PSBFile.load: invalid parameter type")),
     }
-    if path_value.ty != VAL_STRING {
-        return report_error(out_error, "PSBFile.load: invalid parameter type");
-    }
-    let path = value_as_string(path_value);
-    let inst = instance_mut(instance);
-    match load_document(&ctx, inst, &path) {
-        Ok(result) => set_bool(out, result),
-        Err(error) => return report_error(out_error, &format!("PSBFile.load: {error}")),
-    }
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -592,33 +546,77 @@ extern "C" fn psb_load(
 /// dictionary built from the container's root objects, or an empty
 /// dictionary when nothing is loaded (the reference's null `getObjects()`
 /// skips the loop but still returns the object, `:33` and `:42`).
-extern "C" fn psb_root_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "PSBFile: compat context is not bound");
-    };
+fn root(engine: *mut c_void, payload: &PsbFileInst) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "root")?;
     let host = resolved.engine();
     let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let inst = instance_ref(instance);
-    let path = inst.path.as_deref().unwrap_or("<no container>");
+    let services = bound_services(&ctx);
+    let path = payload.path.as_deref().unwrap_or("<no container>");
     let started = Instant::now();
-    let built = match inst.container.as_deref() {
+    let built = match payload.container.as_deref() {
         Some(container) => build_root(host, container),
         None => dictionary_new(host),
     };
     report_slow_root(services, path, started.elapsed());
-    match built {
-        Ok(object) => set_retained_out(out, object),
-        Err(error) => return report_error(out_error, &format!("PSBFile.root: {error}")),
-    }
-    0
+    let object = built.map_err(|error| engine_error(format!("PSBFile.root: {error}")))?;
+    object_variant(host, object)
+}
+
+// ---------------------------------------------------------------------------
+// The class
+// ---------------------------------------------------------------------------
+
+/// The one member table the `PSBFile` class publishes.
+fn psb_file_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "PSBFile",
+            native_seam::instance(move |payload: &mut PsbFileInst, arguments, _objthis| {
+                *payload = make_payload(engine, arguments)?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "load",
+            native_seam::instance(move |payload: &mut PsbFileInst, arguments, _objthis| {
+                load(engine, payload, arguments)
+            }),
+        ),
+        (
+            "root",
+            native_seam::property(
+                move |payload: &PsbFileInst| root(engine, payload),
+                Some(|_payload: &mut PsbFileInst, _value: &Variant| {
+                    Err(engine_error("PSBFile.root: the member is read-only"))
+                }),
+                class_only,
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "PSBFile",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = NativeInstance::new(class, "PSBFile", make_payload(engine, arguments)?);
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            native_seam::class_named_constructor(class, &receiver, move |arguments| {
+                make_payload(engine, arguments)
+            })?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::new(class, "PSBFile", PsbFileInst::default());
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        native_seam::class_named_constructor(class, receiver, move |arguments| {
+            make_payload(engine, arguments)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 // ---------------------------------------------------------------------------
@@ -630,27 +628,9 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: the caller resolves `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     media::install_provider(services)?;
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "PSBFile",
-        create: psb_create,
-        destroy: psb_destroy,
-        invalidate: Some(psb_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "PSBFile",
-                f: psb_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "load",
-                f: psb_load,
-            },
-        ],
-        properties: vec![NativeInstancePropertyDef {
-            name: "root",
-            get: Some(psb_root_get),
-            set: None,
-        }],
-    })
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(psb_file_class(engine))
 }
 
 #[cfg(test)]

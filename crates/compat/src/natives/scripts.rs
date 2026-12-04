@@ -42,26 +42,26 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
 use std::time::Instant;
 
 use api::fs::FsPath;
 use fs::write as write_file;
 
 use crate::engine_api::Storage;
-use tjs::vm::runtime::bridge::SharedGlobals;
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::bridge::{CHandle, SharedGlobals, retain_host_object};
 use tjs::vm::runtime::engine as runtime_engine;
-use tjs::{
-    Engine, NativeClassBuilder, NativeMethodDef, NativePropertyDef, RetainedValue, Tjs2Engine,
-    TjsValue, VAL_NULL, VAL_OBJECT, VAL_REAL, VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{Engine, RetainedValue, Tjs2Engine, TjsValue};
 
 use crate::binding;
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
 use crate::natives::storages::extract_storage_name;
-use crate::natives::system::try_value_as_i64;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -130,106 +130,39 @@ impl Drop for ScriptExecTimer<'_> {
     }
 }
 
-/// Scratch buffer for a string result; the C++ trampoline copies it before the
-/// next native call.
-#[derive(Default)]
-struct StringScratch(Vec<u8>);
-
-/// Write a string result into `out` using the shared scratch buffer.
-fn set_string_out(out: *mut Value, services: &CompatServices, s: &str) {
-    let mut scratch = services.state::<StringScratch>();
-    scratch.0.clear();
-    scratch.0.extend_from_slice(s.as_bytes());
-    scratch.0.push(0);
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = VAL_STRING;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = scratch.0.as_ptr() as *const c_char;
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = 0;
-        }
-    }
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-/// Write a real result into a native callback's out slot.
-fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
-
-/// Write a retained id into `out` (`VAL_RETAINED`); the C++ side consumes the
-/// retention while converting the native result.
-fn set_retained_out(out: *mut Value, id: usize) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id;
-    }
-}
-
-/// Marshal a [`RetainedValue`] (or a decode/compile error) into the native
-/// result slots.
-fn finish_retained(
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    services: &CompatServices,
-    result: Result<RetainedValue, String>,
-) -> c_int {
-    match result {
-        Ok(RetainedValue::Value(value)) => match set_scalar_out(out, services, value) {
-            Ok(()) => 0,
-            Err(error) => report_error(out_error, &error),
-        },
-        Ok(RetainedValue::Object(object)) => {
-            set_retained_out(out, object.raw_id().as_ptr() as usize);
-            // The C++ trampoline consumes the retention when it converts the
-            // native result, so the guard must not release it first.
-            std::mem::forget(object);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
-/// Marshal a scalar [`TjsValue`] into the result slot.
-fn set_scalar_out(
-    out: *mut Value,
-    services: &CompatServices,
-    value: TjsValue,
-) -> Result<(), String> {
+fn variant_string(value: &Variant) -> String {
     match value {
-        TjsValue::Void => set_void(out),
-        TjsValue::Integer(integer) => set_int(out, integer),
-        TjsValue::Real(real) => set_real(out, real),
-        TjsValue::String(string) => set_string_out(out, services, &string),
-        // Object results must go through the retained path.
-        TjsValue::Object | TjsValue::Retained(_) => set_void(out),
-        TjsValue::Octet(bytes) => return crate::native_util::set_octet(out, services, &bytes),
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
-    Ok(())
+}
+
+fn finish_retained(
+    engine: &Tjs2Engine,
+    result: Result<RetainedValue, String>,
+) -> Result<Variant, ObjectError> {
+    match result.map_err(engine_error)? {
+        RetainedValue::Value(TjsValue::Void) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Integer(integer)) => Ok(Variant::Integer(integer)),
+        RetainedValue::Value(TjsValue::Real(real)) => Ok(Variant::Real(real)),
+        RetainedValue::Value(TjsValue::String(string)) => {
+            Ok(Variant::String(TjsString::from(string)))
+        }
+        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Octet(bytes)) => {
+            Ok(Variant::Octet(tjs::vm::runtime::octet::Octet::from(bytes)))
+        }
+        RetainedValue::Object(object) => {
+            let handle = CHandle::new(Rc::new(engine.share()), object)?;
+            Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+        }
+    }
 }
 
 /// The attached storage pointer, if the host attached one.
@@ -237,18 +170,14 @@ fn attached_storage(services: &CompatServices) -> Option<*mut Storage> {
     services.storage()
 }
 
-/// Interpret a value the way the reference's `(tjs_int)*param[i]` conversion
-/// does for boolean flags (`tjsVariant.h:862-877`): reals truncate, strings
-/// parse, objects raise.
-fn truthy(value: &Value) -> Result<bool, String> {
-    try_value_as_i64(value).map(|value| value != 0)
-}
-
 /// An optional boolean flag argument: absent or `void` is false, present
 /// values convert like the reference `(tjs_int)*param[i]`.
-fn flag_arg(arguments: &[Value], index: usize) -> Result<bool, String> {
+fn flag_arg(arguments: &[Variant], index: usize) -> Result<bool, String> {
     match arguments.get(index) {
-        Some(value) => truthy(value),
+        Some(value) => value
+            .to_integer()
+            .map(|n| n != 0)
+            .map_err(|error| error.to_string()),
         None => Ok(false),
     }
 }
@@ -903,79 +832,70 @@ pub fn exec_storage(engine: &Tjs2Engine, storage: &Storage, name: &str) -> Resul
     .map(|_| ())
 }
 
-/// The `this` a reference `Scripts` execution member runs with: an object
-/// argument's handle, or null for an absent/void/null argument. A present
-/// non-object value raises the reference's variant conversion error
-/// (`tTJSVariant::AsObjectNoAddRef`, `tjsVariant.h:694-699`).
-pub(crate) fn context_argument(arguments: &[Value], index: usize) -> Result<*mut c_void, String> {
+pub(crate) fn context_variant_argument(
+    engine: &Tjs2Engine,
+    services: &CompatServices,
+    arguments: &[Variant],
+    index: usize,
+) -> Result<(*mut c_void, Option<tjs::DetachedValue>), String> {
     match arguments.get(index) {
-        None => Ok(std::ptr::null_mut()),
-        Some(value) if value.ty == VAL_VOID || value.ty == VAL_NULL => Ok(std::ptr::null_mut()),
-        Some(value) if value.ty == VAL_OBJECT => Ok(value.object_handle()),
+        None | Some(Variant::Void) => Ok((ptr::null_mut(), None)),
+        Some(Variant::Object(closure)) => match closure.object() {
+            None => Ok((ptr::null_mut(), None)),
+            Some(object) => match object.engine_id() {
+                Some(id) => Ok((id.as_ptr(), None)),
+                None => {
+                    let retained = retain_host_object(engine, object, &services.script_globals())
+                        .map_err(|error| error.to_string())?;
+                    let ptr = retained.raw_id().as_ptr();
+                    Ok((ptr, Some(retained)))
+                }
+            },
+        },
         Some(_) => Err("the execution context is not an object".to_string()),
     }
 }
 
-/// The optional `lineofs` argument of `Scripts.exec`/`Scripts.eval`, using the
-/// reference `(tjs_int)*param[2]` conversion (reals truncate, strings parse,
-/// objects raise).
-pub(crate) fn lineofs_argument(arguments: &[Value], index: usize) -> Result<i32, String> {
+pub(crate) fn lineofs_variant_argument(arguments: &[Variant], index: usize) -> Result<i32, String> {
     match arguments.get(index) {
-        Some(value) if value.ty != VAL_VOID => try_value_as_i64(value).map(|value| value as i32),
+        Some(value) if !matches!(value, Variant::Void) => value
+            .to_integer()
+            .map(|value| value as i32)
+            .map_err(|error| error.to_string()),
         _ => Ok(0),
     }
 }
 
-/// Resolve the process-wide binding for a callback's raw engine pointer.
-macro_rules! resolve_or_return {
-    ($engine:expr, $out_error:expr, $method:literal) => {
-        match binding::resolve($engine as *mut Engine) {
-            Some(resolved) => resolved,
-            None => {
-                return report_error(
-                    $out_error,
-                    concat!("Scripts.", $method, ": compat context is not bound"),
-                );
-            }
-        }
-    };
+fn bound(engine: *mut c_void, method: &str) -> Result<binding::Resolved, ObjectError> {
+    binding::resolve(engine as *mut Engine)
+        .ok_or_else(|| engine_error(format!("Scripts.{method}: compat context is not bound")))
 }
 
 // ---------------------------------------------------------------------------
 // storage-backed execution
 // ---------------------------------------------------------------------------
 
-extern "C" fn native_exec_storage(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "execStorage");
+fn native_exec_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "execStorage")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let _native = crate::natives::NativeTimer::start(services, "Scripts.execStorage");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(name) = arguments.first() else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.execStorage requires at least 1 argument",
-        );
+        ));
     };
-    let name = value_as_string(name);
-    let mode = arguments.get(1).map(value_as_string).unwrap_or_default();
-    let context = match context_argument(arguments, 2) {
-        Ok(context) => context,
-        Err(error) => return report_error(out_error, &format!("Scripts.execStorage: {error}")),
-    };
+    let name = variant_string(name);
+    let mode = arguments.get(1).map(variant_string).unwrap_or_default();
+    let (context, _context_guard) =
+        context_variant_argument(resolved.engine(), services, arguments, 2)
+            .map_err(|error| engine_error(format!("Scripts.execStorage: {error}")))?;
     let block_name = extract_storage_name(&name);
     log::debug!("Scripts.execStorage: {name:?} mode={mode:?}");
     let encoding = configured_encoding(services);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Scripts.execStorage: no storage attached");
+        return Err(engine_error("Scripts.execStorage: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
     let result = execute_storage(
@@ -991,39 +911,29 @@ extern "C" fn native_exec_storage(
             services: Some(services),
         },
     );
-    finish_retained(out, out_error, services, result)
+    finish_retained(resolved.engine(), result)
 }
 
-extern "C" fn native_eval_storage(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "evalStorage");
+fn native_eval_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "evalStorage")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let _native = crate::natives::NativeTimer::start(services, "Scripts.evalStorage");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(name) = arguments.first() else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.evalStorage requires at least 1 argument",
-        );
+        ));
     };
-    let name = value_as_string(name);
-    let mode = arguments.get(1).map(value_as_string).unwrap_or_default();
-    let context = match context_argument(arguments, 2) {
-        Ok(context) => context,
-        Err(error) => return report_error(out_error, &format!("Scripts.evalStorage: {error}")),
-    };
+    let name = variant_string(name);
+    let mode = arguments.get(1).map(variant_string).unwrap_or_default();
+    let (context, _context_guard) =
+        context_variant_argument(resolved.engine(), services, arguments, 2)
+            .map_err(|error| engine_error(format!("Scripts.evalStorage: {error}")))?;
     let block_name = extract_storage_name(&name);
     let encoding = configured_encoding(services);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Scripts.evalStorage: no storage attached");
+        return Err(engine_error("Scripts.evalStorage: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
     let result = execute_storage(
@@ -1039,46 +949,35 @@ extern "C" fn native_eval_storage(
             services: Some(services),
         },
     );
-    finish_retained(out, out_error, services, result)
+    finish_retained(resolved.engine(), result)
 }
 
 // ---------------------------------------------------------------------------
 // raw execution
 // ---------------------------------------------------------------------------
 
-extern "C" fn native_exec(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "exec");
+fn native_exec(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "exec")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let _native = crate::natives::NativeTimer::start(services, "Scripts.exec");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(script) = arguments.first() else {
-        return report_error(out_error, "Scripts.exec requires at least 1 argument");
+        return Err(engine_error("Scripts.exec requires at least 1 argument"));
     };
-    let script = value_as_string(script);
-    let name = arguments.get(1).map(value_as_string).unwrap_or_default();
+    let script = variant_string(script);
+    let name = arguments.get(1).map(variant_string).unwrap_or_default();
     let label = if name.is_empty() {
         "Scripts.exec"
     } else {
         name.as_str()
     };
     let _script = ScriptExecTimer::start(Some(services), label);
-    let lineofs = match lineofs_argument(arguments, 2) {
-        Ok(lineofs) => lineofs,
-        Err(error) => return report_error(out_error, &format!("Scripts.exec: {error}")),
-    };
-    let context = match context_argument(arguments, 3) {
-        Ok(context) => context,
-        Err(error) => return report_error(out_error, &format!("Scripts.exec: {error}")),
-    };
+    let lineofs = lineofs_variant_argument(arguments, 2)
+        .map_err(|error| engine_error(format!("Scripts.exec: {error}")))?;
+    let (context, _context_guard) =
+        context_variant_argument(resolved.engine(), services, arguments, 3)
+            .map_err(|error| engine_error(format!("Scripts.exec: {error}")))?;
     let globals = services.script_globals();
     let result = run_text(
         resolved.engine(),
@@ -1089,42 +988,31 @@ extern "C" fn native_exec(
         &globals,
     )
     .map_err(|error| error.to_string());
-    finish_retained(out, out_error, services, result)
+    finish_retained(resolved.engine(), result)
 }
 
-extern "C" fn native_eval(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "eval");
+fn native_eval(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "eval")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let _native = crate::natives::NativeTimer::start(services, "Scripts.eval");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     let Some(expression) = arguments.first() else {
-        return report_error(out_error, "Scripts.eval requires at least 1 argument");
+        return Err(engine_error("Scripts.eval requires at least 1 argument"));
     };
-    let expression = value_as_string(expression);
-    let name = arguments.get(1).map(value_as_string).unwrap_or_default();
+    let expression = variant_string(expression);
+    let name = arguments.get(1).map(variant_string).unwrap_or_default();
     let label = if name.is_empty() {
         "Scripts.eval"
     } else {
         name.as_str()
     };
     let _script = ScriptExecTimer::start(Some(services), label);
-    let lineofs = match lineofs_argument(arguments, 2) {
-        Ok(lineofs) => lineofs,
-        Err(error) => return report_error(out_error, &format!("Scripts.eval: {error}")),
-    };
-    let context = match context_argument(arguments, 3) {
-        Ok(context) => context,
-        Err(error) => return report_error(out_error, &format!("Scripts.eval: {error}")),
-    };
+    let lineofs = lineofs_variant_argument(arguments, 2)
+        .map_err(|error| engine_error(format!("Scripts.eval: {error}")))?;
+    let (context, _context_guard) =
+        context_variant_argument(resolved.engine(), services, arguments, 3)
+            .map_err(|error| engine_error(format!("Scripts.eval: {error}")))?;
     let need_result = resolved.engine().result_needed();
     let globals = services.script_globals();
     let result = run_text(
@@ -1136,74 +1024,54 @@ extern "C" fn native_eval(
         &globals,
     )
     .map_err(|error| error.to_string());
-    finish_retained(out, out_error, services, result)
+    finish_retained(resolved.engine(), result)
 }
 
-extern "C" fn native_compile_storage(
+fn native_compile_storage(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "compileStorage");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "compileStorage")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let _native = crate::natives::NativeTimer::start(services, "Scripts.compileStorage");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
     if arguments.len() < 2 {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Scripts.compileStorage requires at least 2 arguments",
-        );
+        ));
     }
-    let name = value_as_string(&arguments[0]);
-    let output = value_as_string(&arguments[1]);
-    let isresult = match flag_arg(arguments, 2) {
-        Ok(flag) => flag,
-        Err(error) => return report_error(out_error, &format!("Scripts.compileStorage: {error}")),
-    };
-    let outputdebug = match flag_arg(arguments, 3) {
-        Ok(flag) => flag,
-        Err(error) => return report_error(out_error, &format!("Scripts.compileStorage: {error}")),
-    };
-    let isexpression = match flag_arg(arguments, 4) {
-        Ok(flag) => flag,
-        Err(error) => return report_error(out_error, &format!("Scripts.compileStorage: {error}")),
-    };
+    let name = variant_string(&arguments[0]);
+    let output = variant_string(&arguments[1]);
+    let isresult = flag_arg(arguments, 2)
+        .map_err(|error| engine_error(format!("Scripts.compileStorage: {error}")))?;
+    let outputdebug = flag_arg(arguments, 3)
+        .map_err(|error| engine_error(format!("Scripts.compileStorage: {error}")))?;
+    let isexpression = flag_arg(arguments, 4)
+        .map_err(|error| engine_error(format!("Scripts.compileStorage: {error}")))?;
     let encoding = configured_encoding(services);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Scripts.compileStorage: no storage attached");
+        return Err(engine_error("Scripts.compileStorage: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
     let storage = unsafe { &*storage };
-    let text = match load_storage_text(storage, &name, "", encoding.as_deref()) {
-        Ok(text) => text,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let destination = match compile_output_path(storage, &output) {
-        Ok(destination) => destination,
-        Err(error) => return report_error(out_error, &format!("Scripts.compileStorage: {error}")),
-    };
-    let outcome = compile_with_writer(
+    let text = load_storage_text(storage, &name, "", encoding.as_deref()).map_err(engine_error)?;
+    let destination = compile_output_path(storage, &output)
+        .map_err(|error| engine_error(format!("Scripts.compileStorage: {error}")))?;
+    compile_with_writer(
         storage,
         &destination,
         &output,
         &text,
         &name,
-        outputdebug,
-        isresult,
-        isexpression,
-    );
-    match outcome {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.compileStorage: {error}")),
-    }
+        CompileMode {
+            output_debug: outputdebug,
+            is_result: isresult,
+            is_expression: isexpression,
+        },
+    )
+    .map_err(|error| engine_error(format!("Scripts.compileStorage: {error}")))?;
+    Ok(Variant::Void)
 }
 
 /// Resolves a compiled-script destination as a storage name.
@@ -1261,6 +1129,17 @@ fn is_drive_path(name: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// The flags a compile answers with: whether the image carries debug
+/// information, and which of the two expression modes it was compiled in.
+struct CompileMode {
+    /// Whether the image carries debug information.
+    output_debug: bool,
+    /// Whether the text is compiled as an expression whose value is wanted.
+    is_result: bool,
+    /// Whether the text is compiled as a bare expression.
+    is_expression: bool,
+}
+
 /// Compiles `text` and writes its container to `destination`.
 fn compile_with_writer(
     storage: &Storage,
@@ -1268,13 +1147,11 @@ fn compile_with_writer(
     output: &str,
     text: &str,
     name: &str,
-    outputdebug: bool,
-    isresult: bool,
-    isexpression: bool,
+    mode: CompileMode,
 ) -> Result<(), String> {
-    let image = tjs::vm::compile_with_mode(text, name, isexpression, isresult)
+    let image = tjs::vm::compile_with_mode(text, name, mode.is_expression, mode.is_result)
         .map_err(|error| error.to_string())?;
-    let options = if outputdebug {
+    let options = if mode.output_debug {
         tjs::vm::codegen::ffi::WriteOptions::with_debug(text)
     } else {
         tjs::vm::codegen::ffi::WriteOptions::new(text)
@@ -1289,110 +1166,101 @@ fn compile_with_writer(
 // introspection / missing-handler
 // ---------------------------------------------------------------------------
 
-extern "C" fn native_set_call_missing(
+fn native_set_call_missing(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "setCallMissing");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let Some(object) = arguments.first() else {
-        return report_error(out_error, "Scripts.setCallMissing requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "setCallMissing")?;
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Scripts.setCallMissing requires 1 argument"));
     };
     // Reference `setCallMissing`: `AsObjectNoAddRef` yields a null pointer for
     // TJS `null` and `if(dsp)` skips it silently (`ScriptMgnIntf.cpp:1478-1492`);
     // a non-object raises the conversion error.
-    if object.ty == tjs::VAL_NULL {
-        set_void(out);
-        return 0;
-    }
-    let engine = resolved.engine();
-    let object = match engine.retain_object_arg(object) {
-        Ok(object) => object,
-        Err(_) => {
-            return report_error(
-                out_error,
-                "Scripts.setCallMissing: argument is not an object",
-            );
-        }
+    let Variant::Object(closure) = first else {
+        return Err(engine_error(
+            "Scripts.setCallMissing: argument is not an object",
+        ));
     };
-    match engine.set_call_missing(object.raw_id()) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.setCallMissing: {error}")),
-    }
-}
-
-extern "C" fn native_get_class_names(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getClassNames");
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let Some(object) = arguments.first() else {
-        return report_error(out_error, "Scripts.getClassNames requires 1 argument");
+    let Some(object) = closure.object() else {
+        return Ok(Variant::Void);
     };
     let engine = resolved.engine();
-    let object = match engine.retain_object_arg(object) {
-        Ok(object) => object,
-        Err(_) => {
-            return report_error(
-                out_error,
-                "Scripts.getClassNames: argument is not an object",
-            );
-        }
-    };
-    match engine.class_names(object.raw_id()) {
-        Ok(names) => {
-            set_retained_out(out, names.raw_id().as_ptr() as usize);
-            // The C++ trampoline consumes the retention.
-            std::mem::forget(names);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.getClassNames: {error}")),
-    }
-}
-
-extern "C" fn native_get_trace_string(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getTraceString");
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
+    let retained;
+    let id = match object.engine_id() {
+        Some(id) => id,
+        None => {
+            retained = retain_host_object(engine, object, &services.script_globals())
+                .map_err(|error| engine_error(format!("Scripts.setCallMissing: {error}")))?;
+            retained.raw_id()
+        }
+    };
+    engine
+        .set_call_missing(id)
+        .map_err(|error| engine_error(format!("Scripts.setCallMissing: {error}")))?;
+    Ok(Variant::Void)
+}
+
+fn native_get_class_names(
+    engine: *mut c_void,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getClassNames")?;
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Scripts.getClassNames requires 1 argument"));
+    };
+    let Variant::Object(closure) = first else {
+        return Err(engine_error(
+            "Scripts.getClassNames: argument is not an object",
+        ));
+    };
+    let Some(object) = closure.object() else {
+        return Err(engine_error(
+            "Scripts.getClassNames: argument is not an object",
+        ));
+    };
+    let engine = resolved.engine();
+    let names = match object.engine_id() {
+        Some(id) => engine
+            .class_names(id)
+            .map_err(|error| engine_error(format!("Scripts.getClassNames: {error}")))?,
+        None => {
+            let list: Vec<TjsValue> = object
+                .class_names()
+                .into_iter()
+                .map(|name| TjsValue::String(name.to_string()))
+                .collect();
+            crate::natives::construct::array_of(engine, &list)
+                .map_err(|error| engine_error(format!("Scripts.getClassNames: {error}")))?
+        }
+    };
+    let handle = CHandle::new(Rc::new(engine.share()), names)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+fn native_get_trace_string(
+    engine: *mut c_void,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getTraceString")?;
     // Reference `limit = *param[0]` when present and non-void: the
     // `operator tjs_int` conversion truncates reals, parses strings and
     // raises on objects (`KAGParser`-style `AsInteger`,
     // `tjsVariant.h:933-935`; `ScriptMgnIntf.cpp:1453-1456`).
     let limit = match arguments.first() {
-        Some(value) if value.ty != VAL_VOID => match try_value_as_i64(value) {
-            Ok(limit) => limit as i32,
-            Err(error) => {
-                return report_error(out_error, &format!("Scripts.getTraceString: {error}"));
-            }
-        },
+        Some(value) if !matches!(value, Variant::Void) => value
+            .to_integer()
+            .map(|limit| limit as i32)
+            .map_err(|error| engine_error(format!("Scripts.getTraceString: {error}")))?,
         _ => 0,
     };
     // SAFETY: the engine is live and the returned string is malloc'd.
     let pointer = unsafe { tjs::tjs2_get_stack_trace_string(resolved.engine().raw(), limit) };
     if pointer.is_null() {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     }
     // SAFETY: the pointer is NUL-terminated and owned by this caller.
     let trace = unsafe { CStr::from_ptr(pointer) }
@@ -1400,39 +1268,25 @@ extern "C" fn native_get_trace_string(
         .into_owned();
     // SAFETY: the pointer was allocated by `tjs2_get_stack_trace_string`.
     unsafe { tjs::tjs2_free_string(pointer) };
-    set_string_out(out, services, &trace);
-    0
+    Ok(Variant::String(TjsString::from(trace)))
 }
 
-extern "C" fn native_dump(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "dump");
-    match resolved.engine().dump() {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Scripts.dump: {error}")),
-    }
+fn native_dump(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "dump")?;
+    resolved
+        .engine()
+        .dump()
+        .map_err(|error| engine_error(format!("Scripts.dump: {error}")))?;
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
 // textEncoding property
 // ---------------------------------------------------------------------------
 
-extern "C" fn native_text_encoding_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
+fn native_text_encoding_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let Some(resolved) = binding::resolve(engine as *mut Engine) else {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` succeeded for the installed, live binding.
@@ -1445,29 +1299,17 @@ extern "C" fn native_text_encoding_get(
         .text_encoding
         .clone()
         .unwrap_or_else(|| "UTF-8".to_string());
-    set_string_out(out, services, &value);
-    0
+    Ok(Variant::String(TjsString::from(value)))
 }
 
-extern "C" fn native_text_encoding_set(
-    engine: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = binding::resolve(engine as *mut Engine) else {
-        return 1;
-    };
+fn native_text_encoding_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "textEncoding")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve` succeeded for the installed, live binding.
+    // SAFETY: `bound` succeeded for the installed, live binding.
     let services = unsafe { ctx.services() };
-    let name = if value.is_null() {
-        String::new()
-    } else {
-        // SAFETY: the trampoline passes a valid value slot.
-        value_as_string(unsafe { &*value })
-    };
+    let name = variant_string(value);
     services.state::<ScriptsState>().text_encoding = Some(reference_read_encoding(&name));
-    0
+    Ok(Variant::Void)
 }
 
 /// Attach `globals` to the engine a Rust-executed script runs on.
@@ -1479,55 +1321,53 @@ pub(crate) fn attach_script_globals(engine: &Tjs2Engine, globals: &SharedGlobals
     engine.attach_script_globals(std::rc::Rc::clone(globals));
 }
 
+fn static_method(
+    f: fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::static_member(move |_class, arguments, _objthis| f(engine, arguments))
+}
+
+fn scripts_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("execStorage", static_method(native_exec_storage, engine)),
+        ("evalStorage", static_method(native_eval_storage, engine)),
+        ("exec", static_method(native_exec, engine)),
+        ("eval", static_method(native_eval, engine)),
+        (
+            "compileStorage",
+            static_method(native_compile_storage, engine),
+        ),
+        (
+            "setCallMissing",
+            static_method(native_set_call_missing, engine),
+        ),
+        (
+            "getClassNames",
+            static_method(native_get_class_names, engine),
+        ),
+        (
+            "getTraceString",
+            static_method(native_get_trace_string, engine),
+        ),
+        ("dump", static_method(native_dump, engine)),
+        (
+            "textEncoding",
+            native_seam::class_property(
+                move || native_text_encoding_get(engine),
+                Some(move |value: &Variant| native_text_encoding_set(engine, value)),
+            ),
+        ),
+    ];
+    NativeClass::new("Scripts", Rc::new(()), table, None)
+}
+
 /// Register the `Scripts` native class (static members plus the
 /// `textEncoding` property).
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_class(&NativeClassBuilder {
-        name: "Scripts",
-        methods: vec![
-            NativeMethodDef {
-                name: "execStorage",
-                f: native_exec_storage,
-            },
-            NativeMethodDef {
-                name: "evalStorage",
-                f: native_eval_storage,
-            },
-            NativeMethodDef {
-                name: "exec",
-                f: native_exec,
-            },
-            NativeMethodDef {
-                name: "eval",
-                f: native_eval,
-            },
-            NativeMethodDef {
-                name: "compileStorage",
-                f: native_compile_storage,
-            },
-            NativeMethodDef {
-                name: "setCallMissing",
-                f: native_set_call_missing,
-            },
-            NativeMethodDef {
-                name: "getClassNames",
-                f: native_get_class_names,
-            },
-            NativeMethodDef {
-                name: "getTraceString",
-                f: native_get_trace_string,
-            },
-            NativeMethodDef {
-                name: "dump",
-                f: native_dump,
-            },
-        ],
-        properties: vec![NativePropertyDef {
-            name: "textEncoding",
-            get: Some(native_text_encoding_get),
-            set: Some(native_text_encoding_set),
-        }],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(scripts_class(raw))
 }
 
 #[cfg(test)]

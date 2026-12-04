@@ -31,9 +31,11 @@
 //! the instance whose `test` or `exec` ran last. The part that registers the
 //! class owns it, so it is not part of an instance's surface here.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use super::seam::NativeObject;
 use crate::vm::regexp_engine;
 use crate::vm::runtime::array::{
     ArrayError, ArrayObject, SPLIT_INTERFACE, object_error as array_error,
@@ -48,6 +50,32 @@ use crate::vm::runtime::variant::{Closure, Variant, VariantError};
 
 /// The name the class is registered under.
 pub const CLASS_NAME: &str = "RegExp";
+
+/// The instance a class object's `last` property names.
+///
+/// One registry owns the value for the life of a global scope. A `test` or an
+/// `exec` records the object the script also holds, so an identity comparison
+/// between the two answers equal.
+#[derive(Default)]
+pub(crate) struct LastMatch {
+    /// The instance, or the empty value before a match.
+    value: RefCell<Option<Variant>>,
+}
+
+impl LastMatch {
+    /// The value a read of `RegExp.last` answers.
+    pub(crate) fn read(&self) -> Variant {
+        match self.value.borrow().clone() {
+            Some(value) => value,
+            None => Variant::Void,
+        }
+    }
+
+    /// Records the instance a `test` or `exec` ran on.
+    pub(crate) fn record(&self, value: Variant) {
+        *self.value.borrow_mut() = Some(value);
+    }
+}
 
 /// The bit the `g` flag sets, outside the engine's option range.
 const GLOBAL_SEARCH: u32 = 1 << 31;
@@ -832,6 +860,8 @@ pub struct RegExpObject {
     /// The instance's own members, which a write may shadow a class member
     /// with, and its class name.
     members: CustomObject,
+    /// The class static the last match updates.
+    last: Weak<LastMatch>,
 }
 
 impl RegExpObject {
@@ -841,11 +871,24 @@ impl RegExpObject {
     ///
     /// The construction's compile or conversion failure.
     pub fn new(arguments: &[Variant]) -> Result<Rc<Self>, RegExpError> {
+        Self::new_with_last(arguments, Weak::new())
+    }
+
+    /// The object a construction makes with the class static it feeds.
+    ///
+    /// # Errors
+    ///
+    /// The construction's compile or conversion failure.
+    pub(crate) fn new_with_last(
+        arguments: &[Variant],
+        last: Weak<LastMatch>,
+    ) -> Result<Rc<Self>, RegExpError> {
         let state = Rc::new(RefCell::new(RegExp::new(arguments)?));
         Ok(Rc::new_cyclic(|this| Self {
             state,
             this: this.clone(),
             members: CustomObject::new([TjsString::from(CLASS_NAME)]),
+            last,
         }))
     }
 
@@ -855,6 +898,7 @@ impl RegExpObject {
             state: Rc::new(RefCell::new(state)),
             this: this.clone(),
             members: CustomObject::new([TjsString::from(CLASS_NAME)]),
+            last: Weak::new(),
         })
     }
 
@@ -908,6 +952,7 @@ impl Dispatch for RegExpObject {
                 this: self.this.clone(),
                 member,
                 id: next_object_id(),
+                last: self.last.clone(),
             });
             let objthis = self.this.upgrade().map(|object| object as Rc<dyn Dispatch>);
             return Ok(Variant::Object(Closure::with(Some(method), objthis)));
@@ -1038,9 +1083,13 @@ impl Dispatch for RegExpObject {
             None => this.as_deref().map(|object| object as &dyn Dispatch),
         };
         let mut state = self.state.borrow_mut();
-        member
+        let answer = member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(object_error)
+            .map_err(object_error);
+        if answer.is_ok() {
+            record_last(&self.last, &self.this, member);
+        }
+        answer
     }
 
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
@@ -1063,6 +1112,8 @@ struct RegExpMethod {
     member: RegExpMember,
     /// The id that names this method in its runtime.
     id: u64,
+    /// The class static the last match updates.
+    last: Weak<LastMatch>,
 }
 
 impl Dispatch for RegExpMethod {
@@ -1146,9 +1197,52 @@ impl Dispatch for RegExpMethod {
             None => this.as_deref().map(|object| object as &dyn Dispatch),
         };
         let mut state = self.state.borrow_mut();
-        self.member
+        let answer = self
+            .member
             .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(object_error)
+            .map_err(object_error);
+        if answer.is_ok() {
+            record_last(&self.last, &self.this, self.member);
+        }
+        answer
+    }
+}
+
+/// Records the instance a `test` or `exec` call ran on.
+fn record_last(last: &Weak<LastMatch>, this: &Weak<RegExpObject>, member: RegExpMember) {
+    if !matches!(member, RegExpMember::Test | RegExpMember::Exec) {
+        return;
+    }
+    let (Some(last), Some(this)) = (last.upgrade(), this.upgrade()) else {
+        return;
+    };
+    let object: Rc<dyn Dispatch> = this;
+    last.record(Variant::Object(Closure::bound(object)));
+}
+
+impl NativeObject for RegExpObject {
+    fn dispatch(&self) -> &dyn Dispatch {
+        self
+    }
+
+    fn payload(&self) -> &dyn Any {
+        self
+    }
+
+    fn any(&self) -> &dyn Any {
+        self
+    }
+
+    fn call_member(
+        &self,
+        member: usize,
+        arguments: &[Variant],
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        let member = RegExpMember::ALL
+            .get(member)
+            .ok_or(ObjectError::CallNotServed)?;
+        self.func_call(&TjsString::from(member.name()), Some(arguments), objthis)
     }
 }
 

@@ -6,13 +6,14 @@
 //! the pixel keeps its colour, at 1 the requested colour replaces it, and
 //! in between the two are mixed.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use super::{for_each_pixel, integer_arg, real_arg, receiver, with_clip};
+use super::{for_each_pixel, integer_arg, real_arg, with_clip};
 use crate::CompatCtx;
-use crate::native_util::{callback_args, report_error, set_void};
+use crate::natives::plugins::layer_ex::{bound, engine_error};
 
 /// Apply the member to the layer's image.
 fn colorize(ctx: &CompatCtx, id: u32, hue: i64, sat: i64, blend: f64) -> Result<(), String> {
@@ -103,45 +104,19 @@ fn hue_to_rgb(n1: f32, n2: f32, mut hue: f32) -> f32 {
     }
 }
 
-extern "C" fn layer_colorize(
+/// `Layer.colorize(hue, sat, blend)`.
+pub(super) fn colorize_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (ctx, id) = match receiver(engine, objthis, "colorize") {
-        Ok(pair) => pair,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let a = callback_args(argv, argc);
-    if a.len() < 3 {
-        return report_error(out_error, "Layer.colorize requires 3 arguments");
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    if arguments.len() < 3 {
+        return Err(engine_error("Layer.colorize requires 3 arguments"));
     }
-    let hue = match integer_arg(&a[0], "colorize", "hue") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let sat = match integer_arg(&a[1], "colorize", "sat") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let blend = match real_arg(&a[2], "colorize", "blend") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Err(error) = colorize(&ctx, id, hue, sat, blend) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
-}
-
-/// The `Layer`-instance method definitions.
-pub(super) fn layer_method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![NativeObjThisMethodDef {
-        name: "colorize",
-        f: layer_colorize,
-    }]
+    let hue = integer_arg(&arguments[0], "colorize", "hue")?;
+    let sat = integer_arg(&arguments[1], "colorize", "sat")?;
+    let blend = real_arg(&arguments[2], "colorize", "blend")?;
+    colorize(&ctx, layer_id, hue, sat, blend).map_err(engine_error)?;
+    Ok(Variant::Void)
 }

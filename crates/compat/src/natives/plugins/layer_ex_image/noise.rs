@@ -14,13 +14,15 @@
 //! left alone.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use super::{for_each_pixel, integer_arg, receiver, with_clip};
+use crate::natives::plugins::layer_ex::{bound, engine_error};
+
+use super::{for_each_pixel, integer_arg, with_clip};
 use crate::CompatCtx;
-use crate::native_util::{callback_args, report_error, set_void};
 
 /// The plugin's random source.
 ///
@@ -103,62 +105,29 @@ fn generate_white_noise(ctx: &CompatCtx, id: u32) -> Result<(), String> {
     })
 }
 
-extern "C" fn layer_noise(
+/// `Layer.noise(level)`.
+pub(super) fn noise_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (ctx, id) = match receiver(engine, objthis, "noise") {
-        Ok(pair) => pair,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let a = callback_args(argv, argc);
-    if a.is_empty() {
-        return report_error(out_error, "Layer.noise requires 1 argument");
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    if arguments.is_empty() {
+        return Err(engine_error("Layer.noise requires 1 argument"));
     }
-    let level = match integer_arg(&a[0], "noise", "level") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Err(error) = noise(&ctx, id, level) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
+    let level = integer_arg(&arguments[0], "noise", "level")?;
+    noise(&ctx, layer_id, level).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn layer_generate_white_noise(
+/// `Layer.generateWhiteNoise()`.
+pub(super) fn generate_white_noise_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (ctx, id) = match receiver(engine, objthis, "generateWhiteNoise") {
-        Ok(pair) => pair,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Err(error) = generate_white_noise(&ctx, id) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
-}
-
-/// The `Layer`-instance method definitions.
-pub(super) fn layer_method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "noise",
-            f: layer_noise,
-        },
-        NativeObjThisMethodDef {
-            name: "generateWhiteNoise",
-            f: layer_generate_white_noise,
-        },
-    ]
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let _ = arguments;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    generate_white_noise(&ctx, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }

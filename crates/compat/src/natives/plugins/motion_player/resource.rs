@@ -9,15 +9,20 @@
 #![allow(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use tjs::{DetachedValue, RetainedValue, TjsValue, VAL_OBJECT, Value};
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{DetachedValue, TjsValue, Value};
 
 use super::StoredValue;
+use super::adaptors::{engine_error, instance_class, require, retained_argument};
 use super::emote::ModuleSettings;
-use super::helpers::{inst_mut, new_array, new_dictionary, set_retained};
+use super::helpers::{inst_mut, new_array, new_dictionary};
 use super::model::MotionSnapshot;
 use crate::engine_api::{JobOutcome, JobValue, JobWork, PendingStorage, StorageReadError};
 use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
@@ -43,13 +48,26 @@ pub(crate) struct MotionStore {
     pub(crate) decrypt_seed: i64,
     decrypt_func: Option<DetachedValue>,
     rng: u64,
-    /// The `D3DEmoteModule` settings; the reference keeps every one of them
-    /// as a class-level static (`reference/cpp/plugins/motionplayer/
-    /// D3DEmoteModule.h:43-48`), so all instances share a single value.
+    /// The `D3DEmoteModule` settings; every one of them is a class-level
+    /// static, so all instances share a single value.
     pub(crate) module: ModuleSettings,
+    /// The seam classes this plugin publishes, by the name the script reads.
+    classes: BTreeMap<String, std::rc::Weak<tjs::NativeClass>>,
 }
 
 impl MotionStore {
+    /// Record a class so an object argument of its type resolves to the
+    /// instance that class made.
+    pub(crate) fn publish_class(&mut self, class: &Rc<tjs::NativeClass>) {
+        self.classes
+            .insert(class.name().to_string(), Rc::downgrade(class));
+    }
+
+    /// The class published under `name`, while it is alive.
+    pub(crate) fn class(&self, name: &str) -> Option<Rc<tjs::NativeClass>> {
+        self.classes.get(name)?.upgrade()
+    }
+
     /// Insert a snapshot and return its id.
     pub(crate) fn insert(&mut self, snapshot: MotionSnapshot) -> u64 {
         self.next += 1;
@@ -195,81 +213,45 @@ fn cache_keys(path: &str) -> Vec<String> {
     keys
 }
 
-extern "C" fn resource_create(_engine: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
-    Box::into_raw(Box::new(ResourceInst::default())) as *mut std::ffi::c_void
-}
-
-extern "C" fn resource_destroy(_engine: *mut std::ffi::c_void, instance: *mut std::ffi::c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `resource_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut ResourceInst) });
-}
-
-extern "C" fn resource_ctor(
-    engine: *mut std::ffi::c_void,
-    _instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // `NCB_CONSTRUCTOR((iTJSDispatch2 *, tjs_int))` registers an arity of 2,
-    // and ncbind rejects shorter calls
-    // (`reference/cpp/plugins/motionplayer/main.cpp:405`,
-    // `reference/cpp/core/plugin/ncbind.hpp:1178`).
-    // The reference stores the cache-size hint; this port has no cache
-    // eviction yet, so the arguments are accepted after the count gate.
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 2 {
-        return report_error(out_error, "ResourceManager: bad parameter count");
-    }
-    // The reference pre-defines three keybinder dictionaries on the KAG
-    // window argument when they are absent, because encrypted
-    // `keybinder.tjs` dereferences them unconditionally
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.cpp:84-101`).
-    if arguments[0].ty == VAL_OBJECT {
-        let ctx = res.ctx();
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let engine_ref = unsafe { ctx.engine() };
-        // SAFETY: the argument is a live object for the duration of the call.
-        if let Ok(window) = engine_ref.retain_object_arg(&arguments[0]) {
-            for name in [
-                "ShortCutInitialPadKeyMap",
-                "ShortCutInitialGamePadKeyMap",
-                "_proceedingKeyList",
-            ] {
-                let defined = engine_ref
-                    .member(window.raw_id(), name)
-                    .is_ok_and(|value| !matches!(value, TjsValue::Void));
-                if !defined {
-                    let Ok(dictionary) = new_dictionary(&ctx) else {
-                        continue;
-                    };
-                    let id = dictionary.raw_id().as_ptr() as usize as u64;
-                    let _ = engine_ref.set_member(window.raw_id(), name, &TjsValue::Retained(id));
-                    drop(dictionary);
-                }
-            }
-        }
-    }
-    set_void(out);
-    0
-}
-
-/// Register every resource of a loaded motion container in the `psb://`
-/// storage media, under the container's normalized name.
+/// The construction of a `ResourceManager`.
 ///
-/// A motion container is registered under both the name it was loaded by and
-/// its final path component, so a game can resolve its icon textures either
-/// way. The whole value tree is served, the way the separate registry of
-/// the container resources serves it.
+/// The class takes a KAG window and a cache-size hint and defines three
+/// keybinder dictionaries on the window when they are absent, because an
+/// encrypted `keybinder.tjs` dereferences them unconditionally.
+fn resource_ctor(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    require(arguments, 2, "ResourceManager")?;
+    if !matches!(arguments[0], Variant::Object(_)) {
+        return Ok(Variant::Void);
+    }
+    let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+    let ctx = binding.ctx();
+    let host = binding.engine();
+    // SAFETY: the caller resolved the context from the installed binding.
+    let services = unsafe { ctx.services() };
+    let window = retained_argument(host, services, &arguments[0], "ResourceManager")?;
+    for name in [
+        "ShortCutInitialPadKeyMap",
+        "ShortCutInitialGamePadKeyMap",
+        "_proceedingKeyList",
+    ] {
+        let defined = match host.member(window.raw_id(), name) {
+            Ok(value) => !matches!(value, TjsValue::Void),
+            Err(error) => {
+                return Err(engine_error(format!("ResourceManager: {error}")));
+            }
+        };
+        if defined {
+            continue;
+        }
+        let dictionary = new_dictionary(&ctx).map_err(engine_error)?;
+        let id = dictionary.raw_id().as_ptr() as usize as u64;
+        host.set_member(window.raw_id(), name, &TjsValue::Retained(id))
+            .map_err(|error| engine_error(format!("ResourceManager: {error}")))?;
+        drop(dictionary);
+    }
+    Ok(Variant::Void)
+}
+
 fn register_motion_media(media: &PsbMedia, document: Rc<PsbDocument>, container: &str) {
     let alias = normalize_psb_domain(&extract_storage_name(container));
     media.register_whole_tree(container, Rc::clone(&document));
@@ -620,74 +602,6 @@ fn add_built(ctx: &CompatCtx, array: tjs::Tjs2ValueId, built: Built) -> Result<(
     }
 }
 
-extern "C" fn resource_load(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<ResourceInst>(instance) }) else {
-        return report_error(out_error, "ResourceManager: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `tTJSVariant load(ttstr path)` / `loadSource(ttstr path)` — ncbind
-    // arity 1 (`reference/cpp/plugins/motionplayer/ResourceManager.h:19-20`).
-    if arguments.is_empty() {
-        return report_error(out_error, "ResourceManager.load: bad parameter count");
-    }
-    let path = arguments.first().map(value_as_string).unwrap_or_default();
-    if path.is_empty() {
-        set_void(out);
-        return 0;
-    }
-    match inst.load_module(&res.ctx(), &path) {
-        Ok(Some(_)) => {
-            let ctx = res.ctx();
-            match inst.last_module().map(|module| module.to_retained(&ctx)) {
-                Some(Ok(RetainedValue::Object(copy))) => {
-                    set_retained(out, copy);
-                    0
-                }
-                Some(Ok(_)) => {
-                    set_void(out);
-                    0
-                }
-                Some(Err(error)) => report_error(out_error, &error),
-                None => {
-                    set_void(out);
-                    0
-                }
-            }
-        }
-        Ok(None) => {
-            log::warn!("motion_player: no stored motion at {path:?}");
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
-extern "C" fn resource_load_source(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    resource_load(engine, instance, argc, argv, out, out_error, objthis)
-}
-
 extern "C" fn resource_unload(
     engine: *mut std::ffi::c_void,
     instance: *mut std::ffi::c_void,
@@ -774,53 +688,6 @@ extern "C" fn resource_clear_cache(
     0
 }
 
-extern "C" fn resource_find_source(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(_res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<ResourceInst>(instance) }) else {
-        return report_error(out_error, "ResourceManager: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `tTJSVariant findSource(ttstr path)` — ncbind arity 1
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.h:27`).
-    if arguments.is_empty() {
-        return report_error(out_error, "ResourceManager.findSource: bad parameter count");
-    }
-    let path = arguments.first().map(value_as_string).unwrap_or_default();
-    // `findSource` returns the cached module object itself (void on a miss)
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.cpp:263-265`).
-    match inst.find_key(&path) {
-        Some(module) => {
-            let ctx = _res.ctx();
-            match module.to_retained(&ctx) {
-                Ok(RetainedValue::Object(copy)) => {
-                    set_retained(out, copy);
-                    0
-                }
-                _ => {
-                    set_void(out);
-                    0
-                }
-            }
-        }
-        None => {
-            set_void(out);
-            0
-        }
-    }
-}
-
 extern "C" fn resource_require_layer_id(
     engine: *mut std::ffi::c_void,
     instance: *mut std::ffi::c_void,
@@ -878,130 +745,164 @@ extern "C" fn resource_release_layer_id(
     0
 }
 
-extern "C" fn resource_set_decrypt_seed(
-    engine: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
+/// The body of `load` and `loadSource`.
+fn load_body(
+    engine: *mut c_void,
+    inst: &mut ResourceInst,
+    arguments: &[Variant],
+    what: &str,
+) -> Result<Variant, ObjectError> {
+    let Some(path) = arguments.first() else {
+        return Err(engine_error(format!("{what}: bad parameter count")));
     };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // Typed validation straight from the reference static member: exactly
-    // one argument, and it must be an integer — anything else fails with
-    // `TJS_E_BADPARAMCOUNT` / `TJS_E_INVALIDPARAM` instead of silently
-    // defaulting to 0
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.cpp:112-121`).
-    if arguments.len() != 1 {
-        return report_error(out_error, "setEmotePSBDecryptSeed: bad parameter count");
+    let path = text_argument(path);
+    if path.is_empty() {
+        return Ok(Variant::Void);
     }
-    if arguments[0].ty != tjs::VAL_INTEGER {
-        return report_error(out_error, "setEmotePSBDecryptSeed: invalid parameter");
+    let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+    let ctx = binding.ctx();
+    let loaded = inst.load_module(&ctx, &path).map_err(engine_error)?;
+    if loaded.is_none() {
+        log::warn!("motion_player: no stored motion at {path:?}");
+        return Ok(Variant::Void);
     }
-    let seed = value_as_i64(&arguments[0]);
-    let ctx = res.ctx();
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    services.state::<MotionStore>().decrypt_seed = seed;
-    set_void(out);
-    0
+    match inst.last_module() {
+        Some(module) => module.to_variant(&ctx).map_err(engine_error),
+        None => Ok(Variant::Void),
+    }
 }
 
-extern "C" fn resource_set_decrypt_func(
-    engine: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // Exactly one argument, per the reference static member
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.cpp:129-132`);
-    // an object value stores the closure, anything else clears it
-    // (`ResourceManager.cpp:136-141`).
-    if arguments.len() != 1 {
-        return report_error(out_error, "setEmotePSBDecryptFunc: bad parameter count");
+/// One script value as a text, with the language's conversion rules.
+fn text_argument(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => String::from_utf16_lossy(text.as_utf16()),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
     }
-    let ctx = res.ctx();
-    // SAFETY: `ctx` is only created for a bound, live engine, so its service pointer is valid for `resource_set_decrypt_func`.
-    let mut store = unsafe { ctx.services() }.state::<MotionStore>();
-    store.decrypt_func = None;
-    if let Some(value) = arguments.first()
-        && value.ty == VAL_OBJECT
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `resource_set_decrypt_func`.
-        && let Ok(retained) = unsafe { ctx.engine() }.retain_object_arg(value)
-    {
-        store.decrypt_func = Some(retained);
+}
+
+/// The carrier for a method body written against the callback ABI.
+fn refused_method(engine: *mut c_void, body: tjs::NativeInstanceMethodFn) -> MemberFn {
+    match crate::native_util::method::<ResourceInst>(engine, body) {
+        MemberFn::Instance(call) => MemberFn::Refused(call),
+        other => other,
     }
-    set_void(out);
-    0
+}
+
+/// The `ResourceManager` class.
+fn resource_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "ResourceManager",
+            native_seam::instance::<ResourceInst>(move |_payload, arguments, _objthis| {
+                resource_ctor(engine, arguments)
+            }),
+        ),
+        (
+            "load",
+            native_seam::refused_instance::<ResourceInst>(move |inst, arguments, _objthis| {
+                load_body(engine, inst, arguments, "ResourceManager.load")
+            }),
+        ),
+        (
+            "loadSource",
+            native_seam::refused_instance::<ResourceInst>(move |inst, arguments, _objthis| {
+                load_body(engine, inst, arguments, "ResourceManager.loadSource")
+            }),
+        ),
+        ("unload", refused_method(engine, resource_unload)),
+        ("clearCache", refused_method(engine, resource_clear_cache)),
+        (
+            "findSource",
+            native_seam::refused_instance::<ResourceInst>(move |inst, arguments, _objthis| {
+                let Some(path) = arguments.first() else {
+                    return Err(engine_error(
+                        "ResourceManager.findSource: bad parameter count",
+                    ));
+                };
+                let path = text_argument(path);
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                match inst.find_key(&path) {
+                    Some(module) => module.to_variant(&ctx).map_err(engine_error),
+                    None => Ok(Variant::Void),
+                }
+            }),
+        ),
+        (
+            "requireLayerId",
+            refused_method(engine, resource_require_layer_id),
+        ),
+        (
+            "releaseLayerId",
+            refused_method(engine, resource_release_layer_id),
+        ),
+        (
+            "setEmotePSBDecryptSeed",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                if arguments.len() != 1 {
+                    return Err(engine_error("setEmotePSBDecryptSeed: bad parameter count"));
+                }
+                let seed = match &arguments[0] {
+                    Variant::Integer(seed) => *seed,
+                    _ => return Err(engine_error("setEmotePSBDecryptSeed: invalid parameter")),
+                };
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                // SAFETY: the caller resolved the context from the installed binding.
+                let services = unsafe { ctx.services() };
+                services.state::<MotionStore>().decrypt_seed = seed;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "setEmotePSBDecryptFunc",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                if arguments.len() != 1 {
+                    return Err(engine_error("setEmotePSBDecryptFunc: bad parameter count"));
+                }
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                let host = binding.engine();
+                // SAFETY: the caller resolved the context from the installed binding.
+                let services = unsafe { ctx.services() };
+                // An object value stores the closure; anything else clears it.
+                let retained = match &arguments[0] {
+                    Variant::Object(_) => Some(retained_argument(
+                        host,
+                        services,
+                        &arguments[0],
+                        "setEmotePSBDecryptFunc",
+                    )?),
+                    _ => None,
+                };
+                services.state::<MotionStore>().decrypt_func = retained;
+                Ok(Variant::Void)
+            }),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    instance_class(
+        "ResourceManager",
+        table,
+        ResourceInst::default,
+        move |_payload: &mut ResourceInst, arguments| resource_ctor(engine, arguments),
+        None,
+    )
 }
 
 /// Register `Motion.ResourceManager` and its static decrypt hooks.
 pub(crate) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    use tjs::{NativeInstanceBuilder, NativeInstanceMethodDef};
-
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "ResourceManager",
-        create: resource_create,
-        destroy: resource_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "ResourceManager",
-                f: resource_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "load",
-                f: resource_load,
-            },
-            NativeInstanceMethodDef {
-                name: "loadSource",
-                f: resource_load_source,
-            },
-            NativeInstanceMethodDef {
-                name: "unload",
-                f: resource_unload,
-            },
-            NativeInstanceMethodDef {
-                name: "clearCache",
-                f: resource_clear_cache,
-            },
-            NativeInstanceMethodDef {
-                name: "findSource",
-                f: resource_find_source,
-            },
-            NativeInstanceMethodDef {
-                name: "requireLayerId",
-                f: resource_require_layer_id,
-            },
-            NativeInstanceMethodDef {
-                name: "releaseLayerId",
-                f: resource_release_layer_id,
-            },
-        ],
-        properties: vec![],
-    })?;
-    ctx.register_static_members(&tjs::NativeStaticMembers {
-        class_name: "ResourceManager",
-        methods: vec![
-            tjs::NativeMethodDef {
-                name: "setEmotePSBDecryptSeed",
-                f: resource_set_decrypt_seed,
-            },
-            tjs::NativeMethodDef {
-                name: "setEmotePSBDecryptFunc",
-                f: resource_set_decrypt_func,
-            },
-        ],
-        properties: vec![],
-    })?;
-    Ok(())
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let class = resource_class(engine);
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    unsafe { ctx.services() }
+        .state::<MotionStore>()
+        .publish_class(&class);
+    ctx.register_rust_class(class)
 }

@@ -1920,8 +1920,9 @@ lists them in that order rather than the engine's descendant-first one. The
 divergence is name *ordering* and one extra base name; `instanceof` is
 order-insensitive, so every `instanceof` answer is the engine's, which is what
 `crates/compat/tests/oop.rs` pins in both directions. Removing it means either
-the anchor stops being a dictionary — load-bearing: the host-token lookup keys on
-it, and `tests/async_trigger.rs` relies on it — or an ABI entry that replaces the
+the anchor stops being a dictionary — load-bearing: `CHandle::with_store`
+recognises a published object's anchor by its `Dictionary` class name, and
+`tests/async_trigger.rs` relies on it — or an ABI entry that replaces the
 anchor's class-name list instead of adding to it.
 
 **Two handles over the same engine object are not `===` in the Rust executor.** A
@@ -2730,3 +2731,73 @@ What is unverified until the APK is built and run on a device: the Kotlin
 launcher side is reviewed by reading (the Android target is never built on the
 development host, §14), and the effect of the choice on a real device surface
 is unmeasured. The measurement the stages need is not done.
+
+## 24. Removing the other implementation: the order, and what proves each step
+
+The goal is a VM that is a plain Rust module: the engine constructs it,
+registers classes, evaluates and executes, with no boundary and nothing to
+marshal. Everything below exists to make that true without losing the ability
+to tell whether a behaviour changed.
+
+**1. A retained value is owned by Rust.** Today a retained object is resolved
+through the other implementation's "most recent object" slot, so the Rust
+executor cannot produce one and a discarded one is freed while in use
+(`exec_script_discard_does_not_pin_its_object_result` dies). `retained.rs` and
+`engine_core.rs` already hold the table; the entries in `lib.rs` have to use it.
+*Proof:* `cargo test -p tjs --lib` green with production entries on the Rust
+executor, and no leak in the retained map.
+
+**2. Production runs the Rust executor.** `exec_script`, `eval` and the
+retained variants run Rust; the compiled entries survive as oracle-only
+entries. *Proof:* the workspace suite, plus a real game booted headless whose
+output is unchanged.
+
+**3. The oracle's answers are recorded, before the oracle is deleted.**
+`script_matrix` and `member_behaviour` gain a recorded mode whose fixture is
+committed with a digest over the whole recording. *Proof:* record, then check
+with the engine forced absent, and **watch the check fail** on one perturbed
+answer. A recording nobody has seen fail is not a guard, and a missing record
+must read as a fault, not as agreement.
+
+**4. The boundary goes.** With production on Rust, `bridge/` has no production
+caller: the handle, the anchor, the retained id, the mirror and the padding
+members that made the mirror's order match. *Proof:* nothing outside the
+oracle entries and their harnesses names them.
+
+**5. The other implementation goes.** `crates/tjs/cpp/`, the `build.rs` C++
+step and its zig dependency, `links = "tjs2"`, and the `tjs2_*` entries in
+`lib.rs`. *Proof:* the crate builds with the C++ absent and the recorded
+instruments stay green.
+
+* **The Rust executor still runs against the bridge's global, not its own.**
+  Giving it its own `GlobalObject` (so the Rust path creates no compiled
+  retention at all) makes a member read on an ordinary `new Array()` fail:
+  `typeof a.assign` raises a void raise where the engine answers `Object`,
+  and `a.count = 3` fails too, while `typeof a.count` and index access are
+  fine. Four six-line probes reproduce it (a method member read on a fresh
+  array); `script_matrix` drops to 701/716 and the sweep to 2038/2078. Two
+  attempts were disproved by measurement -- a second class registry, and
+  handing the Rust executor the compiled global -- and the failure point was
+  not reached by diagnostics on `run_block` or `EngineCore::member_read`,
+  so the next attempt should instrument the member-read fallback in the
+  executor instead. Parked because the tree must stay green: the cost of the
+  current state is two compiled retentions on the Rust path, which are
+  internal and unobservable, and which disappear with `bridge/`.
+
+* **A class migrated to the Rust registry has no compiled-side shape.** That is
+  deliberate: the adapter that gave it one was a C++ native class built from our
+  table, which is the other implementation's shape rebuilt in Rust. The
+  consequence while production still runs on the compiled executor is that such
+  a class cannot be constructed there (`new WaveSoundBuffer.PhaseVocoder()`
+  raises `Not a function or invalid method/property type`), so a test of a
+  migrated class must run on the Rust executor. The gap closes when the
+  executor flip lands, which needs the classes in the Rust registry first.
+
+**What is lost, and must be said out loud:** the differential fuzzers
+(`diff_fuzz`, `native_fuzz`, `object_fuzz`) generate new cases and need a live
+answer per case, so after step 5 they are no longer differential -- they detect
+a crash or a hang, not a divergence. The regression net after deletion is the
+recorded corpus, which covers the cases someone wrote down. That is a real
+reduction in what can be detected, and it is the price of the deletion, not a
+detail to discover afterwards.
+

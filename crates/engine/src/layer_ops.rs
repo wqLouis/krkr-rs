@@ -785,20 +785,19 @@ pub fn fill_color_on_alpha(bitmap: &mut BitmapState, rect: RectI, color: [u8; 4]
         // The full opacity is one constant pixel over the whole rectangle.
         fill_constant(bitmap, clipped, [color[0], color[1], color[2], 255]);
     } else {
-        let opa = opa as u8;
+        let opa = opa as usize;
         let tables = blend_tables();
+        let row_opacity = &tables.opacity_on_opacity[opa << 8..][..256];
+        let row_neg = &tables.negative_mul[opa << 8..][..256];
         walk_rows(bitmap, clipped, |row| {
             for pixel in row.as_chunks_mut::<4>().0 {
-                let d = [pixel[0], pixel[1], pixel[2], pixel[3]];
-                let index = (usize::from(opa) << 8) | usize::from(d[3]);
-                let alpha = tables.opacity_on_opacity[index];
-                let out_a = tables.negative_mul[index];
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    out[c] = blend_channel(d[c], color[c], alpha);
-                }
-                out[3] = out_a;
-                pixel.copy_from_slice(&out);
+                let da = pixel[3] as usize;
+                let alpha = row_opacity[da];
+                let out_a = row_neg[da];
+                pixel[0] = blend_channel(pixel[0], color[0], alpha);
+                pixel[1] = blend_channel(pixel[1], color[1], alpha);
+                pixel[2] = blend_channel(pixel[2], color[2], alpha);
+                pixel[3] = out_a;
             }
         });
     }
@@ -844,23 +843,20 @@ pub fn fill_color_on_add_alpha(bitmap: &mut BitmapState, rect: RectI, color: [u8
         let opa_inv = opa ^ 0xff;
         walk_rows(bitmap, clipped, |row| {
             for pixel in row.as_chunks_mut::<4>().0 {
-                let d = [pixel[0], pixel[1], pixel[2], pixel[3]];
-                let mut dest = (u32::from(d[3]) << 24)
-                    | (u32::from(d[0]) << 16)
-                    | (u32::from(d[1]) << 8)
-                    | u32::from(d[2]);
+                let mut dest = (u32::from(pixel[3]) << 24)
+                    | (u32::from(pixel[0]) << 16)
+                    | (u32::from(pixel[1]) << 8)
+                    | u32::from(pixel[2]);
                 let mut dopa = dest >> 24;
                 dopa = dopa + opa - ((dopa * opa) >> 8);
                 dopa -= dopa >> 8;
                 let scaled = ((((dest & 0x00ff_00ff) * opa_inv) >> 8) & 0x00ff_00ff)
                     + ((((dest & 0x0000_ff00) * opa_inv) >> 8) & 0x0000_ff00);
                 dest = (dopa << 24) + saturated_add(scaled, src);
-                pixel.copy_from_slice(&[
-                    ((dest >> 16) & 0xff) as u8,
-                    ((dest >> 8) & 0xff) as u8,
-                    (dest & 0xff) as u8,
-                    ((dest >> 24) & 0xff) as u8,
-                ]);
+                pixel[0] = ((dest >> 16) & 0xff) as u8;
+                pixel[1] = ((dest >> 8) & 0xff) as u8;
+                pixel[2] = (dest & 0xff) as u8;
+                pixel[3] = ((dest >> 24) & 0xff) as u8;
             }
         });
     }
@@ -883,23 +879,36 @@ pub fn fill_color_hold_alpha(bitmap: &mut BitmapState, rect: RectI, color: [u8; 
         return;
     };
     let opa = opa.min(255) as u32;
-    walk_rows(bitmap, clipped, |row| {
-        for pixel in row.as_chunks_mut::<4>().0 {
-            let mut d = [pixel[0], pixel[1], pixel[2], pixel[3]];
-            if opa == 255 {
-                d[0] = color[0];
-                d[1] = color[1];
-                d[2] = color[2];
-            } else {
-                let inv = 255 - opa;
-                for c in 0..3 {
-                    d[c] =
-                        (((u32::from(d[c]) * inv + u32::from(color[c]) * opa) >> 8) & 0xff) as u8;
-                }
+    if opa == 255 {
+        walk_rows(bitmap, clipped, |row| {
+            for pixel in row.as_chunks_mut::<4>().0 {
+                pixel[0] = color[0];
+                pixel[1] = color[1];
+                pixel[2] = color[2];
             }
-            pixel.copy_from_slice(&d);
+        });
+    } else {
+        let inv = 255 - opa;
+        let mut lut_r = [0u8; 256];
+        let mut lut_g = [0u8; 256];
+        let mut lut_b = [0u8; 256];
+        let cr = u32::from(color[0]) * opa;
+        let cg = u32::from(color[1]) * opa;
+        let cb = u32::from(color[2]) * opa;
+        for d in 0..256u32 {
+            let d_inv = d * inv;
+            lut_r[d as usize] = (((d_inv + cr) >> 8) & 0xff) as u8;
+            lut_g[d as usize] = (((d_inv + cg) >> 8) & 0xff) as u8;
+            lut_b[d as usize] = (((d_inv + cb) >> 8) & 0xff) as u8;
         }
-    });
+        walk_rows(bitmap, clipped, |row| {
+            for pixel in row.as_chunks_mut::<4>().0 {
+                pixel[0] = lut_r[pixel[0] as usize];
+                pixel[1] = lut_g[pixel[1] as usize];
+                pixel[2] = lut_b[pixel[2] as usize];
+            }
+        });
+    }
     // The operation wrote the clipped rectangle alone, so the upload needs
     // that rectangle and not the whole bitmap.
     bitmap.mark_dirty_rect(clipped_region(clipped));
@@ -952,37 +961,6 @@ pub fn remove_const_opacity(bitmap: &mut BitmapState, rect: RectI, level: i32) {
 
 /// RGB → HSL with the byte ranges used by `layerExImage` (`H`, `S`, `L`
 /// are all 0..=255, `H` is 0..=255 ≈ 0..=360°).
-fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
-    const HSLMAX: u32 = 255;
-    const RGBMAX: u32 = 255;
-    let (r, g, b) = (u32::from(r), u32::from(g), u32::from(b));
-    let c_max = r.max(g).max(b);
-    let c_min = r.min(g).min(b);
-    let l = ((c_max + c_min) * HSLMAX + RGBMAX) / (2 * RGBMAX);
-    if c_max == c_min {
-        return ((HSLMAX * 2 / 3) as u8, 0, l as u8);
-    }
-    let s = if l <= HSLMAX / 2 {
-        ((c_max - c_min) * HSLMAX + (c_max + c_min) / 2) / (c_max + c_min)
-    } else {
-        ((c_max - c_min) * HSLMAX + (2 * RGBMAX - c_max - c_min) / 2) / (2 * RGBMAX - c_max - c_min)
-    };
-    let r_delta = ((c_max - r) * (HSLMAX / 6) + (c_max - c_min) / 2) / (c_max - c_min);
-    let g_delta = ((c_max - g) * (HSLMAX / 6) + (c_max - c_min) / 2) / (c_max - c_min);
-    let b_delta = ((c_max - b) * (HSLMAX / 6) + (c_max - c_min) / 2) / (c_max - c_min);
-    let mut h = if r == c_max {
-        b_delta as i32 - g_delta as i32
-    } else if g == c_max {
-        (HSLMAX / 3) as i32 + r_delta as i32 - b_delta as i32
-    } else {
-        (2 * HSLMAX / 3) as i32 + g_delta as i32 - r_delta as i32
-    };
-    if h > HSLMAX as i32 {
-        h -= HSLMAX as i32;
-    }
-    (h as u8, s as u8, l as u8)
-}
-
 fn hue_to_rgb(n1: f32, n2: f32, mut hue: f32) -> f32 {
     if hue > 360.0 {
         hue -= 360.0;
@@ -1037,43 +1015,39 @@ pub fn colorize(bitmap: &mut BitmapState, rect: RectI, hue: i32, sat: i32, blend
     let a0 = (256.0 * blend) as i32;
     let a1 = 256 - a0;
     let full = blend > 0.999;
+    // `hue` and `sat` are constant across the rectangle, and `rgb_to_hsl` only
+    // contributes its 8-bit lightness `l`, so a 256-entry LUT replaces both
+    // `rgb_to_hsl` and `hsl_to_rgb` in the pixel loop.
+    let mut lut = [[0u8; 3]; 256];
+    let h_u8 = hue as u8;
+    let s_u8 = sat as u8;
+    for (l, entry) in lut.iter_mut().enumerate() {
+        let (r, g, b) = hsl_to_rgb(h_u8, s_u8, l as u8);
+        *entry = [r, g, b];
+    }
     walk_rows(bitmap, clipped, |row| {
         for pixel in row.as_chunks_mut::<4>().0 {
-            let mut p = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            let r = u32::from(pixel[0]);
+            let g = u32::from(pixel[1]);
+            let b = u32::from(pixel[2]);
+            let c_max = r.max(g).max(b);
+            let c_min = r.min(g).min(b);
+            let l = (((c_max + c_min) * 255 + 255) / 510) as usize;
+            let [hr, hg, hb] = lut[l];
             if full {
-                let (_, _, l) = rgb_to_hsl(p[0], p[1], p[2]);
-                let (r, g, b) = hsl_to_rgb(hue as u8, sat as u8, l);
-                p[0] = r;
-                p[1] = g;
-                p[2] = b;
+                pixel[0] = hr;
+                pixel[1] = hg;
+                pixel[2] = hb;
             } else {
-                let (_, _, l) = rgb_to_hsl(p[0], p[1], p[2]);
-                let (hr, hg, hb) = hsl_to_rgb(hue as u8, sat as u8, l);
-                p[0] = ((i32::from(hr) * a0 + i32::from(p[0]) * a1) >> 8) as u8;
-                p[1] = ((i32::from(hg) * a0 + i32::from(p[1]) * a1) >> 8) as u8;
-                p[2] = ((i32::from(hb) * a0 + i32::from(p[2]) * a1) >> 8) as u8;
+                pixel[0] = ((i32::from(hr) * a0 + i32::from(pixel[0]) * a1) >> 8) as u8;
+                pixel[1] = ((i32::from(hg) * a0 + i32::from(pixel[1]) * a1) >> 8) as u8;
+                pixel[2] = ((i32::from(hb) * a0 + i32::from(pixel[2]) * a1) >> 8) as u8;
             }
-            pixel.copy_from_slice(&p);
         }
     });
     // The operation wrote the clipped rectangle alone, so the upload needs
     // that rectangle and not the whole bitmap.
     bitmap.mark_dirty_rect(clipped_region(clipped));
-}
-
-/// A tiny deterministic xorshift PRNG. The caller supplies the seed and owns
-/// the state, so a single call stays reproducible for a given seed and the
-/// function keeps no hidden state.
-struct NoiseRng(u32);
-impl NoiseRng {
-    fn next_f32(&mut self) -> f32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        (x >> 8) as f32 / (1u32 << 24) as f32
-    }
 }
 
 /// SplitMix64 finalizer: spreads the caller's seed bits into a 32-bit seed.
@@ -1102,15 +1076,29 @@ pub fn noise(bitmap: &mut BitmapState, rect: RectI, level: i32, seed: u64) {
     let Some(clipped) = intersect(bitmap, rect) else {
         return;
     };
-    let mut rng = NoiseRng(mix64(seed));
+    let mut rng_state = mix64(seed);
+    let level_f32 = level as f32;
+    let scale = level_f32 / (1u32 << 24) as f32;
+    let half_level = 0.5 * level_f32;
     walk_rows(bitmap, clipped, |row| {
         for pixel in row.as_chunks_mut::<4>().0 {
-            let mut p = [pixel[0], pixel[1], pixel[2], pixel[3]];
-            for channel in p.iter_mut().take(3) {
-                let n = ((rng.next_f32() - 0.5) * level as f32) as i32;
-                *channel = (i32::from(*channel) + n).clamp(0, 255) as u8;
-            }
-            pixel.copy_from_slice(&p);
+            let mut x = rng_state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let n0 = ((x >> 8) as f32 * scale - half_level) as i32;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let n1 = ((x >> 8) as f32 * scale - half_level) as i32;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let n2 = ((x >> 8) as f32 * scale - half_level) as i32;
+            rng_state = x;
+            pixel[0] = (i32::from(pixel[0]) + n0).clamp(0, 255) as u8;
+            pixel[1] = (i32::from(pixel[1]) + n1).clamp(0, 255) as u8;
+            pixel[2] = (i32::from(pixel[2]) + n2).clamp(0, 255) as u8;
         }
     });
     // The operation wrote the clipped rectangle alone, so the upload needs
@@ -1420,24 +1408,24 @@ fn blit_over_band(
         if sy >= src_height {
             continue;
         }
-        #[cfg(feature = "simd-experiment")]
-        if opa == 255 && !treat_as_opaque && !hold_alpha {
-            let columns = usize::try_from(x1.saturating_sub(x0)).ok();
-            let source_x = usize::try_from(src_rect.0.saturating_add(x0.saturating_sub(dx))).ok();
-            let dest_x = usize::try_from(x0).ok();
-            if let (Some(columns), Some(source_x), Some(dest_x)) = (columns, source_x, dest_x)
-                && source_x.saturating_add(columns) <= src_width
-                && let (Some(source_start), Some(dest_start), Some(len)) = (
-                    sy.checked_mul(src_pitch)
-                        .and_then(|row| row.checked_add(source_x.checked_mul(4)?)),
-                    dest_x.checked_mul(4),
-                    columns.checked_mul(4),
-                )
-                && let (Some(source), Some(destination)) = (
-                    src.rgba.get(source_start..source_start.saturating_add(len)),
-                    row.get_mut(dest_start..dest_start.saturating_add(len)),
-                )
-            {
+        let columns = usize::try_from(x1.saturating_sub(x0)).ok();
+        let source_x = usize::try_from(src_rect.0.saturating_add(x0.saturating_sub(dx))).ok();
+        let dest_x = usize::try_from(x0).ok();
+        if let (Some(columns), Some(source_x), Some(dest_x)) = (columns, source_x, dest_x)
+            && source_x.saturating_add(columns) <= src_width
+            && let (Some(source_start), Some(dest_start), Some(len)) = (
+                sy.checked_mul(src_pitch)
+                    .and_then(|row| row.checked_add(source_x.checked_mul(4)?)),
+                dest_x.checked_mul(4),
+                columns.checked_mul(4),
+            )
+            && let (Some(source), Some(destination)) = (
+                src.rgba.get(source_start..source_start.saturating_add(len)),
+                row.get_mut(dest_start..dest_start.saturating_add(len)),
+            )
+        {
+            #[cfg(feature = "simd-experiment")]
+            if opa == 255 && !treat_as_opaque && !hold_alpha {
                 // An all-opaque row copies verbatim; the block-wise pass
                 // handles the rows whose blocks are wholly opaque or wholly
                 // transparent; a row with partial alpha is split into its
@@ -1449,6 +1437,23 @@ fn blit_over_band(
                 }
                 continue;
             }
+            for (src_px, dst_px) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(destination.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let mut color = *src_px;
+                if treat_as_opaque {
+                    color[3] = 255;
+                }
+                let old_alpha = dst_px[3];
+                blend_pixel_at(dst_px, color, 255, opa);
+                if hold_alpha {
+                    dst_px[3] = old_alpha;
+                }
+            }
+            continue;
         }
         for x in x0..x1 {
             let sx = src_rect.0.saturating_add(x.saturating_sub(dx));
@@ -1834,6 +1839,35 @@ fn horizontal_box_sum(rgba: &[u8], w: usize, y: usize, rx: usize, out: &mut [[u6
     }
 }
 
+fn horizontal_box_sum_u32(src: &[u8], w: usize, rx: usize, out: &mut [[u32; 4]]) {
+    let px = src.as_chunks::<4>().0;
+    let mut running = [0u32; 4];
+    for p in &px[..=rx.min(w - 1)] {
+        running[0] += u32::from(p[0]);
+        running[1] += u32::from(p[1]);
+        running[2] += u32::from(p[2]);
+        running[3] += u32::from(p[3]);
+    }
+    for (x, slot) in out.iter_mut().enumerate() {
+        *slot = running;
+        if x >= rx {
+            let p = px[x - rx];
+            running[0] -= u32::from(p[0]);
+            running[1] -= u32::from(p[1]);
+            running[2] -= u32::from(p[2]);
+            running[3] -= u32::from(p[3]);
+        }
+        let add = x + 1 + rx;
+        if add < w {
+            let p = px[add];
+            running[0] += u32::from(p[0]);
+            running[1] += u32::from(p[1]);
+            running[2] += u32::from(p[2]);
+            running[3] += u32::from(p[3]);
+        }
+    }
+}
+
 /// A local **separable running-sum box blur** over the whole bitmap with a
 /// window clamped to the image edges.
 ///
@@ -1856,6 +1890,15 @@ pub fn blur_bitmap_in_place(bitmap: &mut BitmapState, xradius: u32, yradius: u32
     let ry = (yradius as usize).min(h - 1);
 
     let mut out = vec![0u8; bitmap.rgba.len()];
+    let ring_rows = 2 * ry + 1;
+    let max_kernel_area = (2 * rx + 1).saturating_mul(ring_rows);
+    if ring_rows <= 128 && max_kernel_area <= 16_843_009 {
+        blur_bitmap_ring_u32(&bitmap.rgba, &mut out, w, h, rx, ry);
+        std::mem::swap(&mut bitmap.rgba, &mut out);
+        bitmap.mark_dirty();
+        return;
+    }
+
     let mut row = vec![[0u64; 4]; w];
     let mut acc = vec![[0u64; 4]; w];
     let window = |x: usize, r: usize| -> u64 {
@@ -1904,6 +1947,104 @@ pub fn blur_bitmap_in_place(bitmap: &mut BitmapState, xradius: u32, yradius: u32
     }
     std::mem::swap(&mut bitmap.rgba, &mut out);
     bitmap.mark_dirty();
+}
+
+/// Fast `u32` ring-buffer box blur: computes each row's horizontal box sum
+/// once and hoists the interior division into a 32-bit fixed-point reciprocal.
+fn blur_bitmap_ring_u32(src: &[u8], out: &mut [u8], w: usize, h: usize, rx: usize, ry: usize) {
+    let row_bytes = w * 4;
+    let ring_rows = 2 * ry + 1;
+    let mut ring = vec![[0u32; 4]; ring_rows * w];
+    let mut acc = vec![[0u32; 4]; w];
+    for y in 0..=ry {
+        let slot = (y % ring_rows) * w;
+        let ring_row = &mut ring[slot..slot + w];
+        horizontal_box_sum_u32(&src[y * row_bytes..][..row_bytes], w, rx, ring_row);
+        for (a, r) in acc.iter_mut().zip(ring_row.iter()) {
+            a[0] += r[0];
+            a[1] += r[1];
+            a[2] += r[2];
+            a[3] += r[3];
+        }
+    }
+    let inner_start = rx.min(w);
+    let inner_end = w.saturating_sub(rx).max(inner_start);
+    let full_wx = (2 * rx + 1) as u32;
+    let window =
+        |x: usize| -> u32 { (x.saturating_add(rx).min(w - 1) - x.saturating_sub(rx) + 1) as u32 };
+    for y in 0..h {
+        let y0 = y.saturating_sub(ry);
+        let cy = (y.saturating_add(ry).min(h - 1) - y0 + 1) as u32;
+        let dst_px = out[y * row_bytes..][..row_bytes].as_chunks_mut::<4>().0;
+        for x in 0..inner_start {
+            let count = window(x) * cy;
+            let a = acc[x];
+            dst_px[x] = [
+                (a[0] / count).min(255) as u8,
+                (a[1] / count).min(255) as u8,
+                (a[2] / count).min(255) as u8,
+                (a[3] / count).min(255) as u8,
+            ];
+        }
+        let inner_count = full_wx * cy;
+        if inner_count <= 4096 {
+            let recip = ((1u64 << 32) + u64::from(inner_count) - 1) / u64::from(inner_count);
+            for (dst, a) in dst_px[inner_start..inner_end]
+                .iter_mut()
+                .zip(&acc[inner_start..inner_end])
+            {
+                *dst = [
+                    ((u64::from(a[0]) * recip) >> 32).min(255) as u8,
+                    ((u64::from(a[1]) * recip) >> 32).min(255) as u8,
+                    ((u64::from(a[2]) * recip) >> 32).min(255) as u8,
+                    ((u64::from(a[3]) * recip) >> 32).min(255) as u8,
+                ];
+            }
+        } else {
+            for (dst, a) in dst_px[inner_start..inner_end]
+                .iter_mut()
+                .zip(&acc[inner_start..inner_end])
+            {
+                *dst = [
+                    (a[0] / inner_count).min(255) as u8,
+                    (a[1] / inner_count).min(255) as u8,
+                    (a[2] / inner_count).min(255) as u8,
+                    (a[3] / inner_count).min(255) as u8,
+                ];
+            }
+        }
+        for x in inner_end..w {
+            let count = window(x) * cy;
+            let a = acc[x];
+            dst_px[x] = [
+                (a[0] / count).min(255) as u8,
+                (a[1] / count).min(255) as u8,
+                (a[2] / count).min(255) as u8,
+                (a[3] / count).min(255) as u8,
+            ];
+        }
+        if y >= ry {
+            let sub_slot = ((y - ry) % ring_rows) * w;
+            for (a, r) in acc.iter_mut().zip(&ring[sub_slot..sub_slot + w]) {
+                a[0] -= r[0];
+                a[1] -= r[1];
+                a[2] -= r[2];
+                a[3] -= r[3];
+            }
+        }
+        let add = y + 1 + ry;
+        if add < h {
+            let add_slot = (add % ring_rows) * w;
+            let ring_row = &mut ring[add_slot..add_slot + w];
+            horizontal_box_sum_u32(&src[add * row_bytes..][..row_bytes], w, rx, ring_row);
+            for (a, r) in acc.iter_mut().zip(ring_row.iter()) {
+                a[0] += r[0];
+                a[1] += r[1];
+                a[2] += r[2];
+                a[3] += r[3];
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2121,6 +2262,73 @@ fn stretch_sample(
     )
 }
 
+/// Fast 2x2 bilinear sample clamped to `rect` (or the whole bitmap when `rect`
+/// is empty).
+fn sample_bilinear(bitmap: &BitmapState, rect: RectI, fx: f32, fy: f32) -> [u8; 4] {
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return [0, 0, 0, 0];
+    }
+    let (x0_b, y0_b, x1_b, y1_b) = if rect.2 > rect.0 && rect.3 > rect.1 {
+        rect
+    } else {
+        (0, 0, dim_i32(bitmap.width), dim_i32(bitmap.height))
+    };
+    let rx0 = x0_b.max(0);
+    let ry0 = y0_b.max(0);
+    let rx1 = x1_b.min(dim_i32(bitmap.width));
+    let ry1 = y1_b.min(dim_i32(bitmap.height));
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return [0, 0, 0, 0];
+    }
+    let cx = fx.floor() as i32;
+    let cy = fy.floor() as i32;
+    let wx1 = fx - cx as f32;
+    let wx0 = 1.0 - wx1;
+    let wy1 = fy - cy as f32;
+    let wy0 = 1.0 - wy1;
+    let x0 = cx.clamp(rx0, rx1 - 1) as usize;
+    let x1 = (cx + 1).clamp(rx0, rx1 - 1) as usize;
+    let y0 = cy.clamp(ry0, ry1 - 1) as usize;
+    let y1 = (cy + 1).clamp(ry0, ry1 - 1) as usize;
+    let pitch = bitmap.width as usize * 4;
+    let row0 = bitmap.rgba[y0 * pitch..][..pitch].as_chunks::<4>().0;
+    let row1 = bitmap.rgba[y1 * pitch..][..pitch].as_chunks::<4>().0;
+    let w00 = wy0 * wx0;
+    let w10 = wy0 * wx1;
+    let w01 = wy1 * wx0;
+    let w11 = wy1 * wx1;
+    let p00 = row0[x0];
+    let p10 = row0[x1];
+    let p01 = row1[x0];
+    let p11 = row1[x1];
+    [
+        (f32::from(p00[0]) * w00
+            + f32::from(p10[0]) * w10
+            + f32::from(p01[0]) * w01
+            + f32::from(p11[0]) * w11)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(p00[1]) * w00
+            + f32::from(p10[1]) * w10
+            + f32::from(p01[1]) * w01
+            + f32::from(p11[1]) * w11)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(p00[2]) * w00
+            + f32::from(p10[2]) * w10
+            + f32::from(p01[2]) * w01
+            + f32::from(p11[2]) * w11)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(p00[3]) * w00
+            + f32::from(p10[3]) * w10
+            + f32::from(p01[3]) * w01
+            + f32::from(p11[3]) * w11)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
 /// Apply a numeric stretch type (low 16 bits) kernel at source position
 /// `(fx, fy)`, clamping samples to `rect`. `stAreaAvg` is handled by the
 /// caller ([`sample_area`]) because it needs the destination footprint.
@@ -2134,7 +2342,7 @@ fn sample_kind(bitmap: &BitmapState, rect: RectI, fx: f32, fy: f32, kind: i64) -
             (fy + 0.5).floor() as i32,
         ),
         // stFastLinear(1)/stLinear(2)/stSemiFastLinear(4).
-        1 | 2 | 4 => sample_kernel(bitmap, rect, fx, fy, 1, |t| (1.0 - t.abs()).max(0.0)),
+        1 | 2 | 4 => sample_bilinear(bitmap, rect, fx, fy),
         // stCubic(3)/stFastCubic(5) and the spline kernels.
         3 | 5 | 10..=13 => sample_kernel(bitmap, rect, fx, fy, 2, cubic_kernel),
         // stLanczos2(6)/stFastLanczos2(7).
@@ -2144,7 +2352,7 @@ fn sample_kind(bitmap: &BitmapState, rect: RectI, fx: f32, fy: f32, kind: i64) -
         // stAreaAvg(14)/stFastAreaAvg(15) fall back to bilinear when sampled
         // directly (affine has no destination footprint); `stretch_sample`
         // routes these to `sample_area`.
-        14 | 15 => sample_kernel(bitmap, rect, fx, fy, 1, |t| (1.0 - t.abs()).max(0.0)),
+        14 | 15 => sample_bilinear(bitmap, rect, fx, fy),
         // stGaussian(16)/stFastGaussian(17).
         16 | 17 => sample_kernel(bitmap, rect, fx, fy, 3, |t| (-t * t / 2.0).exp()),
         // stBlackmanSinc(18)/stFastBlackmanSinc(19).
@@ -2159,7 +2367,7 @@ fn sample_kind(bitmap: &BitmapState, rect: RectI, fx: f32, fy: f32, kind: i64) -
             }
         }),
         // Unknown: bilinear.
-        _ => sample_kernel(bitmap, rect, fx, fy, 1, |t| (1.0 - t.abs()).max(0.0)),
+        _ => sample_bilinear(bitmap, rect, fx, fy),
     }
 }
 
@@ -2348,13 +2556,17 @@ pub fn light_contrast(bitmap: &mut BitmapState, rect: RectI, brightness: i32, co
     } else {
         (259.0 * (c as f64 + 255.0)) / (255.0 * (259.0 - c as f64))
     };
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let bright = (v as i32 + brightness).clamp(0, 255);
+        let out = factor * (bright as f64 - 128.0) + 128.0;
+        *slot = out.clamp(0.0, 255.0) as u8;
+    }
     walk_rows(bitmap, clipped, |row| {
         for pixel in row.as_chunks_mut::<4>().0 {
-            for channel in pixel.iter_mut().take(3) {
-                let bright = (i32::from(*channel) + brightness).clamp(0, 255);
-                let out = factor * (bright as f64 - 128.0) + 128.0;
-                *channel = out.clamp(0.0, 255.0) as u8;
-            }
+            pixel[0] = lut[pixel[0] as usize];
+            pixel[1] = lut[pixel[1] as usize];
+            pixel[2] = lut[pixel[2] as usize];
         }
     });
     // The operation wrote the clipped rectangle alone, so the upload needs
@@ -2384,6 +2596,17 @@ pub fn convert_alpha_to_add_alpha(bitmap: &mut BitmapState, rect: RectI) {
     bitmap.mark_dirty_rect(clipped_region(clipped));
 }
 
+/// Exact 16-bit fixed-point reciprocals for `((c * 255) / a)` over `a in 1..=255`.
+const UNPREMUL_RECIP: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1u32;
+    while a < 256 {
+        table[a as usize] = (255u32 << 16).div_ceil(a);
+        a += 1;
+    }
+    table
+};
+
 /// `ConvertAddAlphaToAlpha`: unpremultiply RGB (`c * 255 / a` clamped to
 /// `255`; alpha 0 leaves RGB zero), holding alpha.
 pub fn convert_add_alpha_to_alpha(bitmap: &mut BitmapState, rect: RectI) {
@@ -2395,18 +2618,16 @@ pub fn convert_add_alpha_to_alpha(bitmap: &mut BitmapState, rect: RectI) {
     };
     walk_rows(bitmap, clipped, |row| {
         for pixel in row.as_chunks_mut::<4>().0 {
-            let a = u32::from(pixel[3]);
+            let a = pixel[3];
             if a == 0 {
                 pixel[0] = 0;
                 pixel[1] = 0;
                 pixel[2] = 0;
-            } else {
-                for channel in pixel.iter_mut().take(3) {
-                    *channel = (u32::from(*channel) * 255)
-                        .checked_div(a)
-                        .unwrap_or(0)
-                        .min(255) as u8;
-                }
+            } else if a < 255 {
+                let recip = UNPREMUL_RECIP[a as usize];
+                pixel[0] = ((u32::from(pixel[0]) * recip) >> 16).min(255) as u8;
+                pixel[1] = ((u32::from(pixel[1]) * recip) >> 16).min(255) as u8;
+                pixel[2] = ((u32::from(pixel[2]) * recip) >> 16).min(255) as u8;
             }
         }
     });
@@ -4340,25 +4561,25 @@ fn source_over_runs(src: &[u8], dst: &mut [u8], opa: u8) {
     if src.len() != dst.len() || !src.len().is_multiple_of(4) {
         return;
     }
+    let src_px = src.as_chunks::<4>().0;
+    let dst_px = dst.as_chunks_mut::<4>().0;
     let mut index = 0;
-    while index + 4 <= src.len() {
-        let alpha = src[index + 3];
+    let len = src_px.len();
+    while index < len {
+        let alpha = src_px[index][3];
         let start = index;
         if alpha == 0 {
-            while index + 4 <= src.len() && src[index + 3] == 0 {
-                index += 4;
+            while index < len && src_px[index][3] == 0 {
+                index += 1;
             }
         } else if alpha == 255 && opa == 255 {
-            while index + 4 <= src.len() && src[index + 3] == 255 {
-                index += 4;
+            while index < len && src_px[index][3] == 255 {
+                index += 1;
             }
-            dst[start..index].copy_from_slice(&src[start..index]);
+            dst_px[start..index].copy_from_slice(&src_px[start..index]);
         } else {
-            let mut pixel = [dst[index], dst[index + 1], dst[index + 2], dst[index + 3]];
-            let color = [src[index], src[index + 1], src[index + 2], alpha];
-            blend_pixel_at(&mut pixel, color, 255, opa);
-            dst[index..index + 4].copy_from_slice(&pixel);
-            index += 4;
+            blend_pixel_at(&mut dst_px[index], src_px[index], 255, opa);
+            index += 1;
         }
     }
 }
@@ -4707,6 +4928,118 @@ fn stretch_blit_mode_band(
     ) else {
         return;
     };
+    let kind = stretch_type & 0xffff;
+    if kind == 0 {
+        let ref_no_clip = stretch_type & 0x1_0000 != 0;
+        let whole = (0, 0, dim_i32(src.width), dim_i32(src.height));
+        let clamp_rect = if ref_no_clip || src_rect.2 <= src_rect.0 || src_rect.3 <= src_rect.1 {
+            whole
+        } else {
+            src_rect
+        };
+        let rx0 = clamp_rect.0.max(0);
+        let ry0 = clamp_rect.1.max(0);
+        let rx1 = clamp_rect.2.min(dim_i32(src.width));
+        let ry1 = clamp_rect.3.min(dim_i32(src.height));
+        if rx1 > rx0 && ry1 > ry0 {
+            let src_pitch = src.width as usize * 4;
+            let col_x: Vec<usize> = (x0..x1)
+                .map(|x| {
+                    let fx = stretch_column(src_rect, area.dest, x);
+                    ((fx + 0.5).floor() as i32).clamp(rx0, rx1 - 1) as usize
+                })
+                .collect();
+            for (row_index, row) in band.chunks_mut(dst_pitch).enumerate() {
+                let Ok(row_index) = i32::try_from(row_index) else {
+                    break;
+                };
+                let y = first_row.saturating_add(row_index);
+                let Some(pixels) = row.get_mut(pixel_start..pixel_end) else {
+                    continue;
+                };
+                let pixels = pixels.as_chunks_mut::<4>().0;
+                let fy = stretch_row(src_rect, area.dest, y);
+                let sy = ((fy + 0.5).floor() as i32).clamp(ry0, ry1 - 1) as usize;
+                let src_row = src.rgba[sy * src_pitch..][..src_pitch].as_chunks::<4>().0;
+                let mut colours = col_x.iter().map(|&sx| src_row[sx]);
+                blend_row_values_by_mode(kernel, opa, &mut colours, pixels);
+            }
+            return;
+        }
+    }
+    if matches!(kind, 1 | 2 | 4) {
+        let ref_no_clip = stretch_type & 0x1_0000 != 0;
+        let whole = (0, 0, dim_i32(src.width), dim_i32(src.height));
+        let clamp_rect = if ref_no_clip {
+            whole
+        } else if src_rect.2 > src_rect.0 && src_rect.3 > src_rect.1 {
+            src_rect
+        } else {
+            whole
+        };
+        let rx0 = clamp_rect.0.max(0);
+        let ry0 = clamp_rect.1.max(0);
+        let rx1 = clamp_rect.2.min(dim_i32(src.width));
+        let ry1 = clamp_rect.3.min(dim_i32(src.height));
+        if rx1 > rx0 && ry1 > ry0 {
+            let src_pitch = src.width as usize * 4;
+            let col_samples: Vec<(usize, usize, f32, f32)> = (x0..x1)
+                .map(|x| {
+                    let fx = stretch_column(src_rect, area.dest, x);
+                    let cx = fx.floor() as i32;
+                    let wx1 = fx - cx as f32;
+                    let wx0 = 1.0 - wx1;
+                    let c0 = cx.clamp(rx0, rx1 - 1) as usize;
+                    let c1 = (cx + 1).clamp(rx0, rx1 - 1) as usize;
+                    (c0, c1, wx0, wx1)
+                })
+                .collect();
+            for (row_index, row) in band.chunks_mut(dst_pitch).enumerate() {
+                let Ok(row_index) = i32::try_from(row_index) else {
+                    break;
+                };
+                let y = first_row.saturating_add(row_index);
+                let Some(pixels) = row.get_mut(pixel_start..pixel_end) else {
+                    continue;
+                };
+                let pixels = pixels.as_chunks_mut::<4>().0;
+                let fy = stretch_row(src_rect, area.dest, y);
+                let cy = fy.floor() as i32;
+                let wy1 = fy - cy as f32;
+                let wy0 = 1.0 - wy1;
+                let y0 = cy.clamp(ry0, ry1 - 1) as usize;
+                let y1 = (cy + 1).clamp(ry0, ry1 - 1) as usize;
+                let row0 = src.rgba[y0 * src_pitch..][..src_pitch].as_chunks::<4>().0;
+                let row1 = src.rgba[y1 * src_pitch..][..src_pitch].as_chunks::<4>().0;
+                let mut colours = col_samples.iter().map(|&(c0, c1, wx0, wx1)| {
+                    let p00 = row0[c0];
+                    let p10 = row0[c1];
+                    let p01 = row1[c0];
+                    let p11 = row1[c1];
+                    [
+                        ((f32::from(p00[0]) * wx0 + f32::from(p10[0]) * wx1) * wy0
+                            + (f32::from(p01[0]) * wx0 + f32::from(p11[0]) * wx1) * wy1
+                            + 0.5)
+                            .min(255.0) as u8,
+                        ((f32::from(p00[1]) * wx0 + f32::from(p10[1]) * wx1) * wy0
+                            + (f32::from(p01[1]) * wx0 + f32::from(p11[1]) * wx1) * wy1
+                            + 0.5)
+                            .min(255.0) as u8,
+                        ((f32::from(p00[2]) * wx0 + f32::from(p10[2]) * wx1) * wy0
+                            + (f32::from(p01[2]) * wx0 + f32::from(p11[2]) * wx1) * wy1
+                            + 0.5)
+                            .min(255.0) as u8,
+                        ((f32::from(p00[3]) * wx0 + f32::from(p10[3]) * wx1) * wy0
+                            + (f32::from(p01[3]) * wx0 + f32::from(p11[3]) * wx1) * wy1
+                            + 0.5)
+                            .min(255.0) as u8,
+                    ]
+                });
+                blend_row_values_by_mode(kernel, opa, &mut colours, pixels);
+            }
+            return;
+        }
+    }
     // The source position of a destination column is the same for every
     // pixel of the band, so the mapping is computed once per column.
     let columns: Vec<f32> = (x0..x1)

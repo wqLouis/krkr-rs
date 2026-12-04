@@ -7,36 +7,23 @@
 //! the two halves are moved together, so a source pixel keeps the partner the
 //! script asked for.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::engine_api::Scene;
 
 use super::{
-    bound, byte_option, callback_args, coordinate, done, fail, integer_value, is_add_alpha,
-    layer_argument, layer_clip, layer_image, mark_modified, mark_region, optional_argument,
-    pixel_offset, receiver_id, request_refresh, scale_channel, scale_pixel, scene_mut,
+    bound, byte_option, coordinate, engine_error, integer_value, is_add_alpha, layer_argument,
+    layer_clip, layer_image, mark_modified, mark_region, optional_argument, pixel_offset,
+    request_refresh, scale_channel, scale_pixel, scene_mut,
 };
 
 /// The message raised when the destination has no usable image.
 const MUST_BE_DEST: &str = "dest must be Layer.";
 /// The message raised when the source has no usable image.
 const MUST_BE_SRC: &str = "src must be Layer.";
-
-/// The `Layer` method definitions of this group.
-pub(super) fn method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "clipAlphaRect",
-            f: layer_clip_alpha_rect,
-        },
-        NativeObjThisMethodDef {
-            name: "overwrapRect",
-            f: layer_overwrap_rect,
-        },
-    ]
-}
 
 /// The rectangle of a copy that survived both cuts.
 struct Surviving {
@@ -357,38 +344,8 @@ fn overwrap_rect(
     Ok(())
 }
 
-/// `Layer.clipAlphaRect(dleft, dtop, src, sleft, stop, swidth, sheight,
-/// clear)`.
-extern "C" fn layer_clip_alpha_rect(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_DEST) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let arguments = callback_args(argv, argc);
-    if arguments.len() < 7 {
-        return fail(out_error, "Invalid argument count");
-    }
-    let source = match layer_argument(resolved.engine(), &arguments[2], MUST_BE_SRC) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let clear = match optional_argument(arguments, 7) {
-        Some(value) => match integer_value(value) {
-            Ok(value) => byte_option(value),
-            Err(error) => return fail(out_error, &error),
-        },
-        None => None,
-    };
+/// The six geometry numbers a rectangle member reads.
+fn rect_numbers(arguments: &[Variant]) -> Result<[i64; 6], ObjectError> {
     let mut numbers = [0i64; 6];
     for (slot, value) in numbers.iter_mut().zip([
         &arguments[0],
@@ -398,107 +355,87 @@ extern "C" fn layer_clip_alpha_rect(
         &arguments[5],
         &arguments[6],
     ]) {
-        match integer_value(value) {
-            Ok(value) => *slot = coordinate(value),
-            Err(error) => return fail(out_error, &error),
-        }
+        *slot = coordinate(integer_value(value)?);
     }
-    let [dest_left, dest_top, source_left, source_top, width, height] = numbers;
+    Ok(numbers)
+}
+
+/// `Layer.clipAlphaRect(dleft, dtop, src, sleft, stop, swidth, sheight,
+/// clear)`.
+pub(super) fn clip_alpha_rect_member(
+    engine: *mut c_void,
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
+    if arguments.len() < 7 {
+        return Err(engine_error("Invalid argument count"));
+    }
+    let source = layer_argument(resolved.engine(), &arguments[2], MUST_BE_SRC)?;
+    let clear = match optional_argument(arguments, 7) {
+        Some(value) => byte_option(integer_value(value)?),
+        None => None,
+    };
+    let [dest_left, dest_top, source_left, source_top, width, height] = rect_numbers(arguments)?;
     if width <= 0 || height <= 0 {
-        return fail(out_error, "Invalid argument");
+        return Err(engine_error("Invalid argument"));
     }
-    let result = scene_mut(&ctx).and_then(|scene| {
-        clip_alpha_rect(
-            scene,
-            id,
-            source,
-            RectArgs {
-                dest_left,
-                dest_top,
-                source_left,
-                source_top,
-                width,
-                height,
-            },
-            clear,
-        )
-    });
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    clip_alpha_rect(
+        scene,
+        layer_id,
+        source,
+        RectArgs {
+            dest_left,
+            dest_top,
+            source_left,
+            source_top,
+            width,
+            height,
+        },
+        clear,
+    )
+    .map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.overwrapRect(dleft, dtop, src, sleft, stop, swidth, sheight,
 /// threshold)`.
-extern "C" fn layer_overwrap_rect(
+pub(super) fn overwrap_rect_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_DEST) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let arguments = callback_args(argv, argc);
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bound(engine).map_err(engine_error)?;
     if arguments.len() < 7 {
-        return fail(out_error, "Invalid argument count");
+        return Err(engine_error("Invalid argument count"));
     }
-    let source = match layer_argument(resolved.engine(), &arguments[2], MUST_BE_SRC) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
+    let source = layer_argument(resolved.engine(), &arguments[2], MUST_BE_SRC)?;
     // A threshold outside the byte range leaves the default in place; the
     // feature is not switched off by it.
     let threshold = match optional_argument(arguments, 7) {
-        Some(value) => match integer_value(value) {
-            Ok(value) => byte_option(value).unwrap_or(1),
-            Err(error) => return fail(out_error, &error),
-        },
+        Some(value) => byte_option(integer_value(value)?).unwrap_or(1),
         None => 1,
     };
-    let mut numbers = [0i64; 6];
-    for (slot, value) in numbers.iter_mut().zip([
-        &arguments[0],
-        &arguments[1],
-        &arguments[3],
-        &arguments[4],
-        &arguments[5],
-        &arguments[6],
-    ]) {
-        match integer_value(value) {
-            Ok(value) => *slot = coordinate(value),
-            Err(error) => return fail(out_error, &error),
-        }
-    }
-    let [dest_left, dest_top, source_left, source_top, width, height] = numbers;
+    let [dest_left, dest_top, source_left, source_top, width, height] = rect_numbers(arguments)?;
     if width <= 0 || height <= 0 {
-        return fail(out_error, "Invalid argument");
+        return Err(engine_error("Invalid argument"));
     }
-    let result = scene_mut(&ctx).and_then(|scene| {
-        overwrap_rect(
-            scene,
-            id,
-            source,
-            RectArgs {
-                dest_left,
-                dest_top,
-                source_left,
-                source_top,
-                width,
-                height,
-            },
-            threshold,
-        )
-    });
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    overwrap_rect(
+        scene,
+        layer_id,
+        source,
+        RectArgs {
+            dest_left,
+            dest_top,
+            source_left,
+            source_top,
+            width,
+            height,
+        },
+        threshold,
+    )
+    .map_err(engine_error)?;
+    Ok(Variant::Void)
 }

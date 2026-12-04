@@ -1,51 +1,53 @@
-//! `text_render` plugin — full port of the reference `TextRenderBase` class.
+//! `text_render` plugin — the `TextRenderBase` text-layout class.
 //!
-//! Behavioural reference: `reference/cpp/plugins/TextRender.cpp`. The plugin
-//! provides the KAG text-layout engine `TextRenderBase`: it parses the KAG
-//! text markup (`%f`, `%b`, `\n`, `#rrggbb;`, …) into positioned
+//! The plugin provides the KAG text-layout engine `TextRenderBase`: it parses
+//! the KAG text markup (`%f`, `%b`, `\n`, `#rrggbb;`, …) into positioned
 //! [`CharacterInfo`]s, tracks the render box and the per-instance style, and
-//! exposes the reference's full method/property surface.
+//! exposes the plugin's full method/property surface.
 //!
 //! # L2 composition
 //!
-//! The reference asks the process-wide [`FontRasterizer`] for per-character
-//! extents and the ascent. Compat has one rasterizer and no font enumeration,
-//! so the metrics come from the L2 `engine_api::TextEngine` (cosmic-text
-//! shaping) and a face is loaded from the attached `engine_api::Storage` on
-//! first use — the same seam the visual `Font` native uses. The reference's
-//! `"user"` face resolves to the newest font registered in the attached engine
-//! `engine_api::Scene`, which is the compat equivalent of the rasterizer's
-//! currently applied face.
+//! Per-character extents and the ascent come from the L2
+//! `engine_api::TextEngine` (cosmic-text shaping), and a face is loaded from
+//! the attached `engine_api::Storage` on first use — the same seam the visual
+//! `Font` native uses. The `"user"` face resolves to the newest font
+//! registered in the attached engine `engine_api::Scene`, which is the compat
+//! equivalent of the layout engine's currently applied face.
 //!
 //! Every piece of layout state lives in the per-instance payload; the shared
 //! shaping engine and face cache live in
 //! [`CompatServices::state`](crate::CompatServices::state), never in a process
 //! global.
 //!
-//! [`FontRasterizer`]: https://github.com/khronos/kirikiri
+//! One Rust member table supplies the class's methods, properties and
+//! class-named constructor, and every object carries its own layout state in a
+//! payload.
+
 #![allow(unsafe_code)]
 
 mod layout;
 mod metrics;
 mod state;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    TjsValue, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeInstance};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, NativeClass, Tjs2Engine, TjsValue};
 
-use crate::native_util::{
-    args, report_error, set_bool, set_int, set_void, value_as_string, value_ref,
-};
+use crate::native_util::services;
 use crate::natives::construct;
-use crate::natives::system::{resolve, value_as_bool, value_as_i64};
-use crate::{CompatCtx, CompatError};
+use crate::natives::system::{resolve, tjs_string_to_integer, tjs_string_to_real};
+use crate::{CompatCtx, CompatError, CompatServices};
 
 use state::{CharacterInfo, TextRenderOptions, TextRenderState};
 
-/// Per-object `TextRenderBase` payload: the reference's private members.
+/// Per-object `TextRenderBase` payload: the layout state the class's private
+/// members hold.
 pub(super) struct TextRenderInst {
     pub(super) state: TextRenderState,
     pub(super) default: TextRenderState,
@@ -85,33 +87,128 @@ impl Default for TextRenderInst {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle
+// Conversions and values
 // ---------------------------------------------------------------------------
 
-extern "C" fn text_render_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(TextRenderInst::default())) as *mut c_void
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-extern "C" fn text_render_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The VM and the context a bound member runs on.
+struct Bound {
+    host: &'static Tjs2Engine,
+    ctx: CompatCtx,
+}
+
+/// Resolve the installed engine → context binding for a bound member.
+fn bound(engine: *mut c_void, what: &str) -> Result<Bound, ObjectError> {
+    let resolved = resolve(engine).ok_or_else(|| {
+        engine_error(format!(
+            "TextRenderBase.{what}: compat context is not bound"
+        ))
+    })?;
+    let ctx = resolved.ctx();
+    Ok(Bound {
+        host: resolved.engine(),
+        ctx,
+    })
+}
+
+/// The loose string form of an argument: text, integer and real answers their
+/// text, everything else is empty.
+fn loose_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
     }
-    // SAFETY: `instance` came from `text_render_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut TextRenderInst) });
 }
 
-/// `new TextRenderBase()` — the reference constructor takes no arguments.
-extern "C" fn text_render_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
+/// The loose integer form of an argument.
+fn loose_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// The loose boolean form of an argument, with the script `operator bool`:
+/// strings parse their leading number token, `void` and `null` are false and
+/// every other object is true.
+fn loose_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Void => false,
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Object(closure) => closure.object().is_some(),
+        Variant::Octet(_) => true,
+    }
+}
+
+/// The loose real form of an argument.
+fn loose_real(value: &Variant) -> f64 {
+    match value {
+        Variant::Integer(number) => *number as f64,
+        Variant::Real(number) => *number,
+        Variant::String(text) => tjs_string_to_real(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0.0,
+    }
+}
+
+/// Retain an object argument, whether the script handed over an engine object
+/// or a Rust object published through an engine anchor.
+fn retain_object(
+    host: &Tjs2Engine,
+    services: &CompatServices,
+    object: &Rc<dyn Dispatch>,
+    what: &str,
+) -> Result<DetachedValue, ObjectError> {
+    match object.engine_id() {
+        Some(id) => host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("TextRenderBase.{what}: {error}"))),
+        None => retain_host_object(host, object, &services.script_globals())
+            .map_err(|error| engine_error(format!("TextRenderBase.{what}: {error}"))),
+    }
+}
+
+/// The object value a retained handle stands for, in the form the style
+/// reader's argument takes.
+fn object_slot(retained: &DetachedValue) -> tjs::Value {
+    tjs::Value {
+        ty: tjs::VAL_OBJECT,
+        integer: 0,
+        real: 0.0,
+        string: std::ptr::null(),
+        array: std::ptr::null(),
+        array_count: 0,
+        retained: retained.raw_id().as_ptr() as usize,
+    }
+}
+
+/// A retained object as a variant the member call can return.
+fn object_variant(host: &Tjs2Engine, raw: tjs::Tjs2ValueId) -> Result<Variant, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(raw)
+        .map_err(|error| engine_error(format!("TextRenderBase: {error}")))?;
+    let handle = CHandle::new(Rc::new(host.share()), duplicate)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// The empty array `getKeyWait` and the `keyWait` property answer.
+fn empty_array(host: &Tjs2Engine) -> Result<Variant, ObjectError> {
+    let array = construct::array(host).map_err(engine_error)?;
+    object_variant(host, array.raw_id())
 }
 
 // ---------------------------------------------------------------------------
@@ -120,83 +217,40 @@ extern "C" fn text_render_ctor(
 
 /// `render(text, autoIndent, diff, all, same)` → `!overflow`.
 ///
-/// The reference registers `render` with `NCB_METHOD` and ncbind rejects
-/// calls with fewer arguments than the C++ signature has parameters
-/// (`reference/cpp/core/plugin/ncbind.hpp:1178`), so all five arguments are
-/// required.
-extern "C" fn text_render_render(
+/// All five parameters are mandatory: the plugin's binding rejects a call with
+/// fewer arguments than the declared parameters.
+fn render(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "TextRenderBase.render: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 5 {
-        return report_error(out_error, "TextRenderBase.render requires 5 arguments");
+    payload: &mut TextRenderInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "render")?;
+    if arguments.len() < 5 {
+        return Err(engine_error("TextRenderBase.render requires 5 arguments"));
     }
-    let text = a.first().map(value_as_string).unwrap_or_default();
-    let service = match crate::resource::text_service(&ctx) {
-        Ok(service) => service,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    match inst.render(&ctx, service, &text) {
-        Ok(result) => {
-            set_bool(out, result);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let text = arguments.first().map(loose_string).unwrap_or_default();
+    let ctx = resolved.ctx;
+    let service = crate::resource::text_service(&ctx).map_err(engine_error)?;
+    let answer = payload.render(&ctx, service, &text).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(answer)))
 }
 
 /// `setRenderSize(width, height)` — set the render box and clear.
-///
-/// Both parameters are mandatory in the reference
-/// (`reference/cpp/core/plugin/ncbind.hpp:1178`).
-extern "C" fn text_render_set_render_size(
+fn set_render_size(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(
-            out_error,
-            "TextRenderBase.setRenderSize: compat context is not bound",
-        );
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 2 {
-        return report_error(
-            out_error,
+    payload: &mut TextRenderInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    bound(engine, "setRenderSize")?;
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "TextRenderBase.setRenderSize requires 2 arguments",
-        );
+        ));
     }
-    let width = a.first().map(value_as_i64).unwrap_or(0) as i32;
-    let height = a.get(1).map(value_as_i64).unwrap_or(0) as i32;
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    inst.box_width = width;
-    inst.box_height = height;
-    inst.clear();
-    set_void(out);
-    0
+    payload.box_width = loose_integer(&arguments[0]) as i32;
+    payload.box_height = loose_integer(&arguments[1]) as i32;
+    payload.clear();
+    Ok(Variant::Void)
 }
 
 /// `setDefault(dictionary)` — replace the default style.
@@ -205,1012 +259,545 @@ extern "C" fn text_render_set_render_size(
 /// `textrender.dll` uses (`color`, `fontsize`, `linespacing`, ...) and under
 /// the camel-case ones the class properties use (`chColor`, `fontSize`,
 /// `lineSpacing`, ...).
-extern "C" fn text_render_set_default(
+fn set_default(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "TextRenderBase.setDefault: compat context is not bound",
-        );
+    payload: &mut TextRenderInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "setDefault")?;
+    let Some(value) = arguments.first() else {
+        return Err(engine_error(
+            "TextRenderBase.setDefault requires 1 argument",
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let a = unsafe { args(argv, argc) };
-    let Some(value) = a.first() else {
-        return report_error(out_error, "TextRenderBase.setDefault requires 1 argument");
+    let host = resolved.host;
+    // A value that is not an object (or is `null`) names no style, and reading
+    // a style from no dictionary leaves the default untouched.
+    let Variant::Object(closure) = value else {
+        return Ok(Variant::Void);
     };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    match inst.default.deserialize(resolved.engine(), value) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let Some(object) = closure.object() else {
+        return Ok(Variant::Void);
+    };
+    let ctx = resolved.ctx;
+    let retained = retain_object(host, services(&ctx), object, "setDefault")?;
+    payload
+        .default
+        .deserialize(host, &object_slot(&retained))
+        .map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-/// `setOption(options)` — the reference `TextRenderOptions::deserialize` is a
-/// no-op, so the argument is accepted and discarded; ncbind still requires
-/// it (`reference/cpp/core/plugin/ncbind.hpp:1178`).
-extern "C" fn text_render_set_option(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "TextRenderBase.setOption requires 1 argument");
+/// `setOption(options)` — the option reader is a no-op, so the argument is
+/// accepted and discarded; the binding still requires it.
+fn set_option(arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("TextRenderBase.setOption requires 1 argument"));
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-/// `getCharacters(start, end)` — the positioned characters as a TJS Array.
-extern "C" fn text_render_get_characters(
+/// `getCharacters(start, end)` — the positioned characters as an array.
+fn get_characters(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "TextRenderBase.getCharacters: compat context is not bound",
-        );
-    };
-    let host = resolved.engine();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 2 {
-        return report_error(
-            out_error,
+    payload: &TextRenderInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getCharacters")?;
+    let host = resolved.host;
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "TextRenderBase.getCharacters requires 2 arguments",
-        );
+        ));
     }
-    let start = a.first().map(value_as_i64).unwrap_or(0) as i32;
-    let end = a.get(1).map(value_as_i64).unwrap_or(0) as i32;
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const TextRenderInst) };
-
-    let array = match construct::array(host) {
-        Ok(array) => array,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The reference only populates the array for `end < start` or `(0, 0)`.
+    let start = loose_integer(&arguments[0]) as i32;
+    let end = loose_integer(&arguments[1]) as i32;
+    let array = construct::array(host).map_err(engine_error)?;
+    // The array is populated for `end < start` or `(0, 0)` only.
     if end < start || (start == 0 && end == 0) {
-        for (index, character) in inst.characters.iter().enumerate() {
-            let dict = match character.serialize(host) {
-                Ok(dict) => dict,
-                Err(error) => return report_error(out_error, &error),
-            };
-            let dict_id = dict.raw_id().as_ptr() as u64;
-            // The retention is consumed by `set_member`; forget the RAII
-            // wrapper so it is not released a second time.
+        for (index, character) in payload.characters.iter().enumerate() {
+            let dict = character.serialize(host).map_err(engine_error)?;
+            let id = dict.raw_id().as_ptr() as u64;
+            // The retention is consumed by the write; forget the RAII wrapper
+            // so it is not released a second time.
             std::mem::forget(dict);
-            if let Err(error) = host.set_member(
-                array.raw_id(),
-                &index.to_string(),
-                &TjsValue::Retained(dict_id),
-            ) {
-                return report_error(out_error, &format!("TextRenderBase.getCharacters: {error}"));
-            }
+            host.set_member(array.raw_id(), &index.to_string(), &TjsValue::Retained(id))
+                .map_err(|error| engine_error(format!("TextRenderBase.getCharacters: {error}")))?;
         }
     }
-    set_retained_out(out, array);
-    0
-}
-
-/// `clear()` — reset the characters and the style to the default.
-extern "C" fn text_render_clear(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    unsafe { &mut *(instance as *mut TextRenderInst) }.clear();
-    set_void(out);
-    0
+    object_variant(host, array.raw_id())
 }
 
 /// `done()` — flush the pending character buffer.
-extern "C" fn text_render_done(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "TextRenderBase.done: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    let service = match crate::resource::text_service(&ctx) {
-        Ok(service) => service,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    match inst.flush(&ctx, service, false) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn done(engine: *mut c_void, payload: &mut TextRenderInst) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "done")?;
+    let ctx = resolved.ctx;
+    let service = crate::resource::text_service(&ctx).map_err(engine_error)?;
+    payload.flush(&ctx, service, false).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `newline()` — break the line: the pending characters are flushed and the
 /// next line starts below the current one.
-extern "C" fn text_render_newline(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "TextRenderBase.newline: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    let service = match crate::resource::text_service(&ctx) {
-        Ok(service) => service,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    match inst.break_line(&ctx, service) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn newline(engine: *mut c_void, payload: &mut TextRenderInst) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "newline")?;
+    let ctx = resolved.ctx;
+    let service = crate::resource::text_service(&ctx).map_err(engine_error)?;
+    payload.break_line(&ctx, service).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-/// `resetFont()` — restore the default style.
-extern "C" fn text_render_reset_font(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    unsafe { &mut *(instance as *mut TextRenderInst) }.reset_font();
-    set_void(out);
-    0
+/// `getKeyWait()` — the plugin answers an empty array.
+fn get_key_wait(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getKeyWait")?;
+    empty_array(resolved.host)
 }
 
-/// `resetStyle()` — restore the default style.
-extern "C" fn text_render_reset_style(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    unsafe { &mut *(instance as *mut TextRenderInst) }.reset_style();
-    set_void(out);
-    0
-}
-
-/// `getKeyWait()` — the reference returns an empty array.
-extern "C" fn text_render_get_key_wait(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    empty_array_out(engine, out, out_error)
-}
-
-/// `calcShowCount()` — the number of positioned characters.
-extern "C" fn text_render_calc_show_count(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const TextRenderInst) };
-    set_int(out, inst.characters.len() as i64);
-    0
-}
-
-/// The shared body of `getKeyWait()` and the `keyWait` property getter.
-fn empty_array_out(engine: *mut c_void, out: *mut Value, out_error: *mut *mut c_char) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "TextRenderBase.getKeyWait: compat context is not bound",
-        );
-    };
-    match construct::array(resolved.engine()) {
-        Ok(array) => {
-            set_retained_out(out, array);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+/// A property write the class refuses, with the text a script reads.
+fn write_refused(
+    message: &'static str,
+) -> impl Fn(&mut TextRenderInst, &Variant) -> Result<Variant, ObjectError> {
+    move |_payload, _value| Err(engine_error(message))
 }
 
 // ---------------------------------------------------------------------------
-// Property accessor macros
+// Member helpers
 // ---------------------------------------------------------------------------
 
-macro_rules! int_prop {
-    ($get:ident, $set:ident, $g:expr, $s:expr) => {
-        extern "C" fn $get(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload for the call.
-            let inst = unsafe { &*(instance as *const TextRenderInst) };
-            set_int(out, i64::from($g(inst)));
-            0
-        }
-
-        extern "C" fn $set(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload and `value` is the
-            // setter argument, both valid for the call.
-            let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-            $s(inst, value_as_i64(value_ref(value)));
-            0
-        }
-    };
+/// An integer property backed by one payload field.
+fn int_property(get: fn(&TextRenderInst) -> i32, set: fn(&mut TextRenderInst, i32)) -> MemberFn {
+    native_seam::property::<TextRenderInst>(
+        move |payload| Ok(Variant::Integer(i64::from(get(payload)))),
+        Some(move |payload: &mut TextRenderInst, value: &Variant| {
+            set(payload, loose_integer(value) as i32);
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-macro_rules! bool_prop {
-    ($get:ident, $set:ident, $g:expr, $s:expr) => {
-        extern "C" fn $get(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload for the call.
-            let inst = unsafe { &*(instance as *const TextRenderInst) };
-            set_bool(out, $g(inst));
-            0
-        }
-
-        extern "C" fn $set(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload and `value` is the
-            // setter argument, both valid for the call.
-            let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-            $s(inst, value_as_bool(value_ref(value)));
-            0
-        }
-    };
+/// A boolean property backed by one payload field.
+fn bool_property(get: fn(&TextRenderInst) -> bool, set: fn(&mut TextRenderInst, bool)) -> MemberFn {
+    native_seam::property::<TextRenderInst>(
+        move |payload| Ok(Variant::Integer(i64::from(get(payload)))),
+        Some(move |payload: &mut TextRenderInst, value: &Variant| {
+            set(payload, loose_bool(value));
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-macro_rules! real_prop {
-    ($get:ident, $set:ident, $g:expr, $s:expr) => {
-        extern "C" fn $get(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload for the call.
-            let inst = unsafe { &*(instance as *const TextRenderInst) };
-            set_real(out, $g(inst));
-            0
-        }
-
-        extern "C" fn $set(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload and `value` is the
-            // setter argument, both valid for the call.
-            let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-            $s(inst, value_as_f64(value_ref(value)));
-            0
-        }
-    };
+/// A real property backed by one payload field.
+fn real_property(get: fn(&TextRenderInst) -> f64, set: fn(&mut TextRenderInst, f64)) -> MemberFn {
+    native_seam::property::<TextRenderInst>(
+        move |payload| Ok(Variant::Real(get(payload))),
+        Some(move |payload: &mut TextRenderInst, value: &Variant| {
+            set(payload, loose_real(value));
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-macro_rules! string_prop {
-    ($get:ident, $set:ident, $g:expr, $s:expr) => {
-        extern "C" fn $get(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            let Some(resolved) = resolve(engine) else {
-                return report_error(out_error, "TextRenderBase: compat context is not bound");
-            };
-            let ctx = resolved.ctx();
-            // SAFETY: `instance` is the live payload for the call.
-            let inst = unsafe { &*(instance as *const TextRenderInst) };
-            crate::natives::system::set_string_out(&ctx, out, &$g(inst));
-            0
-        }
-
-        extern "C" fn $set(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the live payload and `value` is the
-            // setter argument, both valid for the call.
-            let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-            $s(inst, value_as_string(value_ref(value)));
-            0
-        }
-    };
+/// A text property backed by one payload field.
+fn string_property(
+    get: fn(&TextRenderInst) -> String,
+    set: fn(&mut TextRenderInst, String),
+) -> MemberFn {
+    native_seam::property::<TextRenderInst>(
+        move |payload| Ok(Variant::String(TjsString::from(get(payload)))),
+        Some(move |payload: &mut TextRenderInst, value: &Variant| {
+            set(payload, loose_string(value));
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-// --- style / state properties ---------------------------------------------
-
-bool_prop!(
-    prop_vertical_get,
-    prop_vertical_set,
-    |inst: &TextRenderInst| inst.vertical,
-    |inst: &mut TextRenderInst, v: bool| inst.vertical = v
-);
-bool_prop!(
-    prop_bold_get,
-    prop_bold_set,
-    |inst: &TextRenderInst| inst.state.bold,
-    |inst: &mut TextRenderInst, v: bool| inst.state.bold = v
-);
-bool_prop!(
-    prop_italic_get,
-    prop_italic_set,
-    |inst: &TextRenderInst| inst.state.italic,
-    |inst: &mut TextRenderInst, v: bool| inst.state.italic = v
-);
-string_prop!(
-    prop_face_get,
-    prop_face_set,
-    |inst: &TextRenderInst| inst.state.face.clone(),
-    |inst: &mut TextRenderInst, v: String| inst.state.face = v
-);
-int_prop!(
-    prop_font_size_get,
-    prop_font_size_set,
-    |inst: &TextRenderInst| inst.state.font_size,
-    |inst: &mut TextRenderInst, v: i64| inst.state.font_size = v as i32
-);
-real_prop!(
-    prop_font_scale_get,
-    prop_font_scale_set,
-    |inst: &TextRenderInst| inst.state.font_scale,
-    |inst: &mut TextRenderInst, v: f64| inst.state.font_scale = v
-);
-int_prop!(
-    prop_ch_color_get,
-    prop_ch_color_set,
-    |inst: &TextRenderInst| inst.state.ch_color as i32,
-    |inst: &mut TextRenderInst, v: i64| inst.state.ch_color = v as u32
-);
-int_prop!(
-    prop_ruby_size_get,
-    prop_ruby_size_set,
-    |inst: &TextRenderInst| inst.state.ruby_size,
-    |inst: &mut TextRenderInst, v: i64| inst.state.ruby_size = v as i32
-);
-int_prop!(
-    prop_ruby_offset_get,
-    prop_ruby_offset_set,
-    |inst: &TextRenderInst| inst.state.ruby_offset,
-    |inst: &mut TextRenderInst, v: i64| inst.state.ruby_offset = v as i32
-);
-bool_prop!(
-    prop_shadow_get,
-    prop_shadow_set,
-    |inst: &TextRenderInst| inst.state.shadow,
-    |inst: &mut TextRenderInst, v: bool| inst.state.shadow = v
-);
-bool_prop!(
-    prop_edge_get,
-    prop_edge_set,
-    |inst: &TextRenderInst| inst.state.edge,
-    |inst: &mut TextRenderInst, v: bool| inst.state.edge = v
-);
-int_prop!(
-    prop_line_spacing_get,
-    prop_line_spacing_set,
-    |inst: &TextRenderInst| inst.state.line_spacing,
-    |inst: &mut TextRenderInst, v: i64| inst.state.line_spacing = v as i32
-);
-int_prop!(
-    prop_pitch_get,
-    prop_pitch_set,
-    |inst: &TextRenderInst| inst.state.pitch,
-    |inst: &mut TextRenderInst, v: i64| inst.state.pitch = v as i32
-);
-int_prop!(
-    prop_line_size_get,
-    prop_line_size_set,
-    |inst: &TextRenderInst| inst.state.line_size,
-    |inst: &mut TextRenderInst, v: i64| inst.state.line_size = v as i32
-);
-
-// --- render state properties ----------------------------------------------
-
-bool_prop!(
-    prop_render_over_get,
-    prop_render_over_set,
-    |inst: &TextRenderInst| inst.state.render_over,
-    |inst: &mut TextRenderInst, v: bool| inst.state.render_over = v
-);
-int_prop!(
-    prop_render_delay_get,
-    prop_render_delay_set,
-    |inst: &TextRenderInst| inst.state.render_delay,
-    |inst: &mut TextRenderInst, v: i64| inst.state.render_delay = v as i32
-);
-int_prop!(
-    prop_render_left_get,
-    prop_render_left_set,
-    |inst: &TextRenderInst| inst.x,
-    |inst: &mut TextRenderInst, v: i64| inst.x = v as i32
-);
-int_prop!(
-    prop_render_top_get,
-    prop_render_top_set,
-    |inst: &TextRenderInst| inst.y,
-    |inst: &mut TextRenderInst, v: i64| inst.y = v as i32
-);
-string_prop!(
-    prop_render_text_get,
-    prop_render_text_set,
-    |inst: &TextRenderInst| inst.state.render_text.clone(),
-    |inst: &mut TextRenderInst, v: String| inst.state.render_text = v
-);
-
-/// `renderRight` (get) — `x + boxWidth`.
-extern "C" fn prop_render_right_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const TextRenderInst) };
-    set_int(out, i64::from(inst.x.wrapping_add(inst.box_width)));
-    0
+/// The one class object and member table this class publishes.
+fn text_render_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "render",
+            native_seam::instance(move |payload: &mut TextRenderInst, arguments, _objthis| {
+                render(engine, payload, arguments)
+            }),
+        ),
+        (
+            "setRenderSize",
+            native_seam::instance(move |payload: &mut TextRenderInst, arguments, _objthis| {
+                set_render_size(engine, payload, arguments)
+            }),
+        ),
+        (
+            "setDefault",
+            native_seam::instance(move |payload: &mut TextRenderInst, arguments, _objthis| {
+                set_default(engine, payload, arguments)
+            }),
+        ),
+        (
+            "setOption",
+            native_seam::instance(move |_payload: &mut TextRenderInst, arguments, _objthis| {
+                set_option(arguments)
+            }),
+        ),
+        (
+            "getCharacters",
+            native_seam::instance(move |payload: &mut TextRenderInst, arguments, _objthis| {
+                get_characters(engine, payload, arguments)
+            }),
+        ),
+        (
+            "clear",
+            native_seam::instance(|payload: &mut TextRenderInst, _arguments, _objthis| {
+                payload.clear();
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "done",
+            native_seam::instance(move |payload: &mut TextRenderInst, _arguments, _objthis| {
+                done(engine, payload)
+            }),
+        ),
+        (
+            "newline",
+            native_seam::instance(move |payload: &mut TextRenderInst, _arguments, _objthis| {
+                newline(engine, payload)
+            }),
+        ),
+        (
+            "resetFont",
+            native_seam::instance(|payload: &mut TextRenderInst, _arguments, _objthis| {
+                payload.reset_font();
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "resetStyle",
+            native_seam::instance(|payload: &mut TextRenderInst, _arguments, _objthis| {
+                payload.reset_style();
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "getKeyWait",
+            native_seam::instance(move |_payload: &mut TextRenderInst, _arguments, _objthis| {
+                get_key_wait(engine)
+            }),
+        ),
+        (
+            "calcShowCount",
+            native_seam::instance(|payload: &mut TextRenderInst, _arguments, _objthis| {
+                let count = i64::try_from(payload.characters.len()).map_err(|_| {
+                    engine_error("TextRenderBase.calcShowCount: too many characters")
+                })?;
+                Ok(Variant::Integer(count))
+            }),
+        ),
+        (
+            "keyWait",
+            native_seam::property::<TextRenderInst>(
+                move |_payload| empty_array(bound(engine, "getKeyWait")?.host),
+                Some(write_refused("no support setKeyWait")),
+                class_only,
+            ),
+        ),
+        (
+            "renderCount",
+            native_seam::property::<TextRenderInst>(
+                |payload: &TextRenderInst| {
+                    let count = i64::try_from(payload.state.render_text.encode_utf16().count())
+                        .map_err(|_| {
+                            engine_error("TextRenderBase.renderCount: too many characters")
+                        })?;
+                    Ok(Variant::Integer(count))
+                },
+                Some(write_refused("avoid to set renderCount")),
+                class_only,
+            ),
+        ),
+        (
+            "renderOver",
+            bool_property(
+                |payload| payload.state.render_over,
+                |payload, value| payload.state.render_over = value,
+            ),
+        ),
+        (
+            "renderDelay",
+            int_property(
+                |payload| payload.state.render_delay,
+                |payload, value| payload.state.render_delay = value,
+            ),
+        ),
+        (
+            "renderText",
+            string_property(
+                |payload| payload.state.render_text.clone(),
+                |payload, value| payload.state.render_text = value,
+            ),
+        ),
+        (
+            "renderLeft",
+            int_property(|payload| payload.x, |payload, value| payload.x = value),
+        ),
+        (
+            "renderRight",
+            native_seam::property::<TextRenderInst>(
+                |payload: &TextRenderInst| {
+                    Ok(Variant::Integer(i64::from(
+                        payload.x.wrapping_add(payload.box_width),
+                    )))
+                },
+                Some(|payload: &mut TextRenderInst, value: &Variant| {
+                    let right = loose_integer(value) as i32;
+                    payload.box_width = right.wrapping_sub(payload.x);
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "renderTop",
+            int_property(|payload| payload.y, |payload, value| payload.y = value),
+        ),
+        (
+            "renderBottom",
+            native_seam::property::<TextRenderInst>(
+                |payload: &TextRenderInst| {
+                    Ok(Variant::Integer(i64::from(
+                        payload.y.wrapping_add(payload.box_height),
+                    )))
+                },
+                Some(|payload: &mut TextRenderInst, value: &Variant| {
+                    let bottom = loose_integer(value) as i32;
+                    payload.box_height = bottom.wrapping_sub(payload.y);
+                    Ok(Variant::Void)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "vertical",
+            bool_property(
+                |payload| payload.vertical,
+                |payload, value| payload.vertical = value,
+            ),
+        ),
+        (
+            "bold",
+            bool_property(
+                |payload| payload.state.bold,
+                |payload, value| payload.state.bold = value,
+            ),
+        ),
+        (
+            "italic",
+            bool_property(
+                |payload| payload.state.italic,
+                |payload, value| payload.state.italic = value,
+            ),
+        ),
+        (
+            "face",
+            string_property(
+                |payload| payload.state.face.clone(),
+                |payload, value| payload.state.face = value,
+            ),
+        ),
+        (
+            "fontSize",
+            int_property(
+                |payload| payload.state.font_size,
+                |payload, value| payload.state.font_size = value,
+            ),
+        ),
+        (
+            "fontScale",
+            real_property(
+                |payload| payload.state.font_scale,
+                |payload, value| payload.state.font_scale = value,
+            ),
+        ),
+        (
+            "chColor",
+            int_property(
+                |payload| payload.state.ch_color as i32,
+                |payload, value| payload.state.ch_color = value as u32,
+            ),
+        ),
+        (
+            "rubySize",
+            int_property(
+                |payload| payload.state.ruby_size,
+                |payload, value| payload.state.ruby_size = value,
+            ),
+        ),
+        (
+            "rubyOffset",
+            int_property(
+                |payload| payload.state.ruby_offset,
+                |payload, value| payload.state.ruby_offset = value,
+            ),
+        ),
+        (
+            "shadow",
+            bool_property(
+                |payload| payload.state.shadow,
+                |payload, value| payload.state.shadow = value,
+            ),
+        ),
+        (
+            "edge",
+            bool_property(
+                |payload| payload.state.edge,
+                |payload, value| payload.state.edge = value,
+            ),
+        ),
+        (
+            "lineSpacing",
+            int_property(
+                |payload| payload.state.line_spacing,
+                |payload, value| payload.state.line_spacing = value,
+            ),
+        ),
+        (
+            "pitch",
+            int_property(
+                |payload| payload.state.pitch,
+                |payload, value| payload.state.pitch = value,
+            ),
+        ),
+        (
+            "lineSize",
+            int_property(
+                |payload| payload.state.line_size,
+                |payload, value| payload.state.line_size = value,
+            ),
+        ),
+        (
+            "defaultBold",
+            bool_property(
+                |payload| payload.default.bold,
+                |payload, value| payload.default.bold = value,
+            ),
+        ),
+        (
+            "defaultItalic",
+            bool_property(
+                |payload| payload.default.italic,
+                |payload, value| payload.default.italic = value,
+            ),
+        ),
+        (
+            "defaultFace",
+            string_property(
+                |payload| payload.default.face.clone(),
+                |payload, value| payload.default.face = value,
+            ),
+        ),
+        (
+            "defaultFontSize",
+            int_property(
+                |payload| payload.default.font_size,
+                |payload, value| payload.default.font_size = value,
+            ),
+        ),
+        (
+            "defaultFontScale",
+            real_property(
+                |payload| f64::from(payload.default.font_scale as f32),
+                |payload, value| payload.default.font_scale = f64::from(value as f32),
+            ),
+        ),
+        (
+            "defaultChColor",
+            int_property(
+                |payload| payload.default.ch_color as i32,
+                |payload, value| payload.default.ch_color = value as u32,
+            ),
+        ),
+        (
+            "defaultRubySize",
+            int_property(
+                |payload| payload.default.ruby_size,
+                |payload, value| payload.default.ruby_size = value,
+            ),
+        ),
+        (
+            "defaultRubyOffset",
+            int_property(
+                |payload| payload.default.ruby_offset,
+                |payload, value| payload.default.ruby_offset = value,
+            ),
+        ),
+        (
+            "defaultShadow",
+            bool_property(
+                |payload| payload.default.shadow,
+                |payload, value| payload.default.shadow = value,
+            ),
+        ),
+        (
+            "defaultEdge",
+            bool_property(
+                |payload| payload.default.edge,
+                |payload, value| payload.default.edge = value,
+            ),
+        ),
+        (
+            "defaultLineSpacing",
+            int_property(
+                |payload| payload.default.line_spacing,
+                |payload, value| payload.default.line_spacing = value,
+            ),
+        ),
+        (
+            "defaultPitch",
+            int_property(
+                |payload| payload.default.pitch,
+                |payload, value| payload.default.pitch = value,
+            ),
+        ),
+        (
+            "defaultLineSize",
+            int_property(
+                |payload| payload.default.line_size,
+                |payload, value| payload.default.line_size = value,
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "TextRenderBase",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, _arguments| {
+            let instance: Rc<dyn Dispatch> =
+                NativeInstance::new(class, "TextRenderBase", TextRenderInst::default());
+            native_seam::class_named_constructor(class, &instance, |_arguments| {
+                Ok(TextRenderInst::default())
+            })?;
+            Ok(Variant::Object(Closure::bound(instance)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance = NativeInstance::new(class, "TextRenderBase", TextRenderInst::default());
+        let native: Rc<dyn native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
 }
 
-/// `renderRight` (set) — `boxWidth = value - x`.
-extern "C" fn prop_render_right_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload and `value` is the setter
-    // argument, both valid for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    let right = value_as_i64(value_ref(value)) as i32;
-    inst.box_width = right.wrapping_sub(inst.x);
-    0
-}
-
-/// `renderBottom` (get) — `y + boxHeight`.
-extern "C" fn prop_render_bottom_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const TextRenderInst) };
-    set_int(out, i64::from(inst.y.wrapping_add(inst.box_height)));
-    0
-}
-
-/// `renderBottom` (set) — `boxHeight = value - y`.
-extern "C" fn prop_render_bottom_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload and `value` is the setter
-    // argument, both valid for the call.
-    let inst = unsafe { &mut *(instance as *mut TextRenderInst) };
-    let bottom = value_as_i64(value_ref(value)) as i32;
-    inst.box_height = bottom.wrapping_sub(inst.y);
-    0
-}
-
-/// `renderCount` (get) — the number of UTF-16 units in `renderText`.
-extern "C" fn prop_render_count_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &*(instance as *const TextRenderInst) };
-    set_int(out, inst.state.render_text.encode_utf16().count() as i64);
-    0
-}
-
-/// `renderCount` (set) — the reference refuses writes.
-extern "C" fn prop_render_count_set(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    report_error(out_error, "avoid to set renderCount")
-}
-
-/// `keyWait` (get) — an empty array.
-extern "C" fn prop_key_wait_get(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    empty_array_out(engine, out, out_error)
-}
-
-/// `keyWait` (set) — the reference refuses writes.
-extern "C" fn prop_key_wait_set(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    report_error(out_error, "no support setKeyWait")
-}
-
-// --- default style properties ---------------------------------------------
-
-bool_prop!(
-    prop_default_bold_get,
-    prop_default_bold_set,
-    |inst: &TextRenderInst| inst.default.bold,
-    |inst: &mut TextRenderInst, v: bool| inst.default.bold = v
-);
-bool_prop!(
-    prop_default_italic_get,
-    prop_default_italic_set,
-    |inst: &TextRenderInst| inst.default.italic,
-    |inst: &mut TextRenderInst, v: bool| inst.default.italic = v
-);
-string_prop!(
-    prop_default_face_get,
-    prop_default_face_set,
-    |inst: &TextRenderInst| inst.default.face.clone(),
-    |inst: &mut TextRenderInst, v: String| inst.default.face = v
-);
-int_prop!(
-    prop_default_font_size_get,
-    prop_default_font_size_set,
-    |inst: &TextRenderInst| inst.default.font_size,
-    |inst: &mut TextRenderInst, v: i64| inst.default.font_size = v as i32
-);
-real_prop!(
-    prop_default_font_scale_get,
-    prop_default_font_scale_set,
-    |inst: &TextRenderInst| f64::from(inst.default.font_scale as f32),
-    |inst: &mut TextRenderInst, v: f64| inst.default.font_scale = f64::from(v as f32)
-);
-int_prop!(
-    prop_default_ch_color_get,
-    prop_default_ch_color_set,
-    |inst: &TextRenderInst| inst.default.ch_color as i32,
-    |inst: &mut TextRenderInst, v: i64| inst.default.ch_color = v as u32
-);
-int_prop!(
-    prop_default_ruby_size_get,
-    prop_default_ruby_size_set,
-    |inst: &TextRenderInst| inst.default.ruby_size,
-    |inst: &mut TextRenderInst, v: i64| inst.default.ruby_size = v as i32
-);
-int_prop!(
-    prop_default_ruby_offset_get,
-    prop_default_ruby_offset_set,
-    |inst: &TextRenderInst| inst.default.ruby_offset,
-    |inst: &mut TextRenderInst, v: i64| inst.default.ruby_offset = v as i32
-);
-bool_prop!(
-    prop_default_shadow_get,
-    prop_default_shadow_set,
-    |inst: &TextRenderInst| inst.default.shadow,
-    |inst: &mut TextRenderInst, v: bool| inst.default.shadow = v
-);
-bool_prop!(
-    prop_default_edge_get,
-    prop_default_edge_set,
-    |inst: &TextRenderInst| inst.default.edge,
-    |inst: &mut TextRenderInst, v: bool| inst.default.edge = v
-);
-int_prop!(
-    prop_default_line_spacing_get,
-    prop_default_line_spacing_set,
-    |inst: &TextRenderInst| inst.default.line_spacing,
-    |inst: &mut TextRenderInst, v: i64| inst.default.line_spacing = v as i32
-);
-int_prop!(
-    prop_default_pitch_get,
-    prop_default_pitch_set,
-    |inst: &TextRenderInst| inst.default.pitch,
-    |inst: &mut TextRenderInst, v: i64| inst.default.pitch = v as i32
-);
-int_prop!(
-    prop_default_line_size_get,
-    prop_default_line_size_set,
-    |inst: &TextRenderInst| inst.default.line_size,
-    |inst: &mut TextRenderInst, v: i64| inst.default.line_size = v as i32
-);
-
-// ---------------------------------------------------------------------------
-// Value helpers
-// ---------------------------------------------------------------------------
-
-/// Write a real result into `out`.
-fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
-
-/// TJS `AsReal` coercion for a setter argument.
-fn value_as_f64(v: &Value) -> f64 {
-    match v.ty {
-        tjs::VAL_INTEGER => v.integer as f64,
-        tjs::VAL_REAL => v.real,
-        tjs::VAL_STRING => crate::natives::system::tjs_string_to_real(&value_as_string(v)),
-        _ => 0.0,
-    }
-}
-
-/// Write a retained object into `out` as `VAL_RETAINED`; the C++ trampoline
-/// consumes the retention when it copies the result.
-fn set_retained_out(out: *mut Value, object: DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = tjs::VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = std::ptr::null();
-            (*out).array = std::ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = object.raw_id().as_ptr() as usize;
-        }
-    }
-    // The C++ conversion consumes the id; forgetting the wrapper avoids a
-    // redundant (but safe) release.
-    std::mem::forget(object);
-}
-
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
-
-/// Register the `TextRenderBase` native class on the VM.
+/// Register the `TextRenderBase` class through the Rust member-table seam.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "TextRenderBase",
-        create: text_render_create,
-        destroy: text_render_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "TextRenderBase",
-                f: text_render_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "render",
-                f: text_render_render,
-            },
-            NativeInstanceMethodDef {
-                name: "setRenderSize",
-                f: text_render_set_render_size,
-            },
-            NativeInstanceMethodDef {
-                name: "setDefault",
-                f: text_render_set_default,
-            },
-            NativeInstanceMethodDef {
-                name: "setOption",
-                f: text_render_set_option,
-            },
-            NativeInstanceMethodDef {
-                name: "getCharacters",
-                f: text_render_get_characters,
-            },
-            NativeInstanceMethodDef {
-                name: "clear",
-                f: text_render_clear,
-            },
-            NativeInstanceMethodDef {
-                name: "done",
-                f: text_render_done,
-            },
-            NativeInstanceMethodDef {
-                name: "newline",
-                f: text_render_newline,
-            },
-            NativeInstanceMethodDef {
-                name: "resetFont",
-                f: text_render_reset_font,
-            },
-            NativeInstanceMethodDef {
-                name: "resetStyle",
-                f: text_render_reset_style,
-            },
-            NativeInstanceMethodDef {
-                name: "getKeyWait",
-                f: text_render_get_key_wait,
-            },
-            NativeInstanceMethodDef {
-                name: "calcShowCount",
-                f: text_render_calc_show_count,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "keyWait",
-                get: Some(prop_key_wait_get),
-                set: Some(prop_key_wait_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderCount",
-                get: Some(prop_render_count_get),
-                set: Some(prop_render_count_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderOver",
-                get: Some(prop_render_over_get),
-                set: Some(prop_render_over_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderDelay",
-                get: Some(prop_render_delay_get),
-                set: Some(prop_render_delay_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderText",
-                get: Some(prop_render_text_get),
-                set: Some(prop_render_text_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderLeft",
-                get: Some(prop_render_left_get),
-                set: Some(prop_render_left_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderRight",
-                get: Some(prop_render_right_get),
-                set: Some(prop_render_right_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderTop",
-                get: Some(prop_render_top_get),
-                set: Some(prop_render_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "renderBottom",
-                get: Some(prop_render_bottom_get),
-                set: Some(prop_render_bottom_set),
-            },
-            NativeInstancePropertyDef {
-                name: "vertical",
-                get: Some(prop_vertical_get),
-                set: Some(prop_vertical_set),
-            },
-            NativeInstancePropertyDef {
-                name: "bold",
-                get: Some(prop_bold_get),
-                set: Some(prop_bold_set),
-            },
-            NativeInstancePropertyDef {
-                name: "italic",
-                get: Some(prop_italic_get),
-                set: Some(prop_italic_set),
-            },
-            NativeInstancePropertyDef {
-                name: "face",
-                get: Some(prop_face_get),
-                set: Some(prop_face_set),
-            },
-            NativeInstancePropertyDef {
-                name: "fontSize",
-                get: Some(prop_font_size_get),
-                set: Some(prop_font_size_set),
-            },
-            NativeInstancePropertyDef {
-                name: "fontScale",
-                get: Some(prop_font_scale_get),
-                set: Some(prop_font_scale_set),
-            },
-            NativeInstancePropertyDef {
-                name: "chColor",
-                get: Some(prop_ch_color_get),
-                set: Some(prop_ch_color_set),
-            },
-            NativeInstancePropertyDef {
-                name: "rubySize",
-                get: Some(prop_ruby_size_get),
-                set: Some(prop_ruby_size_set),
-            },
-            NativeInstancePropertyDef {
-                name: "rubyOffset",
-                get: Some(prop_ruby_offset_get),
-                set: Some(prop_ruby_offset_set),
-            },
-            NativeInstancePropertyDef {
-                name: "shadow",
-                get: Some(prop_shadow_get),
-                set: Some(prop_shadow_set),
-            },
-            NativeInstancePropertyDef {
-                name: "edge",
-                get: Some(prop_edge_get),
-                set: Some(prop_edge_set),
-            },
-            NativeInstancePropertyDef {
-                name: "lineSpacing",
-                get: Some(prop_line_spacing_get),
-                set: Some(prop_line_spacing_set),
-            },
-            NativeInstancePropertyDef {
-                name: "pitch",
-                get: Some(prop_pitch_get),
-                set: Some(prop_pitch_set),
-            },
-            NativeInstancePropertyDef {
-                name: "lineSize",
-                get: Some(prop_line_size_get),
-                set: Some(prop_line_size_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultBold",
-                get: Some(prop_default_bold_get),
-                set: Some(prop_default_bold_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultItalic",
-                get: Some(prop_default_italic_get),
-                set: Some(prop_default_italic_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultFace",
-                get: Some(prop_default_face_get),
-                set: Some(prop_default_face_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultFontSize",
-                get: Some(prop_default_font_size_get),
-                set: Some(prop_default_font_size_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultFontScale",
-                get: Some(prop_default_font_scale_get),
-                set: Some(prop_default_font_scale_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultChColor",
-                get: Some(prop_default_ch_color_get),
-                set: Some(prop_default_ch_color_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultRubySize",
-                get: Some(prop_default_ruby_size_get),
-                set: Some(prop_default_ruby_size_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultRubyOffset",
-                get: Some(prop_default_ruby_offset_get),
-                set: Some(prop_default_ruby_offset_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultShadow",
-                get: Some(prop_default_shadow_get),
-                set: Some(prop_default_shadow_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultEdge",
-                get: Some(prop_default_edge_get),
-                set: Some(prop_default_edge_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultLineSpacing",
-                get: Some(prop_default_line_spacing_get),
-                set: Some(prop_default_line_spacing_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultPitch",
-                get: Some(prop_default_pitch_get),
-                set: Some(prop_default_pitch_set),
-            },
-            NativeInstancePropertyDef {
-                name: "defaultLineSize",
-                get: Some(prop_default_line_size_get),
-                set: Some(prop_default_line_size_set),
-            },
-        ],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    ctx.register_rust_class(text_render_class(engine.raw() as *mut c_void))
 }
 
 #[cfg(test)]

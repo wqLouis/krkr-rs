@@ -2,7 +2,10 @@
 //!
 //! Compiles the C++ TJS2 scripting VM in this repository directly with a C++
 //! compiler (default: `zig c++`, no cmake), plus the C ABI shim in
-//! `cpp/tjs2_abi.cpp`, and statically links the result into the Rust binary.
+//! `reference/tjs-vm/tjs2_abi.cpp`, and statically links the result into the
+//! Rust binary. The tree is oracle material outside version control: the
+//! production build is Rust, and the C++ is compiled only for the differential
+//! tools.
 //!
 //! Pipeline:
 //!   1. run `zig build` in `../../deps` (fetches fmt/spdlog/boost/oniguruma
@@ -433,10 +436,15 @@ fn main() {
     });
 
     // -- locate the tjs2 sources (the VM's C++ tree) ------------------------
-    let tjs2_dir = manifest_dir.join("cpp/tjs2");
+    //
+    // The tree is oracle material and lives outside the crate, beside the
+    // reference checkout: the production build is the Rust executor, and this
+    // C++ is compiled only for the differential tools that compare against it.
+    let cpp_dir = manifest_dir.join("../../reference/tjs-vm");
+    let tjs2_dir = cpp_dir.join("tjs2");
     if !tjs2_dir.join("tjs.cpp").is_file() {
         fail(&format!(
-            "tjs2 sources not found at {} — the VM's C++ tree belongs in crates/tjs/cpp/tjs2",
+            "tjs2 sources not found at {} — the oracle VM tree belongs in reference/tjs-vm/tjs2",
             tjs2_dir.display()
         ));
     }
@@ -445,7 +453,7 @@ fn main() {
     // to them must rebuild the C++.
     println!(
         "cargo:rerun-if-changed={}",
-        manifest_dir.join("cpp").display()
+        cpp_dir.display()
     );
 
     // -- compile ------------------------------------------------------------
@@ -460,7 +468,7 @@ fn main() {
         // want sanitizer runtime deps in the static archive.
         "-fno-sanitize=undefined".into(),
         format!("-I{}", tjs2_dir.display()),
-        format!("-I{}", manifest_dir.join("cpp").display()),
+        format!("-I{}", cpp_dir.display()),
         format!("-I{}", deps_out.join("include").display()),
         "-DTJS_TEXT_OUT_CRLF".into(),
         "-D__STDC_CONSTANT_MACROS".into(),
@@ -523,16 +531,16 @@ fn main() {
 
     // Collect all sources: the upstream tjs2 tree and our shims.
     let mut sources: Vec<PathBuf> = TJS2_SOURCES.iter().map(|s| tjs2_dir.join(s)).collect();
-    sources.push(manifest_dir.join("cpp/tjs2_abi.cpp"));
-    sources.push(manifest_dir.join("cpp/streams.cpp"));
+    sources.push(cpp_dir.join("tjs2_abi.cpp"));
+    sources.push(cpp_dir.join("streams.cpp"));
     // The hash table's order-list helper: it is only called from the crate's
     // tests, so the linker leaves it out of every other binary.
-    sources.push(manifest_dir.join("cpp/hash_order_test.cpp"));
+    sources.push(cpp_dir.join("hash_order_test.cpp"));
     // The value layer's measurement shim: every entry is called from the
     // crate's ignored bench, so the linker leaves it out of every binary that
     // does not name one. It compiles at the same optimisation level as the
     // tree it times, which is what makes the comparison one at a time.
-    sources.push(manifest_dir.join("cpp/value_bench.cpp"));
+    sources.push(cpp_dir.join("value_bench.cpp"));
 
     let failed = std::sync::Arc::new(AtomicUsize::new(0));
     let lock = std::sync::Arc::new(Mutex::new(()));

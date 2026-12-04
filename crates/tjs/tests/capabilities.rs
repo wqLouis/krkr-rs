@@ -22,9 +22,8 @@
 //!   compatibility surface executes a game's scripts with.
 //! * The structured save forms run through the serializers their script
 //!   members call.
-//! * The text encodings run through `Array.load`, whose stream is the vendored
-//!   text stream — the `FE FE` container and the byte-order mark are decoded
-//!   there.
+//! * The text encodings run through `Array.load` over the installed file host
+//!   — the `FE FE` container and the byte-order mark are decoded there.
 //! * The disassembler runs through the engine's console output: an uncaught
 //!   failure prints the failing block's instructions before it is reported.
 
@@ -33,7 +32,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tjs::vm::runtime::array::ArrayObject;
 use tjs::vm::runtime::bridge::global_members;
@@ -47,6 +46,7 @@ use tjs::vm::runtime::exec::bytecode;
 use tjs::vm::runtime::exec::throw::{Unwind, message_of};
 use tjs::vm::runtime::message::{TJS_DIVIDE_BY_ZERO, default_text};
 use tjs::vm::runtime::object::{Dispatch, MemberFlags};
+use tjs::vm::runtime::stream::{self, FileStreams};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 use tjs::{CompileOptions, LOG_DEBUG, Tjs2Engine};
@@ -562,6 +562,9 @@ fn capability_encodings() {
     engine
         .set_data_dir(dir.to_str().expect("the temporary path is UTF-8"))
         .expect("the data directory is accepted");
+    // The Rust executor reaches a storage through the stream host the
+    // composition root installs; this check is that root for a bare engine.
+    let previous = stream::install(Arc::new(FileStreams::local(dir.clone())));
     let answer_of = |name: &str| {
         let script = format!(
             "var lines = new Array();\n\
@@ -576,6 +579,10 @@ fn capability_encodings() {
     assert_eq!(answer_of("bom.tjs"), "2|first|second");
     assert_eq!(answer_of("container.tjs"), "2|first|second");
 
+    stream::uninstall();
+    if let Some(previous) = previous {
+        stream::install(previous);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

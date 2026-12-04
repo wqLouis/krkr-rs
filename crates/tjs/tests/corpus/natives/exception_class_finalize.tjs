@@ -1,0 +1,5 @@
+// reference/krkr2/cpp/core/tjs2/tjsException.cpp:28-49
+// The class carries the empty finalizer; a construction fills the two values.
+function w(x) { return x; }
+var e = new Exception(w("m"), w("t"));
+out = typeof Exception.finalize + ":" + ("" + Exception.finalize()) + ":" + e.message + ":" + e.trace;

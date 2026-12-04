@@ -4,13 +4,11 @@
 //! the `for`, the `switch`, the `with`, the `try` and the jumps. Each
 //! command opens, fills or closes a nest.
 
-use std::rc::Rc;
-
 use crate::vm::codegen::context::NestKind;
 use crate::vm::codegen::emit::{
     EmitError, GNC_CFLAG_I, RT_CFLAG, RT_NEEDED, SubParam, is_cond_flag,
 };
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::codegen::opcode::{self, vm};
 
 /// Whether the nest at the given place is of the given kind.
@@ -24,9 +22,9 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     /// The condition is emitted, and the jump that leaves the statement
     /// when the condition is false is emitted with it. The result says
     /// whether the jump is taken when the condition is **false**.
-    fn gen_condition(&mut self, node: Option<&Rc<Node>>) -> Result<(bool, i32), EmitError> {
+    fn gen_condition(&mut self, node: Option<NodeRef<'_>>) -> Result<(bool, i32), EmitError> {
         let mut frame = self.context().frame_base;
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         let resaddr =
             self.gen_node_code(&mut frame, node, RT_NEEDED | RT_CFLAG, SubParam::default())?;
         let mut inverted = false;
@@ -60,7 +58,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     /// The code of the condition of a `while` loop.
     pub fn create_while_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         do_while: bool,
     ) -> Result<(), EmitError> {
         let index = self.context().nest_len() - 1;
@@ -121,7 +119,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     }
 
     /// The code of the condition of an `if`.
-    pub fn create_if_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
+    pub fn create_if_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
         let (inverted, node_pos) = self.gen_condition(node)?;
         let index = self.context().nest_len() - 1;
         let size = self.context().code_size();
@@ -184,7 +182,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     }
 
     /// The code of the condition of a `for`.
-    pub fn create_for_expr_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
+    pub fn create_for_expr_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
         let index = self.context().nest_len() - 1;
         let size = self.context().code_size();
         self.context_mut().nest_data_mut(index).loop_start_ip = size;
@@ -207,9 +205,9 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     ///
     /// The expression is held by the loop's nest and made when the loop is
     /// left.
-    pub fn set_for_third_expr_code(&mut self, node: Option<&Rc<Node>>) {
+    pub fn set_for_third_expr_code(&mut self, node: Option<NodeRef<'_>>) {
         let index = self.context().nest_len() - 1;
-        self.context_mut().nest_data_mut(index).post_loop_expr = node.cloned();
+        self.context_mut().nest_data_mut(index).post_loop_expr = node.map(|n| n.freeze());
     }
 
     /// Closes a `for`.
@@ -235,7 +233,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         // the third clause runs before the loop jumps back
         if let Some(expression) = self.context().nest_at(block).post_loop_expr.clone() {
             let mut frame = self.context().frame_base;
-            self.gen_node_code(&mut frame, Some(&expression), 0, SubParam::default())?;
+            self.gen_node_code(&mut frame, Some(expression.root()), 0, SubParam::default())?;
             self.clear_frame(&mut frame, self.context().frame_base);
         }
 
@@ -257,7 +255,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     }
 
     /// Opens a `switch`.
-    pub fn enter_switch_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
+    pub fn enter_switch_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
         self.context_mut().push_nest(NestKind::Switch);
         let index = self.context().nest_len() - 1;
         {
@@ -268,7 +266,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         }
 
         let mut frame = self.context().frame_base;
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         let resaddr = self.gen_node_code(&mut frame, node, RT_NEEDED, SubParam::default())?;
         let frame_base = self.context().frame_base;
         if frame_base != resaddr {
@@ -338,7 +336,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     ///
     /// The `case` and the `default` sit in a block that sits in a block
     /// that sits in the `switch`; the stack must be that shape.
-    pub fn process_case_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
+    pub fn process_case_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
         let nest_size = self.context().nest_len();
         if nest_size < 3 {
             return Err(EmitError::Shape("the 'case' is misplaced".to_string()));
@@ -354,7 +352,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         let switch = nest_size - 3;
         let nest = self.context().nest_at(switch);
         // the node's place is the place the grammar's rule gives it
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         let mut patch3 = -1;
         if !nest.is_first_case {
             patch3 = self.context().code_size();
@@ -373,7 +371,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         match node {
             Some(node) => {
                 let mut frame = self.context().frame_base;
-                let node_pos = node.position;
+                let node_pos = node.position();
                 let resaddr =
                     self.gen_node_code(&mut frame, Some(node), RT_NEEDED, SubParam::default())?;
                 let reference = self.context().nest_at(switch).ref_register;
@@ -413,9 +411,9 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     }
 
     /// Opens a `with`.
-    pub fn enter_with_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
+    pub fn enter_with_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
         let mut frame = self.context().frame_base;
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         let resaddr = self.gen_node_code(&mut frame, node, RT_NEEDED, SubParam::default())?;
         let frame_base = self.context().frame_base;
         if frame_base != resaddr {
@@ -556,8 +554,8 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     }
 
     /// The code of a `return`.
-    pub fn return_from_func(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+    pub fn return_from_func(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         match node {
             None => {
                 self.context_mut().put_code(vm::SRV, node_pos);
@@ -598,8 +596,8 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     }
 
     /// The code of a `throw`.
-    pub fn process_throw_code(&mut self, node: Option<&Rc<Node>>) -> Result<(), EmitError> {
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+    pub fn process_throw_code(&mut self, node: Option<NodeRef<'_>>) -> Result<(), EmitError> {
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         let mut frame = self.context().frame_base;
         let resaddr = self.gen_node_code(&mut frame, node, RT_NEEDED, SubParam::default())?;
         self.context_mut().put_code(vm::THROW, node_pos);
@@ -702,10 +700,10 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     pub fn add_function_decl_arg(
         &mut self,
         name: &str,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), EmitError> {
         self.context_mut().namespace.add(name);
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         if let Some(node) = node {
             let count = self.context().func_decl_arg_count;
             self.context_mut().put_code(vm::CDEQ, node_pos);

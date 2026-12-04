@@ -61,13 +61,14 @@
 //! receiver does not hold has to reach the object behind it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::global::GlobalObject;
 use crate::vm::runtime::message;
+use crate::vm::runtime::natives::registry::NativeRegistry;
 use crate::vm::runtime::number::Number;
 use crate::vm::runtime::object::{CallerFrame, Dispatch, Identified, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
@@ -94,8 +95,11 @@ pub struct GlobalMembers {
     parent: Option<Weak<GlobalMembers>>,
     children: RefCell<HashMap<Tjs2ValueId, SharedGlobals>>,
     host: RefCell<Option<Rc<dyn Dispatch>>>,
-    hosts: RefCell<HashMap<i64, Rc<dyn Dispatch>>>,
-    next_host: Cell<i64>,
+    /// Whether a Rust object has been published into this scope.
+    ///
+    /// Nothing a Rust object published is ever withdrawn, so one crossing is
+    /// all a reader needs to know that the scope may hold such a value.
+    hosted: Cell<bool>,
     /// The engine anchor each Rust object already has in this scope.
     ///
     /// A construction runs the native base class with the new object as its
@@ -113,10 +117,13 @@ pub struct GlobalMembers {
     functions: RefCell<HashMap<PublishedFunctionKey, Rc<DetachedValue>>>,
     /// The receiver each published native function keeps for its Rust context.
     function_receivers: RefCell<HashMap<Tjs2ValueId, Rc<dyn Dispatch>>>,
-    /// The generation an anchor last mirrored, keyed by canonical retained id.
-    mirrored: RefCell<HashMap<Tjs2ValueId, u64>>,
     /// The global object of this scope, once its first script call made it.
     global: RefCell<Option<Rc<GlobalObject>>>,
+    /// The class registry the scope's globals publish.
+    ///
+    /// A class object outlives the compiled global, so a member is published
+    /// onto one through this registry, before any script scope exists.
+    registry: RefCell<Option<Rc<RefCell<NativeRegistry>>>>,
     /// The number of times this scope entered the engine.
     ///
     /// Every entry may have run engine code that wrote a global member, so the
@@ -125,6 +132,14 @@ pub struct GlobalMembers {
     /// shared with every store in the scope and with every handle over one of
     /// its objects, so a handle reads it without reaching the root.
     crossings: Rc<Cell<u64>>,
+    /// The objects a mirror walk is inside, by the runtime id the scope keys
+    /// their anchors on.
+    ///
+    /// A walk over an object graph can reach an object it is already filling,
+    /// and the anchor of that object is the value the cycle names. The set is
+    /// shared with every store in the scope, so a crossing that starts inside
+    /// a walk is part of that walk.
+    mirroring: Rc<RefCell<HashSet<u64>>>,
 }
 
 /// What a refused engine call reports to.
@@ -143,14 +158,6 @@ enum ReceiverId {
     Object(u64),
 }
 
-/// The hidden member an engine anchor carries so a later handle for the same
-/// object finds the Rust object it stands for.
-const HOST_TOKEN: &str = "__krkr_rust_host";
-
-/// The token an anchor made for a native receiver carries until its object
-/// is published on it.
-const NO_HOST: i64 = 0;
-
 impl GlobalMembers {
     /// An empty store with no log sink.
     pub fn new() -> Self {
@@ -159,14 +166,14 @@ impl GlobalMembers {
             parent: None,
             children: RefCell::new(HashMap::new()),
             host: RefCell::new(None),
-            hosts: RefCell::new(HashMap::new()),
-            next_host: Cell::new(1),
+            hosted: Cell::new(false),
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             function_receivers: RefCell::new(HashMap::new()),
-            mirrored: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
+            registry: RefCell::new(None),
             crossings: Rc::new(Cell::new(0)),
+            mirroring: Rc::new(RefCell::new(HashSet::new())),
         }
     }
 
@@ -177,15 +184,29 @@ impl GlobalMembers {
             parent: Some(Rc::downgrade(root)),
             children: RefCell::new(HashMap::new()),
             host: RefCell::new(None),
-            hosts: RefCell::new(HashMap::new()),
-            next_host: Cell::new(1),
+            hosted: Cell::new(false),
             anchors: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             function_receivers: RefCell::new(HashMap::new()),
-            mirrored: RefCell::new(HashMap::new()),
             global: RefCell::new(None),
+            registry: RefCell::new(None),
             crossings: Rc::clone(&root.crossings),
+            mirroring: Rc::clone(&root.mirroring),
         }
+    }
+
+    /// Binds the class registry the scope's globals publish.
+    pub fn attach_registry(&self, registry: Rc<RefCell<NativeRegistry>>) {
+        *self.registry.borrow_mut() = Some(registry);
+    }
+
+    /// The class registry the scope's globals publish, once an engine owns it.
+    pub fn registry(&self) -> Option<Rc<RefCell<NativeRegistry>>> {
+        if let Some(registry) = self.registry.borrow().as_ref() {
+            return Some(Rc::clone(registry));
+        }
+        let parent = self.parent.as_ref().and_then(Weak::upgrade)?;
+        parent.registry()
     }
 
     /// Counts one entry into the engine through an object of this scope.
@@ -220,22 +241,14 @@ impl GlobalMembers {
         *self.host.borrow_mut() = Some(object);
     }
 
-    /// Gives `object` a stable token an engine anchor can carry.
-    fn register_host(&self, object: Rc<dyn Dispatch>) -> i64 {
-        let token = self.next_host.get();
-        self.next_host.set(token.wrapping_add(1));
-        self.hosts.borrow_mut().insert(token, object);
-        token
-    }
-
-    /// The object a token names, while it is live.
-    fn host_by_token(&self, token: i64) -> Option<Rc<dyn Dispatch>> {
-        self.hosts.borrow().get(&token).cloned()
+    /// Records that a Rust object has crossed into this scope.
+    fn mark_hosted(&self) {
+        self.hosted.set(true);
     }
 
     /// Whether a Rust object has crossed into this scope.
-    fn has_hosts(&self) -> bool {
-        !self.hosts.borrow().is_empty()
+    fn has_hosted(&self) -> bool {
+        self.hosted.get()
     }
 
     /// The anchor a Rust object already has in this scope, when it has one.
@@ -246,16 +259,6 @@ impl GlobalMembers {
     /// Remembers the anchor a Rust object published in this scope.
     fn cache_anchor(&self, key: u64, anchor: Rc<DetachedValue>) {
         self.anchors.borrow_mut().insert(key, anchor);
-    }
-
-    /// The generation an anchor last mirrored, when it has one.
-    fn mirrored_generation(&self, id: Tjs2ValueId) -> Option<u64> {
-        self.mirrored.borrow().get(&id).copied()
-    }
-
-    /// Remembers the generation an anchor mirrored.
-    fn set_mirrored_generation(&self, id: Tjs2ValueId, generation: u64) {
-        self.mirrored.borrow_mut().insert(id, generation);
     }
 
     /// The function value a callable Rust object already has, when it has one.
@@ -303,6 +306,39 @@ fn root_of(store: &SharedGlobals) -> SharedGlobals {
             None => return current,
         }
     }
+}
+
+/// One object's place in a mirror walk.
+///
+/// Dropping it leaves the walk, so a refusal on the way out does not leave the
+/// object marked as one the walk is inside.
+struct Mirroring {
+    /// The identities the walk is inside.
+    set: Rc<RefCell<HashSet<u64>>>,
+    /// The identity this entry holds.
+    identity: u64,
+}
+
+impl Drop for Mirroring {
+    fn drop(&mut self) {
+        self.set.borrow_mut().remove(&self.identity);
+    }
+}
+
+/// Enters `identity` in the walk over `root`'s scope, or answers `None` when
+/// the walk is already inside it.
+///
+/// The identity is the one the scope keys the object's anchor on, so the walk
+/// and the anchor table always agree about which object a second crossing
+/// reached: the value the cycle names is the object's own anchor.
+fn enter_mirror(root: &SharedGlobals, identity: u64) -> Option<Mirroring> {
+    if !root.mirroring.borrow_mut().insert(identity) {
+        return None;
+    }
+    Some(Mirroring {
+        set: Rc::clone(&root.mirroring),
+        identity,
+    })
 }
 
 /// The store one object in `root`'s scope has, creating it when this is the
@@ -373,13 +409,17 @@ pub fn global_object(
     value: DetachedValue,
 ) -> Result<Rc<GlobalObject>, ObjectError> {
     let root = root_of(scope);
+    root.attach_registry(engine.shared_registry());
     let existing = root.global.borrow().clone();
     if let Some(global) = existing {
         return Ok(global);
     }
     let store = Rc::new(GlobalMembers::detached_to(&root));
     let fallback = CHandle::with_store(Rc::clone(engine), value, store, &root, false)?;
-    let global = Rc::new(GlobalObject::over(Some(Rc::new(fallback))));
+    let global = Rc::new(GlobalObject::with_registry(
+        engine.shared_registry(),
+        Some(Rc::new(fallback)),
+    ));
     root.global.borrow_mut().replace(Rc::clone(&global));
     Ok(global)
 }
@@ -401,6 +441,12 @@ pub struct CHandle {
     canonical: Tjs2ValueId,
     /// The engine the object belongs to.
     engine: Rc<Tjs2Engine>,
+    /// The scope an answer handle belongs to, kept alive by the answer.
+    ///
+    /// Handles stored inside a scope keep only the weak link above, so the
+    /// scope does not own itself; a handle handed to script code owns its
+    /// scope and can outlive the call that produced it.
+    owned_root: Option<SharedGlobals>,
     /// The class names the interface answered for the object.
     class_names: Rc<RefCell<Vec<TjsString>>>,
     /// Whether the object was usable, from the last interface answer.
@@ -449,7 +495,11 @@ impl CHandle {
     pub fn new(engine: Rc<Tjs2Engine>, value: DetachedValue) -> Result<Self, ObjectError> {
         let globals = Rc::new(GlobalMembers::new());
         let root = Rc::clone(&globals);
-        Self::with_store(engine, value, globals, &root, true)
+        let mut handle = Self::with_store(engine, value, globals, &root, true)?;
+        // This adapter is published to script code, not stored inside its
+        // scope; it outlives the call that made it and keeps that scope alive.
+        handle.owned_root = Some(root);
+        Ok(handle)
     }
 
     /// The global object over `value`, the engine's global object, in
@@ -471,9 +521,13 @@ impl CHandle {
         globals: SharedGlobals,
     ) -> Result<GlobalObject, ObjectError> {
         let root = root_of(&globals);
+        root.attach_registry(engine.shared_registry());
         let store = Rc::new(GlobalMembers::detached_to(&root));
-        let fallback = Self::with_store(engine, value, store, &root, false)?;
-        Ok(GlobalObject::over(Some(Rc::new(fallback))))
+        let fallback = Self::with_store(std::rc::Rc::clone(&engine), value, store, &root, false)?;
+        Ok(GlobalObject::with_registry(
+            engine.shared_registry(),
+            Some(Rc::new(fallback)),
+        ))
     }
 
     /// The adapter over `value`, carrying a non-global object's own members.
@@ -488,7 +542,11 @@ impl CHandle {
         globals: SharedGlobals,
     ) -> Result<Self, ObjectError> {
         let root = root_of(&globals);
-        Self::with_store(engine, value, globals, &root, true)
+        let mut handle = Self::with_store(engine, value, globals, &root, true)?;
+        // A receiver handed to a script context can be held past the call that
+        // made it, so it owns the scope its anchors are keyed in.
+        handle.owned_root = Some(root);
+        Ok(handle)
     }
 
     /// The adapter over `value`, taking the store its object already has in
@@ -516,10 +574,7 @@ impl CHandle {
         anchor: bool,
     ) -> Result<Self, ObjectError> {
         let id = value.raw_id();
-        let names = engine
-            .class_names(id)
-            .map_err(|_| ObjectError::InvalidObject)?;
-        let class_names = names_of(&engine, names)?;
+        let class_names = class_names_of(&engine, id)?;
         let valid = engine
             .is_valid(id)
             .map_err(|_| ObjectError::InvalidObject)?;
@@ -535,30 +590,23 @@ impl CHandle {
         let mut host = globals.host();
         // A native function is a fresh retained id on every read but the same
         // engine object the scope published, so its host is found through the
-        // id the scope already holds. Every other object is found by its store
-        // or by the token an anchor carries.
+        // id the scope already holds. Every other object is found by its store.
         let dictionary = class_names.iter().any(|name| name.eq_str("Dictionary"));
         if host.is_none() && (class_names.is_empty() || (anchor && dictionary)) && canonical != id {
             host = store_for(root, canonical).and_then(|store| store.host());
         }
-        // A retained id names one value, and the same engine object can be
-        // retained under a different id. An anchor carries a token member, so a
-        // handle made from any retention of it finds the same object instead of
-        // an empty dictionary.
-        let token = if host.is_none() && anchor && dictionary {
-            host_token(&engine, id)?
-        } else {
-            None
-        };
-        if let Some(token) = token
-            && let Some(object) = root.host_by_token(token)
-        {
-            host = Some(object);
+        // The store answers for an anchor it published; one VM can run more
+        // than one store root, so the VM's own table answers when this store
+        // did not publish the anchor.
+        if host.is_none() {
+            host = engine.identities().anchor_host(canonical);
         }
-        // An anchor is a mirror even when its Rust object is known: a name the
-        // object does not hold is looked for on the anchor, whose dictionary
-        // members are only the copy the object published.
-        let mirror = token.is_some() || (anchor && dictionary && host.is_some());
+        // An anchor is a mirror even when its Rust object is not known: a name
+        // the object does not hold is looked for on the anchor, whose
+        // dictionary members are only the copy the object published.
+        let mirror = anchor
+            && dictionary
+            && (host.is_some() || engine.identities().is_receiver_anchor(canonical));
         let receiver = root.function_receiver(canonical);
         Ok(Self {
             retained: Rc::new(value),
@@ -567,12 +615,23 @@ impl CHandle {
             class_names: Rc::new(RefCell::new(class_names)),
             valid: Rc::new(Cell::new(valid)),
             root: Rc::downgrade(root),
+            owned_root: None,
             crossings: Rc::clone(&root.crossings),
             host,
             receiver,
             mirror,
             log,
         })
+    }
+
+    /// The id this object answers in its runtime.
+    ///
+    /// The id belongs to the object and not to the handle: every handle that
+    /// names the same object answers it, whichever scope built the handle, and
+    /// the counter it comes from never hands one out twice, so an id never
+    /// comes to name a second object.
+    pub fn identity(&self) -> u64 {
+        self.engine.identities().id(self.canonical)
     }
 
     /// The scope the object belongs to.
@@ -583,7 +642,19 @@ impl CHandle {
     /// outlives the scope it was read in has nowhere to publish a Rust object
     /// and no store keying an anchor to it.
     fn root(&self) -> Result<SharedGlobals, ObjectError> {
-        self.root.upgrade().ok_or(ObjectError::InvalidObject)
+        self.root
+            .upgrade()
+            .or_else(|| self.owned_root.clone())
+            .ok_or(ObjectError::InvalidObject)
+    }
+
+    /// The scope this handle belongs to, for values published through it.
+    ///
+    /// A published value outlives the native call that made it and must keep
+    /// the scope its engine anchors and native functions are keyed in alive.
+    /// An object stored inside the scope keeps only the weak link above.
+    pub fn scope(&self) -> Result<SharedGlobals, ObjectError> {
+        self.root()
     }
 
     /// The anchored Rust object the engine member `name` holds, when it holds
@@ -604,7 +675,7 @@ impl CHandle {
                 return None;
             }
         };
-        if !root.has_hosts() {
+        if !root.has_hosted() {
             return None;
         }
         let shape = match self.engine.member_read_exact(
@@ -893,6 +964,26 @@ fn names_of(engine: &Tjs2Engine, array: DetachedValue) -> Result<Vec<TjsString>,
     Ok(names)
 }
 
+/// The class names of a value, most-derived first.
+///
+/// A Rust-owned value answers the names it carries; an engine object is asked
+/// through the ABI's class-name array. A handle is built from inside a walk
+/// over the object, so building one must not read its own names back through
+/// the member surface: that read is a member read, and a member read can run
+/// the walk again.
+fn class_names_of(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Vec<TjsString>, ObjectError> {
+    if let Some(handle) = crate::handle_from_id(id) {
+        return engine
+            .core()
+            .class_names_handle(handle)
+            .map_err(|_| ObjectError::InvalidObject);
+    }
+    let names = engine
+        .class_names(id)
+        .map_err(|_| ObjectError::InvalidObject)?;
+    names_of(engine, names)
+}
+
 /// The engine value a variant marshals to.
 ///
 /// Scalar kinds cross as themselves; an octet's bytes are copied into the
@@ -949,7 +1040,7 @@ fn object_to_value(
             Some(id) => engine
                 .duplicate_retained(id)
                 .map_err(|_| ObjectError::CallNotServed)?,
-            None => anchor_object(engine, object, globals, &mut Vec::new(), receiver)?,
+            None => anchor_object(engine, object, globals, receiver)?,
         },
     };
     let value = retained_value(&retained);
@@ -1161,7 +1252,7 @@ pub fn retain_host_object(
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
-    anchor_object(engine, object, globals, &mut Vec::new(), None)
+    anchor_object(engine, object, globals, None)
 }
 
 /// The address that names a Rust object in its scope's anchor table.
@@ -1236,21 +1327,20 @@ fn anchor_for_receiver(
     let key = dispatch_key(receiver)?;
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
-        let key_id = canonical_id(engine, id)?;
-        let since = root.mirrored_generation(key_id);
+        let identity = engine.identities().id(canonical_id(engine, id)?);
+        let since = engine.identities().mirrored(identity);
         let generation = mirror_object(
             engine,
             MirrorRun {
                 anchor: id,
                 object: receiver,
                 globals,
-                stack: &mut Vec::new(),
                 preserve_properties: true,
                 since,
                 holder: None,
             },
         )?;
-        root.set_mirrored_generation(key_id, generation);
+        engine.identities().set_mirrored(identity, generation);
         return Ok(id);
     }
     let anchor = engine
@@ -1258,44 +1348,32 @@ fn anchor_for_receiver(
         .map_err(|_| ObjectError::CallNotServed)?;
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
-    write_anchor_token(engine, id, NO_HOST)?;
+    root.mark_hosted();
+    // The anchor is the engine's stand-in for this receiver, so the scope's
+    // store for it names the Rust object. A read of the anchor then asks the
+    // object itself, which is where the class put the members it attached —
+    // the class-named constructor member among them. Without the host the
+    // anchor answers only the class names written below.
+    if let Some(object) = receiver.owned_handle() {
+        child_of(globals, id).set_host(Rc::clone(&object));
+        engine.identities().set_anchor_host(id, object);
+    }
+    engine.identities().record_receiver_anchor(id);
     mirror_class_names(engine, id, receiver)?;
     Ok(id)
-}
-
-/// Writes the hidden token member an anchor made for a native receiver
-/// carries.
-///
-/// The member holds [`NO_HOST`] until the receiver crosses back into the
-/// engine. Anchors published from the Rust object model need no token: their
-/// scope store already names the object behind them.
-fn write_anchor_token(
-    engine: &Tjs2Engine,
-    anchor: Tjs2ValueId,
-    token: i64,
-) -> Result<(), ObjectError> {
-    engine
-        .set_member_with_flags(
-            anchor,
-            HOST_TOKEN,
-            (MemberFlags::HIDDEN | MemberFlags::ENSURE).bits(),
-            &TjsValue::Integer(token),
-        )
-        .map_err(|_| ObjectError::CallNotServed)
 }
 
 /// Publishes `object` behind an engine value in `globals`'s scope.
 ///
 /// A callable object is published as a native function object, so the engine
 /// can call it. Every other object is published behind an engine dictionary
-/// anchor. `stack` carries the objects the enclosing anchors already mirror, so
-/// an object that reaches itself gets an anchor without a second walk of the
-/// same members.
+/// anchor. A walk that is inside this object answers its anchor without a
+/// second walk of the same members, so an object that reaches itself is the
+/// anchor the walk already made.
 fn anchor_object(
     engine: &Tjs2Engine,
     object: &Rc<dyn Dispatch>,
     globals: &SharedGlobals,
-    stack: &mut Vec<u64>,
     receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<DetachedValue, ObjectError> {
     // An object a host did not number gets its identity here, at the seam that
@@ -1310,35 +1388,44 @@ fn anchor_object(
     };
     let root = root_of(globals);
     if is_callable(engine, object)? {
-        return function_object(engine, object, receiver, globals, stack);
+        return function_object(engine, object, receiver, globals);
     }
     let key = object_key(object)?;
     if let Some(anchor) = root.cached_anchor(key) {
         let id = anchor.raw_id();
         let store = child_of(globals, id);
         if store.host().is_none() {
-            root.register_host(Rc::clone(object));
+            root.mark_hosted();
         }
         store.set_host(Rc::clone(object));
+        engine.identities().set_anchor_host(id, Rc::clone(object));
+        // The anchor of an object the walk is inside is the value the cycle
+        // names: it is the object's own engine value, filled as far as the walk
+        // has reached it. Only the frame that owns the walk advances the
+        // generation the next crossing mirrors from.
+        if root.mirroring.borrow().contains(&key) {
+            return engine
+                .duplicate_retained(id)
+                .map_err(|_| ObjectError::CallNotServed);
+        }
         // A native base class attached its members to this anchor, and a
         // property member is a live object there. The Rust object may hold a
         // snapshot of that property's value from construction, and writing it
         // back would replace the property with the value it once answered.
-        let key_id = canonical_id(engine, id)?;
-        let since = root.mirrored_generation(key_id);
+        let identity = engine.identities().id(canonical_id(engine, id)?);
+        let since = engine.identities().mirrored(identity);
         let generation = mirror_object(
             engine,
             MirrorRun {
                 anchor: id,
                 object: object.as_ref(),
                 globals,
-                stack,
                 preserve_properties: true,
                 since,
                 holder: Some(object),
             },
         )?;
-        root.set_mirrored_generation(key_id, generation);
+        engine.identities().set_mirrored(identity, generation);
         return engine
             .duplicate_retained(id)
             .map_err(|_| ObjectError::CallNotServed);
@@ -1348,22 +1435,22 @@ fn anchor_object(
         .map_err(|_| ObjectError::CallNotServed)?;
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
-    root.register_host(Rc::clone(object));
+    root.mark_hosted();
     child_of(globals, id).set_host(Rc::clone(object));
-    let key_id = canonical_id(engine, id)?;
+    engine.identities().set_anchor_host(id, Rc::clone(object));
+    let identity = engine.identities().id(canonical_id(engine, id)?);
     let generation = mirror_object(
         engine,
         MirrorRun {
             anchor: id,
             object: object.as_ref(),
             globals,
-            stack,
             preserve_properties: false,
             since: None,
             holder: Some(object),
         },
     )?;
-    root.set_mirrored_generation(key_id, generation);
+    engine.identities().set_mirrored(identity, generation);
     engine
         .duplicate_retained(id)
         .map_err(|_| ObjectError::CallNotServed)
@@ -1463,7 +1550,6 @@ fn function_object(
     object: &Rc<dyn Dispatch>,
     receiver: Option<&Rc<dyn Dispatch>>,
     globals: &SharedGlobals,
-    stack: &mut Vec<u64>,
 ) -> Result<DetachedValue, ObjectError> {
     let root = root_of(globals);
     let (receiver_key, objthis) = match receiver {
@@ -1475,11 +1561,12 @@ fn function_object(
             None => {
                 let key = ReceiverId::Object(dispatch_key(receiver.as_ref())?);
                 // The receiver's anchor is the one the enclosing mirror is
-                // building: reuse its in-progress set instead of starting a
-                // second walk that mirrors the callable bound back to it. The
-                // receiver itself stays on the Rust side of the bridge, so the
-                // engine value carries no receiver of its own.
-                drop(anchor_object(engine, receiver, globals, stack, None)?);
+                // building, so the crossing finds the walk that is inside it
+                // instead of starting a second walk that mirrors the callable
+                // bound back to it. The receiver itself stays on the Rust side
+                // of the bridge, so the engine value carries no receiver of
+                // its own.
+                drop(anchor_object(engine, receiver, globals, None)?);
                 (Some(key), Tjs2ValueId::null())
             }
         },
@@ -1531,27 +1618,6 @@ fn function_object(
         .map_err(|_| ObjectError::CallNotServed)
 }
 
-/// The Rust object token an engine anchor carries, when it carries one.
-fn host_token(engine: &Tjs2Engine, id: Tjs2ValueId) -> Result<Option<i64>, ObjectError> {
-    let value = match engine.member_ignore_prop(id, HOST_TOKEN) {
-        Ok(value) => value,
-        // An anchor made for a native base call carries no token until the
-        // Rust object crosses back into the engine. A dictionary reports the
-        // absent member as missing, which is exactly that state.
-        Err(error) if crate::is_missing_member(&error) => return Ok(None),
-        Err(_) => return Err(ObjectError::InvalidObject),
-    };
-    match value {
-        TjsValue::Integer(token) => Ok(Some(token)),
-        TjsValue::Void
-        | TjsValue::Real(_)
-        | TjsValue::String(_)
-        | TjsValue::Octet(_)
-        | TjsValue::Object
-        | TjsValue::Retained(_) => Ok(None),
-    }
-}
-
 /// Copies a Rust object's class names and the members it changed onto its
 /// engine anchor, and answers the generation the mirror now holds.
 ///
@@ -1565,7 +1631,6 @@ struct MirrorRun<'a> {
     anchor: Tjs2ValueId,
     object: &'a dyn Dispatch,
     globals: &'a SharedGlobals,
-    stack: &'a mut Vec<u64>,
     /// Keep the anchor's own native properties instead of overwriting them with
     /// the values the Rust object holds.
     preserve_properties: bool,
@@ -1580,16 +1645,14 @@ fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectE
         anchor,
         object,
         globals,
-        stack,
         preserve_properties,
         since,
         holder,
     } = run;
     let identity = object.object_id().ok_or(ObjectError::NoIdentity)?;
-    if stack.contains(&identity) {
+    let Some(_walk) = enter_mirror(&root_of(globals), identity) else {
         return Ok(since.unwrap_or(0));
-    }
-    stack.push(identity);
+    };
     mirror_class_names(engine, anchor, object)?;
     let changed = match since {
         Some(generation) => object.mirror_changes(generation)?,
@@ -1652,17 +1715,8 @@ fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectE
             continue;
         }
         let receiver = mirrored_receiver(engine, &value, holder)?;
-        mirror_member(
-            engine,
-            anchor,
-            &name,
-            &value,
-            globals,
-            stack,
-            receiver.as_ref(),
-        )?;
+        mirror_member(engine, anchor, &name, &value, globals, receiver.as_ref())?;
     }
-    stack.pop();
     Ok(generation)
 }
 
@@ -1685,10 +1739,7 @@ fn mirror_class_names(
         return Ok(());
     }
     let class = names.first().cloned();
-    let present = engine
-        .class_names(anchor)
-        .map_err(|_| ObjectError::CallNotServed)?;
-    let mut present = names_of(engine, present)?;
+    let mut present = class_names_of(engine, anchor)?;
     let mut added = false;
     for name in names {
         if present.contains(&name) {
@@ -1796,7 +1847,6 @@ fn mirror_member(
     name: &TjsString,
     value: &Variant,
     globals: &SharedGlobals,
-    stack: &mut Vec<u64>,
     receiver: Option<&Rc<dyn Dispatch>>,
 ) -> Result<(), ObjectError> {
     let member = name.to_string();
@@ -1815,7 +1865,7 @@ fn mirror_member(
                         .map_err(|_| ObjectError::CallNotServed)?;
                     set_retained_member(engine, anchor, &member, duplicate)
                 } else {
-                    let nested = anchor_object(engine, object, globals, stack, receiver)?;
+                    let nested = anchor_object(engine, object, globals, receiver)?;
                     set_retained_member(engine, anchor, &member, nested)
                 }
             }
@@ -1899,7 +1949,12 @@ impl CHandle {
             // for a member it does not hold.
             match receiver.engine_id() {
                 Some(id) => {
-                    if let Some(host) = child_of(&root, id).host() {
+                    // The store that published the anchor names its object; a
+                    // store of another root of this VM asks the VM's table.
+                    let host = child_of(&root, id)
+                        .host()
+                        .or_else(|| self.engine.identities().anchor_host(id));
+                    if let Some(host) = host {
                         sync_anchor_classes(&self.engine, id, host.as_ref())?;
                         set_anchor_fallback(&self.engine, id, host.as_ref(), &root)?;
                     }
@@ -1961,6 +2016,27 @@ impl CHandle {
 }
 
 impl Dispatch for CHandle {
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        // The base call of a compiled script hands the receiver over as a
+        // borrowed surface; the host needs an owned handle to install its
+        // class-named constructor on it.
+        let handle = Self {
+            retained: Rc::clone(&self.retained),
+            canonical: self.canonical,
+            engine: Rc::clone(&self.engine),
+            owned_root: self.owned_root.clone(),
+            class_names: Rc::clone(&self.class_names),
+            valid: Rc::clone(&self.valid),
+            root: self.root.clone(),
+            crossings: Rc::clone(&self.crossings),
+            host: self.host.clone(),
+            receiver: self.receiver.clone(),
+            mirror: self.mirror,
+            log: self.log.clone(),
+        };
+        Some(Rc::new(handle))
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
@@ -1989,11 +2065,12 @@ impl Dispatch for CHandle {
                 name,
                 value,
                 &root,
-                &mut Vec::new(),
                 receiver.as_ref(),
             )?;
             let generation = host.mirror_generation().unwrap_or(0);
-            root.set_mirrored_generation(self.canonical, generation);
+            self.engine
+                .identities()
+                .set_mirrored(self.identity(), generation);
             return Ok(());
         }
         self.enter()?;
@@ -2092,8 +2169,9 @@ impl Dispatch for CHandle {
                 Err(_) => return Err(ObjectError::CallNotServed),
             }
             let generation = host.mirror_generation().unwrap_or(0);
-            let root = self.root()?;
-            root.set_mirrored_generation(self.canonical, generation);
+            self.engine
+                .identities()
+                .set_mirrored(self.identity(), generation);
             return answer;
         }
         self.enter()?;
@@ -2275,6 +2353,15 @@ impl Dispatch for CHandle {
         objthis: Option<&dyn Dispatch>,
         caller: &mut dyn CallerFrame,
     ) -> Option<Result<Variant, ObjectError>> {
+        if let Err(error) = self.live() {
+            return Some(Err(error));
+        }
+        // A host reaches its caller-dependent entries here: a base call in a
+        // subclass body must reach the host's frame-aware call, not the plain
+        // one, or the receiver it is initializing is lost.
+        if let Some(host) = &self.host {
+            return host.func_call_with_caller(name, argv, objthis, caller);
+        }
         Some(self.func_call_with_needed(name, argv, objthis, caller.result_needed()))
     }
 

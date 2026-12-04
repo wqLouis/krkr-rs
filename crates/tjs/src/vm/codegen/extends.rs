@@ -7,11 +7,9 @@
 //! proxy is never popped, so it is never compared with the Rust side's
 //! own contexts.
 
-use std::rc::Rc;
-
 use crate::vm::codegen::context::ContextType;
 use crate::vm::codegen::emit::{EmitError, RT_NEEDED, SubParam};
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::codegen::opcode::{self, vm};
 
 impl crate::vm::codegen::emit::Emitter<'_> {
@@ -21,10 +19,10 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     /// registration point is set, and before the class's body is made.
     pub fn create_extends_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         hold: bool,
     ) -> Result<(), EmitError> {
-        let node_pos = node.map(|node| node.position).unwrap_or(-1);
+        let node_pos = node.map(|node| node.position()).unwrap_or(-1);
         let mut frame = self.context().frame_base;
         let resaddr = self.gen_node_code(&mut frame, node, RT_NEEDED, SubParam::default())?;
 
@@ -42,8 +40,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
         self.clear_frame(&mut frame, -1);
 
         if hold {
-            let node = node.cloned();
-            self.context_mut().super_class_expr = node;
+            self.context_mut().super_class_expr = node.map(|n| n.freeze());
         }
 
         // the function registration point moves
@@ -56,7 +53,6 @@ impl crate::vm::codegen::emit::Emitter<'_> {
             Some(getter) => getter,
             None => {
                 let name = self.context().name_text().unwrap_or("").to_string();
-                let name: Vec<u16> = name.encode_utf16().collect();
                 let getter = self.push_context(Some(&name), ContextType::SuperClassGetter);
                 // the class holds the proxy: the class makes the proxy once
                 // and keeps it
@@ -75,7 +71,7 @@ impl crate::vm::codegen::emit::Emitter<'_> {
     /// The code of the proxy that reads the super class.
     pub fn create_extends_expr_proxy_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         node_pos: i32,
     ) -> Result<(), EmitError> {
         let size = self.context().code_size();

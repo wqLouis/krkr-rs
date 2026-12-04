@@ -7,15 +7,17 @@
 //! pens stroke. The port keeps that model and rasterizes the supported paint
 //! kinds (solid, hatch, linear gradient, path gradient); a texture brush
 //! raises a typed error instead of silently drawing nothing.
-#![allow(unsafe_code)]
-
-use std::ffi::{c_char, c_int, c_void};
+use std::cell::{RefCell, RefMut};
+use std::rc::{Rc, Weak};
 
 use crate::engine_api::raster::hatch_foreground;
-use tjs::{NativeInstanceBuilder, NativeInstanceMethodDef, Tjs2Engine, TjsValue, Value};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use super::{argb_to_rgba, bound, value_as_f64};
-use crate::native_util::{args, report_error, set_void};
+use super::argb_to_rgba;
+use crate::natives::system::{tjs_string_to_integer, tjs_string_to_real};
 use crate::{CompatCtx, CompatError};
 
 /// One paint description.
@@ -187,87 +189,7 @@ fn path_center(ring: &[((f64, f64), [u8; 4])]) -> (f64, f64) {
     ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)
 }
 
-/// Resolve `value` to a solid ARGB color with the reference `AsInteger`
-/// conversion (`reference/cpp/core/tjs2/tjsVariant.h:862-877`): the C++
-/// `createBrush`/`addPen` cast every non-object colour argument with
-/// `Color((tjs_int)colorOrBrush)` (`reference/cpp/plugins/layerex_draw/
-/// windows/LayerExDraw.cpp:627`, `:784`) — `void` is 0 (fully transparent),
-/// strings go through `TJSStringToInteger` (so `"0xFFFF0000"` is red), and
-/// objects/octets raise a conversion error instead of being silently
-/// zeroed.
-fn argb_value(value: &Value) -> Result<[u8; 4], String> {
-    Ok(argb_to_rgba(crate::natives::system::try_value_as_i64(
-        value,
-    )?))
-}
-
-/// The reference `TJSStringToInteger` (`reference/cpp/core/tjs2/
-/// tjsVariant.cpp:301-307`) applied to a member value: strings are parsed
-/// through the same helper `value_as_i64` uses, other types fall back to
-/// `default`.
-fn member_i64(host: &Tjs2Engine, id: tjs::Tjs2ValueId, name: &str, default: i64) -> i64 {
-    match host.member(id, name) {
-        Ok(TjsValue::Integer(value)) => value,
-        Ok(TjsValue::Real(value)) => value as i64,
-        Ok(TjsValue::String(value)) => {
-            let mut bytes = value.into_bytes();
-            bytes.push(0);
-            let raw = Value {
-                ty: tjs::VAL_STRING,
-                integer: 0,
-                real: 0.0,
-                string: bytes.as_ptr().cast(),
-                array: std::ptr::null(),
-                array_count: 0,
-                retained: 0,
-            };
-            crate::natives::system::value_as_i64(&raw)
-        }
-        _ => default,
-    }
-}
-
-fn member_f64(host: &Tjs2Engine, id: tjs::Tjs2ValueId, name: &str, default: f64) -> f64 {
-    match host.member(id, name) {
-        Ok(TjsValue::Integer(value)) => value as f64,
-        Ok(TjsValue::Real(value)) => value,
-        _ => default,
-    }
-}
-
-/// Read an object member as a list of colours: the ARGB integers the brush
-/// dictionary's `surroundColors` member holds.
-fn read_colors_member(
-    host: &Tjs2Engine,
-    id: tjs::Tjs2ValueId,
-    name: &str,
-) -> Result<Vec<i64>, String> {
-    let array = match host.member(id, name) {
-        Ok(TjsValue::Object) => host
-            .retain_value_detached(&TjsValue::Object)
-            .map_err(|error| format!("LayerEx: {name}: {error}"))?,
-        _ => return Ok(Vec::new()),
-    };
-    let count = match host.member(array.raw_id(), "count") {
-        Ok(TjsValue::Integer(count)) if count >= 0 => count as usize,
-        Ok(TjsValue::Real(count)) if count >= 0.0 => count as usize,
-        _ => return Ok(Vec::new()),
-    };
-    let mut out = Vec::with_capacity(count.min(1 << 16));
-    for index in 0..count {
-        out.push(member_i64(host, array.raw_id(), &index.to_string(), 0));
-    }
-    Ok(out)
-}
-
-/// The gradient line of the reference `LinearGradientBrush(rect, color1,
-/// color2, angle, ...)` form (`reference/cpp/plugins/layerex_draw/windows/
-/// LayerExDraw.cpp:725-731`): a line through the centre of `rect` whose
-/// direction is `angle` degrees clockwise from the +x axis (y-down screen,
-/// the same orientation as the `LinearGradientMode*` mapping), spanning the
-/// projection of the half-rect onto that direction. The CPU rasterizer
-/// interpolates the two colours along this line — an approximation of the
-/// GDI+ brush, not a pixel-exact clone.
+/// The gradient line of a linear-gradient brush's rectangle and angle.
 fn gradient_line(rect: (f64, f64, f64, f64), angle_deg: f64) -> ((f64, f64), (f64, f64)) {
     let (rx, ry, rw, rh) = rect;
     let rad = angle_deg.to_radians();
@@ -280,99 +202,304 @@ fn gradient_line(rect: (f64, f64, f64, f64), angle_deg: f64) -> ((f64, f64), (f6
     )
 }
 
-/// The `angle` member of a linear-gradient brush: `Some` whenever the
-/// reference `info.HasValue(TJS_W("angle"))` check succeeds
-/// (`reference/cpp/plugins/layerex_draw/windows/LayerExDraw.cpp:725`) —
-/// present but non-numeric members read as 0 through `getRealValue`'s
-/// `AsReal` conversion.
-fn member_angle(host: &Tjs2Engine, id: tjs::Tjs2ValueId, name: &str) -> Option<f64> {
-    match host.member(id, name) {
-        Ok(TjsValue::Integer(value)) => Some(value as f64),
-        Ok(TjsValue::Real(value)) => Some(value),
-        Ok(TjsValue::String(value)) => Some(crate::natives::system::tjs_string_to_real(&value)),
-        Ok(_) => Some(0.0),
-        Err(_) => None,
+/// A native failure with the text a script sees.
+pub(super) fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// A class-level write to an instance member has no payload.
+pub(super) fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The `AsReal` conversion: scalar values coerce, objects and octets
+/// raise.
+pub(super) fn strict_real(value: &Variant, what: &str) -> Result<f64, ObjectError> {
+    match value {
+        Variant::Integer(number) => Ok(*number as f64),
+        Variant::Real(number) => Ok(*number),
+        Variant::String(text) => Ok(tjs_string_to_real(&text.to_string())),
+        Variant::Void => Ok(0.0),
+        Variant::Octet(_) | Variant::Object(_) => Err(engine_error(format!(
+            "{what}: the argument is not a number"
+        ))),
     }
 }
 
-/// Parse the `colorOrBrush` argument of `addBrush`/`addPen`.
-///
-/// Reference `createBrush` (`reference/cpp/plugins/layerex_draw/windows/
-/// LayerExDraw.cpp:626-756`): a non-object argument is cast with
-/// `Color((tjs_int)colorOrBrush)` — `void` is 0 (fully transparent),
-/// strings go through `TJSStringToInteger`, octets raise a conversion
-/// error. An object is a brush dictionary; `null` and arrays are objects
-/// without `type`/`color` members, i.e. the dictionary defaults (opaque
-/// white, `:633-638`).
-pub(super) fn parse_paint(engine: *mut c_void, value: &Value, what: &str) -> Result<Paint, String> {
-    match value.ty {
-        tjs::VAL_INTEGER | tjs::VAL_REAL | tjs::VAL_STRING | tjs::VAL_VOID => {
-            Ok(Paint::Solid(argb_value(value)?))
+/// The `AsInteger` conversion: scalar values coerce, objects and octets
+/// raise.
+pub(super) fn strict_integer(value: &Variant, what: &str) -> Result<i64, ObjectError> {
+    match value {
+        Variant::Integer(number) => Ok(*number),
+        Variant::Real(number) => Ok(*number as i64),
+        Variant::String(text) => Ok(tjs_string_to_integer(&text.to_string())),
+        Variant::Void => Ok(0),
+        Variant::Octet(_) | Variant::Object(_) => Err(engine_error(format!(
+            "{what}: the argument is not an integer"
+        ))),
+    }
+}
+
+/// The text form used where a string parameter is taken.
+pub(super) fn loose_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
+    }
+}
+
+/// The object behind an argument, when it is not null.
+pub(super) fn object_arg(value: &Variant) -> Option<Rc<dyn Dispatch>> {
+    let Variant::Object(closure) = value else {
+        return None;
+    };
+    closure.object().cloned()
+}
+
+/// Read one member of an object argument; a member the dictionary has no
+/// value for is absent, as it is for the `get*Value` helpers.
+pub(super) fn member(object: &dyn Dispatch, name: &str) -> Option<Variant> {
+    object
+        .prop_get(&TjsString::from(name), MemberFlags::NONE, None)
+        .ok()
+}
+
+/// Read an integer-valued member, using `default` when it is absent or of
+/// another kind.
+pub(super) fn member_integer(object: &dyn Dispatch, name: &str, default: i64) -> i64 {
+    match member(object, name) {
+        Some(Variant::Integer(number)) => number,
+        Some(Variant::Real(number)) => number as i64,
+        Some(Variant::String(text)) => tjs_string_to_integer(&text.to_string()),
+        _ => default,
+    }
+}
+
+/// Read a real-valued member, using `default` when it is absent or of another
+/// kind.
+fn member_real(object: &dyn Dispatch, name: &str, default: f64) -> f64 {
+    match member(object, name) {
+        Some(Variant::Integer(number)) => number as f64,
+        Some(Variant::Real(number)) => number,
+        _ => default,
+    }
+}
+
+/// A member's numeric conversion for point and rectangle components.
+fn component(value: &Variant, what: &str) -> Result<f64, ObjectError> {
+    match value {
+        Variant::Integer(number) => Ok(*number as f64),
+        Variant::Real(number) => Ok(*number),
+        Variant::String(text) => Ok(tjs_string_to_real(&text.to_string())),
+        _ => Err(engine_error(format!("{what}: a component is not numeric"))),
+    }
+}
+
+/// The declared length of an array argument.
+pub(super) fn array_count(object: &dyn Dispatch) -> Option<i64> {
+    match member(object, "count") {
+        Some(Variant::Integer(count)) if count >= 0 => Some(count),
+        Some(Variant::Real(count)) if count >= 0.0 => Some(count as i64),
+        _ => None,
+    }
+}
+
+/// Read one indexed element of an array argument.
+pub(super) fn array_element(
+    object: &dyn Dispatch,
+    index: i64,
+    what: &str,
+) -> Result<Variant, ObjectError> {
+    match member(object, &index.to_string()) {
+        Some(value) => Ok(value),
+        None => Err(engine_error(format!("{what}: element {index} is missing"))),
+    }
+}
+
+/// A point-shaped argument: an array, an object with `x`/`y`, or the default.
+pub(super) fn point_like(value: &Variant, what: &str) -> Result<(f64, f64), ObjectError> {
+    let Some(object) = object_arg(value) else {
+        return Ok((0.0, 0.0));
+    };
+    if array_count(object.as_ref()).is_some_and(|count| count >= 2) {
+        Ok((
+            component(&array_element(object.as_ref(), 0, what)?, what)?,
+            component(&array_element(object.as_ref(), 1, what)?, what)?,
+        ))
+    } else {
+        let x = member(object.as_ref(), "x")
+            .ok_or_else(|| engine_error(format!("{what}: the object is not a point")))?;
+        let y = member(object.as_ref(), "y")
+            .ok_or_else(|| engine_error(format!("{what}: the object is not a point")))?;
+        Ok((component(&x, what)?, component(&y, what)?))
+    }
+}
+
+/// A rectangle-shaped argument: an array, an object with `x`/`y`/`width`/
+/// `height`, or the default.
+pub(super) fn rect_like(value: &Variant, what: &str) -> Result<(f64, f64, f64, f64), ObjectError> {
+    let Some(object) = object_arg(value) else {
+        return Ok((0.0, 0.0, 0.0, 0.0));
+    };
+    if array_count(object.as_ref()).is_some_and(|count| count >= 4) {
+        let mut values = [0.0f64; 4];
+        for (index, slot) in values.iter_mut().enumerate() {
+            *slot = component(&array_element(object.as_ref(), index as i64, what)?, what)?;
         }
-        // TJS `null` and arrays are `tvtObject`s without `type`/`color`
-        // members: `getIntValue("type", BrushTypeSolidColor)` and
-        // `getIntValue("color", 0xffffffff)` yield the solid-white default
-        // (`reference/cpp/plugins/layerex_draw/windows/LayerExDraw.cpp:633-638`).
-        tjs::VAL_NULL | tjs::VAL_ARRAY => Ok(Paint::Solid([255, 255, 255, 255])),
-        tjs::VAL_OBJECT => {
-            let Ok((host, _ctx)) = bound(engine) else {
-                return Err(format!("{what}: compat context is not bound"));
-            };
-            let object = host
-                .engine()
-                .retain_object_arg(value)
-                .map_err(|error| format!("{what}: {error}"))?;
-            let ty = member_i64(host.engine(), object.raw_id(), "type", 0);
-            match ty {
-                0 => {
-                    let color = member_i64(host.engine(), object.raw_id(), "color", 0xffff_ffff);
-                    Ok(Paint::Solid(argb_to_rgba(color)))
-                }
+        Ok((values[0], values[1], values[2], values[3]))
+    } else {
+        let mut values = [0.0f64; 4];
+        for (index, name) in ["x", "y", "width", "height"].into_iter().enumerate() {
+            let value = member(object.as_ref(), name)
+                .ok_or_else(|| engine_error(format!("{what}: the object is not a rectangle")))?;
+            values[index] = component(&value, what)?;
+        }
+        Ok((values[0], values[1], values[2], values[3]))
+    }
+}
+
+/// Read an array argument as a list of points.
+pub(super) fn points_like(value: &Variant, what: &str) -> Result<Vec<(f64, f64)>, ObjectError> {
+    let Some(object) = object_arg(value) else {
+        return Err(engine_error(format!("{what}: expected a point array")));
+    };
+    let count = array_count(object.as_ref())
+        .ok_or_else(|| engine_error(format!("{what}: the argument is not an array")))?;
+    let mut out = Vec::new();
+    for index in 0..count {
+        let element = array_element(object.as_ref(), index, what)?;
+        out.push(point_like(&element, what)?);
+    }
+    Ok(out)
+}
+
+/// Read an array argument as a list of rectangles.
+pub(super) fn rects_like(
+    value: &Variant,
+    what: &str,
+) -> Result<Vec<(f64, f64, f64, f64)>, ObjectError> {
+    let Some(object) = object_arg(value) else {
+        return Err(engine_error(format!("{what}: expected a rectangle array")));
+    };
+    let count = array_count(object.as_ref())
+        .ok_or_else(|| engine_error(format!("{what}: the argument is not an array")))?;
+    let mut out = Vec::new();
+    for index in 0..count {
+        let element = array_element(object.as_ref(), index, what)?;
+        out.push(rect_like(&element, what)?);
+    }
+    Ok(out)
+}
+
+/// Read an object member as a list of points; an absent member is empty.
+fn points_member(object: &dyn Dispatch, name: &str) -> Result<Vec<(f64, f64)>, ObjectError> {
+    let Some(value) = member(object, name) else {
+        return Ok(Vec::new());
+    };
+    let Some(array) = object_arg(&value) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let Some(count) = array_count(array.as_ref()) else {
+        return Ok(out);
+    };
+    for index in 0..count {
+        let element = array_element(array.as_ref(), index, name)?;
+        if object_arg(&element).is_none() {
+            return Err(engine_error(format!(
+                "{name} element {index} is not a point"
+            )));
+        }
+        out.push(point_like(&element, name)?);
+    }
+    Ok(out)
+}
+
+/// Read an array member as a list of integers; an absent member is empty.
+fn integers_member(object: &dyn Dispatch, name: &str) -> Result<Vec<i64>, ObjectError> {
+    let Some(value) = member(object, name) else {
+        return Ok(Vec::new());
+    };
+    let Some(array) = object_arg(&value) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let Some(count) = array_count(array.as_ref()) else {
+        return Ok(out);
+    };
+    for index in 0..count {
+        let element = array_element(array.as_ref(), index, name)?;
+        out.push(match element {
+            Variant::Integer(number) => number,
+            Variant::Real(number) => number as i64,
+            Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+            _ => 0,
+        });
+    }
+    Ok(out)
+}
+
+/// A brush member's number conversion: a present non-numeric member reads as
+/// zero.
+fn loose_member_real(object: &dyn Dispatch, name: &str) -> Option<f64> {
+    match member(object, name) {
+        Some(Variant::Integer(number)) => Some(number as f64),
+        Some(Variant::Real(number)) => Some(number),
+        Some(Variant::String(text)) => Some(tjs_string_to_real(&text.to_string())),
+        Some(_) => Some(0.0),
+        None => None,
+    }
+}
+
+/// Resolve a colour or brush description to one paint.
+pub(super) fn parse_paint(value: &Variant, what: &str) -> Result<Paint, ObjectError> {
+    match value {
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Void => {
+            Ok(Paint::Solid(argb_to_rgba(strict_integer(value, what)?)))
+        }
+        Variant::Object(closure) if closure.is_null() => Ok(Paint::Solid([255, 255, 255, 255])),
+        Variant::Object(closure) => {
+            let object = closure
+                .object()
+                .ok_or_else(|| engine_error(format!("{what}: the brush is not an object")))?;
+            match member_integer(object.as_ref(), "type", 0) {
+                0 => Ok(Paint::Solid(argb_to_rgba(member_integer(
+                    object.as_ref(),
+                    "color",
+                    0xffff_ffff,
+                )))),
                 1 => Ok(Paint::Hatch {
-                    style: member_i64(host.engine(), object.raw_id(), "hatchStyle", 0) as i32,
-                    fore: argb_to_rgba(member_i64(
-                        host.engine(),
-                        object.raw_id(),
-                        "foreColor",
-                        0xffff_ffff,
-                    )),
-                    back: argb_to_rgba(member_i64(
-                        host.engine(),
-                        object.raw_id(),
-                        "backColor",
-                        0xff00_0000,
-                    )),
+                    style: member_integer(object.as_ref(), "hatchStyle", 0) as i32,
+                    fore: argb_to_rgba(member_integer(object.as_ref(), "foreColor", 0xffff_ffff)),
+                    back: argb_to_rgba(member_integer(object.as_ref(), "backColor", 0xff00_0000)),
                 }),
                 4 => {
-                    let color1 = member_i64(host.engine(), object.raw_id(), "color1", 0);
-                    let color2 = member_i64(host.engine(), object.raw_id(), "color2", 0);
-                    let p1 = super::read_point_member(host.engine(), object.raw_id(), "point1")
-                        .map_err(|error| format!("{what}: {error}"))?;
-                    let p2 = super::read_point_member(host.engine(), object.raw_id(), "point2")
-                        .map_err(|error| format!("{what}: {error}"))?;
+                    let color1 = member_integer(object.as_ref(), "color1", 0);
+                    let color2 = member_integer(object.as_ref(), "color2", 0);
+                    let p1 = member(object.as_ref(), "point1")
+                        .map(|value| point_like(&value, what))
+                        .transpose()?;
+                    let p2 = member(object.as_ref(), "point2")
+                        .map(|value| point_like(&value, what))
+                        .transpose()?;
                     let (p1, p2) = match (p1, p2) {
                         (Some(p1), Some(p2)) => (p1, p2),
                         _ => {
-                            // The `rect` form: a present `angle` member
-                            // selects the angle constructor
-                            // (`windows/LayerExDraw.cpp:725-731`), otherwise
-                            // the `mode` enum decides the direction
-                            // (`:733-744`).
-                            let rect =
-                                super::read_rect_member(host.engine(), object.raw_id(), "rect")
-                                    .map_err(|error| format!("{what}: {error}"))?;
-                            let Some(rect) = rect else {
-                                return Err(format!(
-                                    "{what}: a linear gradient needs point1/point2 or rect"
-                                ));
-                            };
-                            let angle = member_angle(host.engine(), object.raw_id(), "angle");
-                            if let Some(angle) = angle {
+                            let rect = member(object.as_ref(), "rect")
+                                .map(|value| rect_like(&value, what))
+                                .transpose()?
+                                .ok_or_else(|| {
+                                    engine_error(format!(
+                                        "{what}: a linear gradient needs point1/point2 or rect"
+                                    ))
+                                })?;
+                            if let Some(angle) = loose_member_real(object.as_ref(), "angle") {
                                 gradient_line(rect, angle)
                             } else {
                                 let (rx, ry, rw, rh) = rect;
-                                let mode = member_i64(host.engine(), object.raw_id(), "mode", 0);
-                                match mode {
+                                match member_integer(object.as_ref(), "mode", 0) {
                                     0 => ((rx, ry), (rx + rw, ry)),
                                     1 => ((rx, ry), (rx, ry + rh)),
                                     2 => ((rx, ry), (rx + rw, ry + rh)),
@@ -388,57 +515,43 @@ pub(super) fn parse_paint(engine: *mut c_void, value: &Value, what: &str) -> Res
                         p2,
                     })
                 }
-                2 => Err(format!(
+                2 => Err(engine_error(format!(
                     "{what}: texture brushes are not supported by the CPU layer rasterizer"
-                )),
+                ))),
                 3 => {
-                    // The path gradient: the brush dictionary's `points`
-                    // member carries the path, `surroundColors` the colour
-                    // at each path point, `centerPoint` the focus and
-                    // `centerColor` the colour there. A brush without a path
-                    // raises the plugin's own `must set poins`.
-                    let points =
-                        super::read_points_member(host.engine(), object.raw_id(), "points")
-                            .map_err(|error| format!("{what}: {error}"))?;
+                    let points = points_member(object.as_ref(), "points")?;
                     if points.is_empty() {
-                        return Err(format!("{what}: must set poins"));
+                        return Err(engine_error(format!("{what}: must set poins")));
                     }
-                    let colors =
-                        read_colors_member(host.engine(), object.raw_id(), "surroundColors")
-                            .map_err(|error| format!("{what}: {error}"))?;
+                    let colors = integers_member(object.as_ref(), "surroundColors")?;
                     if colors.len() != points.len() {
-                        return Err(format!(
+                        return Err(engine_error(format!(
                             "{what}: the surround colour count must match the path point count"
-                        ));
+                        )));
                     }
                     let ring: Vec<((f64, f64), [u8; 4])> = points
                         .into_iter()
                         .zip(colors)
                         .map(|((x, y), color)| ((x, y), argb_to_rgba(color)))
                         .collect();
-                    let center = match super::read_point_member(
-                        host.engine(),
-                        object.raw_id(),
-                        "centerPoint",
-                    ) {
-                        Ok(Some(center)) => center,
-                        Ok(None) => path_center(&ring),
-                        Err(error) => return Err(format!("{what}: {error}")),
+                    let center = match member(object.as_ref(), "centerPoint") {
+                        Some(value) => point_like(&value, what)?,
+                        None => path_center(&ring),
                     };
                     let center_color =
-                        argb_to_rgba(member_i64(host.engine(), object.raw_id(), "centerColor", 0));
+                        argb_to_rgba(member_integer(object.as_ref(), "centerColor", 0));
                     Ok(Paint::PathGradient {
                         center,
                         center_color,
                         ring,
                     })
                 }
-                other => Err(format!("{what}: unknown brush type {other}")),
+                other => Err(engine_error(format!("{what}: unknown brush type {other}"))),
             }
         }
-        // `TJSOctet::AsInteger` raises `TJSThrowVariantConvertError`
-        // (`reference/cpp/core/tjs2/tjsVariant.h:874`).
-        _ => Err(format!("{what}: an octet is not a colour or brush")),
+        Variant::Octet(_) => Err(engine_error(format!(
+            "{what}: an octet is not a colour or brush"
+        ))),
     }
 }
 
@@ -447,217 +560,138 @@ pub(super) struct AppearanceInst {
     pub(super) data: AppearanceData,
 }
 
-extern "C" fn create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(AppearanceInst {
+/// The components a construction installs on a new `Appearance`.
+fn make_payload(_arguments: &[Variant]) -> Result<AppearanceInst, ObjectError> {
+    Ok(AppearanceInst {
         data: AppearanceData::default(),
-    })) as *mut c_void
+    })
 }
 
-extern "C" fn destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: every payload came from `create`'s `Box::into_raw`.
-    drop(unsafe { Box::from_raw(instance as *mut AppearanceInst) });
+/// The payload cell behind an instance of this class.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<AppearanceInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<AppearanceInst>>()
+        .ok_or(ObjectError::InvalidObject)
 }
 
-/// `Appearance()`.
-extern "C" fn ctor(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `AppearanceInst` payload the VM allocated for this script object; `ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AppearanceInst) };
-    inst.data = AppearanceData::default();
-    set_void(out);
-    0
-}
-
-/// `clear()`.
-extern "C" fn clear(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `AppearanceInst` payload the VM allocated for this script object; `clear` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AppearanceInst) };
-    inst.data.infos.clear();
-    set_void(out);
-    0
-}
-
-/// The reference `AsReal` conversion (`reference/cpp/core/tjs2/tjsVariant.h:
-/// 947-966`) for the `REAL` parameters (`ox`/`oy`/`widthOrOption`): `void`
-/// is 0, strings parse through `TJSStringToReal`, and objects/`null`/octets
-/// raise a conversion error instead of silently coercing to 0.
-fn strict_real(value: &Value) -> Result<f64, String> {
-    match value.ty {
-        tjs::VAL_INTEGER | tjs::VAL_REAL | tjs::VAL_STRING | tjs::VAL_VOID => {
-            Ok(value_as_f64(value))
-        }
-        _ => Err("the argument is not a number".to_string()),
-    }
-}
-
-/// Convert an optional `ox`/`oy` argument: an omitted argument arrives as
-/// `void` and converts to `0` (ncbind default-argument passing,
-/// `reference/cpp/core/plugin/ncbind.hpp:963`).
-fn optional_real(value: Option<&Value>) -> Result<f64, String> {
-    match value {
-        Some(value) => strict_real(value),
-        None => Ok(0.0),
-    }
+/// `clear()` drops every entry.
+fn clear(
+    data: &mut AppearanceInst,
+    _arguments: &[Variant],
+    _objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    data.data.infos.clear();
+    Ok(Variant::Void)
 }
 
 /// `addBrush(colorOrBrush, ox, oy)`.
-///
-/// Reference arity: `void Appearance::addBrush(tTJSVariant, REAL ox = 0,
-/// REAL oy = 0)` (`reference/cpp/plugins/layerex_draw/windows/LayerExDraw.cpp:
-/// 767`, blend2d `LayerExDraw.hpp:921`). A default argument is not part of a C++
-/// member-pointer type, so ncbind's `ArgsCount` is the full parameter count and
-/// a short call is rejected before the void-default path
-/// (`reference/cpp/core/plugin/ncbind.hpp:921,1178`).
-extern "C" fn add_brush(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 3 {
-        return report_error(out_error, "Appearance.addBrush requires 3 arguments");
+fn add_brush(
+    data: &mut AppearanceInst,
+    arguments: &[Variant],
+    _objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("Appearance.addBrush requires 3 arguments"));
     }
-    let value = &a[0];
-    let paint = match parse_paint(engine, value, "Appearance.addBrush") {
-        Ok(paint) => paint,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let (ox, oy) = match (optional_real(a.get(1)), optional_real(a.get(2))) {
-        (Ok(ox), Ok(oy)) => (ox, oy),
-        _ => return report_error(out_error, "Appearance.addBrush: ox and oy must be numbers"),
-    };
-    // SAFETY: `instance` is the live `AppearanceInst` payload the VM allocated for this script object; `add_brush` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AppearanceInst) };
-    inst.data.infos.push(DrawInfo {
+    let paint = parse_paint(&arguments[0], "Appearance.addBrush")?;
+    let ox = strict_real(&arguments[1], "Appearance.addBrush")?;
+    let oy = strict_real(&arguments[2], "Appearance.addBrush")?;
+    data.data.infos.push(DrawInfo {
         paint,
         is_pen: false,
         width: 0.0,
         ox,
         oy,
     });
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-/// `addPen(colorOrBrush, widthOrOption, ox, oy)` — reference arity 4; the
-/// declared `ox`/`oy` defaults do not lower ncbind's `ArgsCount`
-/// (`reference/cpp/core/plugin/ncbind.hpp:921,1178`;
-/// `windows/LayerExDraw.cpp:778`, blend2d `LayerExDraw.hpp:930-931`);
-/// `widthOrOption` is either a number
-/// (`pen->SetWidth((REAL)(tjs_real) widthOrOption)`, `:789-791` — `void` is
-/// width 0) or a dictionary whose `width` member defaults to 1.0 (`:793-796`).
-extern "C" fn add_pen(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a.len() < 4 {
-        return report_error(out_error, "Appearance.addPen requires 4 arguments");
+/// `addPen(colorOrBrush, widthOrOption, ox, oy)`.
+fn add_pen(
+    data: &mut AppearanceInst,
+    arguments: &[Variant],
+    _objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 4 {
+        return Err(engine_error("Appearance.addPen requires 4 arguments"));
     }
-    let paint = match parse_paint(engine, &a[0], "Appearance.addPen") {
-        Ok(paint) => paint,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // `widthOrOption` may be a number or a dictionary with `width`.
-    let width = match a[1].ty {
-        tjs::VAL_OBJECT => {
-            let Ok((host, _ctx)) = bound(engine) else {
-                return report_error(out_error, "Appearance.addPen: compat context is not bound");
-            };
-            match host.engine().retain_object_arg(&a[1]) {
-                Ok(object) => member_f64(host.engine(), object.raw_id(), "width", 1.0),
-                Err(_) => 1.0,
-            }
+    let paint = parse_paint(&arguments[0], "Appearance.addPen")?;
+    let width = match &arguments[1] {
+        Variant::Object(closure) if closure.is_null() => 1.0,
+        Variant::Object(closure) => {
+            let object = closure
+                .object()
+                .ok_or_else(|| engine_error("Appearance.addPen: the pen is not an object"))?;
+            member_real(object.as_ref(), "width", 1.0)
         }
-        // A TJS `null` is an object without a `width` member → 1.0.
-        tjs::VAL_NULL => 1.0,
-        tjs::VAL_INTEGER | tjs::VAL_REAL | tjs::VAL_STRING | tjs::VAL_VOID => {
-            match strict_real(&a[1]) {
-                Ok(width) => width,
-                Err(_) => {
-                    return report_error(out_error, "Appearance.addPen: width must be a number");
-                }
-            }
-        }
-        _ => return report_error(out_error, "Appearance.addPen: width must be a number"),
+        value => strict_real(value, "Appearance.addPen")?,
     };
-    let (ox, oy) = match (optional_real(a.get(2)), optional_real(a.get(3))) {
-        (Ok(ox), Ok(oy)) => (ox, oy),
-        _ => return report_error(out_error, "Appearance.addPen: ox and oy must be numbers"),
-    };
-    // SAFETY: `instance` is the live `AppearanceInst` payload the VM allocated for this script object; `add_pen` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut AppearanceInst) };
-    inst.data.infos.push(DrawInfo {
+    let ox = strict_real(&arguments[2], "Appearance.addPen")?;
+    let oy = strict_real(&arguments[3], "Appearance.addPen")?;
+    data.data.infos.push(DrawInfo {
         paint,
         is_pen: true,
         width: width.max(0.0),
         ox,
         oy,
     });
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-/// The method table.
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        NativeInstanceMethodDef {
-            name: "clear",
-            f: clear,
-        },
-        NativeInstanceMethodDef {
-            name: "addBrush",
-            f: add_brush,
-        },
-        NativeInstanceMethodDef {
-            name: "addPen",
-            f: add_pen,
-        },
-    ]
+/// The layer-ex classes whose instances the draw paths read.
+#[derive(Default)]
+pub(super) struct LayerExClasses {
+    /// The registered `Appearance` class.
+    pub(super) appearance: Option<Weak<NativeClass>>,
+    /// The registered `Image` class.
+    pub(super) image: Option<Weak<NativeClass>>,
+    /// The registered `Path` class.
+    pub(super) path: Option<Weak<NativeClass>>,
+}
+
+/// The per-engine class handles.
+pub(super) fn layer_ex_classes(ctx: &crate::CompatCtx) -> RefMut<'_, LayerExClasses> {
+    // SAFETY: `ctx` is resolved from the installed, live binding.
+    unsafe { ctx.services() }.state::<LayerExClasses>()
+}
+
+/// The one member table `Appearance` publishes.
+fn appearance_class() -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("clear", native_seam::refused_instance(clear)),
+        ("addBrush", native_seam::refused_instance(add_brush)),
+        ("addPen", native_seam::refused_instance(add_pen)),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "Appearance",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, arguments| {
+            let receiver: Rc<dyn Dispatch> =
+                NativeInstance::new(class, "Appearance", make_payload(arguments)?);
+            native_seam::class_named_constructor(class, &receiver, make_payload)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance = NativeInstance::new(class, "Appearance", make_payload(&[])?);
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |arguments, instance| {
+            let cell = payload_cell(instance.as_ref())?;
+            *cell.borrow_mut() = make_payload(arguments)?;
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 /// Register the `Appearance` class.
 pub(super) fn register_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let mut methods = vec![NativeInstanceMethodDef {
-        name: "Appearance",
-        f: ctor,
-    }];
-    methods.extend(method_defs());
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Appearance",
-        create,
-        destroy,
-        invalidate: None,
-        methods,
-        properties: Vec::new(),
-    })
+    let class = appearance_class();
+    layer_ex_classes(ctx).appearance = Some(Rc::downgrade(&class));
+    ctx.register_rust_class(class)
 }

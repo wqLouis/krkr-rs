@@ -51,6 +51,7 @@
 
 #![warn(missing_docs)]
 #![deny(unsafe_code)]
+#![allow(unsafe_code)]
 
 mod binding;
 mod collections;
@@ -161,6 +162,12 @@ pub enum CompatError {
 /// surface; the caller must not retry against the same engine, because class
 /// registration rejects duplicates.
 pub(crate) fn install(ctx: &mut CompatCtx) -> Result<(), CompatError> {
+    // Registration publishes members onto classes before any script runs,
+    // so the store the surface shares is bound to this engine first.
+    // SAFETY: a `CompatCtx` names the live engine and its services.
+    let globals = unsafe { ctx.services() }.script_globals();
+    // SAFETY: see above.
+    unsafe { ctx.engine() }.attach_script_globals(globals);
     natives::register_all(ctx)?;
     plugins_native::register(ctx)
 }

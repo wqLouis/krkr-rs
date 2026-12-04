@@ -342,6 +342,34 @@ struct LayoutKey {
     wrap_bits: Option<u32>,
 }
 
+/// Borrowed lookup key for [`LayoutKey`] so cache hits avoid allocating a
+/// `String`.
+///
+/// Field order and types must match [`LayoutKey`] so `#[derive(Hash)]` produces
+/// the exact same hash value.
+#[derive(Hash)]
+struct LayoutKeyRef<'a> {
+    font: FontId,
+    faces: usize,
+    text: &'a str,
+    size_bits: u32,
+    bold: bool,
+    italic: bool,
+    wrap_bits: Option<u32>,
+}
+
+impl hashbrown::Equivalent<LayoutKey> for LayoutKeyRef<'_> {
+    fn equivalent(&self, key: &LayoutKey) -> bool {
+        self.font == key.font
+            && self.faces == key.faces
+            && self.size_bits == key.size_bits
+            && self.bold == key.bold
+            && self.italic == key.italic
+            && self.wrap_bits == key.wrap_bits
+            && self.text == key.text
+    }
+}
+
 /// Cache key for one measured per-character advance.
 ///
 /// It covers every input the rasterizer's advance depends on: the face, the
@@ -1346,18 +1374,29 @@ impl TextEngine {
         validate_size(style.size_px)?;
 
         let wrap = wrap_width.filter(|w| w.is_finite() && *w > 0.0);
+        let size_bits = style.size_px.to_bits();
+        let wrap_bits = wrap.map(f32::to_bits);
+        let lookup = LayoutKeyRef {
+            font,
+            faces: self.registry.len(),
+            text,
+            size_bits,
+            bold: style.bold,
+            italic: style.italic,
+            wrap_bits,
+        };
+        if let Some(cached) = self.layout_cache.get_equivalent(&lookup) {
+            return Ok(cached.clone());
+        }
         let key = LayoutKey {
             font,
             faces: self.registry.len(),
             text: text.to_owned(),
-            size_bits: style.size_px.to_bits(),
+            size_bits,
             bold: style.bold,
             italic: style.italic,
-            wrap_bits: wrap.map(f32::to_bits),
+            wrap_bits,
         };
-        if let Some(cached) = self.layout_cache.get(&key) {
-            return Ok(cached.clone());
-        }
 
         let mut layout = {
             // Split the borrow so `cosmic` can be borrowed mutably while the
@@ -2064,7 +2103,7 @@ pub fn project_text(
     glyphs: &[PositionedGlyph],
     start_z: i32,
 ) -> Vec<RenderNodeId> {
-    let mut ids = Vec::new();
+    let mut ids = Vec::with_capacity(glyphs.len());
     let mut z = start_z;
     for positioned in glyphs {
         let Some(dst) = positioned.destination() else {
@@ -2080,12 +2119,11 @@ pub fn project_text(
             z,
             ..RenderNode::default()
         };
-        let id = scene.push(node);
-        if let Some(parent_node) = scene.node_mut(parent) {
-            parent_node.children.push(id);
-        }
-        ids.push(id);
+        ids.push(scene.push(node));
         z = z.saturating_add(1);
+    }
+    if let Some(parent_node) = scene.node_mut(parent) {
+        parent_node.children.extend_from_slice(&ids);
     }
     ids
 }
@@ -2106,37 +2144,61 @@ pub fn compose_text_cpu(
     height: u32,
 ) -> Vec<u8> {
     let mut out = vec![0u8; width as usize * height as usize * 4];
-    let (atlas_w, atlas_h) = (atlas.width, atlas.height);
+    if width == 0 || height == 0 {
+        return out;
+    }
+    let (atlas_w, atlas_h) = (atlas.width as usize, atlas.height as usize);
+    let out_w = width as usize;
+    let out_h = height as usize;
     for positioned in glyphs {
         let region = positioned.glyph.region;
-        if region.is_empty() || width == 0 || height == 0 {
+        if region.is_empty() {
             continue;
         }
         let dest_x = (positioned.x + positioned.glyph.bearing_x).round() as i64;
         let dest_y = (positioned.baseline_y - positioned.glyph.bearing_y).round() as i64;
         let opacity = clamp01(positioned.opacity);
-        for row in 0..region.height as i64 {
-            let dy = dest_y + row;
-            if dy < 0 || dy >= height as i64 {
-                continue;
-            }
-            for column in 0..region.width as i64 {
-                let dx = dest_x + column;
-                if dx < 0 || dx >= width as i64 {
-                    continue;
-                }
-                let sx = region.x as i64 + column;
-                let sy = region.y as i64 + row;
-                if sx < 0 || sx >= atlas_w as i64 || sy < 0 || sy >= atlas_h as i64 {
-                    continue;
-                }
-                let source = ((sy as usize) * atlas_w as usize + sx as usize) * 4;
-                let destination = ((dy as usize) * width as usize + dx as usize) * 4;
-                if let (Some(src), Some(dst)) = (
-                    atlas.pixels.get(source..source + 4),
-                    out.get_mut(destination..destination + 4),
-                ) {
-                    blend_tinted_coverage(dst, src[3], positioned.color, opacity);
+        if opacity <= 0.0 || positioned.color[3] == 0 {
+            continue;
+        }
+        let row_start = (0i64.max(-dest_y)).min(region.height as i64);
+        let row_end = ((out_h as i64 - dest_y).min(region.height as i64))
+            .min(atlas_h as i64 - region.y as i64)
+            .max(row_start);
+        let col_start = (0i64.max(-dest_x)).min(region.width as i64);
+        let col_end = ((out_w as i64 - dest_x).min(region.width as i64))
+            .min(atlas_w as i64 - region.x as i64)
+            .max(col_start);
+        if row_start >= row_end || col_start >= col_end {
+            continue;
+        }
+        let color_f32 = [
+            ALPHA_FRACTION[positioned.color[0] as usize],
+            ALPHA_FRACTION[positioned.color[1] as usize],
+            ALPHA_FRACTION[positioned.color[2] as usize],
+        ];
+        let cols = (col_end - col_start) as usize;
+        for row in row_start..row_end {
+            let sy = (region.y as i64 + row) as usize;
+            let sx = (region.x as i64 + col_start) as usize;
+            let dy = (dest_y + row) as usize;
+            let dx = (dest_x + col_start) as usize;
+            let src_slice = &atlas.pixels[(sy * atlas_w + sx) * 4..][..cols * 4];
+            let dst_slice = &mut out[(dy * out_w + dx) * 4..][..cols * 4];
+            for (src_px, dst_px) in src_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
+            {
+                if src_px[3] != 0 {
+                    blend_tinted_coverage_fast(
+                        dst_px,
+                        src_px[3],
+                        positioned.color,
+                        color_f32,
+                        opacity,
+                    );
                 }
             }
         }
@@ -2279,8 +2341,24 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruCache<K, V> {
     /// Returns the value for `key`, marking it the most recently used.
     fn get(&mut self, key: &K) -> Option<&V> {
         let slot = *self.index.get(key)?;
-        self.unlink(slot);
-        self.link_front(slot);
+        if self.head != Some(slot) {
+            self.unlink(slot);
+            self.link_front(slot);
+        }
+        self.slots[slot].value.as_ref()
+    }
+
+    /// Returns the value for a borrowed `key`, marking it the most recently
+    /// used.
+    fn get_equivalent<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        Q: std::hash::Hash + hashbrown::Equivalent<K> + ?Sized,
+    {
+        let slot = *self.index.get(key)?;
+        if self.head != Some(slot) {
+            self.unlink(slot);
+            self.link_front(slot);
+        }
         self.slots[slot].value.as_ref()
     }
 
@@ -2289,8 +2367,10 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruCache<K, V> {
     fn insert(&mut self, key: K, value: V) {
         if let Some(&slot) = self.index.get(&key) {
             self.slots[slot].value = Some(value);
-            self.unlink(slot);
-            self.link_front(slot);
+            if self.head != Some(slot) {
+                self.unlink(slot);
+                self.link_front(slot);
+            }
             return;
         }
         if self.index.len() >= self.capacity {
@@ -2517,6 +2597,13 @@ pub fn rasterize_text_coverage(
 ) -> Result<Vec<CoverageMask>, TextError> {
     let mut masks = Vec::with_capacity(layout.glyphs.len());
     for glyph in &layout.glyphs {
+        let key = CoverageKey::sharp(glyph.font, glyph.codepoint, style, antialias);
+        if let Some(cached) = cache.get(&key) {
+            if !cached.is_empty() {
+                masks.push(position_mask(cached, glyph));
+            }
+            continue;
+        }
         if let Some(mask) = sharp_coverage(cache, engine, glyph, style, antialias)? {
             masks.push(position_mask(&mask, glyph));
         }
@@ -2732,46 +2819,33 @@ pub fn blur_coverage(
 
     let source_width = mask.width as usize;
     let source_height = mask.height as usize;
-    for oy in -bw_i..=bw_i {
-        for ox in -bw_i..=bw_i {
-            let distance = i64::from(fast_int_hypot(ox as i32, oy as i32));
-            if distance > bw_i {
-                continue;
-            }
-            let weight = ((bw_i - distance + 1) * lvsum * i64::from(blur_level)) >> 8;
-            if weight == 0 {
-                continue;
-            }
-            // The destination row of a source row is addressed once: the
-            // kernel's column offset is the same for every row, so the
-            // convolution walks two rows and not the whole destination.
-            let column_offset = bw_i + ox;
-            for sy in 0..source_height {
-                let source_start = sy * source_width;
-                let Some(source_row) = mask.coverage.get(source_start..source_start + source_width)
-                else {
-                    continue;
-                };
-                let row = (sy as i64 + bw_i + oy) as usize * width as usize;
-                let row_end = row + width as usize;
-                if row_end > dest.len() {
+    let dest_width = width as usize;
+    let bw_usize = bw as usize;
+    if source_width > 0 && source_height > 0 && mask.coverage.len() >= source_width * source_height
+    {
+        for oy in -bw_i..=bw_i {
+            let row_offset = (bw_i + oy) as usize;
+            for ox in -bw_i..=bw_i {
+                let distance = i64::from(fast_int_hypot(ox as i32, oy as i32));
+                if distance > bw_i {
                     continue;
                 }
-                let destination_row = &mut dest[row..row_end];
-                for (sx, &coverage) in source_row.iter().enumerate() {
-                    if coverage == 0 {
-                        continue;
+                let weight = ((bw_i - distance + 1) * lvsum * i64::from(blur_level)) >> 8;
+                if weight <= 0 {
+                    continue;
+                }
+                let column_offset = (bw_i + ox) as usize;
+                let weight_u32 = weight as u32;
+                let _ = bw_usize;
+                for sy in 0..source_height {
+                    let source_row = &mask.coverage[sy * source_width..][..source_width];
+                    let destination_row =
+                        &mut dest[(sy + row_offset) * dest_width + column_offset..][..source_width];
+                    for (dst, &coverage) in destination_row.iter_mut().zip(source_row.iter()) {
+                        let add = ((u32::from(coverage) * weight_u32) >> 18).min(255) as u8;
+                        let dst_byte: &mut u8 = dst;
+                        *dst_byte = dst_byte.saturating_add(add);
                     }
-                    let add = (i64::from(coverage) * weight) >> 18;
-                    if add == 0 {
-                        continue;
-                    }
-                    let index = (sx as i64 + column_offset) as usize;
-                    let Some(slot) = destination_row.get_mut(index) else {
-                        continue;
-                    };
-                    let value = i64::from(*slot) + add;
-                    *slot = value.min(255) as u8;
                 }
             }
         }
@@ -2824,36 +2898,33 @@ pub fn blit_coverage_into(
         dest_y.saturating_add(mask.height as i32),
     );
     let drawn = clip_glyph_rect(bitmap, clip, rect)?;
-    let opacity = f32::from(opacity) / 255.0;
-    // The destination is addressed a row at a time: the pixel offset of a
-    // row is the row's base plus the column, so the bitmap's own bounds
-    // arithmetic is done once per row and not once per pixel.
-    let columns = mask.width as i32;
-    let first_column = drawn.0.saturating_sub(dest_x).max(0);
-    let last_column = drawn.2.saturating_sub(dest_x).clamp(0, columns);
-    for row in 0..mask.height as i32 {
-        let y = dest_y + row;
-        if y < drawn.1 || y >= drawn.3 {
-            continue;
-        }
-        let Some(row_start) = bitmap.pixel_offset(0, y as u32) else {
-            continue;
-        };
-        let source_row = &mask.coverage[row as usize * mask.width as usize..][..columns as usize];
-        for column in first_column..last_column {
-            let coverage = source_row[column as usize];
-            if coverage == 0 {
-                continue;
-            }
-            let x = dest_x + column;
-            let Some(column_offset) = (x as u32).checked_mul(4) else {
-                continue;
-            };
-            let Some(offset) = row_start.checked_add(column_offset as usize) else {
-                continue;
-            };
-            if let Some(pixel) = bitmap.rgba.get_mut(offset..offset + 4) {
-                blend_tinted_coverage(pixel, coverage, color, opacity);
+    if opacity == 0 || color[3] == 0 {
+        return Some(drawn);
+    }
+    let opacity_f = f32::from(opacity) / 255.0;
+    let color_f32 = [
+        ALPHA_FRACTION[color[0] as usize],
+        ALPHA_FRACTION[color[1] as usize],
+        ALPHA_FRACTION[color[2] as usize],
+    ];
+    let mask_width = mask.width as usize;
+    let first_column = (drawn.0 - dest_x) as usize;
+    let drawn_cols = (drawn.2 - drawn.0) as usize;
+    let first_row = (drawn.1 - dest_y) as usize;
+    let last_row = (drawn.3 - dest_y) as usize;
+    let dst_stride = bitmap.width as usize * 4;
+    let dst_x_bytes = drawn.0 as usize * 4;
+    let dst_row_bytes = drawn_cols * 4;
+    for row in first_row..last_row {
+        let y = (dest_y + row as i32) as usize;
+        let source_row = &mask.coverage[row * mask_width + first_column..][..drawn_cols];
+        let dst_row = &mut bitmap.rgba[y * dst_stride + dst_x_bytes..][..dst_row_bytes];
+        for (&coverage, pixel) in source_row
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            if coverage != 0 {
+                blend_tinted_coverage_fast(pixel, coverage, color, color_f32, opacity_f);
             }
         }
     }
@@ -2977,15 +3048,78 @@ fn rgba_tint(color: [u8; 4]) -> [f32; 4] {
 }
 
 /// Blends one coverage byte tinted by `color` into `dst`, scaled by `opacity`.
-///
-/// The atlas stores straight-alpha coverage (white RGB, coverage in alpha), so
-/// the tinted source pixel is `[r, g, b, coverage × a / 255]`. This reproduces
-/// exactly the pixels the previous colour-baked atlas produced, keeping the CPU
-/// `getPixel` baseline byte-for-byte stable.
+#[cfg(test)]
 fn blend_tinted_coverage(dst: &mut [u8], coverage: u8, color: [u8; 4], opacity: f32) {
-    let alpha = ((coverage as u16 * color[3] as u16) / 255) as u8;
-    let src = [color[0], color[1], color[2], alpha];
-    blend_source_over(dst, &src, opacity);
+    let Ok(pixel) = <&mut [u8; 4]>::try_from(&mut dst[..4]) else {
+        return;
+    };
+    let color_f32 = [
+        ALPHA_FRACTION[color[0] as usize],
+        ALPHA_FRACTION[color[1] as usize],
+        ALPHA_FRACTION[color[2] as usize],
+    ];
+    blend_tinted_coverage_fast(pixel, coverage, color, color_f32, opacity);
+}
+
+/// Fast path for [`blend_tinted_coverage`] with pre-converted `color_f32`.
+///
+/// Special-cases transparent destinations (`dst[3] == 0`), opaque sources
+/// (`source_alpha >= 1.0`), and opaque destinations (`dst[3] == 255`) to
+/// avoid floating-point divisions, and uses a single reciprocal in the general
+/// case.
+#[inline(always)]
+fn blend_tinted_coverage_fast(
+    dst: &mut [u8; 4],
+    coverage: u8,
+    color: [u8; 4],
+    color_f32: [f32; 3],
+    opacity: f32,
+) {
+    let alpha = ((u16::from(coverage) * u16::from(color[3])) / 255) as u8;
+    let source_alpha = ALPHA_FRACTION[alpha as usize] * opacity;
+    if source_alpha <= 0.0 {
+        return;
+    }
+    if source_alpha >= 1.0 {
+        dst[0] = color[0];
+        dst[1] = color[1];
+        dst[2] = color[2];
+        dst[3] = 255;
+        return;
+    }
+    let dst_a = dst[3];
+    if dst_a == 0 {
+        dst[0] = color[0];
+        dst[1] = color[1];
+        dst[2] = color[2];
+        dst[3] = (source_alpha * 255.0 + 0.5).min(255.0) as u8;
+        return;
+    }
+    let inv_sa = 1.0 - source_alpha;
+    if dst_a == 255 {
+        for channel in 0..3 {
+            let out =
+                color_f32[channel] * source_alpha + ALPHA_FRACTION[dst[channel] as usize] * inv_sa;
+            dst[channel] = (out.clamp(0.0, 1.0) * 255.0 + 0.5).min(255.0) as u8;
+        }
+        dst[3] = 255;
+        return;
+    }
+    let dest_alpha = ALPHA_FRACTION[dst_a as usize];
+    let da_inv_sa = dest_alpha * inv_sa;
+    let out_alpha = source_alpha + da_inv_sa;
+    if out_alpha <= 0.0 {
+        *dst = [0; 4];
+        return;
+    }
+    let inv_out_alpha = 1.0 / out_alpha;
+    for channel in 0..3 {
+        let out = (color_f32[channel] * source_alpha
+            + ALPHA_FRACTION[dst[channel] as usize] * da_inv_sa)
+            * inv_out_alpha;
+        dst[channel] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    dst[3] = (out_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
 }
 
 /// The fraction of a colour an 8-bit alpha byte covers.
@@ -3004,32 +3138,6 @@ const fn alpha_fraction_table() -> [f32; 256] {
         index += 1;
     }
     table
-}
-
-/// Source-over blends one straight-alpha RGBA pixel `src` into `dst`, scaled
-/// by `opacity`.
-fn blend_source_over(dst: &mut [u8], src: &[u8], opacity: f32) {
-    if dst.len() < 4 || src.len() < 4 {
-        return;
-    }
-    let source_alpha = ALPHA_FRACTION[src[3] as usize] * opacity;
-    if source_alpha <= 0.0 {
-        return;
-    }
-    let dest_alpha = ALPHA_FRACTION[dst[3] as usize];
-    let out_alpha = source_alpha + dest_alpha * (1.0 - source_alpha);
-    if out_alpha <= 0.0 {
-        dst[..4].fill(0);
-        return;
-    }
-    for channel in 0..3 {
-        let source = ALPHA_FRACTION[src[channel] as usize];
-        let destination = ALPHA_FRACTION[dst[channel] as usize];
-        let out =
-            (source * source_alpha + destination * dest_alpha * (1.0 - source_alpha)) / out_alpha;
-        dst[channel] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
-    dst[3] = (out_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
 }
 
 /// Clamps an opacity to `[0, 1]`, mapping NaN to `0`.

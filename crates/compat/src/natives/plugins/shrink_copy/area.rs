@@ -11,13 +11,13 @@
 //! leaves the destination untouched.
 
 use api::geometry::PixelRegion;
-use tjs::Value;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::CompatCtx;
 use crate::engine_api::BitmapState;
-use crate::natives::system::value_as_i64;
 
-use super::{bitmap_size, layer_bitmap, scene_mut, value_as_f64};
+use super::{bitmap_size, layer_bitmap, scene_mut};
+use crate::natives::plugins::layer_ex::{loose_integer, loose_real};
 
 /// The resolution of the average: 1/256 of a pixel.
 const UNIT: i64 = 256;
@@ -156,17 +156,17 @@ pub(super) fn shrink_copy(
     ctx: &CompatCtx,
     dst_id: u32,
     src_id: u32,
-    a: &[Value],
+    a: &[Variant],
 ) -> Result<(), String> {
     let request = Request {
-        dx: value_as_f64(&a[0]),
-        dy: value_as_f64(&a[1]),
-        dw: value_as_f64(&a[2]),
-        dh: value_as_f64(&a[3]),
-        sx: value_as_i64(&a[5]),
-        sy: value_as_i64(&a[6]),
-        sw: value_as_i64(&a[7]),
-        sh: value_as_i64(&a[8]),
+        dx: loose_real(&a[0]),
+        dy: loose_real(&a[1]),
+        dw: loose_real(&a[2]),
+        dh: loose_real(&a[3]),
+        sx: loose_integer(&a[5]),
+        sy: loose_integer(&a[6]),
+        sw: loose_integer(&a[7]),
+        sh: loose_integer(&a[8]),
     };
     // The copy only shrinks: a destination rectangle wider or taller than
     // the source rectangle is refused.

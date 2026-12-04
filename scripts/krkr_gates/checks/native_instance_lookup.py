@@ -8,7 +8,7 @@ argument lookup such as Layer.assignImages must therefore still recognize the
 object, while a direct method/property/constructor dispatch must keep
 rejecting a finalized instance.
 
-crates/tjs/cpp/tjs2_abi.cpp has two accessors for exactly that split:
+reference/tjs-vm/tjs2_abi.cpp has two accessors for exactly that split:
 GetNativePtrForLookup() is the valid-only class lookup, and GetNativePtr() is
 the invalidated-guarded dispatch accessor. This check enforces:
 
@@ -36,7 +36,7 @@ from ..common import FIXTURES_DIR, REPO_ROOT
 from ..framework import Finding, dedupe_findings, find_block, mask, normalize
 
 ROOT = REPO_ROOT
-TARGET = ROOT / "crates" / "tjs" / "cpp" / "tjs2_abi.cpp"
+TARGET = ROOT / "reference" / "tjs-vm" / "tjs2_abi.cpp"
 FIXTURES = FIXTURES_DIR / "native_instance_lookup"
 GOOD_FIXTURE = "scripts/fixtures/native_instance_lookup/good_abi.cpp"
 

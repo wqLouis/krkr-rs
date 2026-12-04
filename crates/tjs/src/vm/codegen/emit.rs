@@ -5,10 +5,8 @@
 //! place in the script it came from, so the executor's error messages and
 //! the debugger can name the line.
 
-use std::rc::Rc;
-
 use super::context::{Context, ContextType, FuncArgKind};
-use super::node::Node;
+use super::node::NodeRef;
 use super::opcode::{self, vm};
 use super::token;
 use super::value::{self, Value};
@@ -177,15 +175,14 @@ impl<'a> Emitter<'a> {
 
     /// Whether the name of the given node is a variable of the enclosing
     /// scope rather than a member of `this`.
-    pub fn is_non_local_symbol(&self, node: &Rc<Node>) -> bool {
+    pub fn is_non_local_symbol(&self, node: NodeRef<'_>) -> bool {
         if self.as_global_context_mode {
             return true;
         }
-        let name = match node.value() {
-            Some(Value::String(name)) => name.clone(),
-            _ => return false,
+        let Some(Value::String(name)) = node.value() else {
+            return false;
         };
-        self.context().namespace.find(&name) == -1
+        self.context().namespace.find(name) == -1
     }
 
     /// Opens a function argument list.
@@ -233,10 +230,10 @@ impl<'a> Emitter<'a> {
 
     /// Opens a code context, and makes it the one the code is generated
     /// for.
-    pub fn push_context(&mut self, name: Option<&[u16]>, kind: ContextType) -> usize {
+    pub fn push_context(&mut self, name: Option<&str>, kind: ContextType) -> usize {
         let index = self.contexts.len();
         let parent = if index == 0 { None } else { Some(self.current) };
-        let name = name.map(String::from_utf16_lossy);
+        let name = name.map(str::to_owned);
         let mut context = Context::new(kind, name, index, parent);
         if kind == ContextType::Class {
             // the class registers its members to the object it makes
@@ -245,14 +242,19 @@ impl<'a> Emitter<'a> {
                 context.name.clone().unwrap_or_default(),
             ));
             let position = self.lex_position;
-            context.put_code(vm::CONST, position);
-            context.put_code(opcode::vm_reg_addr(1), position);
-            context.put_code(opcode::vm_reg_addr(data), position);
-            context.put_code(vm::ADDCI, position);
-            context.put_code(opcode::vm_reg_addr(-1), position);
-            context.put_code(opcode::vm_reg_addr(1), position);
-            context.put_code(vm::CL, position);
-            context.put_code(opcode::vm_reg_addr(1), position);
+            context.put_code_slice(
+                &[
+                    vm::CONST,
+                    opcode::vm_reg_addr(1),
+                    opcode::vm_reg_addr(data),
+                    vm::ADDCI,
+                    opcode::vm_reg_addr(-1),
+                    opcode::vm_reg_addr(1),
+                    vm::CL,
+                    opcode::vm_reg_addr(1),
+                ],
+                position,
+            );
             context.function_register_code_point = context.code_size();
         }
         self.contexts.push(context);
@@ -279,26 +281,26 @@ impl<'a> Emitter<'a> {
             let reserve = self.context().kind.variable_reserve_count();
             let register = -index - reserve - 1;
             if init != 0 {
-                self.context_mut().put_code(vm::CP, position);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(register), position);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(init), position);
+                self.context_mut().put_code3(
+                    vm::CP,
+                    opcode::vm_reg_addr(register),
+                    opcode::vm_reg_addr(init),
+                    position,
+                );
             } else {
-                self.context_mut().put_code(vm::CL, position);
                 self.context_mut()
-                    .put_code(opcode::vm_reg_addr(register), position);
+                    .put_code2(vm::CL, opcode::vm_reg_addr(register), position);
             }
         } else {
             // the variable is a member of `this`
-            let data = self.context_mut().put_data(Value::String(name.to_string()));
-            self.context_mut().put_code(vm::SPDS, position);
-            self.context_mut()
-                .put_code(opcode::vm_reg_addr(-1), position);
-            self.context_mut()
-                .put_code(opcode::vm_reg_addr(data), position);
-            self.context_mut()
-                .put_code(opcode::vm_reg_addr(init), position);
+            let data = self.context_mut().put_data_str(name);
+            self.context_mut().put_code4(
+                vm::SPDS,
+                opcode::vm_reg_addr(-1),
+                opcode::vm_reg_addr(data),
+                opcode::vm_reg_addr(init),
+                position,
+            );
         }
     }
 
@@ -330,7 +332,7 @@ impl<'a> Emitter<'a> {
     pub fn gen_node_code(
         &mut self,
         frame: &mut i32,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         restype: u32,
         param: SubParam,
     ) -> Result<i32, EmitError> {
@@ -342,8 +344,8 @@ impl<'a> Emitter<'a> {
         if let Some(raise) = crate::vm::codegen::folding::refusal_of(node) {
             return Err(EmitError::Refused(raise));
         }
-        let node_pos = node.position;
-        match node.opcode {
+        let node_pos = node.position();
+        match node.opcode() {
             token::T_CONSTVAL => {
                 if is_modify_sub_type(param.sub_type) {
                     return Err(EmitError::Shape(
@@ -353,13 +355,16 @@ impl<'a> Emitter<'a> {
                 if restype & RT_NEEDED == 0 {
                     return Ok(0);
                 }
-                let value = node.value.clone().unwrap_or(Value::Void);
-                let dp = self.context_mut().put_data(value);
-                self.context_mut().put_code(vm::CONST, node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(*frame), node_pos);
-                self.context_mut()
-                    .put_code(opcode::vm_reg_addr(dp), node_pos);
+                let dp = match node.value() {
+                    Some(value) => self.context_mut().put_data_ref(value),
+                    None => self.context_mut().put_data_ref(&Value::Void),
+                };
+                self.context_mut().put_code3(
+                    vm::CONST,
+                    opcode::vm_reg_addr(*frame),
+                    opcode::vm_reg_addr(dp),
+                    node_pos,
+                );
                 let result = *frame;
                 *frame += 1;
                 Ok(result)

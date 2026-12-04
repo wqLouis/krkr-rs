@@ -29,12 +29,15 @@
 //!   reference's "returns void if the clipboard does not have text data".
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{NativeClassBuilder, NativeMethodDef, NativePropertyDef, Value};
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
 
-use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
-use crate::natives::system::{resolve, set_string_out, try_value_as_i64};
+use crate::natives::system::resolve;
 use crate::{CompatCtx, CompatError, CompatServices};
 
 /// The clipboard format selector used by `Clipboard.hasFormat`.
@@ -128,122 +131,115 @@ pub(crate) fn set_backend(services: &CompatServices, backend: Box<dyn ClipboardB
     services.state::<ClipboardState>().backend = Some(backend);
 }
 
-/// `Clipboard.hasFormat(format)` → bool
-extern "C" fn native_has_format(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Clipboard.hasFormat requires 1 argument");
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
-    // `(tjs_int)*param[0]` raises on objects (`tjsVariant.h:933-935`).
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let code = match try_value_as_i64(&unsafe { args(argv, argc) }[0]) {
-        Ok(code) => code,
-        Err(error) => return report_error(out_error, &error),
+}
+
+/// `Clipboard.hasFormat(format)` → bool
+fn has_format(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Clipboard.hasFormat requires 1 argument"));
     };
-    let format = ClipboardFormat::from_code(code);
-    let Some(format) = format else {
+    // `(tjs_int)*param[0]` raises on objects (`tjsVariant.h:933-935`).
+    let code = first
+        .to_integer()
+        .map_err(|error| engine_error(error.to_string()))?;
+    let Some(format) = ClipboardFormat::from_code(code) else {
         // The reference `switch(format)` `default` returns false without
         // consulting the platform (`utils/impl/ClipboardImpl.cpp:11-13`).
-        set_bool(out, false);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Clipboard.hasFormat: compat context is not bound",
-        );
+        ));
     };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let has = {
-        let state = services.state::<ClipboardState>();
-        let Some(backend) = state.backend.as_deref() else {
-            return report_error(
-                out_error,
-                "Clipboard.hasFormat: no clipboard backend is installed",
-            );
-        };
-        backend.has_format(format)
-    };
-    set_bool(out, has);
-    0
-}
-
-/// `Clipboard.asText` getter → string, or void when the clipboard has no text.
-extern "C" fn prop_as_text_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Clipboard.asText: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let text = {
-        let state = services.state::<ClipboardState>();
-        let Some(backend) = state.backend.as_deref() else {
-            return report_error(
-                out_error,
-                "Clipboard.asText: no clipboard backend is installed",
-            );
-        };
-        backend.text()
-    };
-    match text {
-        Some(text) => set_string_out(&ctx, out, &text),
-        None => set_void(out),
-    }
-    0
-}
-
-/// `Clipboard.asText = text` setter.
-extern "C" fn prop_as_text_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Clipboard.asText: compat context is not bound");
-    };
-    if value.is_null() {
-        return report_error(out_error, "Clipboard.asText: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    let text = value_as_string(unsafe { &*value });
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     let state = services.state::<ClipboardState>();
     let Some(backend) = state.backend.as_deref() else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
+            "Clipboard.hasFormat: no clipboard backend is installed",
+        ));
+    };
+    Ok(Variant::Integer(i64::from(backend.has_format(format))))
+}
+
+/// `Clipboard.asText` getter → string, or void when the clipboard has no text.
+fn as_text_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let Some(resolved) = resolve(engine) else {
+        return Err(engine_error(
+            "Clipboard.asText: compat context is not bound",
+        ));
+    };
+    let ctx = resolved.ctx();
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let state = services.state::<ClipboardState>();
+    let Some(backend) = state.backend.as_deref() else {
+        return Err(engine_error(
             "Clipboard.asText: no clipboard backend is installed",
-        );
+        ));
+    };
+    Ok(match backend.text() {
+        Some(text) => Variant::String(TjsString::from(text)),
+        None => Variant::Void,
+    })
+}
+
+/// `Clipboard.asText = text` setter.
+fn as_text_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
+    let Some(resolved) = resolve(engine) else {
+        return Err(engine_error(
+            "Clipboard.asText: compat context is not bound",
+        ));
+    };
+    let text = variant_string(value);
+    let ctx = resolved.ctx();
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let state = services.state::<ClipboardState>();
+    let Some(backend) = state.backend.as_deref() else {
+        return Err(engine_error(
+            "Clipboard.asText: no clipboard backend is installed",
+        ));
     };
     backend.set_text(&text);
-    0
+    Ok(Variant::Void)
+}
+
+fn clipboard_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "hasFormat",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                has_format(engine, arguments)
+            }),
+        ),
+        (
+            "asText",
+            native_seam::class_property(
+                move || as_text_get(engine),
+                Some(move |value: &Variant| as_text_set(engine, value)),
+            ),
+        ),
+    ];
+    NativeClass::new("Clipboard", Rc::new(()), table, None)
 }
 
 /// Register the `Clipboard` native class.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_class(&NativeClassBuilder {
-        name: "Clipboard",
-        methods: vec![NativeMethodDef {
-            name: "hasFormat",
-            f: native_has_format,
-        }],
-        properties: vec![NativePropertyDef {
-            name: "asText",
-            get: Some(prop_as_text_get),
-            set: Some(prop_as_text_set),
-        }],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(clipboard_class(raw))
 }

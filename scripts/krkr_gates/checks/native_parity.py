@@ -27,7 +27,13 @@ How it works (short version)
   ``method("member", ...)`` / ``property("member", ...)`` shorthands,
   referenced stub arrays (``noop_stubs``) and referenced helper functions
   (``system_properties()``).  Every ``Native*PropertyDef`` literal also
-  records its ``get``/``set`` presence.
+  records its ``get``/``set`` presence.  A class built by
+  ``NativeClass::new(name, state, table, constructor)`` is read from the same
+  file: member names come from literal pairs, const/loop-bound names or an
+  enum-driven table, and each member's kind comes from the ``MemberFn``
+  constructor in the table.  The builder and member-table branches coexist;
+  an unrecognised constructor or a new ``MemberFn`` variant raises instead
+  of dropping the class from the comparison.
 * Missing = reference - rust, extra = rust - reference.  Coverage is
   ``matched / reference``.
 * Accessor parity: a reference property declared with
@@ -64,6 +70,7 @@ Usage
     uv run --project scripts krkr-gate native-parity --no-doc        # skip docs/native_parity.md
     uv run --project scripts krkr-gate native-parity --quiet         # only print failures
     uv run --project scripts krkr-gate native-parity --self-test     # extractor fixture self-test
+    uv run --project scripts krkr-gate native-parity --seam-proof    # compare parsed seam classes to the runtime dump
     uv run --project scripts krkr-gate native-parity --runtime target/runtime_surface.json \
         --no-doc                                     # check the live VM surface
 
@@ -94,6 +101,17 @@ from ..framework import (
     load_keyed_allowlist,
     strip_cpp_comments,
     write_keyed_allowlist,
+)
+from .seam_extract import (
+    SEAM_FIXTURES_DIR,
+    SURFACE_BASELINE_PATH,
+    SeamParseError,
+    check_seam_variants as _check_seam_variants,
+    parse_class_member_additions,
+    parse_seam_file,
+    print_seam_proof,
+    seam_self_test as _seam_self_test,
+    seam_surface_proof,
 )
 
 ALLOWLIST_PATH = ALLOWLISTS_DIR / "native_parity_allow.txt"
@@ -256,6 +274,7 @@ _MECHANISM_RANK = {
 # ---------------------------------------------------------------------------
 # C++ reference parsing
 # ---------------------------------------------------------------------------
+
 
 _CPP_DIRECTIVE_RE = re.compile(r"^\s*#\s*(if|ifdef|ifndef|else|elif|endif)\b(.*)$")
 _CPP_BLOCK_RE = re.compile(r"TJS_BEGIN_NATIVE_MEMBERS\s*\(\s*([A-Za-z_]\w*)\s*\)")
@@ -1326,6 +1345,25 @@ def parse_rust_file(
             accessors.setdefault(call.group(1), {}).update(bprops)
             record_static(call.group(1), bmembers, factory_static)
 
+    # A converted class is built by one Rust member table, not a builder.
+    # Read both shapes from the same file and merge them by class name so a
+    # partially converted file keeps both surfaces visible.
+    seam_members, seam_accessors, seam_static = parse_seam_file(
+        raw, code, strings, path
+    )
+    for cls, names in seam_members.items():
+        result.setdefault(cls, set()).update(names)
+        accessors.setdefault(cls, {}).update(seam_accessors.get(cls, {}))
+        for name in names:
+            kind = seam_static.get(cls, {}).get(name)
+            if kind is None:
+                continue
+            dest = static_kinds.setdefault(cls, {})
+            if name not in dest:
+                dest[name] = kind
+            elif dest[name] is not None and dest[name] != kind:
+                dest[name] = None
+
     return result, accessors, static_kinds, unrecoverable
 
 
@@ -1338,10 +1376,12 @@ _SCRIPT_MEMBER_RE = re.compile(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*=")
 def parse_runtime_class_attachments() -> dict[str, dict[str, "bool | None"]]:
     """Class members the port installs after the class object is built.
 
-    Two shapes the builder reader cannot see are recognised:
+    Three shapes the builder reader cannot see are recognised:
     ``attach_class(ctx, "Target", "Member")`` (the draw devices attached to
-    ``Window``) and a class-member assignment inside an ``exec_script`` string
-    (``WaveSoundBuffer.PhaseVocoder = ...``).  Only targets that are tracked
+    ``Window``), a class-member assignment inside an ``exec_script`` string
+    (``WaveSoundBuffer.PhaseVocoder = ...``) and a ``NativeStaticMembers``
+    literal passed to ``register_native_static_members`` whose ``class_name``
+    names another class (a converted nested class).  Only targets that are tracked
     classes are kept, so ordinary script assignments (``t.fontSize = ...``)
     are ignored.  ``attach_class`` attaches a class-object member, so it is
     static; a script assignment's kind is not visible from the source and is
@@ -1352,14 +1392,30 @@ def parse_runtime_class_attachments() -> dict[str, dict[str, "bool | None"]]:
     root = REPO_ROOT / "crates" / "compat" / "src" / "natives"
     if not root.is_dir():
         return out
+    register_re = re.compile(
+        r"\bregister_native_static_members\s*\(\s*&\s*NativeStaticMembers\s*\{"
+    )
     for path in sorted(root.rglob("*.rs")):
         raw = path.read_text(encoding="utf-8", errors="replace")
-        _code, strings = _lex_rust(raw)
+        code, strings = _lex_rust(raw)
         code_no_comment = strip_cpp_comments(raw)
+        for m in register_re.finditer(code):
+            open_pos = code.index("{", m.start())
+            close = _match_brace(code, open_pos)
+            target_def = re.search(
+                r"\bclass_name\s*:\s*\"([^\"]+)\"", raw[open_pos:close]
+            )
+            if target_def is None or target_def.group(1) not in tracked:
+                continue
+            for name in _extract_members(code, strings, open_pos, close):
+                out.setdefault(target_def.group(1), {})[name] = True
         for m in _RUNTIME_ATTACH_RE.finditer(code_no_comment):
             target, member = m.group(1), m.group(2)
             if target in tracked:
                 out.setdefault(target, {})[member] = True
+        for cls, names in parse_class_member_additions(raw, code, strings, path).items():
+            for name in names:
+                out.setdefault(cls, {})[name] = True
         for _off, (_end, content, _quote) in strings.items():
             for m in _SCRIPT_MEMBER_RE.finditer(content):
                 target, member = m.group(1), m.group(2)
@@ -1380,6 +1436,11 @@ def parse_rust() -> tuple[
     Returns ``(class_members, class_accessors, class_sources,
     class_static_kinds, unrecoverable)``.
     """
+    seam_source = (
+        REPO_ROOT / "crates" / "tjs" / "src" / "vm" / "runtime" / "natives" / "seam.rs"
+    )
+    _check_seam_variants(seam_source.read_text(encoding="utf-8", errors="replace"))
+
     cache: dict[
         str,
         tuple[
@@ -1683,6 +1744,10 @@ def build_report(
         "# accept static/instance kind mismatches"
     )
     lines.append("uv run --project scripts krkr-gate native-parity --self-test     # extractor fixture self-test")
+    lines.append(
+        "uv run --project scripts krkr-gate native-parity --seam-proof    "
+        "# compare seam classes to the runtime dump"
+    )
     lines.append("```")
     lines.append("")
     lines.append(
@@ -1869,9 +1934,11 @@ def build_report(
         "the mode argument."
     )
     lines.append(
-        "- The Rust side is read from the builders in `RUST_CLASS_MAP`, plus "
-        "`attach_class(ctx, \"Target\", \"Member\")` and a class member assigned "
-        "inside an `exec_script` string, so a class attached after construction "
+        "- The Rust side is read from the builders in `RUST_CLASS_MAP` and from "
+        "`NativeClass::new` member tables in the same files, plus "
+        "`attach_class(ctx, \"Target\", \"Member\")`, a class member assigned "
+        "inside an `exec_script` string and a `NativeStaticMembers` literal "
+        "registered with a `class_name`, so a class attached after construction "
         "is not a false missing."
     )
     lines.append(
@@ -2109,6 +2176,7 @@ def self_test(verbose: bool = True) -> int:
 
     problems.extend(_accessor_self_test())
     problems.extend(_static_self_test())
+    problems.extend(_seam_self_test())
 
     if problems:
         print("native_parity: extractor self-test FAILED:")
@@ -2191,6 +2259,14 @@ def main(argv: list[str] | None = None) -> int:
         help="run the extractor self-test against scripts/fixtures/parity and exit",
     )
     parser.add_argument(
+        "--seam-proof",
+        action="store_true",
+        help=(
+            "report every parsed Rust member-table class against "
+            "docs/surface/runtime_surface.json and exit"
+        ),
+    )
+    parser.add_argument(
         "--runtime",
         metavar="PATH",
         help="compare the parsed reference surface against a runtime_surface.json "
@@ -2205,6 +2281,8 @@ def main(argv: list[str] | None = None) -> int:
         return selftest
     if args.self_test:
         return 0
+    if args.seam_proof:
+        return print_seam_proof()
 
     if args.runtime:
         return _check_runtime(args)

@@ -1,1048 +1,586 @@
 //! `Window` members added by `windowEx.dll` (`struct WindowEx`).
 //!
-//! The reference attaches `WindowEx` to the existing `Window` class
+//! The plugin attaches to the existing `Window` class
 //! (`NCB_ATTACH_CLASS_WITH_HOOK(WindowEx, Window)`); there is no separate
-//! `WindowEx` global class. Our TJS ABI has no subclassing or per-object
-//! native payload for an existing class, so the members are attached to
-//! `Window` with
-//! [`register_instance_members`](crate::CompatCtx::register_instance_members)
-//! and the per-window flags live in [`WindowEx`] keyed by the `objthis`
-//! pointer. The class constants (`ncht*`) are `TJS_STATICMEMBER`
-//! properties.
+//! `WindowEx` global class. The `Window` class is built from one Rust member
+//! table, so every member this plugin adds goes into that same table through
+//! the scope's native registry: the class object, its instances and a member
+//! walk all reach the one implementation.
 //!
-//! Host actions the reference leaves inert on this host (`minimize`,
-//! `maximize`, `showRestore`, the window icon, `focusMenuByKey`, `bringTo`,
-//! `sendToBack`) are accepted; host facts (the cursor and system metrics)
-//! live on `System` and raise a typed error until installed.
+//! The per-window flags live in the window payload the class owns, so a
+//! released window's flags, system menu and overlay bitmap are released with
+//! it. The `ncht*` non-client constants and the `_Notifications` table are
+//! members of the class object.
+//!
+//! The host actions that are inert on this host (`minimize`, `maximize`,
+//! `showRestore`, the window icon, `focusMenuByKey`, `bringTo`, `sendToBack`)
+//! are accepted; host facts (the cursor and system metrics) live
+//! on `System` and raise a typed error until installed.
 //!
 //! The `maximized` and `minimized` properties answer the window's zoomed and
-//! iconic state. The shipped `windowEx.dll` (sha256[:12] `124d2d426204`)
-//! reads that state from the native window handle (`IsZoomed` and `IsIconic`
-//! in `USER32.dll`); this host has no zoomed or iconic window, so both
-//! properties answer `false` and their setters are inert.
+//! iconic state. The shipped `windowEx.dll` (sha256[:12] `124d2d426204`) reads
+//! that state from the native window handle (`IsZoomed` and `IsIconic` in
+//! `USER32.dll`); this host has no zoomed or iconic window, so both properties
+//! answer `false` and their setters are inert.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, NativeInstanceMembers, NativeObjThisMethodDef, NativeObjThisPropertyDef,
-    NativePropertyDef, NativeStaticMembers, RetainedValue, Tjs2Engine, TjsValue, Value,
-};
-
-use crate::collections::Map;
-use crate::native_util::{
-    args, report_error, set_bool, set_int, set_null, set_void, value_as_string,
-};
-use crate::script::{ScriptOptions, ScriptScope};
-use crate::{CompatCtx, CompatError};
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::bridge::{CHandle, SharedGlobals, retain_host_object};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
 
 use super::notifications;
-use super::util::{
-    as_bool, as_integer, int_property_getter, is_object, objthis_int, resolve, set_retained_out,
-};
+use crate::native_util::services;
+use crate::natives::system::{EngineBinding, resolve};
+use crate::natives::visual::WindowInst;
+use crate::{CompatCtx, CompatError};
 
-/// The per-window flags `WindowEx` caches.
-#[derive(Default)]
-struct WindowFlags {
-    disable_resize: bool,
-    enable_nc_mouse_event: bool,
-    message_hook_all: bool,
-    sys_menu: Option<DetachedValue>,
-    overlay: Option<DetachedValue>,
+/// The extended event handlers `registerExEvent` probes for.
+const EX_EVENT_HANDLERS: [&str; 4] = ["onResizing", "onMoving", "onMove", "onNcMouseMove"];
+
+/// The highest message number `setMessageHook` accepts.
+const MESSAGE_HOOK_LIMIT: i64 = 0x400;
+
+// ---------------------------------------------------------------------------
+// Marshalling
+// ---------------------------------------------------------------------------
+
+/// A member failure carrying a message.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-/// The shared `WindowEx` behaviour the `Window` members compose.
-///
-/// One flag set is held per script object, keyed by the raw receiver address
-/// (see [`super::util::sync_object_state`]); the reference's per-object
-/// operations are methods so the thin callbacks only marshal arguments and
-/// results.
-#[derive(Default)]
-pub(crate) struct WindowEx {
-    windows: Map<usize, super::util::Tokened<WindowFlags>>,
-    /// Identity-token counter; see [`super::util::sync_object_state`].
-    next_token: i64,
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
 }
 
-impl WindowEx {
-    /// Borrow the flags that belong to `objthis`, syncing the per-object
-    /// identity token first so a reused address starts from the constructor
-    /// defaults (see [`super::util::sync_object_state`]).
-    fn with_window<T>(
-        &mut self,
-        engine: &Tjs2Engine,
-        objthis: *mut c_void,
-        f: impl FnOnce(&mut WindowFlags) -> T,
-    ) -> Result<T, String> {
-        let key = objthis as usize;
-        super::util::sync_object_state(&mut self.windows, &mut self.next_token, engine, objthis)?;
-        let entry = self.windows.entry(key).or_default();
-        Ok(f(&mut entry.value))
-    }
+/// The bound engine and context a member runs on.
+fn bind(engine: *mut c_void, member: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error(format!("Window.{member}: compat context is not bound")))?;
+    let ctx = resolved.ctx();
+    Ok((resolved, ctx))
+}
 
-    /// `setMessageHookAll`: assign the all-messages flag and return it.
-    fn set_message_hook_all(
-        &mut self,
-        engine: &Tjs2Engine,
-        objthis: *mut c_void,
-        on: bool,
-    ) -> Result<bool, String> {
-        self.with_window(engine, objthis, |flags| {
-            flags.message_hook_all = on;
-            flags.message_hook_all
-        })
-    }
+/// The attached engine scene.
+fn scene<'a>(ctx: &CompatCtx) -> Result<&'a crate::engine_api::Scene, ObjectError> {
+    // SAFETY: the host keeps the attached scene alive for the binding's
+    // lifetime and the VM is single-threaded.
+    let ptr = unsafe { ctx.services() }
+        .scene()
+        .ok_or_else(|| engine_error("windowEx: no scene attached"))?;
+    // SAFETY: see above.
+    Ok(unsafe { &*ptr })
+}
 
-    /// `setMessageHookOnel`: return the all-messages flag unchanged.
-    fn message_hook_all(
-        &mut self,
-        engine: &Tjs2Engine,
-        objthis: *mut c_void,
-    ) -> Result<bool, String> {
-        self.with_window(engine, objthis, |flags| flags.message_hook_all)
-    }
-
-    /// The reference `TJS_S_OK` window actions (`minimize`, `maximize`,
-    /// `showRestore`, `resetWindowIcon`, `setWindowIcon`, `bringTo`,
-    /// `sendToBack`): accepted and inert.
-    fn inert() {}
-
-    /// `checkExEvents`: probe the extended handler names on the script object.
-    /// The results are not stored because the port has no native window
-    /// message dispatcher.
-    fn check_ex_events(engine: &Tjs2Engine, objthis: *mut c_void) {
-        for name in ["onResizing", "onMoving", "onMove", "onNcMouseMove"] {
-            Self::has_member(engine, objthis, name);
-        }
-    }
-
-    /// Whether `objthis` defines (or inherits) `name` — the reference's
-    /// `WindowEx::hasMember`.
-    fn has_member(engine: &Tjs2Engine, objthis: *mut c_void, name: &str) -> bool {
-        let Ok(object) = super::util::retain_objthis(engine, objthis) else {
-            return false;
-        };
-        engine.member(object.raw_id(), name).is_ok()
+/// `!!value.AsInteger()`: reals truncate, strings parse a leading number,
+/// objects and octets raise the variant conversion error.
+fn as_integer(value: &Variant) -> Result<i64, ObjectError> {
+    match value {
+        Variant::Void => Ok(0),
+        Variant::Integer(number) => Ok(*number),
+        Variant::Real(number) => Ok(*number as i64),
+        Variant::String(text) => Ok(crate::natives::tjsnum::tjs_string_to_integer(
+            &text.to_string(),
+        )),
+        Variant::Object(_) | Variant::Octet(_) => Err(engine_error(
+            "cannot convert this value to an integer (variant conversion error)",
+        )),
     }
 }
 
-/// Emit a stored object (or TJS `null`) without holding the state borrow.
-fn emit_stored(
-    engine: &Tjs2Engine,
-    out: *mut Value,
-    stored: Option<tjs::Tjs2ValueId>,
+/// `!!value.AsInteger()`.
+fn as_bool(value: &Variant) -> Result<bool, ObjectError> {
+    Ok(as_integer(value)? != 0)
+}
+
+/// The text form a name argument takes.
+fn value_text(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+/// A retained script object as a member result.
+fn detached_variant(host: &Tjs2Engine, value: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), value)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// TJS `null` as a member result.
+fn null_object() -> Variant {
+    Variant::Object(Closure::null())
+}
+
+/// Retain an object argument on the engine, whether the engine or the runtime
+/// holds it.
+fn retain_object(
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    value: &Variant,
     what: &str,
-) -> c_int {
-    let Some(raw) = stored else {
-        set_null(out);
-        return 0;
+) -> Result<DetachedValue, ObjectError> {
+    let Variant::Object(closure) = value else {
+        return Err(engine_error(format!("{what}: the value is not an object")));
     };
-    match engine.duplicate_retained(raw) {
-        Ok(duplicate) => {
-            set_retained_out(out, duplicate.raw_id());
-            std::mem::forget(duplicate);
-            0
-        }
-        Err(error) => {
-            log::warn!("{what}: could not duplicate the stored object: {error}");
-            set_null(out);
-            0
-        }
+    let object = closure
+        .object()
+        .ok_or_else(|| engine_error(format!("{what}: the value is not an object")))?;
+    match object.engine_id() {
+        Some(id) => host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("{what}: {error}"))),
+        None => retain_host_object(host, object, globals)
+            .map_err(|error| engine_error(format!("{what}: {error}"))),
     }
 }
 
+/// Whether `value` is a `Layer` object.
+fn is_layer(host: &Tjs2Engine, value: &Variant, what: &str) -> Result<bool, ObjectError> {
+    let Variant::Object(closure) = value else {
+        return Ok(false);
+    };
+    let Some(object) = closure.object() else {
+        return Ok(false);
+    };
+    let retained = host
+        .retain_rust_object(Rc::clone(object))
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    let RetainedValue::Object(retained) = retained else {
+        return Ok(false);
+    };
+    Ok(
+        crate::CompatCtx::native_instance_id(host, retained.raw_id(), &["Layer"])
+            .map_err(engine_error)?
+            .is_some(),
+    )
+}
+
 // ---------------------------------------------------------------------------
-// window rect helpers
+// The window rectangle
 // ---------------------------------------------------------------------------
 
+/// The window rectangle as the `{x, y, w, h}` dictionary the plugin returns.
 fn window_rect(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    payload: &WindowInst,
     what: &str,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, &format!("{what}: compat context is not bound"));
-    };
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, what)?;
     let host = resolved.engine();
-    let left = match objthis_int(host, objthis, "left") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("{what}: {error}")),
+    let (width, height) = match payload.scene_id() {
+        Some(id) => scene(&ctx)?
+            .window(id)
+            .map_or((0, 0), |window| (window.inner_size.0, window.inner_size.1)),
+        None => (0, 0),
     };
-    let top = match objthis_int(host, objthis, "top") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("{what}: {error}")),
-    };
-    let width = match objthis_int(host, objthis, "width") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("{what}: {error}")),
-    };
-    let height = match objthis_int(host, objthis, "height") {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("{what}: {error}")),
-    };
-    let dict = match super::util::make_dict(host, what) {
-        Ok(dict) => dict,
-        Err(error) => return report_error(out_error, &error),
-    };
-    for (key, value) in [
-        ("x", TjsValue::Integer(left)),
-        ("y", TjsValue::Integer(top)),
-        ("w", TjsValue::Integer(width)),
-        ("h", TjsValue::Integer(height)),
-    ] {
-        if let Err(error) = host.set_member(dict.raw_id(), key, &value) {
-            return report_error(out_error, &format!("{what}: {error}"));
-        }
+    let dict = crate::natives::construct::dictionary(host)
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    let entries: [(&str, i64); 4] = [
+        ("x", i64::from(payload.left())),
+        ("y", i64::from(payload.top())),
+        ("w", i64::from(width)),
+        ("h", i64::from(height)),
+    ];
+    for (key, value) in entries {
+        host.set_member(dict.raw_id(), key, &TjsValue::Integer(value))
+            .map_err(|error| engine_error(format!("{what}: {error}")))?;
     }
-    set_retained_out(out, dict.raw_id());
-    std::mem::forget(dict);
-    0
-}
-
-extern "C" fn window_get_window_rect(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_rect(engine, objthis, out, out_error, "Window.getWindowRect")
-}
-
-extern "C" fn window_get_client_rect(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_rect(engine, objthis, out, out_error, "Window.getClientRect")
-}
-
-extern "C" fn window_get_normal_rect(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_rect(engine, objthis, out, out_error, "Window.getNormalRect")
-}
-
-extern "C" fn window_focus_menu_by_key(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(
-            out_error,
-            "Window.focusMenuByKey: compat context is not bound",
-        );
-    }
-    // The reference unconditionally reads its first parameter
-    // (`reference/cpp/plugins/windowEx.cpp:379-383` does `(*p)->AsInteger()`),
-    // so a missing argument is rejected instead of reading a void slot.
-    if argc < 1 {
-        return report_error(out_error, "Window.focusMenuByKey requires 1 argument");
-    }
-    set_void(out);
-    0
-}
-
-extern "C" fn window_nc_hit_test(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "Window.ncHitTest: compat context is not bound");
-    }
-    // `if(n < 2) return TJS_E_BADPARAMCOUNT;` — `windowEx.cpp:586-594`.
-    if argc < 2 {
-        return report_error(out_error, "Window.ncHitTest requires 2 arguments");
-    }
-    set_void(out);
-    0
+    detached_variant(host, dict)
 }
 
 // ---------------------------------------------------------------------------
-// inert window actions
+// Per-window flags
 // ---------------------------------------------------------------------------
 
-/// `minimize`/`maximize`/`showRestore`/`resetWindowIcon`/`setWindowIcon`/
-/// `bringTo`/`sendToBack` — accepted and inert, matching the reference
-/// (`reference/cpp/plugins/windowEx.cpp:364-397,623-650` never reaches the
-/// Win32 window off Windows) and taking any number of arguments (those
-/// bodies never read `n`/`p`).
-extern "C" fn window_inert(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "windowEx: compat context is not bound");
-    }
-    WindowEx::inert();
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// maximized / minimized
-// ---------------------------------------------------------------------------
-
-/// `Window.maximized` — whether the window is in the zoomed state.
-///
-/// The shipped `windowEx.dll` (sha256[:12] `124d2d426204`) answers the
-/// getter with `IsZoomed` on the native window handle (the `USER32.dll`
-/// import at `0x10015049`), so a window that is neither zoomed nor iconic
-/// answers `false`. This host has no zoomed window state, so every window
-/// answers `false`.
-extern "C" fn window_maximized_get(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "Window.maximized: compat context is not bound");
-    }
-    set_bool(out, false);
-    0
-}
-
-/// `Window.minimized` — whether the window is in the iconic state.
-///
-/// The shipped `windowEx.dll` (sha256[:12] `124d2d426204`) answers the
-/// getter with `IsIconic` on the native window handle (the `USER32.dll`
-/// import at `0x100150f9`), so a window that is neither zoomed nor iconic
-/// answers `false`. This host has no iconic window state, so every window
-/// answers `false`.
-extern "C" fn window_minimized_get(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "Window.minimized: compat context is not bound");
-    }
-    set_bool(out, false);
-    0
-}
-
-/// `Window.maximized = value` — accepted and inert.
-///
-/// The shipped `windowEx.dll` does not change the window state from the
-/// property: its only `ShowWindow` calls pass `SW_HIDE` and
-/// `SW_SHOWNORMAL`, never `SW_MAXIMIZE`.
-extern "C" fn window_maximized_set(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    _value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "Window.maximized: compat context is not bound");
-    }
-    0
-}
-
-/// `Window.minimized = value` — accepted and inert.
-///
-/// The shipped `windowEx.dll` does not change the window state from the
-/// property: its only `ShowWindow` calls pass `SW_HIDE` and
-/// `SW_SHOWNORMAL`, never `SW_MINIMIZE`.
-extern "C" fn window_minimized_set(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    _value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "Window.minimized: compat context is not bound");
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// per-window flags
-// ---------------------------------------------------------------------------
-
-extern "C" fn window_disable_resize_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_bool_get(
-        engine,
-        objthis,
-        out,
-        out_error,
-        "Window.disableResize",
-        |flags| flags.disable_resize,
+/// A `Window` boolean property backed by the plugin's per-window flags.
+fn ex_flag_property(read: fn(&WindowInst) -> bool, write: fn(&mut WindowInst, bool)) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| Ok(Variant::Integer(i64::from(read(payload)))),
+        Some(
+            move |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                write(payload, as_bool(value)?);
+                Ok(Variant::Void)
+            },
+        ),
+        class_only,
     )
 }
 
-extern "C" fn window_disable_resize_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_bool_set(
-        engine,
-        objthis,
-        value,
-        out_error,
-        "Window.disableResize",
-        |flags, enabled| flags.disable_resize = enabled,
-    )
+/// `Window.exSystemMenu` — the stored system-menu object, or `null`.
+fn ex_system_menu_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (resolved, _ctx) = bind(engine, "exSystemMenu")?;
+    let host = resolved.engine();
+    let Some(stored) = payload.ex.sys_menu.as_ref() else {
+        return Ok(null_object());
+    };
+    let duplicate = host
+        .duplicate_retained(stored.raw_id())
+        .map_err(|error| engine_error(format!("Window.exSystemMenu: {error}")))?;
+    detached_variant(host, duplicate)
 }
 
-extern "C" fn window_enable_ncm_get(
+/// `Window.exSystemMenu = value` — store an object, or clear it with `null`.
+fn ex_system_menu_set(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_bool_get(
-        engine,
-        objthis,
-        out,
-        out_error,
-        "Window.enableNCMouseEvent",
-        |flags| flags.enable_nc_mouse_event,
-    )
-}
-
-extern "C" fn window_enable_ncm_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    window_bool_set(
-        engine,
-        objthis,
-        value,
-        out_error,
-        "Window.enableNCMouseEvent",
-        |flags, enabled| flags.enable_nc_mouse_event = enabled,
-    )
-}
-
-fn window_bool_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    what: &str,
-    select: impl FnOnce(&WindowFlags) -> bool,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, &format!("{what}: compat context is not bound"));
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let mut state = services.state::<WindowEx>();
-    let value = match state.with_window(resolved.engine(), objthis, |flags| select(flags)) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &format!("{what}: {error}")),
-    };
-    set_bool(out, value);
-    0
-}
-
-fn window_bool_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    what: &str,
-    select: impl FnOnce(&mut WindowFlags, bool),
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, &format!("{what}: compat context is not bound"));
-    };
-    let enabled = if value.is_null() {
-        false
-    } else {
-        // SAFETY: the trampoline passes a valid value slot for the call.
-        match as_bool(unsafe { &*value }) {
-            Ok(enabled) => enabled,
-            Err(error) => return report_error(out_error, &format!("{what}: {error}")),
-        }
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let mut state = services.state::<WindowEx>();
-    if let Err(error) =
-        state.with_window(resolved.engine(), objthis, |flags| select(flags, enabled))
-    {
-        return report_error(out_error, &format!("{what}: {error}"));
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// exSystemMenu / overlay bitmap
-// ---------------------------------------------------------------------------
-
-extern "C" fn window_ex_system_menu_get(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Window.exSystemMenu: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let stored = {
-        let mut state = services.state::<WindowEx>();
-        match state.with_window(resolved.engine(), objthis, |flags| {
-            flags.sys_menu.as_ref().map(|value| value.raw_id())
-        }) {
-            Ok(stored) => stored,
-            Err(error) => {
-                return report_error(out_error, &format!("Window.exSystemMenu: {error}"));
-            }
-        }
-    };
-    emit_stored(resolved.engine(), out, stored, "Window.exSystemMenu")
-}
-
-extern "C" fn window_ex_system_menu_set(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Window.exSystemMenu: compat context is not bound",
-        );
-    };
-    let stored = if value.is_null() {
-        None
-    } else {
-        // SAFETY: the trampoline passes a valid value slot for the call.
-        let value = unsafe { &*value };
-        match value.ty {
-            // `null` is an object-typed variant with no pointer
-            // (`reference/cpp/core/tjs2/tjsVariant.h:552-557`), so the
-            // reference's `p[0]->AsObject()` accepts it and stores null
-            // (`windowEx.cpp:550-556`).
-            tjs::VAL_NULL => None,
-            tjs::VAL_OBJECT | tjs::VAL_RETAINED => {
-                match resolved.engine().retain_object_arg(value) {
-                    Ok(object) => Some(object),
-                    Err(error) => {
-                        return report_error(out_error, &format!("Window.exSystemMenu: {error}"));
-                    }
-                }
-            }
-            // Anything else raises the variant conversion error in
-            // `tTJSVariant::AsObject()` (`tjsVariant.h:682-691`).
-            _ => {
-                return report_error(
-                    out_error,
-                    "Window.exSystemMenu: the value must be an object or null",
-                );
-            }
-        }
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let mut state = services.state::<WindowEx>();
-    if let Err(error) =
-        state.with_window(resolved.engine(), objthis, |flags| flags.sys_menu = stored)
-    {
-        return report_error(out_error, &format!("Window.exSystemMenu: {error}"));
-    }
-    0
-}
-
-extern "C" fn window_set_overlay_bitmap(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Window.setOverlayBitmap: compat context is not bound",
-        );
-    };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let Some(value) = arguments.first() else {
-        // `if(n > 0 && p[0]->Type() == tvtObject)` — with no argument the
-        // reference returns `TJS_S_OK` unchanged
-        // (`reference/cpp/plugins/windowEx.cpp:531-541`).
-        set_void(out);
-        return 0;
-    };
-    if !is_object(value) {
-        if value.ty == tjs::VAL_NULL {
-            // `null` *is* `tvtObject` (`reference/cpp/core/tjs2/tjsVariant.h:552-557`),
-            // so the reference passes it to `OverlayBitmap::setBitmap`,
-            // which rejects the null layer and fails (`windowEx.cpp:531-540`).
-            return report_error(
-                out_error,
-                "Window.setOverlayBitmap: the argument must be a Layer",
-            );
-        }
-        // Non-object arguments (integer/real/string/void) never enter the
-        // reference's `tvtObject` branch and return `TJS_S_OK` unchanged.
-        set_void(out);
-        return 0;
-    }
-    if !super::util::arg_has_class(resolved.engine(), value, "Layer") {
-        return report_error(
-            out_error,
-            "Window.setOverlayBitmap: the argument must be a Layer",
-        );
-    }
-    let overlay = match resolved.engine().retain_object_arg(value) {
-        Ok(object) => object,
-        Err(error) => return report_error(out_error, &format!("Window.setOverlayBitmap: {error}")),
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let mut state = services.state::<WindowEx>();
-    if let Err(error) = state.with_window(resolved.engine(), objthis, |flags| {
-        flags.overlay = Some(overlay)
-    }) {
-        return report_error(out_error, &format!("Window.setOverlayBitmap: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// message hooks / notifications
-// ---------------------------------------------------------------------------
-
-extern "C" fn window_set_message_hook(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Window.setMessageHook: compat context is not bound",
-        );
-    };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `bool on = (n >= 1) && !!p[0]->AsInteger();`
-    // (`reference/cpp/plugins/windowEx.cpp:601`).
-    let on = match arguments.first() {
-        None => false,
-        Some(value) => match as_bool(value) {
-            Ok(on) => on,
-            Err(error) => {
-                return report_error(out_error, &format!("Window.setMessageHook: {error}"));
-            }
-        },
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let enabled = if let Some(second) = arguments.get(1) {
-        // A string names a notification; anything else converts like
-        // `(tjs_int)*p[1]` (`windowEx.cpp:602-609`).
-        let number = if second.ty == tjs::VAL_STRING {
-            // `getIntValue(key, -1)` on `_Notifications`
-            // (`reference/cpp/core/plugin/ncbind.hpp:689-695`, called at
-            // `windowEx.cpp:607`): a name that is not in the table reads -1,
-            // which the range check below rejects exactly like an
-            // out-of-range number.
-            notifications::number_for(&value_as_string(second)).unwrap_or(-1)
-        } else {
-            match as_integer(second) {
-                Ok(number) => number,
-                Err(error) => {
-                    return report_error(out_error, &format!("Window.setMessageHook: {error}"));
-                }
-            }
-        };
-        // `if(num < 0 || num >= 0x400) return TJS_E_FAIL;`
-        // (`windowEx.cpp:611-612`).
-        if !(0..0x400).contains(&number) {
-            return report_error(
-                out_error,
-                "Window.setMessageHook: message number out of range",
-            );
-        }
-        // The one-message form neither stores the bit nor changes the hook
-        // state: `setMessageHookOnel` only returns the all-hook flag
-        // (`windowEx.cpp:747`, called at `windowEx.cpp:613`).
-        let mut state = services.state::<WindowEx>();
-        match state.message_hook_all(resolved.engine(), objthis) {
-            Ok(flag) => flag,
-            Err(error) => {
-                return report_error(out_error, &format!("Window.setMessageHook: {error}"));
-            }
-        }
-    } else {
-        // `setMessageHookAll(on)` assigns and returns the flag
-        // (`windowEx.cpp:749`, called at `windowEx.cpp:615`).
-        let mut state = services.state::<WindowEx>();
-        match state.set_message_hook_all(resolved.engine(), objthis, on) {
-            Ok(flag) => flag,
-            Err(error) => {
-                return report_error(out_error, &format!("Window.setMessageHook: {error}"));
-            }
-        }
-    };
-    set_bool(out, enabled);
-    0
-}
-
-extern "C" fn window_get_notification_num(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(
-            out_error,
-            "Window.getNotificationNum: compat context is not bound",
-        );
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let Some(name) = arguments.first() else {
-        return report_error(out_error, "Window.getNotificationNum requires 1 argument");
-    };
-    let number = notifications::number_for(&value_as_string(name)).unwrap_or(-1);
-    set_int(out, number);
-    0
-}
-
-extern "C" fn window_get_notification_name(
-    engine: *mut c_void,
-    _objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Window.getNotificationName: compat context is not bound",
-        );
-    };
-    let number = {
-        // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-        let arguments = unsafe { args(argv, argc) };
-        let Some(number) = arguments.first() else {
-            return report_error(out_error, "Window.getNotificationName requires 1 argument");
-        };
-        // The reference converts through `tjs_int` (`tjsVariant.h:933-935` →
-        // `AsInteger` at `tjsVariant.h:862-878`): strings parse a leading
-        // number, `void` reads as 0, objects raise.
-        match as_integer(number) {
-            Ok(number) => number,
-            Err(error) => {
-                return report_error(out_error, &format!("Window.getNotificationName: {error}"));
-            }
-        }
-    };
-    let name = notifications::name_for(number).unwrap_or("");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    super::util::set_string_out(out, services, name);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// registerExEvent
-// ---------------------------------------------------------------------------
-
-extern "C" fn window_register_ex_event(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Window.registerExEvent: compat context is not bound",
-        );
-    };
-    // The reference's `checkExEvents` probes the script object for the four
-    // extended handlers; the handler names are the `EXEV_*` strings and none
-    // is registered as a class member. The port has no native window message
-    // dispatcher, so the probe results are not retained.
-    WindowEx::check_ex_events(resolved.engine(), objthis);
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// static class constants (ncht*)
-// ---------------------------------------------------------------------------
-
-int_property_getter!(ncht_error_get, 65534);
-int_property_getter!(ncht_transparent_get, 65535);
-int_property_getter!(ncht_nowhere_get, 0);
-int_property_getter!(ncht_client_get, 1);
-int_property_getter!(ncht_caption_get, 2);
-int_property_getter!(ncht_sysmenu_get, 3);
-int_property_getter!(ncht_size_get, 4);
-int_property_getter!(ncht_growbox_get, 4);
-int_property_getter!(ncht_menu_get, 5);
-int_property_getter!(ncht_hscroll_get, 6);
-int_property_getter!(ncht_vscroll_get, 7);
-int_property_getter!(ncht_minbutton_get, 8);
-int_property_getter!(ncht_reduce_get, 8);
-int_property_getter!(ncht_maxbutton_get, 9);
-int_property_getter!(ncht_zoom_get, 9);
-int_property_getter!(ncht_left_get, 10);
-int_property_getter!(ncht_right_get, 11);
-int_property_getter!(ncht_top_get, 12);
-int_property_getter!(ncht_topleft_get, 13);
-int_property_getter!(ncht_topright_get, 14);
-int_property_getter!(ncht_bottom_get, 15);
-int_property_getter!(ncht_bottomleft_get, 16);
-int_property_getter!(ncht_bottomright_get, 17);
-int_property_getter!(ncht_border_get, 18);
-
-// ---------------------------------------------------------------------------
-// _Notifications
-// ---------------------------------------------------------------------------
-
-/// Install `Window._Notifications`, the two-way bare-name/value dictionary
-/// (`#key` from `windowEx.cpp:801`, e.g. `"PAINT" => 15`).
-pub(super) fn install_notifications(ctx: &CompatCtx) -> Result<(), CompatError> {
-    // SAFETY: `ctx` is only created for a bound, live engine.
-    let engine = unsafe { ctx.engine() };
-    let dict = notifications::build_dictionary(engine)
-        .map_err(|error| CompatError::Register(error.to_string()))?;
-    let class = match ScriptScope::new(engine, ctx)
-        .evaluate(
-            "Window",
-            "windowEx._Notifications",
-            ScriptOptions::default(),
-        )
-        .map_err(|error| CompatError::Register(error.to_string()))?
-    {
-        RetainedValue::Object(object) => object,
-        RetainedValue::Value(_) => {
-            return Err(CompatError::Register(
-                "windowEx._Notifications: Window is not an object".into(),
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, "exSystemMenu")?;
+    let host = resolved.engine();
+    let globals = services(&ctx).script_globals();
+    let stored = match value {
+        // `null` is an object-typed value with no pointer, so it clears the
+        // stored menu.
+        Variant::Object(closure) if closure.is_null() => None,
+        Variant::Object(_) => Some(retain_object(host, &globals, value, "Window.exSystemMenu")?),
+        _ => {
+            return Err(engine_error(
+                "Window.exSystemMenu: the value must be an object or null",
             ));
         }
     };
-    let dict_id = dict.raw_id();
-    // The retention is consumed by `set_member`; forget it *before* the
-    // write so an error path cannot release it twice.
-    std::mem::forget(dict);
-    engine
-        .set_member(
-            class.raw_id(),
-            "_Notifications",
-            &TjsValue::Retained(dict_id.as_ptr() as u64),
-        )
-        .map_err(CompatError::Register)?;
-    Ok(())
+    payload.ex.sys_menu = stored;
+    Ok(Variant::Void)
+}
+
+/// `Window.setOverlayBitmap(bitmap)` — store a `Layer` as the overlay.
+fn set_overlay_bitmap(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, "setOverlayBitmap")?;
+    let Some(value) = arguments.first() else {
+        // With no argument the call returns unchanged.
+        return Ok(Variant::Void);
+    };
+    if !matches!(value, Variant::Object(_)) {
+        // The non-object kinds name no overlay.
+        return Ok(Variant::Void);
+    }
+    let host = resolved.engine();
+    if !is_layer(host, value, "Window.setOverlayBitmap")? {
+        return Err(engine_error(
+            "Window.setOverlayBitmap: the argument must be a Layer",
+        ));
+    }
+    let globals = services(&ctx).script_globals();
+    payload.ex.overlay = Some(retain_object(
+        host,
+        &globals,
+        value,
+        "Window.setOverlayBitmap",
+    )?);
+    Ok(Variant::Void)
+}
+
+// ---------------------------------------------------------------------------
+// Message hooks and notifications
+// ---------------------------------------------------------------------------
+
+/// `Window.setMessageHook([on[, message]])` — set the all-messages flag and
+/// answer the flag the hook reports.
+fn set_message_hook(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, _ctx) = bind(engine, "setMessageHook")?;
+    let on = match arguments.first() {
+        Some(value) => as_bool(value)?,
+        None => false,
+    };
+    let enabled = match arguments.get(1) {
+        Some(second) => {
+            // A string names a notification; anything else converts like an
+            // integer.
+            let number = match second {
+                Variant::String(text) => notifications::number_for(&text.to_string()).unwrap_or(-1),
+                _ => as_integer(second)?,
+            };
+            if !(0..MESSAGE_HOOK_LIMIT).contains(&number) {
+                return Err(engine_error(
+                    "Window.setMessageHook: message number out of range",
+                ));
+            }
+            // The one-message form reports the flag without changing it.
+            payload.ex.message_hook_all
+        }
+        None => {
+            payload.ex.message_hook_all = on;
+            payload.ex.message_hook_all
+        }
+    };
+    Ok(Variant::Integer(i64::from(enabled)))
+}
+
+/// `Window.getNotificationNum(name)` — the message number a name denotes
+/// (`-1` for an unknown name).
+fn get_notification_num(arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
+            "Window.getNotificationNum requires 1 argument",
+        ));
+    };
+    let number = notifications::number_for(&value_text(name)).unwrap_or(-1);
+    Ok(Variant::Integer(number))
+}
+
+/// `Window.getNotificationName(number)` — the name a message number denotes
+/// (empty for an unknown number).
+fn get_notification_name(
+    engine: *mut c_void,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, _ctx) = bind(engine, "getNotificationName")?;
+    let Some(number) = arguments.first() else {
+        return Err(engine_error(
+            "Window.getNotificationName requires 1 argument",
+        ));
+    };
+    let number = as_integer(number)?;
+    let name = notifications::name_for(number).unwrap_or("");
+    Ok(Variant::String(TjsString::from(name)))
+}
+
+/// `Window.registerExEvent()` — probe the extended handler names on the
+/// script object.
+///
+/// The results are not kept: this host has no native window message
+/// dispatcher to deliver the extended events through.
+fn register_ex_event(objthis: Option<&dyn Dispatch>) {
+    let Some(object) = objthis else {
+        return;
+    };
+    for name in EX_EVENT_HANDLERS {
+        drop(object.prop_get(&TjsString::from(name), MemberFlags::NONE, None));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The class constants
+// ---------------------------------------------------------------------------
+
+/// The non-client hit-test constants `windowEx.dll` publishes on `Window`.
+const NON_CLIENT_CONSTANTS: [(&str, i64); 24] = [
+    ("nchtError", 65534),
+    ("nchtTransparent", 65535),
+    ("nchtNoWhere", 0),
+    ("nchtClient", 1),
+    ("nchtCaption", 2),
+    ("nchtSysMenu", 3),
+    ("nchtSize", 4),
+    ("nchtGrowBox", 4),
+    ("nchtMenu", 5),
+    ("nchtHScroll", 6),
+    ("nchtVScroll", 7),
+    ("nchtMinButton", 8),
+    ("nchtReduce", 8),
+    ("nchtMaxButton", 9),
+    ("nchtZoom", 9),
+    ("nchtLeft", 10),
+    ("nchtRight", 11),
+    ("nchtTop", 12),
+    ("nchtTopLeft", 13),
+    ("nchtTopRight", 14),
+    ("nchtBottom", 15),
+    ("nchtBottomLeft", 16),
+    ("nchtBottomRight", 17),
+    ("nchtBorder", 18),
+];
+
+/// `Window._Notifications` — the two-way bare-name/value dictionary.
+fn notifications_member(engine: &Tjs2Engine) -> Result<MemberFn, CompatError> {
+    let dictionary = notifications::build_dictionary(engine)
+        .map_err(|error| CompatError::Register(format!("windowEx._Notifications: {error}")))?;
+    let RetainedValue::Object(dictionary) = dictionary else {
+        return Err(CompatError::Register(
+            "windowEx._Notifications: the dictionary is not an object".into(),
+        ));
+    };
+    let value = detached_variant(engine, dictionary)
+        .map_err(|error| CompatError::Register(format!("windowEx._Notifications: {error:?}")))?;
+    Ok(native_seam::class_property(
+        move || Ok(value.clone()),
+        None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+    ))
 }
 
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
 
-/// Register the `Window` instance members and the `Window` `ncht*` class
-/// constants added by `windowEx.dll`.
+/// Register the `Window` members and class constants `windowEx.dll` adds.
 pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let methods = vec![
-        NativeObjThisMethodDef {
-            name: "minimize",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "maximize",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "showRestore",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "focusMenuByKey",
-            f: window_focus_menu_by_key,
-        },
-        NativeObjThisMethodDef {
-            name: "resetWindowIcon",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "setWindowIcon",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "getWindowRect",
-            f: window_get_window_rect,
-        },
-        NativeObjThisMethodDef {
-            name: "getClientRect",
-            f: window_get_client_rect,
-        },
-        NativeObjThisMethodDef {
-            name: "getNormalRect",
-            f: window_get_normal_rect,
-        },
-        NativeObjThisMethodDef {
-            name: "setOverlayBitmap",
-            f: window_set_overlay_bitmap,
-        },
-        NativeObjThisMethodDef {
-            name: "ncHitTest",
-            f: window_nc_hit_test,
-        },
-        NativeObjThisMethodDef {
-            name: "setMessageHook",
-            f: window_set_message_hook,
-        },
-        NativeObjThisMethodDef {
-            name: "bringTo",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "sendToBack",
-            f: window_inert,
-        },
-        NativeObjThisMethodDef {
-            name: "registerExEvent",
-            f: window_register_ex_event,
-        },
-        NativeObjThisMethodDef {
-            name: "getNotificationNum",
-            f: window_get_notification_num,
-        },
-        NativeObjThisMethodDef {
-            name: "getNotificationName",
-            f: window_get_notification_name,
-        },
-    ];
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    let raw = engine.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Window", name, function).map_err(|error| {
+            CompatError::Register(format!("windowEx: could not add Window.{name}: {error}"))
+        })
+    };
 
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Window",
-        methods,
-        properties: vec![
-            NativeObjThisPropertyDef {
-                name: "disableResize",
-                get: Some(window_disable_resize_get),
-                set: Some(window_disable_resize_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "enableNCMouseEvent",
-                get: Some(window_enable_ncm_get),
-                set: Some(window_enable_ncm_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "exSystemMenu",
-                get: Some(window_ex_system_menu_get),
-                set: Some(window_ex_system_menu_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "maximized",
-                get: Some(window_maximized_get),
-                set: Some(window_maximized_set),
-            },
-            NativeObjThisPropertyDef {
-                name: "minimized",
-                get: Some(window_minimized_get),
-                set: Some(window_minimized_set),
-            },
-        ],
-    })?;
+    // The window actions that are inert on this host.
+    for name in [
+        "minimize",
+        "maximize",
+        "showRestore",
+        "resetWindowIcon",
+        "setWindowIcon",
+        "bringTo",
+        "sendToBack",
+    ] {
+        add_member(name, inert_member(raw, name))?;
+    }
+    add_member("focusMenuByKey", focus_menu_by_key(raw))?;
+    add_member("getWindowRect", rect_member(raw, "getWindowRect"))?;
+    add_member("getClientRect", rect_member(raw, "getClientRect"))?;
+    add_member("getNormalRect", rect_member(raw, "getNormalRect"))?;
+    add_member("setOverlayBitmap", overlay_member(raw))?;
+    add_member("ncHitTest", nc_hit_test(raw))?;
+    add_member("setMessageHook", message_hook_member(raw))?;
+    add_member("registerExEvent", ex_event_member())?;
+    add_member("getNotificationNum", notification_num_member())?;
+    add_member("getNotificationName", notification_name_member(raw))?;
 
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Window",
-        methods: vec![],
-        properties: vec![
-            static_int("nchtError", ncht_error_get),
-            static_int("nchtTransparent", ncht_transparent_get),
-            static_int("nchtNoWhere", ncht_nowhere_get),
-            static_int("nchtClient", ncht_client_get),
-            static_int("nchtCaption", ncht_caption_get),
-            static_int("nchtSysMenu", ncht_sysmenu_get),
-            static_int("nchtSize", ncht_size_get),
-            static_int("nchtGrowBox", ncht_growbox_get),
-            static_int("nchtMenu", ncht_menu_get),
-            static_int("nchtHScroll", ncht_hscroll_get),
-            static_int("nchtVScroll", ncht_vscroll_get),
-            static_int("nchtMinButton", ncht_minbutton_get),
-            static_int("nchtReduce", ncht_reduce_get),
-            static_int("nchtMaxButton", ncht_maxbutton_get),
-            static_int("nchtZoom", ncht_zoom_get),
-            static_int("nchtLeft", ncht_left_get),
-            static_int("nchtRight", ncht_right_get),
-            static_int("nchtTop", ncht_top_get),
-            static_int("nchtTopLeft", ncht_topleft_get),
-            static_int("nchtTopRight", ncht_topright_get),
-            static_int("nchtBottom", ncht_bottom_get),
-            static_int("nchtBottomLeft", ncht_bottomleft_get),
-            static_int("nchtBottomRight", ncht_bottomright_get),
-            static_int("nchtBorder", ncht_border_get),
-        ],
-    })?;
+    add_member(
+        "disableResize",
+        ex_flag_property(
+            |payload| payload.ex.disable_resize,
+            |payload, value| payload.ex.disable_resize = value,
+        ),
+    )?;
+    add_member(
+        "enableNCMouseEvent",
+        ex_flag_property(
+            |payload| payload.ex.enable_nc_mouse_event,
+            |payload, value| payload.ex.enable_nc_mouse_event = value,
+        ),
+    )?;
+    add_member("exSystemMenu", system_menu_member(raw))?;
+    add_member("maximized", zoom_state_member(raw, "maximized"))?;
+    add_member("minimized", zoom_state_member(raw, "minimized"))?;
 
-    install_notifications(ctx)?;
+    for &(name, value) in NON_CLIENT_CONSTANTS.iter() {
+        add_member(
+            name,
+            native_seam::value(move |_class| Variant::Integer(value)),
+        )?;
+    }
+    add_member("_Notifications", notifications_member(engine)?)?;
     Ok(())
 }
 
-/// Build one read-only static integer property from a getter.
-fn static_int(name: &'static str, get: tjs::NativePropertyGetFn) -> NativePropertyDef {
-    NativePropertyDef {
-        name,
-        get: Some(get),
-        set: None,
-    }
+/// One inert window action: accepted with any argument count.
+fn inert_member(engine: *mut c_void, name: &'static str) -> MemberFn {
+    native_seam::instance(move |_payload: &mut WindowInst, _arguments, _objthis| {
+        let (_resolved, _ctx) = bind(engine, name)?;
+        Ok(Variant::Void)
+    })
+}
+
+/// `Window.focusMenuByKey(key)` — accepted; the first parameter is required.
+fn focus_menu_by_key(engine: *mut c_void) -> MemberFn {
+    native_seam::instance(move |_payload: &mut WindowInst, arguments, _objthis| {
+        if arguments.is_empty() {
+            return Err(engine_error("Window.focusMenuByKey requires 1 argument"));
+        }
+        let (_resolved, _ctx) = bind(engine, "focusMenuByKey")?;
+        Ok(Variant::Void)
+    })
+}
+
+/// `Window.getWindowRect()` / `getClientRect()` / `getNormalRect()`.
+fn rect_member(engine: *mut c_void, name: &'static str) -> MemberFn {
+    native_seam::instance(move |payload: &mut WindowInst, _arguments, _objthis| {
+        window_rect(engine, payload, name)
+    })
+}
+
+/// `Window.setOverlayBitmap(bitmap)`.
+fn overlay_member(engine: *mut c_void) -> MemberFn {
+    native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+        set_overlay_bitmap(engine, payload, arguments)
+    })
+}
+
+/// `Window.ncHitTest(x, y)` — accepted; two parameters are required.
+fn nc_hit_test(engine: *mut c_void) -> MemberFn {
+    native_seam::instance(move |_payload: &mut WindowInst, arguments, _objthis| {
+        if arguments.len() < 2 {
+            return Err(engine_error("Window.ncHitTest requires 2 arguments"));
+        }
+        let (_resolved, _ctx) = bind(engine, "ncHitTest")?;
+        Ok(Variant::Void)
+    })
+}
+
+/// `Window.setMessageHook([on[, message]])`.
+fn message_hook_member(engine: *mut c_void) -> MemberFn {
+    native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+        set_message_hook(engine, payload, arguments)
+    })
+}
+
+/// `Window.registerExEvent()`.
+fn ex_event_member() -> MemberFn {
+    native_seam::instance(|_payload: &mut WindowInst, _arguments, objthis| {
+        register_ex_event(objthis);
+        Ok(Variant::Void)
+    })
+}
+
+/// `Window.getNotificationNum(name)`.
+fn notification_num_member() -> MemberFn {
+    native_seam::instance(|_payload: &mut WindowInst, arguments, _objthis| {
+        get_notification_num(arguments)
+    })
+}
+
+/// `Window.getNotificationName(number)`.
+fn notification_name_member(engine: *mut c_void) -> MemberFn {
+    native_seam::instance(move |_payload: &mut WindowInst, arguments, _objthis| {
+        get_notification_name(engine, arguments)
+    })
+}
+
+/// `Window.exSystemMenu`.
+fn system_menu_member(engine: *mut c_void) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| ex_system_menu_get(engine, payload),
+        Some(
+            move |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                ex_system_menu_set(engine, payload, value)
+            },
+        ),
+        class_only,
+    )
+}
+
+/// `Window.maximized` / `Window.minimized` — this host has no zoomed or iconic
+/// window state, so both read `false` and their setters are inert.
+fn zoom_state_member(engine: *mut c_void, name: &'static str) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        |_payload| Ok(Variant::Integer(0)),
+        Some(
+            move |_payload: &mut WindowInst, _value: &Variant| -> Result<Variant, ObjectError> {
+                let (_resolved, _ctx) = bind(engine, name)?;
+                Ok(Variant::Void)
+            },
+        ),
+        class_only,
+    )
 }

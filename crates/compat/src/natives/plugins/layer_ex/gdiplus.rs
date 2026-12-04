@@ -12,9 +12,15 @@
 //! the registration global.
 #![allow(unsafe_code)]
 
-use tjs::{DetachedValue, NativeClassBuilder, NativeStaticMembers, RetainedValue, TjsValue};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use crate::script::{ScriptOptions, ScriptScope};
+use tjs::DetachedValue;
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::bridge::scope_global;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags};
+use tjs::vm::runtime::string::TjsString;
+
 use crate::{CompatCtx, CompatError};
 
 /// Generate one read-only static property per GDI+ constant.
@@ -25,30 +31,17 @@ macro_rules! gdiplus_constants {
         // `reference/cpp/plugins/layerex_draw/blend2d/LayerExDraw.cpp:3463`).
         #[allow(non_snake_case)]
         mod constants {
-            use std::ffi::{c_char, c_void};
+            use tjs::native_seam::{self, MemberFn};
+            use tjs::vm::runtime::variant::Variant;
 
-            use tjs::{NativePropertyDef, Value};
-
-            use crate::native_util::set_int;
-
-            $(
-                extern "C" fn $name(
-                    _engine: *mut c_void,
-                    out: *mut Value,
-                    _out_error: *mut *mut c_char,
-                ) -> std::os::raw::c_int {
-                    set_int(out, $value);
-                    0
-                }
-            )*
-
-            pub(super) fn properties() -> Vec<NativePropertyDef> {
+            pub(super) fn members() -> Vec<(&'static str, MemberFn)> {
                 vec![
-                    $(NativePropertyDef {
-                        name: stringify!($name),
-                        get: Some($name),
-                        set: None,
-                    },)*
+                    $(
+                        (
+                            stringify!($name),
+                            native_seam::value(|_| Variant::Integer($value)),
+                        ),
+                    )*
                 ]
             }
         }
@@ -232,39 +225,10 @@ gdiplus_constants! {
     TextRenderingHintClearTypeGridFit = 5;
 }
 
-/// Attach `GdiPlus.<public>` = the global class object `internal`.
-fn attach_named(
-    ctx: &CompatCtx,
-    public: &str,
-    internal: &str,
-    gdiplus_id: tjs::Tjs2ValueId,
-) -> Result<bool, String> {
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let engine = unsafe { ctx.engine() };
-    let Ok(RetainedValue::Object(class)) =
-        ScriptScope::new(engine, ctx).evaluate(internal, "layer_ex", ScriptOptions::default())
-    else {
-        return Ok(false);
-    };
-    let id = class.raw_id().as_ptr() as usize as u64;
-    engine
-        .set_member(gdiplus_id, public, &TjsValue::Retained(id))
-        .map_err(|error| error.to_string())?;
-    drop(class);
-    Ok(true)
-}
-
 /// Register the `GdiPlus` class object, its enum constants and its nested
-/// classes, and remove the bare registration globals.
+/// classes.
 pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_class(&NativeClassBuilder {
-        name: "GdiPlus",
-        methods: vec![],
-        properties: constants::properties(),
-    })?;
-
-    // The nested classes are ordinary instance classes in the port; the
-    // registration ABI always publishes a global that the reference does not.
+    // The nested classes are ordinary instance classes in the port.
     super::geom::register_classes(ctx)?;
     super::path::register_class(ctx)?;
     super::appearance::register_class(ctx)?;
@@ -272,67 +236,73 @@ pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     super::image::register_class(ctx)?;
     super::matrix::register_class(ctx)?;
 
-    // `NCB_METHOD(addPrivateFont)` / `NCB_METHOD(getFontList)`
-    // (`reference/cpp/plugins/layerex_draw/blend2d/LayerExDraw.cpp:3639-3640`).
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "GdiPlus",
-        methods: super::font::static_method_defs(),
-        properties: Vec::new(),
-    })?;
-
-    let (gdiplus_handle, global_handle) = {
-        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-        let engine = unsafe { ctx.engine() };
-        let gdiplus = match ScriptScope::new(engine, ctx).evaluate(
-            "GdiPlus",
-            "layer_ex",
-            ScriptOptions::default(),
-        ) {
-            Ok(RetainedValue::Object(object)) => Some(object),
-            _ => None,
-        };
-        let global = match engine.global_object() {
-            Ok(object) => Some(object),
-            Err(error) => {
-                log::warn!("layer_ex: the global object could not be reached: {error}");
-                None
-            }
-        };
-        (gdiplus, global)
-    };
-    let gdiplus_id = gdiplus_handle
-        .as_ref()
-        .map(DetachedValue::raw_id)
-        .unwrap_or(tjs::Tjs2ValueId::null());
-    let global_id = global_handle
-        .as_ref()
-        .map(DetachedValue::raw_id)
-        .unwrap_or(tjs::Tjs2ValueId::null());
-
-    // (public `GdiPlus.*` name, registration class name, keeps a global).
-    // `Font` is registered as `FontInfo` because that is the C++ class name
-    // (`reference/cpp/plugins/layerex_draw/blend2d/LayerExDraw.cpp:3648`).
-    for (public, internal, keeps_global) in [
-        ("PointF", "PointF", false),
-        ("RectF", "RectF", false),
-        ("Image", "Image", false),
-        ("Matrix", "Matrix", false),
-        ("Path", "Path", false),
-        ("Appearance", "Appearance", false),
-        ("Font", "FontInfo", false),
-    ] {
-        if gdiplus_id.is_null() {
-            continue;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    let raw = engine.raw() as *mut c_void;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let globals = unsafe { ctx.services() }.script_globals();
+    // The registration ABI publishes a global for every class; these classes
+    // are reachable only under `GdiPlus`.
+    let global = match engine.global_object() {
+        Ok(object) => Some(object),
+        Err(error) => {
+            log::warn!("compat.plugin: layerExDraw: the global object is unreachable: {error}");
+            None
         }
-        let attached =
-            attach_named(ctx, public, internal, gdiplus_id).map_err(CompatError::Register)?;
-        // The global exists only because the registration ABI always
-        // publishes one; the reference exposes these classes solely under
-        // `GdiPlus`. `delete_member`'s absent-member error is harmless: it can
-        // only occur when an earlier install already removed the global.
-        if attached && !keeps_global && !global_id.is_null() {
-            let _ = ctx.delete_member(global_id, internal);
+    };
+    let global_id = global
+        .as_ref()
+        .map(DetachedValue::raw_id)
+        .unwrap_or(tjs::Tjs2ValueId::null());
+
+    let mut table: Vec<(&'static str, MemberFn)> = vec![
+        // `NCB_METHOD(addPrivateFont)` / `NCB_METHOD(getFontList)`
+        // (`reference/cpp/plugins/layerex_draw/blend2d/LayerExDraw.cpp:3639-3640`).
+        (
+            "addPrivateFont",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                super::font::add_private_font(raw, arguments)
+            }),
+        ),
+        (
+            "getFontList",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                super::font::get_font_list(raw, arguments)
+            }),
+        ),
+    ];
+    table.extend(constants::members());
+
+    if let Some(scope) = scope_global(&globals) {
+        // `Font` is registered as `FontInfo` because that is the C++ class name
+        // (`reference/cpp/plugins/layerex_draw/blend2d/LayerExDraw.cpp:3648`).
+        // A nested class keeps no registration global.
+        for (public, internal, keeps_global) in [
+            ("PointF", "PointF", false),
+            ("RectF", "RectF", false),
+            ("Image", "Image", false),
+            ("Matrix", "Matrix", false),
+            ("Path", "Path", false),
+            ("Appearance", "Appearance", false),
+            ("Font", "FontInfo", false),
+        ] {
+            let name = TjsString::from(internal);
+            if let Ok(value) = scope.prop_get(&name, MemberFlags::default(), None) {
+                table.push((public, native_seam::value(move |_| value.clone())));
+            }
+            // The name is absent until a compiled script entry mirrors the
+            // Rust classes, so a missing registration global is the wanted
+            // state, not a failure.
+            if !keeps_global
+                && !global_id.is_null()
+                && let Err(error) = ctx.delete_member(global_id, internal)
+            {
+                log::debug!(
+                    "compat.plugin: layerExDraw: the `{internal}` registration global is absent: {error}"
+                );
+            }
         }
     }
-    Ok(())
+
+    ctx.register_rust_class(NativeClass::new("GdiPlus", Rc::new(()), table, None))
 }

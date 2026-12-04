@@ -1,45 +1,66 @@
 //! The visual `Window` native class.
+//!
+//! The class object and every instance it makes come from one Rust member
+//! table. A window's payload holds the scene id, the window facts the engine
+//! window state does not model, the default draw device, the per-window menu
+//! root and the objects the script registered through `Window.add`. The object
+//! releases all of it when the script invalidates it and when the script
+//! releases it, so the scene drops the window with the window's own state.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::any::Any;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 
-use crate::engine_api::InputState;
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    NativePropertyDef, NativeStaticMembers, RetainedValue, Tjs2Engine, TjsValue, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{CHandle, SharedGlobals, retain_host_object};
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, NativeClass, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use super::common::{
-    ObjectHandle, ObjectKind, VisualState, WindowObject, bound, duplicate_object, input_ref,
-    resolve_object_id, scene_mut, scene_ref, set_object_out, set_real, set_retained_out,
+    ObjectHandle, ObjectKind, VisualState, WindowObject as RegisteredWindowObject, bound,
+    duplicate_object, input_ref, scene_mut, scene_ref,
 };
 use super::{clear_layer_focus, focus_layer_in_input_domain};
 use crate::collections::Map;
-use crate::native_util::{
-    args, object_is_valid, report_error, set_bool, set_int, set_null, set_void, value_as_string,
-};
-use crate::natives::event::{event_dictionary, event_object};
-use crate::natives::system::{set_string_out, value_as_bool, value_as_i64};
+use crate::native_util::{object_is_valid, services};
+use crate::natives::event::event_dictionary;
+use crate::natives::system::{EngineBinding, tjs_string_to_integer};
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
-use tjs::{VAL_OBJECT, VAL_VOID};
 
 /// The client size a window starts with.
-///
-/// The logical screen the VM draws in, and the renderer's surface it is
-/// presented on, are the same size: the mapping between them is the
-/// identity, so the VM's pixels are the surface's pixels and nothing is
-/// scaled on the way out.
 const DEFAULT_WINDOW_SIZE: (u32, u32) = (1920, 1080);
 
-/// `Window` payload: the scene id plus the window properties the L2 window
-/// state does not model (there is no OS chrome).
-struct WindowInst {
-    id: Option<u32>,
-    /// Set by the native constructor (`super.Window(...)`). Before it runs the
-    /// window exists but is not yet registered with the manager; `id` is
-    /// already allocated so the reference's pre-`Construct` member writes
-    /// land.
+/// The refusal every geometry member raises on a full-screen window.
+const FULL_SCREEN_REFUSAL: &str = "Invalid property in fullscreen : %1";
+
+// ---------------------------------------------------------------------------
+// The instance payload
+// ---------------------------------------------------------------------------
+
+/// The per-window flags `windowEx.dll` attaches to a `Window`.
+///
+/// Every window carries its own `WindowEx` flags, and they live with it.
+#[derive(Default)]
+pub(crate) struct WindowExFlags {
+    pub(crate) disable_resize: bool,
+    pub(crate) enable_nc_mouse_event: bool,
+    pub(crate) message_hook_all: bool,
+    pub(crate) sys_menu: Option<DetachedValue>,
+    pub(crate) overlay: Option<DetachedValue>,
+}
+
+/// `Window` payload: the scene id plus the window properties the engine window
+/// state does not model.
+pub(crate) struct WindowInst {
+    pub(crate) id: Option<u32>,
+    /// Set by the native constructor. Before it runs the window exists but is
+    /// not yet registered with the manager; `id` is already allocated so the
+    /// pre-construction member writes land.
     attached: bool,
     left: i32,
     top: i32,
@@ -59,23 +80,24 @@ struct WindowInst {
     use_mouse_key: bool,
     trap_key: bool,
     modal: bool,
-    /// `tTVPBorderStyle` (0 = `bsNone`).
+    /// The border style (0 = `bsNone`).
     border_style: i32,
     stay_on_top: bool,
-    /// Reference `tTVPWindow` defaults (`TVPWindow.h`: `5`, `5`).
     touch_scale_threshold: f64,
     touch_rotate_threshold: f64,
-    /// The `Window.drawDevice` object (reference `DrawDeviceObject`,
-    /// `WindowIntf.h:190-194`). The window installs a default
-    /// `BasicDrawDevice` at construction.
+    /// The script's `Window.drawDevice` object.
     draw_device: Option<DetachedValue>,
-    /// `Window.menu` (reference `WindowMenuProperty`,
-    /// `impl/MenuItemImpl.cpp:65-91`): the per-window root `MenuItem`, built
-    /// on first read and kept so repeated reads return the same object.
-    menu_root: Option<DetachedValue>,
-    /// `Window.registerMessageReceiver` entries as `(proc, userdata)`
-    /// (reference `tTVPWMRRegMode` register/unregister).
+    /// The per-window root `MenuItem`, built on first read and kept so
+    /// repeated reads hand the same object back.
+    menu_root: RefCell<Option<Rc<dyn Dispatch>>>,
+    /// `Window.registerMessageReceiver` entries as `(proc, userdata)`.
     message_receivers: Vec<(i64, i64)>,
+    /// The window object's own dispatch handle, held weakly so the payload
+    /// never roots its object. A member body records its script deliveries
+    /// here, and the instance runs them once the payload borrow is released.
+    self_dispatch: Option<Weak<dyn Dispatch>>,
+    /// The flags `windowEx.dll` keeps for this window.
+    pub(crate) ex: WindowExFlags,
 }
 
 impl Default for WindowInst {
@@ -89,7 +111,6 @@ impl Default for WindowInst {
             min_height: 0,
             max_width: 0,
             max_height: 0,
-            // Reference `iWindowLayer::GetFocusable` default is true.
             focusable: true,
             zoom_numer: 1,
             zoom_denom: 1,
@@ -107,43 +128,464 @@ impl Default for WindowInst {
             touch_scale_threshold: 5.0,
             touch_rotate_threshold: 5.0,
             draw_device: None,
-            menu_root: None,
+            menu_root: RefCell::new(None),
             message_receivers: Vec::new(),
+            self_dispatch: None,
+            ex: WindowExFlags::default(),
         }
+    }
+}
+
+impl WindowInst {
+    /// The scene id the window holds, once it is created.
+    pub(crate) fn scene_id(&self) -> Option<u32> {
+        self.id
+    }
+
+    /// The window's recorded left position.
+    pub(crate) fn left(&self) -> i32 {
+        self.left
+    }
+
+    /// The window's recorded top position.
+    pub(crate) fn top(&self) -> i32 {
+        self.top
     }
 }
 
 /// The `Window` mouse-velocity sampler.
 ///
-/// L2 [`InputState`] tracks the live pointer but, unlike touch contacts, has
-/// no mouse velocity of its own. This compat state samples the pointer at
-/// `Window.getMouseVelocity` and reports the delta since the previous sample
-/// per window; `Window.resetMouseVelocity` clears it. The state is keyed by
-/// scene id and lives in [`CompatServices::state`](crate::CompatServices::state),
-/// never a global.
+/// The engine input state tracks the live pointer but keeps no mouse velocity
+/// of its own, so this state samples the pointer at `Window.getMouseVelocity` and
+/// reports the delta since the previous sample per window;
+/// `Window.resetMouseVelocity` clears it.
 #[derive(Default)]
 struct MouseVelocityState {
     /// window scene id → pointer position at the previous sample.
     last: Map<u32, (f32, f32)>,
 }
 
-/// The guard a full-screen window applies before a geometry change.
+// ---------------------------------------------------------------------------
+// The window object
+// ---------------------------------------------------------------------------
+
+/// A `Window` object: the runtime instance plus the teardown an invalidation
+/// owes the scene.
 ///
-/// A full-screen window cannot be resized, moved or restyled: the write
-/// raises instead of changing the window. The message is the one the window
-/// raises for every member it rejects.
-fn full_screen_guard(instance: *mut c_void) -> Result<(), String> {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    if inst.attached && inst.full_screen {
-        return Err("Invalid property in fullscreen : %1".to_string());
+/// The script's `invalidate` reaches [`Dispatch::invalidate`] and nothing else,
+/// so the object answers it itself: it takes what the window owns out of the
+/// payload, releases it with no payload borrow held (a registered object's
+/// `finalize` may read the window), and only then flips its own validity.
+struct WindowObject {
+    engine: *mut c_void,
+    instance: Rc<NativeInstance<WindowInst>>,
+}
+
+impl WindowObject {
+    /// The payload cell this object's members work on.
+    fn cell(&self) -> Result<&RefCell<WindowInst>, ObjectError> {
+        payload_cell(self.instance.as_ref())
+    }
+
+    /// Everything the window owns, taken out of the payload so the release can
+    /// run script with no payload borrow held.
+    fn take_owned(&self) -> Option<(u32, Option<DetachedValue>)> {
+        let cell = self.cell().ok()?;
+        let mut payload = cell.borrow_mut();
+        let id = payload.id.take()?;
+        Some((id, payload.draw_device.take()))
+    }
+}
+
+impl Drop for WindowObject {
+    fn drop(&mut self) {
+        let Some((id, _device)) = self.take_owned() else {
+            return;
+        };
+        release_window(self.engine, id, None);
+    }
+}
+
+impl NativeObject for WindowObject {
+    fn dispatch(&self) -> &dyn Dispatch {
+        self
+    }
+
+    fn payload(&self) -> &dyn Any {
+        self.instance.payload()
+    }
+
+    fn any(&self) -> &dyn Any {
+        self
+    }
+
+    fn call_member(
+        &self,
+        member: usize,
+        arguments: &[Variant],
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.call_member(member, arguments, objthis)
+    }
+}
+
+impl Dispatch for WindowObject {
+    fn defer(&self, call: tjs::native_seam::DeferredCall) -> Result<(), ObjectError> {
+        self.instance.defer(call)
+    }
+
+    fn property_pair(
+        &self,
+        name: &TjsString,
+    ) -> Option<(
+        Rc<dyn tjs::vm::runtime::object::PropertyCall>,
+        Rc<dyn tjs::vm::runtime::object::PropertyCall>,
+    )> {
+        self.instance.property_pair(name)
+    }
+
+    fn engine_id(&self) -> Option<Tjs2ValueId> {
+        self.instance.engine_id()
+    }
+
+    fn object_id(&self) -> Option<u64> {
+        self.instance.object_id()
+    }
+
+    /// The instance's own handle: the anchor the engine keeps for this window is
+    /// a stand-in for the instance, so the store names the instance rather than
+    /// this surface around it.
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        self.instance.owned_handle()
+    }
+
+    /// The member a named call reaches, answered by the instance's store.
+    fn rust_member(&self, name: &TjsString) -> Option<Variant> {
+        self.instance.rust_member(name)
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.instance.mirror_generation()
+    }
+
+    fn mirror_changes(
+        &self,
+        generation: u64,
+    ) -> Result<Option<tjs::vm::runtime::object::MirrorChanges>, ObjectError> {
+        self.instance.mirror_changes(generation)
+    }
+
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.prop_get(name, flags, objthis)
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.prop_set(name, flags, value, objthis)
+    }
+
+    fn delete_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.delete_member(name, flags, objthis)
+    }
+
+    fn enum_members(
+        &self,
+        flags: MemberFlags,
+        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        self.instance.enum_members(flags, callback)
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.instance.is_instance_of(class, objthis)
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        self.instance.class_names()
+    }
+
+    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.instance.add_class_name(name)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.instance.is_valid()
+    }
+
+    fn invalidate(&self) -> bool {
+        if !self.instance.is_valid() {
+            return false;
+        }
+        if let Some((id, device)) = self.take_owned() {
+            release_window(self.engine, id, device);
+        }
+        self.instance.invalidate()
+    }
+
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.instance.func_member(name, objthis)
+    }
+
+    fn func_call(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.func_call(name, argv, objthis)
+    }
+
+    fn create_new(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.create_new(name, argv, objthis)
+    }
+}
+
+/// The payload cell of a `Window` instance.
+fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<WindowInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<RefCell<WindowInst>>()
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// The window object that owns `payload`, for the deliveries it must queue.
+fn owning_dispatch(payload: &WindowInst) -> Result<Rc<dyn Dispatch>, ObjectError> {
+    payload
+        .self_dispatch
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .ok_or(ObjectError::InvalidObject)
+}
+
+/// The scene id a `Window` payload carries — the reader behind the runtime's
+/// native-instance lookup (`native_instance_id`), which replaces the removed
+/// `id`/`nativeId` script members for engine call sites.
+pub(super) fn window_seam_payload_id(payload: &dyn Any) -> Option<u32> {
+    payload
+        .downcast_ref::<RefCell<WindowInst>>()?
+        .try_borrow()
+        .ok()?
+        .scene_id()
+}
+
+// ---------------------------------------------------------------------------
+// Marshalling
+// ---------------------------------------------------------------------------
+
+/// A member failure carrying a message.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The bound engine and context a member runs on.
+fn bind(engine: *mut c_void, member: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
+    bound(engine).map_err(|_| engine_error(format!("Window.{member}: compat context is not bound")))
+}
+
+/// TJS `AsInteger`: numbers pass through, text is read with the integer
+/// grammar, the other kinds are zero.
+fn variant_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// TJS `AsReal` for the members that read a real and ignore every other kind.
+fn value_as_f64(value: &Variant) -> f64 {
+    match value {
+        Variant::Real(number) => *number,
+        Variant::Integer(number) => *number as f64,
+        _ => 0.0,
+    }
+}
+
+/// TJS `operator bool`.
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) => !closure.is_null(),
+        Variant::Octet(_) => true,
+    }
+}
+
+/// The text form a member uses for a string argument.
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+/// The script object a value names, with TJS `null` answering `None`.
+fn object_of(value: &Variant) -> Option<&Rc<dyn Dispatch>> {
+    match value {
+        Variant::Object(closure) => closure.object(),
+        _ => None,
+    }
+}
+
+/// A retained script object as a member result.
+fn detached_variant(host: &Tjs2Engine, value: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), value)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// A retained id as a member result.
+fn object_variant(host: &Tjs2Engine, raw: Tjs2ValueId) -> Result<Variant, ObjectError> {
+    let duplicate = host
+        .duplicate_retained(raw)
+        .map_err(|error| engine_error(format!("Window: {error}")))?;
+    detached_variant(host, duplicate)
+}
+
+/// A runtime object as a member result.
+fn bound_object(object: Rc<dyn Dispatch>) -> Variant {
+    Variant::Object(Closure::bound(object))
+}
+
+/// TJS `null` as a member result.
+fn null_object() -> Variant {
+    Variant::Object(Closure::null())
+}
+
+/// Retain an object argument on the engine, whether the engine or the runtime
+/// holds it.
+fn retain_object(
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    value: &Variant,
+) -> Result<DetachedValue, ObjectError> {
+    let Some(object) = object_of(value) else {
+        return Err(engine_error("Window: the argument is not an object"));
+    };
+    match object.engine_id() {
+        Some(id) => host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("Window: {error}"))),
+        None => retain_host_object(host, object, globals)
+            .map_err(|error| engine_error(format!("Window: {error}"))),
+    }
+}
+
+/// A registered scene object of `kind` as a member result (`null` when the
+/// registry holds none).
+fn registered_object(
+    ctx: &CompatCtx,
+    host: &Tjs2Engine,
+    kind: ObjectKind,
+    id: u32,
+) -> Result<Variant, ObjectError> {
+    match duplicate_object(ctx, host, kind, id) {
+        Some(object) => detached_variant(host, object),
+        None => Ok(null_object()),
+    }
+}
+
+/// The scene id a script argument names as an instance of one of `classes`.
+///
+/// TJS `null` and the non-object kinds name no scene object.
+fn object_argument_id(
+    host: &Tjs2Engine,
+    value: &Variant,
+    classes: &[&str],
+) -> Result<Option<u32>, ObjectError> {
+    match value {
+        Variant::Integer(id) => Ok(u32::try_from(*id).ok()),
+        Variant::Real(id) => Ok(u32::try_from(*id as i64).ok()),
+        Variant::Object(closure) if closure.is_null() => Ok(None),
+        Variant::Object(_) => {
+            let Some(object) = object_of(value) else {
+                return Ok(None);
+            };
+            let retained = host
+                .retain_rust_object(Rc::clone(object))
+                .map_err(engine_error)?;
+            let RetainedValue::Object(retained) = retained else {
+                return Ok(None);
+            };
+            super::common::native_instance_id(host, retained.raw_id(), classes)
+                .map_err(engine_error)
+        }
+        Variant::Void | Variant::String(_) | Variant::Octet(_) => Ok(None),
+    }
+}
+
+/// A script number as a 32-bit window value.
+///
+/// A number the 32-bit field cannot hold raises instead of wrapping into the
+/// field, so a coordinate the script wrote is never silently changed.
+fn window_i32(value: i64, member: &str) -> Result<i32, ObjectError> {
+    i32::try_from(value)
+        .map_err(|_| engine_error(format!("Window.{member}: the value is out of the range")))
+}
+
+/// A script number as a non-negative 32-bit size.
+///
+/// A negative size is the empty size; a size the field cannot hold raises.
+fn window_u32(value: i64, member: &str) -> Result<u32, ObjectError> {
+    u32::try_from(value.max(0))
+        .map_err(|_| engine_error(format!("Window.{member}: the value is out of the range")))
+}
+
+/// The low `bits` bits of a script integer, the value a narrowing cast to a
+/// `bits`-wide field reads.
+fn low_bits(value: i64, bits: u32) -> i64 {
+    let mask = (1i64 << bits) - 1;
+    value & mask
+}
+
+/// The full-screen guard a geometry member applies before it writes.
+fn full_screen_guard(payload: &WindowInst) -> Result<(), ObjectError> {
+    if payload.attached && payload.full_screen {
+        return Err(engine_error(FULL_SCREEN_REFUSAL));
     }
     Ok(())
 }
 
-/// Resolve a `getTouchPoint`/`getTouchVelocity` argument that may be a
-/// contact id or a 0-based index into the contacts sorted by id.
-fn resolve_touch_id(input: &InputState, arg: i64) -> Option<u64> {
+/// Resolve a `getTouchPoint`/`getTouchVelocity` argument that may be a contact
+/// id or a 0-based index into the contacts sorted by id.
+fn resolve_touch_id(input: &crate::engine_api::InputState, arg: i64) -> Option<u64> {
     if arg < 0 {
         return None;
     }
@@ -156,613 +598,12 @@ fn resolve_touch_id(input: &InputState, arg: i64) -> Option<u64> {
     ids.get(value as usize).copied()
 }
 
-/// Register `objthis` under `id` so cross-object properties can return it.
-///
-/// The entry is a non-owning [`ObjectHandle`], like the layer registry: the
-/// reference native instance keeps its owner as a raw `iTJSDispatch2 *Owner`
-/// without a reference, so a window the script drops reaches reference count
-/// zero and its `Invalidate`/destroy callbacks run.
-fn register_window(ctx: &CompatCtx, id: u32, objthis: *mut c_void) {
-    if objthis.is_null() {
-        return;
-    }
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    unsafe { ctx.services() }
-        .state::<VisualState>()
-        .objects
-        .windows
-        .insert(id, ObjectHandle::new(objthis));
-}
-
-/// Release the per-window L3 state: the `Window.add` `ObjectVector`, the
-/// scene-id → script-object handle and the mouse-velocity sample.
-///
-/// Every registered object is invalidated, which runs its script `finalize`
-/// before the native teardown (`reference/cpp/core/visual/WindowIntf.cpp:211-221`),
-/// and the retained values are released when the vector drops. The registry
-/// entry is non-owning, so removing it does not touch the window's own
-/// reference count.
-fn release_window_objects(ctx: &CompatCtx, host: &Tjs2Engine, id: u32) {
-    let registered = {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let services = unsafe { ctx.services() };
-        services.state::<MouseVelocityState>().last.remove(&id);
-        let mut state = services.state::<VisualState>();
-        state.objects.windows.remove(&id);
-        state.window_objects.remove(&id)
-    };
-    if let Some(registered) = registered {
-        for entry in &registered {
-            if let Err(error) = host.invalidate_retained(entry.value.raw_id()) {
-                log::warn!("Window: invalidate failed: {error}");
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Window
-// ---------------------------------------------------------------------------
-
-extern "C" fn window_create(engine: *mut c_void) -> *mut c_void {
-    // The reference's `CreateNativeInstance` returns a window whose fields are
-    // already usable; only the manager registration and the default draw
-    // device wait for `Construct`. A script subclass may touch a `Window`
-    // member before it calls `super.Window(...)`, so the scene window exists
-    // from creation, at the default client size.
-    let mut inst = WindowInst::default();
-    if let Ok((_resolved, ctx)) = bound(engine)
-        && let Ok(scene) = scene_mut(&ctx)
-    {
-        inst.id = Some(scene.add_window(String::new(), DEFAULT_WINDOW_SIZE));
-    }
-    Box::into_raw(Box::new(inst)) as *mut c_void
-}
-
-extern "C" fn window_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // The payload borrow ends before anything below can re-enter the VM
-    // (invalidating a registered object runs its script `finalize`).
-    let id = {
-        // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-        unsafe { &*(instance as *const WindowInst) }.id
-    };
-    if let (Some(id), Ok((resolved, ctx))) = (id, bound(engine)) {
-        release_window_objects(&ctx, resolved.engine(), id);
-        // The window is unregistered and only the objects registered through
-        // `Window.add` are invalidated; the window's layers keep their native
-        // instances, because a layer belongs to its **script object** and not
-        // to the window. `Scene::remove_window` therefore keeps the layer
-        // records; each one is released when its own script object is
-        // finalized.
-        if let Ok(scene) = scene_mut(&ctx) {
-            scene.remove_window(id);
-        }
-    }
-    // SAFETY: instance came from `window_create`'s `Box::into_raw` and is
-    // freed exactly once by the VM.
-    drop(unsafe { Box::from_raw(instance as *mut WindowInst) });
-}
-
-/// Native `Invalidate` for a `Window` — the `invalidate win;` path and the
-/// teardown the VM runs before `window_destroy`.
-///
-/// Mirrors the native window teardown: it invalidates every object
-/// registered through `Window.add` (the `ObjectVector`), releases the draw
-/// device and unregisters the window.
-///
-/// The window's **layers are not touched**: a layer's native instance belongs
-/// to its script object, so the layers are torn down by their own
-/// `Invalidate`, not by the window's. The payload stays alive for the later
-/// destroy.
-extern "C" fn window_invalidate(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // The payload borrow ends before the invalidation can re-enter the VM.
-    let id = {
-        // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM keeps it alive and unaliased for the duration of this callback.
-        unsafe { &*(instance as *const WindowInst) }.id
-    };
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return;
-    };
-    if let Some(id) = id {
-        release_window_objects(&ctx, resolved.engine(), id);
-    }
-    // Reference `SetDrawDeviceObject(tTJSVariant())`
-    // (`WindowIntf.cpp:233-234`): drop the window's reference to the device.
-    let draw_device = {
-        // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the
-        // VM keeps it alive and unaliased for the duration of this callback.
-        unsafe { &mut *(instance as *mut WindowInst) }
-            .draw_device
-            .take()
-    };
-    if let Some(draw_device) = draw_device
-        && let Err(error) = resolved.engine().invalidate_retained(draw_device.raw_id())
-    {
-        log::warn!("Window: draw device invalidate failed: {error}");
-    }
-    let Some(id) = id else {
-        return;
-    };
-    if let Ok(scene) = scene_mut(&ctx) {
-        // Drop the window record: the window is unregistered before the script
-        // object is destroyed. The window's layer records stay until their own
-        // script objects are finalized.
-        scene.remove_window(id);
-    }
-}
-
-/// `Window()` — add a window to the scene and return its id.
-extern "C" fn window_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    if unsafe { &*(instance as *const WindowInst) }.attached {
-        return report_error(out_error, "Window: this window is already constructed");
-    }
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The game immediately sizes the window; a non-zero default keeps
-    // `win.width`/`win.height` sane before `setInnerSize` (the reference
-    // opens with a default size).
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM
-    // owns it and keeps it alive and unaliased for the duration of this
-    // callback.
-    let id = match unsafe { &*(instance as *const WindowInst) }.id {
-        // `window_create` already allocated the scene window; only the
-        // manager join and the draw device wait for the constructor.
-        Some(id) => id,
-        // No scene was available at creation time; allocate it now.
-        None => {
-            let id = scene.add_window(String::new(), DEFAULT_WINDOW_SIZE);
-            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-            unsafe { &mut *(instance as *mut WindowInst) }.id = Some(id);
-            id
-        }
-    };
-    // The scene borrow ends here, before the script below: that call runs
-    // script, which could otherwise re-enter a `Window` member and mint a
-    // second `&mut` to the same payload.
-    register_window(&ctx, id, objthis);
-    // Install the default draw device: the reference constructs a
-    // `BasicDrawDevice` for every window and throws `TVPInternalError` when
-    // `CreateNew` fails (`reference/cpp/core/visual/WindowIntf.cpp:150-156`).
-    // `Window.BasicDrawDevice` is a registered class member, so this path is
-    // reached when that member's `new` raises (e.g. a host removed the
-    // member). A failed constructor destroys the half-built instance, so
-    // `window_destroy` still removes the scene window and its registry entry.
-    match ScriptScope::new(resolved.engine(), &ctx).evaluate(
-        "new Window.BasicDrawDevice()",
-        "Window",
-        ScriptOptions::default(),
-    ) {
-        Ok(RetainedValue::Object(object)) => {
-            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`;
-            // this write runs after the script returned, so the borrow never
-            // spans a call that could re-enter the VM.
-            unsafe { &mut *(instance as *mut WindowInst) }.draw_device = Some(object);
-        }
-        Ok(RetainedValue::Value(_)) | Err(_) => {
-            return report_error(out_error, "Internal error");
-        }
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; this
-    // write runs after the script returned, so no borrow spans the call.
-    unsafe { &mut *(instance as *mut WindowInst) }.attached = true;
-    set_int(out, i64::from(id));
-    0
-}
-
-/// `Window.close()` — drop the window record.
-extern "C" fn window_close(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.close: compat context is not bound");
-    };
-    let id = {
-        // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-        let inst = unsafe { &mut *(instance as *mut WindowInst) };
-        let Some(id) = inst.id else {
-            return report_error(out_error, "Window.close: this window is not constructed");
-        };
-        // The reference drops the form before the native invalidation chain
-        // runs (`WindowImpl.cpp:1469-1472`), so a re-entrant `close()` sees no
-        // window.
-        inst.id = None;
-        id
-    };
-    // The window object survives `close()`, so its destroy callback cannot be
-    // relied on to release the `ObjectVector`: invalidate and release it
-    // here. The registered objects finalize while the window record still
-    // exists.
-    //
-    // The window's layers are **not** invalidated: closing the window only
-    // closes the form, and the window teardown never touches the layers.
-    // Their records stay until their own script objects are finalized.
-    release_window_objects(&ctx, resolved.engine(), id);
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    scene.remove_window(id);
-    set_void(out);
-    0
-}
-
-/// `Window.bringToFront()` — record a host raise request.
-extern "C" fn window_bring_to_front(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.bringToFront: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    if let Some(id) = inst.id {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        unsafe { ctx.services() }
-            .state::<VisualState>()
-            .bring_to_front
-            .push(id);
-    }
-    set_void(out);
-    0
-}
-
-/// `Window.update([type])` — mark every layer of the window for repaint and
-/// record a host redraw request.
-extern "C" fn window_update(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.update: compat context is not bound");
-    };
-    // The update type is read from the first argument, and only when a
-    // second argument is present.
-    let update_type = if argc >= 2 {
-        // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-        let a = unsafe { args(argv, argc) };
-        if a[1].ty == VAL_VOID {
-            0
-        } else {
-            value_as_i64(&a[0]) as i32
-        }
-    } else {
-        0
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Window.update: this window is not constructed");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    for layer_id in scene.window_layer_order(id) {
-        if let Some(layer) = scene.layer_mut(layer_id) {
-            layer.pending_paint = true;
-        }
-    }
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    unsafe { ctx.services() }
-        .state::<VisualState>()
-        .update_requests
-        .push((id, update_type));
-    set_void(out);
-    0
-}
-
-/// `Window.add(obj)` — register an object whose lifetime is tied to the
-/// window (reference `tTJSNI_BaseWindow::Add` / `ObjectVector`). The window
-/// retains `obj` and invalidates it when the window is destroyed; adding the
-/// same closure twice is a no-op.
-extern "C" fn window_add(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Window.add requires 1 argument");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.add: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a[0].ty != VAL_OBJECT {
-        return report_error(out_error, "Window.add requires an object argument");
-    }
-    // Identity is the raw object pointer plus the closure receiver (the
-    // reference compares `tTJSVariantClosure`s).
-    let identity = (a[0].retained, a[0].array as usize);
-    let value = match resolved.engine().retain_object_arg(&a[0]) {
-        Ok(value) => value,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(window) = inst.id else {
-        return report_error(out_error, "Window.add: this window is not constructed");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut registered = unsafe { ctx.services() }.state::<VisualState>();
-    let entries = registered.window_objects.entry(window).or_default();
-    if entries.iter().any(|entry| entry.identity == identity) {
-        set_void(out);
-        return 0;
-    }
-    entries.push(WindowObject { identity, value });
-    set_void(out);
-    0
-}
-
-/// `Window.remove(obj)` — unregister a `Window.add`ed object (reference
-/// `tTJSNI_BaseWindow::Remove`). Dropping the retained value also breaks the
-/// window→object reference.
-extern "C" fn window_remove(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Window.remove requires 1 argument");
-    }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.remove: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a[0].ty != VAL_OBJECT {
-        return report_error(out_error, "Window.remove requires an object argument");
-    }
-    let identity = (a[0].retained, a[0].array as usize);
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(window) = inst.id else {
-        return report_error(out_error, "Window.remove: this window is not constructed");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut registered = unsafe { ctx.services() }.state::<VisualState>();
-    if let Some(entries) = registered.window_objects.get_mut(&window) {
-        entries.retain(|entry| entry.identity != identity);
-    }
-    set_void(out);
-    0
-}
-
-/// `Window.setSize(width, height)` and `setInnerSize(width, height)`.
-extern "C" fn window_set_size(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setSize requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.setSize: compat context is not bound");
-    };
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let width = value_as_i64(&a[0]).max(0) as u32;
-    let height = value_as_i64(&a[1]).max(0) as u32;
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    // The reference stores the size on the form, and the form does not exist
-    // until the native constructor runs, so a pre-`super.Window(...)` write is
-    // a no-op.
-    if !inst.attached {
-        set_void(out);
-        return 0;
-    }
-    let Some(id) = inst.id else {
-        return report_error(out_error, "Window.setSize: this window is not constructed");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // A script resize writes the window's client size; the logical screen is
-    // the primary layer's rect, which only a primary-layer resize changes.
-    if let Some(window) = scene.window_mut(id) {
-        window.inner_size = (width, height);
-    }
-    set_void(out);
-    0
-}
-
-/// `Window.setInnerSize(width, height)`.
-extern "C" fn window_set_inner_size_method(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    window_set_size(engine, instance, argc, argv, out, out_error, _objthis)
-}
-
-/// `Window.setPos(left, top)`.
-extern "C" fn window_set_pos(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setPos requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.left = value_as_i64(&a[0]) as i32;
-    inst.top = value_as_i64(&a[1]) as i32;
-    set_void(out);
-    0
-}
-
-/// `Window.setLayerPos(left, top)` — the reference form's base body does
-/// nothing; two arguments are required (`reference/cpp/core/visual/WindowIntf.cpp:872-882`).
-extern "C" fn window_set_layer_pos(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setLayerPos requires 2 arguments");
-    }
-    set_void(out);
-    0
-}
-
-/// `Window.beginMove()` — the reference form's base body does nothing.
-extern "C" fn window_begin_move(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    set_void(out);
-    0
-}
-
-/// `Window.setMinSize(width, height)`.
-extern "C" fn window_set_min_size(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setMinSize requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.min_width = value_as_i64(&a[0]) as i32;
-    inst.min_height = value_as_i64(&a[1]) as i32;
-    set_void(out);
-    0
-}
-
-/// `Window.setMaxSize(width, height)`.
-extern "C" fn window_set_max_size(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setMaxSize requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.max_width = value_as_i64(&a[0]) as i32;
-    inst.max_height = value_as_i64(&a[1]) as i32;
-    set_void(out);
-    0
-}
-
 /// Reduce a zoom fraction to its lowest terms.
-///
-/// The pair is divided by their greatest common divisor, so `4/8` is kept as
-/// `1/2` and `150/100` as `3/2`. A pair whose common divisor is zero has no
-/// reduction and is kept as it is.
 fn reduce_zoom(numer: i64, denom: i64) -> (i64, i64) {
     let mut a = numer;
     let mut b = denom;
     while b != 0 {
         let t = b;
-        // `wrapping_rem` keeps the loop free of the overflow the division
-        // itself cannot express.
         b = a.wrapping_rem(b);
         a = t;
     }
@@ -772,1607 +613,9 @@ fn reduce_zoom(numer: i64, denom: i64) -> (i64, i64) {
     (numer.wrapping_div(a), denom.wrapping_div(a))
 }
 
-/// `Window.setZoom(numer, denom)`.
-///
-/// The ratio is stored in lowest terms for the script to read back; the
-/// window client size and the primary layer keep their sizes.
-extern "C" fn window_set_zoom(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setZoom requires 2 arguments");
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    let (numer, denom) = reduce_zoom(value_as_i64(&a[0]), value_as_i64(&a[1]));
-    inst.zoom_numer = numer;
-    inst.zoom_denom = denom;
-    set_void(out);
-    0
-}
-
-/// `Window.showModal([modal])` — record the modal state.
-extern "C" fn window_show_modal(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.modal = if argc >= 1 {
-        // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-        value_as_bool(&unsafe { args(argv, argc) }[0])
-    } else {
-        true
-    };
-    set_void(out);
-    0
-}
-
-/// `Window.setMaskRegion(threshold)`.
-///
-/// The window must have a primary layer; without one the call raises. With a
-/// primary layer the window keeps no mask region, so the call only checks the
-/// layer.
-extern "C" fn window_set_mask_region(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.setMaskRegion: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        // A window without a scene record has no layer to check.
-        set_void(out);
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if !scene
-        .window(id)
-        .is_some_and(|window| window.primary_layer.is_some())
-    {
-        return report_error(out_error, "Window has no layer");
-    }
-    set_void(out);
-    0
-}
-
-/// `Window.removeMaskRegion()` — the window keeps no mask region, so there is
-/// nothing to remove.
-extern "C" fn window_remove_mask_region(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
-}
-
-/// `Window.hideMouseCursor()` — record the cursor-hidden state.
-extern "C" fn window_hide_mouse_cursor(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.mouse_cursor_state = 2;
-    set_void(out);
-    0
-}
-
-/// Read `params.key` / `params.shift` and convert it the way the reference's
-/// `(tjs_int)val` does (`reference/cpp/core/visual/impl/WindowImpl.cpp:1217-1235`).
-/// A missing member is the reference `TVPSpecifiedEventNeedsParameter2`.
-fn read_param_int(
-    engine: &Tjs2Engine,
-    object: tjs::Tjs2ValueId,
-    event: &str,
-    param: &str,
-) -> Result<i64, String> {
-    let value = engine
-        .member(object, param)
-        .map_err(|_| format!("Specified event {event} needs parameter {param}"))?;
-    match value {
-        TjsValue::Integer(value) => Ok(value),
-        TjsValue::Real(value) => Ok(value as i64),
-        TjsValue::String(text) => Ok(crate::natives::system::tjs_string_to_integer(&text)),
-        TjsValue::Void => Ok(0),
-        TjsValue::Octet(_) => Err("value is an octet, not an integer".to_string()),
-        TjsValue::Object | TjsValue::Retained(_) => {
-            Err("value is an object, not an integer".to_string())
-        }
-    }
-}
-
-/// `Window.postInputEvent(name[, params])` — post a synthetic input event to
-/// the window and its focused layer.
-///
-/// The reference accepts only `onKeyDown`, `onKeyUp` and `onKeyPress`, reads
-/// `params.key` (and `params.shift` for down/up), and hands the values to the
-/// window form, which posts the same TJS event a real input event would
-/// (`reference/cpp/core/visual/WindowIntf.cpp:913-930`,
-/// `reference/cpp/core/visual/impl/WindowImpl.cpp:1190-1264`).
-extern "C" fn window_post_input_event(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Window.postInputEvent requires an event name");
-    }
-    let Ok((resolved, mut ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.postInputEvent: compat context is not bound",
-        );
-    };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let name = value_as_string(&a[0]);
-    let event = match name.as_str() {
-        "onKeyDown" | "onKeyUp" => {
-            // `eventparams = param[1]->AsObjectNoAddRef()`; a non-object
-            // leaves it null and the reference raises the needs-parameter
-            // error (`reference/cpp/core/visual/impl/WindowImpl.cpp:1213-1216`).
-            let Some(params) = (argc >= 2)
-                .then(|| &a[1])
-                .filter(|value| value.ty == VAL_OBJECT)
-            else {
-                return report_error(
-                    out_error,
-                    &format!("Specified event {name} needs parameter"),
-                );
-            };
-            let object = match resolved.engine().retain_object_arg(params) {
-                Ok(object) => object,
-                Err(error) => {
-                    return report_error(out_error, &format!("Window.postInputEvent: {error}"));
-                }
-            };
-            let key = match read_param_int(resolved.engine(), object.raw_id(), &name, "key") {
-                Ok(value) => value,
-                Err(error) => return report_error(out_error, &error),
-            };
-            let shift = match read_param_int(resolved.engine(), object.raw_id(), &name, "shift") {
-                Ok(value) => value,
-                Err(error) => return report_error(out_error, &error),
-            };
-            // The window form takes the key as a `tjs_uint16`
-            // (`reference/cpp/core/visual/impl/WindowImpl.cpp:1237-1242`).
-            let key = i64::from(key as u16);
-            let shift = if name == "onKeyUp" {
-                crate::event::key_up_shift(&ctx, shift)
-            } else {
-                shift
-            };
-            crate::TjsEvent {
-                name: if name == "onKeyDown" {
-                    "onKeyDown"
-                } else {
-                    "onKeyUp"
-                },
-                args: vec![
-                    crate::EventValue::Int(key),
-                    crate::EventValue::Int(shift),
-                    crate::EventValue::Int(1),
-                ],
-            }
-        }
-        "onKeyPress" => {
-            let Some(params) = (argc >= 2)
-                .then(|| &a[1])
-                .filter(|value| value.ty == VAL_OBJECT)
-            else {
-                return report_error(
-                    out_error,
-                    &format!("Specified event {name} needs parameter"),
-                );
-            };
-            let object = match resolved.engine().retain_object_arg(params) {
-                Ok(object) => object,
-                Err(error) => {
-                    return report_error(out_error, &format!("Window.postInputEvent: {error}"));
-                }
-            };
-            let key = match read_param_int(resolved.engine(), object.raw_id(), &name, "key") {
-                Ok(value) => value,
-                Err(error) => return report_error(out_error, &error),
-            };
-            // `char vcl_key = key` widens the low 8 bits to the 16-bit
-            // `tjs_char` the window form carries
-            // (`reference/cpp/core/visual/impl/WindowImpl.cpp:1258-1261`).
-            let character = String::from_utf16_lossy(&[key as u8 as i8 as i16 as u16]);
-            crate::TjsEvent {
-                name: "onKeyPress",
-                args: vec![crate::EventValue::Str(character), crate::EventValue::Int(1)],
-            }
-        }
-        _ => {
-            return report_error(
-                out_error,
-                &format!("Specified event name {name} is unknown"),
-            );
-        }
-    };
-    if let Err(error) = crate::EventAdapter::new().dispatch(&mut ctx, &event) {
-        return report_error(out_error, &format!("Window.postInputEvent: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-// --- Window properties -----------------------------------------------------
-
-/// The scene id a `Window` payload carries — the reader behind the VM's
-/// native-instance lookup (`native_instance_payload("Window")`), replacing
-/// the removed `id` script member for engine call sites.
-pub(super) fn window_payload_id(payload: *mut c_void) -> Option<u32> {
-    // SAFETY: `native_instance_payload("Window")` only hands out Window payloads.
-    unsafe { &*(payload as *const WindowInst) }.id
-}
-
-extern "C" fn window_visible_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.visible: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        set_bool(out, false);
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_bool(out, scene.window(id).is_some_and(|w| w.visible));
-    0
-}
-
-extern "C" fn window_visible_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.visible: compat context is not bound");
-    };
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let visible = value_as_bool(unsafe { &*value });
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Some(window) = scene.window_mut(id) {
-        window.visible = visible;
-    }
-    // Showing a window brings it to the front: the scene draws its windows in
-    // the order it holds them, so the last one is on top and owns the pointer.
-    if visible {
-        scene.bring_window_to_front(id);
-    }
-    0
-}
-
-extern "C" fn window_caption_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.caption: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let title = scene
-        .window(id)
-        .map(|w| w.title.clone())
-        .unwrap_or_default();
-    set_string_out(&ctx, out, &title);
-    0
-}
-
-extern "C" fn window_caption_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.caption: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let title = value_as_string(unsafe { &*value });
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Some(window) = scene.window_mut(id) {
-        window.title = title;
-    }
-    0
-}
-
-extern "C" fn window_width_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.width: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let width = scene.window(id).map_or(0, |w| w.inner_size.0);
-    set_int(out, i64::from(width));
-    0
-}
-
-extern "C" fn window_width_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.width: compat context is not bound");
-    };
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let width = value_as_i64(unsafe { &*value }).max(0) as u32;
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The width setters write the client size, which is not the logical
-    // screen: the primary layer's rect is.
-    if let Some(window) = scene.window_mut(id) {
-        window.inner_size.0 = width;
-    }
-    0
-}
-
-extern "C" fn window_height_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.height: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let height = scene.window(id).map_or(0, |w| w.inner_size.1);
-    set_int(out, i64::from(height));
-    0
-}
-
-extern "C" fn window_height_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.height: compat context is not bound");
-    };
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let height = value_as_i64(unsafe { &*value }).max(0) as u32;
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The height setters write the client size, which is not the logical
-    // screen: the primary layer's rect is.
-    if let Some(window) = scene.window_mut(id) {
-        window.inner_size.1 = height;
-    }
-    0
-}
-
-/// Shared accessor for the `WindowInst`-held integer/bool properties.
-macro_rules! window_i64_prop {
-    ($get:ident, $set:ident, $field:ident) => {
-        window_i64_prop!(@impl $get, $set, $field, unguarded);
-    };
-    ($get:ident, $set:ident, $field:ident, guarded) => {
-        window_i64_prop!(@impl $get, $set, $field, guarded);
-    };
-    (@impl $get:ident, $set:ident, $field:ident, $guard:ident) => {
-        extern "C" fn $get(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-            let inst = unsafe { &*(instance as *const WindowInst) };
-            set_int(out, i64::from(inst.$field));
-            0
-        }
-        extern "C" fn $set(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            window_i64_prop!(@check $guard, instance, _out_error);
-            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-            let inst = unsafe { &mut *(instance as *mut WindowInst) };
-            // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-            inst.$field = value_as_i64(unsafe { &*value }) as i32;
-            0
-        }
-    };
-    // The guard is expanded here, where the setter's own parameters are in
-    // scope: a macro argument carries its caller's hygiene, so the guard
-    // cannot name the setter's parameters from the arm that passes it in.
-    (@check guarded, $instance:ident, $out_error:ident) => {
-        if let Err(error) = full_screen_guard($instance) {
-            return report_error($out_error, &error);
-        }
-    };
-    (@check unguarded, $instance:ident, $out_error:ident) => {};
-}
-
-window_i64_prop!(window_left_get, window_left_set, left, guarded);
-window_i64_prop!(window_top_get, window_top_set, top, guarded);
-window_i64_prop!(
-    window_min_width_get,
-    window_min_width_set,
-    min_width,
-    guarded
-);
-window_i64_prop!(
-    window_min_height_get,
-    window_min_height_set,
-    min_height,
-    guarded
-);
-window_i64_prop!(
-    window_max_width_get,
-    window_max_width_set,
-    max_width,
-    guarded
-);
-window_i64_prop!(
-    window_max_height_get,
-    window_max_height_set,
-    max_height,
-    guarded
-);
-/// `Window.zoomNumer` — the numerator of the window's zoom fraction.
-extern "C" fn window_zoom_numer_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    set_int(out, inst.zoom_numer);
-    0
-}
-
-/// `Window.zoomNumer = n` — the fraction is reduced again, so the stored
-/// numerator and denominator stay coprime.
-extern "C" fn window_zoom_numer_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let numer = value_as_i64(unsafe { &*value });
-    let (numer, denom) = reduce_zoom(numer, inst.zoom_denom);
-    inst.zoom_numer = numer;
-    inst.zoom_denom = denom;
-    0
-}
-
-/// `Window.zoomDenom` — the denominator of the window's zoom fraction.
-extern "C" fn window_zoom_denom_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    set_int(out, inst.zoom_denom);
-    0
-}
-
-/// `Window.zoomDenom = d` — the fraction is reduced again, so the stored
-/// numerator and denominator stay coprime.
-extern "C" fn window_zoom_denom_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let denom = value_as_i64(unsafe { &*value });
-    let (numer, new_denom) = reduce_zoom(inst.zoom_numer, denom);
-    inst.zoom_numer = numer;
-    inst.zoom_denom = new_denom;
-    0
-}
-window_i64_prop!(window_hint_delay_get, window_hint_delay_set, hint_delay);
-window_i64_prop!(
-    window_mouse_cursor_state_get,
-    window_mouse_cursor_state_set,
-    mouse_cursor_state
-);
-window_i64_prop!(window_ime_mode_get, window_ime_mode_set, ime_mode);
-
-macro_rules! window_bool_prop {
-    ($get:ident, $set:ident, $field:ident) => {
-        extern "C" fn $get(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-            let inst = unsafe { &*(instance as *const WindowInst) };
-            set_bool(out, inst.$field);
-            0
-        }
-        extern "C" fn $set(
-            _engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-            let inst = unsafe { &mut *(instance as *mut WindowInst) };
-            // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-            inst.$field = value_as_bool(unsafe { &*value });
-            0
-        }
-    };
-}
-
-window_bool_prop!(window_focusable_get, window_focusable_set, focusable);
-window_bool_prop!(window_full_screen_get, window_full_screen_set, full_screen);
-window_bool_prop!(window_wait_vsync_get, window_wait_vsync_set, wait_vsync);
-window_bool_prop!(
-    window_enable_touch_get,
-    window_enable_touch_set,
-    enable_touch
-);
-window_bool_prop!(
-    window_use_mouse_key_get,
-    window_use_mouse_key_set,
-    use_mouse_key
-);
-window_bool_prop!(window_trap_key_get, window_trap_key_set, trap_key);
-
-/// `Window.innerSunken` — the reference window forwards to its form
-/// (`reference/cpp/core/visual/impl/WindowImpl.cpp:1687-1697`), whose getter
-/// returns a fixed `false` and ignores writes
-/// (`reference/cpp/core/environ/impl/TVPWindow.h:143-144`).
-extern "C" fn window_inner_sunken_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_bool(out, false);
-    0
-}
-
-/// `Window.layerLeft` — the reference form reports a fixed `0` and ignores
-/// writes (`reference/cpp/core/environ/impl/TVPWindow.h:178-179`).
-extern "C" fn window_layer_left_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, 0);
-    0
-}
-
-/// `Window.layerTop` — the reference form reports a fixed `0` and ignores
-/// writes (`reference/cpp/core/environ/impl/TVPWindow.h:180-181`).
-extern "C" fn window_layer_top_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, 0);
-    0
-}
-
-/// `Window.showScrollBars` — the reference form reports `true` and ignores
-/// writes (`reference/cpp/core/environ/impl/TVPWindow.h:183-184`).
-extern "C" fn window_show_scroll_bars_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_bool(out, true);
-    0
-}
-
-/// `Window.innerSunken` — a full-screen window rejects the write; the
-/// window itself ignores it.
-extern "C" fn window_inner_sunken_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    _value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    0
-}
-
-/// The empty setter shared by the obsolete properties whose reference form
-/// setter is a no-op (`layerLeft`, `layerTop`, `showScrollBars`).
-extern "C" fn window_ignored_prop_set(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    0
-}
-
-/// `Window.mainWindow` (static) — the scene's first window object
-/// (`TVPMainWindow`). It is a static member of the reference `Window` class,
-/// so it lives on the class object and is read as `global.Window.mainWindow`.
-extern "C" fn window_main_window_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.mainWindow: compat context is not bound");
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let id = scene.windows.first().map(|w| w.id);
-    let object =
-        id.and_then(|id| duplicate_object(&ctx, resolved.engine(), ObjectKind::Window, id));
-    set_object_out(resolved.engine(), out, object.as_ref());
-    0
-}
-
-/// `Window.focusedLayer` — the window's focused layer object, or `null`.
-extern "C" fn window_focused_layer_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.focusedLayer: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        set_null(out);
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let focused = scene.window(id).and_then(|w| w.focused_layer);
-    let object = focused
-        .and_then(|layer| duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer));
-    set_object_out(resolved.engine(), out, object.as_ref());
-    0
-}
-
-/// `Window.focusedLayer = layer` — focus the layer (null/void clears it).
-extern "C" fn window_focused_layer_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.focusedLayer: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(window) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let value = unsafe { &*value };
-    let layer_id = match resolve_object_id(resolved.engine(), value, &["Layer"]) {
-        Ok(id) if id >= 0 => Some(id as u32),
-        Ok(_) => None,
-        Err(error) => return report_error(out_error, &format!("Window.focusedLayer: {error}")),
-    };
-    // `SetFocusedLayer` = `SetFocusTo(layer, false)` on the window's
-    // **first registered manager**, regardless of the layer's own domain
-    // (`reference/cpp/core/environ/WindowIntf.cpp:1781` goes through the
-    // draw device, `reference/cpp/core/visual/impl/DrawDevice.cpp:555-559`,
-    // to `LayerTreeOwnerImpl.cpp:385-389` and `LayerManager.h:488-490`):
-    // the guard and the focus events apply exactly as for any focus
-    // transition, inside that domain.
-    match layer_id {
-        Some(layer) => {
-            focus_layer_in_input_domain(&ctx, window, layer, false);
-        }
-        None => {
-            clear_layer_focus(&ctx, window, false);
-        }
-    }
-    0
-}
-
-/// `Window.primaryLayer` — the window's primary layer object.
-///
-/// Raises when the window has no primary layer; `null` only when the primary
-/// layer has no owner object.
-extern "C" fn window_primary_layer_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.primaryLayer: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        set_null(out);
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let Some(primary) = scene.window(id).and_then(|w| w.primary_layer) else {
-        return report_error(out_error, "Window has no layer");
-    };
-    let object = duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, primary);
-    set_object_out(resolved.engine(), out, object.as_ref());
-    0
-}
-
-/// `Window.touchPointCount` — the number of active touch contacts.
-extern "C" fn window_touch_point_count_get(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.touchPointCount: compat context is not bound",
-        );
-    };
-    let input = match input_ref(&ctx) {
-        Ok(input) => input,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, input.touch_point_count() as i64);
-    0
-}
-
-/// `Window.getTouchPoint(id)` — a dictionary `{ startX, startY, x, y, ID }`
-/// for the contact, matching the reference. The argument may be a contact id
-/// or a 0-based index into the contacts sorted by id.
-extern "C" fn window_get_touch_point(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Window.getTouchPoint requires 1 argument");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.getTouchPoint: compat context is not bound",
-        );
-    };
-    let input = match input_ref(&ctx) {
-        Ok(input) => input,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let Some(id) = resolve_touch_id(input, value_as_i64(&a[0])) else {
-        return report_error(out_error, "Window.getTouchPoint: no such touch contact");
-    };
-    let Some(contact) = input.touch_contact(id) else {
-        return report_error(out_error, "Window.getTouchPoint: no such touch contact");
-    };
-    let host = resolved.engine();
-    let dict = match event_dictionary(host) {
-        Ok(dict) => dict,
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("Window.getTouchPoint: cannot build the result object: {error}"),
-            );
-        }
-    };
-    let entries: [(&str, TjsValue); 5] = [
-        ("startX", TjsValue::Real(f64::from(contact.start_pos.0))),
-        ("startY", TjsValue::Real(f64::from(contact.start_pos.1))),
-        ("x", TjsValue::Real(f64::from(contact.point.pos.0))),
-        ("y", TjsValue::Real(f64::from(contact.point.pos.1))),
-        ("ID", TjsValue::Integer(contact.point.id as i64)),
-    ];
-    for (key, value) in entries {
-        if let Err(error) = host.set_member(dict.raw_id(), key, &value) {
-            return report_error(out_error, &format!("Window.getTouchPoint: {error}"));
-        }
-    }
-    set_retained_out(host, out, dict.raw_id());
-    std::mem::forget(dict);
-    0
-}
-
-/// `Window.getTouchVelocity(id)` — a dictionary `{ x, y, speed }` for the
-/// contact, or TJS `null` when it is not active. The argument may be a
-/// contact id or a 0-based index into the contacts sorted by id.
-extern "C" fn window_get_touch_velocity(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Window.getTouchVelocity requires 1 argument");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.getTouchVelocity: compat context is not bound",
-        );
-    };
-    let input = match input_ref(&ctx) {
-        Ok(input) => input,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let Some(id) = resolve_touch_id(input, value_as_i64(&a[0])) else {
-        set_null(out);
-        return 0;
-    };
-    let (vx, vy) = input.touch_velocity(id).unwrap_or((0.0, 0.0));
-    let speed = input.touch_speed(id).unwrap_or(0.0);
-    let host = resolved.engine();
-    let dict = match event_dictionary(host) {
-        Ok(dict) => dict,
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("Window.getTouchVelocity: cannot build the result object: {error}"),
-            );
-        }
-    };
-    let entries: [(&str, TjsValue); 3] = [
-        ("x", TjsValue::Real(f64::from(vx))),
-        ("y", TjsValue::Real(f64::from(vy))),
-        ("speed", TjsValue::Real(f64::from(speed))),
-    ];
-    for (key, value) in entries {
-        if let Err(error) = host.set_member(dict.raw_id(), key, &value) {
-            return report_error(out_error, &format!("Window.getTouchVelocity: {error}"));
-        }
-    }
-    set_retained_out(host, out, dict.raw_id());
-    std::mem::forget(dict);
-    0
-}
-
-// --- Window event handlers -------------------------------------------------
-
-/// The default body of a `Window.on*` handler that does not dispatch an
-/// `action` event. A script assignment (`win.onCloseQuery = function (...) { ... }`)
-/// shadows it through the instance's own member, exactly like
-/// `MenuItem.onClick`.
-extern "C" fn window_noop_handler(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
-}
-
-/// One named member of the reference action event dictionary and the
-/// positional argument it is copied from (`TVP_ACTION_INVOKE_MEMBER`).
-type EventMember = (&'static str, usize);
-
-/// Copy one raw native argument into an event-dictionary member.
-///
-/// The reference `TVP_ACTION_INVOKE_MEMBER` uses `PropSet` with the variant
-/// untouched, so integers, reals and strings keep their type; an object is
-/// retained so it can cross as [`TjsValue::Retained`] (the retention is
-/// consumed while the variant copy is built).
-fn set_event_member(
-    host: &Tjs2Engine,
-    event: tjs::Tjs2ValueId,
-    name: &str,
-    value: &Value,
-) -> Result<(), String> {
-    match value.ty {
-        tjs::VAL_VOID => host.set_member(event, name, &TjsValue::Void),
-        tjs::VAL_INTEGER => host.set_member(event, name, &TjsValue::Integer(value.integer)),
-        tjs::VAL_REAL => host.set_member(event, name, &TjsValue::Real(value.real)),
-        tjs::VAL_STRING => host.set_member(event, name, &TjsValue::String(value_as_string(value))),
-        _ => {
-            let retained = host.retain_object_arg(value)?;
-            let id = retained.raw_id().as_ptr() as u64;
-            let result = host.set_member(event, name, &TjsValue::Retained(id));
-            drop(retained);
-            result
-        }
-    }
-}
-
-/// Build the reference event dictionary and invoke `owner.action(event)`.
-///
-/// `TVPCreateEventObject` fills `type` and `target`
-/// (`reference/cpp/core/base/EventIntf.cpp:709-736`); each
-/// `TVP_ACTION_INVOKE_MEMBER` then copies a positional argument to its named
-/// member, and `TVP_ACTION_INVOKE_END` calls `action` on the action owner
-/// (`reference/cpp/core/base/EventIntf.h:208-238`). The `FuncCall` result is
-/// never inspected, so a missing `action` member is ignored.
-/// The event object is the VM's own dictionary class, so no script is
-/// compiled for it.
-fn dispatch_action_event(
-    host: &Tjs2Engine,
-    owner: &DetachedValue,
-    objthis: *mut c_void,
-    event_type: &str,
-    argc: c_int,
-    argv: *const Value,
-    members: &[EventMember],
-) -> Result<(), String> {
-    if !object_is_valid(host, owner) {
-        return Ok(());
-    }
-    let event = event_object(host, event_type, objthis)?;
-    // SAFETY: `argv` carries `argc` live entries for this callback.
-    let raw = unsafe { args(argv, argc) };
-    for &(name, index) in members {
-        if let Some(value) = raw.get(index)
-            && let Err(error) = set_event_member(host, event.raw_id(), name, value)
-        {
-            drop(event);
-            return Err(error);
-        }
-    }
-    let event_id = event.raw_id().as_ptr() as u64;
-    // The result of the action call is discarded: a plain value without
-    // `action`, a throwing callback, and a listener invalidated while it
-    // stayed in the script's input-notify list all end here without a report.
-    drop(host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)]));
-    drop(event);
-    Ok(())
-}
-
-/// Define one `Window` event handler that forwards to the object's `action`
-/// member, mirroring the reference `TVP_ACTION_INVOKE_*` body
-/// (`reference/cpp/core/base/EventIntf.h:208-238`).
-///
-/// The generated handler first applies the reference
-/// `if(numparams < argnum) return TJS_E_BADPARAMCOUNT;` check, then builds the
-/// event dictionary and calls `objthis.action(event)`.
-macro_rules! window_action_event {
-    ($name:ident, $event:literal, $argnum:expr, [$(($member:literal, $index:expr)),* $(,)?]) => {
-        extern "C" fn $name(
-            engine: *mut c_void,
-            _instance: *mut c_void,
-            argc: c_int,
-            argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            objthis: *mut c_void,
-        ) -> c_int {
-            if argc < $argnum {
-                return report_error(
-                    out_error,
-                    concat!(
-                        "Window.",
-                        $event,
-                        ": requires ",
-                        stringify!($argnum),
-                        " arguments"
-                    ),
-                );
-            }
-            let Ok((resolved, _ctx)) = bound(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("Window.", $event, ": compat context is not bound"),
-                );
-            };
-            let host = resolved.engine();
-            let owner = match host.retain_object_detached(objthis) {
-                Ok(owner) => owner,
-                Err(error) => {
-                    return report_error(
-                        out_error,
-                        &format!("Window.{}: {error}", $event),
-                    );
-                }
-            };
-            let result = dispatch_action_event(
-                host,
-                &owner,
-                objthis,
-                $event,
-                argc,
-                argv,
-                &[$(($member, $index)),*],
-            );
-            drop(owner);
-            match result {
-                Ok(()) => {
-                    set_void(out);
-                    0
-                }
-                Err(error) => report_error(out_error, &format!("Window.{}: {error}", $event)),
-            }
-        }
-    };
-}
-
-// The member names and argument counts are the reference
-// `TVP_ACTION_INVOKE_BEGIN`/`TVP_ACTION_INVOKE_MEMBER` pairs
-// (`reference/cpp/core/visual/WindowIntf.cpp:934-1250`).
-window_action_event!(window_on_activate, "onActivate", 0, []);
-window_action_event!(window_on_deactivate, "onDeactivate", 0, []);
-window_action_event!(window_on_resize, "onResize", 0, []);
-window_action_event!(window_on_mouse_enter, "onMouseEnter", 0, []);
-window_action_event!(window_on_mouse_leave, "onMouseLeave", 0, []);
-window_action_event!(window_on_click, "onClick", 2, [("x", 0), ("y", 1)]);
-window_action_event!(
-    window_on_double_click,
-    "onDoubleClick",
-    2,
-    [("x", 0), ("y", 1)]
-);
-window_action_event!(
-    window_on_mouse_down,
-    "onMouseDown",
-    4,
-    [("x", 0), ("y", 1), ("button", 2), ("shift", 3)]
-);
-window_action_event!(
-    window_on_mouse_up,
-    "onMouseUp",
-    4,
-    [("x", 0), ("y", 1), ("button", 2), ("shift", 3)]
-);
-window_action_event!(
-    window_on_mouse_move,
-    "onMouseMove",
-    3,
-    [("x", 0), ("y", 1), ("shift", 2)]
-);
-window_action_event!(
-    window_on_mouse_wheel,
-    "onMouseWheel",
-    4,
-    [("shift", 0), ("delta", 1), ("x", 2), ("y", 3)]
-);
-window_action_event!(
-    window_on_touch_down,
-    "onTouchDown",
-    5,
-    [("x", 0), ("y", 1), ("cx", 2), ("cy", 3), ("id", 4)]
-);
-window_action_event!(
-    window_on_touch_up,
-    "onTouchUp",
-    5,
-    [("x", 0), ("y", 1), ("cx", 2), ("cy", 3), ("id", 4)]
-);
-window_action_event!(
-    window_on_touch_move,
-    "onTouchMove",
-    5,
-    [("x", 0), ("y", 1), ("cx", 2), ("cy", 3), ("id", 4)]
-);
-window_action_event!(
-    window_on_touch_scaling,
-    "onTouchScaling",
-    5,
-    [
-        ("startdistance", 0),
-        ("currentdistance", 1),
-        ("cx", 2),
-        ("cy", 3),
-        ("flag", 4)
-    ]
-);
-window_action_event!(
-    window_on_touch_rotate,
-    "onTouchRotate",
-    6,
-    [
-        ("startangle", 0),
-        ("currentangle", 1),
-        ("distance", 2),
-        ("cx", 3),
-        ("cy", 4),
-        ("flag", 5)
-    ]
-);
-window_action_event!(window_on_multi_touch, "onMultiTouch", 0, []);
-window_action_event!(
-    window_on_key_down,
-    "onKeyDown",
-    2,
-    [("key", 0), ("shift", 1)]
-);
-window_action_event!(window_on_key_up, "onKeyUp", 2, [("key", 0), ("shift", 1)]);
-window_action_event!(window_on_key_press, "onKeyPress", 1, [("key", 0)]);
-window_action_event!(window_on_popup_hide, "onPopupHide", 0, []);
-window_action_event!(window_on_file_drop, "onFileDrop", 1, [("files", 0)]);
-window_action_event!(
-    window_on_display_rotate,
-    "onDisplayRotate",
-    5,
-    [
-        ("orientation", 0),
-        ("angle", 1),
-        ("bpp", 2),
-        ("width", 3),
-        ("height", 4)
-    ]
-);
-
-// --- Window input ----------------------------------------------------------
-
-/// Coerce an integer/real TJS value to `f64` (`0` for anything else).
-fn value_as_f64(value: &Value) -> f64 {
-    match value.ty {
-        tjs::VAL_REAL => value.real,
-        tjs::VAL_INTEGER => value.integer as f64,
-        _ => 0.0,
-    }
-}
-
-/// `Window.getMouseVelocity(x, y, speed)` — the pointer delta since the
-/// previous sample over the L2 [`InputState`] pointer, with the reference
-/// out-parameter/boolean-result shape.
-extern "C" fn window_get_mouse_velocity(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 3 {
-        return report_error(out_error, "Window.getMouseVelocity requires 3 arguments");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.getMouseVelocity: compat context is not bound",
-        );
-    };
-    let input = match input_ref(&ctx) {
-        Ok(input) => input,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let (x, y) = input.pointer();
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Window.getMouseVelocity: this window is not constructed",
-        );
-    };
-    let (vx, vy) = {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let mut state = unsafe { ctx.services() }.state::<MouseVelocityState>();
-        match state.last.insert(id, (x, y)) {
-            Some((px, py)) => (x - px, y - py),
-            None => (0.0, 0.0),
-        }
-    };
-    let speed = (vx * vx + vy * vy).sqrt();
-    let host = resolved.engine();
-    for (index, value) in [f64::from(vx), f64::from(vy), f64::from(speed)]
-        .into_iter()
-        .enumerate()
-    {
-        if let Err(error) = host.set_arg(index, &TjsValue::Real(value)) {
-            return report_error(out_error, &format!("Window.getMouseVelocity: {error}"));
-        }
-    }
-    set_bool(out, vx != 0.0 || vy != 0.0);
-    0
-}
-
-/// `Window.resetMouseVelocity()` — drop the pointer sample for this window.
-extern "C" fn window_reset_mouse_velocity(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.resetMouseVelocity: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return report_error(
-            out_error,
-            "Window.resetMouseVelocity: this window is not constructed",
-        );
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    unsafe { ctx.services() }
-        .state::<MouseVelocityState>()
-        .last
-        .remove(&id);
-    set_void(out);
-    0
-}
-
-// --- Window host facts -----------------------------------------------------
-
-/// `Window.HWND` — the native instance pointer itself, cast to an integer
-/// (reference `WindowImpl.cpp:2288-2298`):
-/// `*result = (tTVInteger)(tjs_intptr_t)_this;`. The
-/// `GetWindowHandleForPlugin()` call is commented out in the reference, so
-/// this is the instance pointer, not an OS handle.
-extern "C" fn window_hwnd_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, instance as i64);
-    0
-}
-
-/// `Window.menu` — the per-window root `MenuItem`, built on first read and
-/// cached (reference `WindowMenuProperty::PropGet`,
-/// `reference/cpp/core/visual/impl/MenuItemImpl.cpp:65-82`): it reads the
-/// window's `HWND`, returns the cached root for that handle, and otherwise
-/// builds one with `TVPCreateMenuItemObject(objthis)`, i.e.
-/// `new MenuItem(window, window)` (`MenuItemIntf.cpp:559-573`), caching it
-/// under the handle. The property is registered read-only; a write is
-/// `TJS_E_ACCESSDENYED` (`WindowMenuProperty::PropSet`,
-/// `impl/MenuItemImpl.cpp:84-91`), which the read-only property registration
-/// produces. The reference attaches this in
-/// `reference/cpp/core/base/ScriptMgnIntf.cpp:538-542`.
-extern "C" fn window_menu_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.menu: compat context is not bound");
-    };
-    // The reference reads `objthis->HWND` and reports `TJS_E_INVALIDOBJECT`
-    // when it cannot (`impl/MenuItemImpl.cpp:66-72`); `HWND` always resolves
-    // here, so a cached root is built for the window object directly.
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it, keeps it alive and passes it unaliased for the duration of this callback.
-    let has_root = unsafe { &*(instance as *const WindowInst) }
-        .menu_root
-        .is_some();
-    if !has_root {
-        let host = resolved.engine();
-        // `new MenuItem(this, this)` with `this` bound to the window object is
-        // `TVPCreateMenuItemObject(objthis)`: the first argument is the action
-        // owner and the second is the window (reference
-        // `reference/cpp/core/visual/MenuItemIntf.cpp:559-573`).
-        let object = match ScriptScope::new(host, &ctx).evaluate(
-            "new MenuItem(this, this)",
-            "Window.menu",
-            ScriptOptions {
-                context: objthis,
-                lineofs: 0,
-            },
-        ) {
-            Ok(RetainedValue::Object(object)) => object,
-            Ok(_) => {
-                return report_error(out_error, "Window.menu: the root is not an object");
-            }
-            Err(error) => return report_error(out_error, &format!("Window.menu: {error}")),
-        };
-        // SAFETY: as above; the script above runs no code that reads or writes
-        // this `WindowInst`, and no borrow is held across it.
-        let inst = unsafe { &mut *(instance as *mut WindowInst) };
-        if inst.menu_root.is_none() {
-            inst.menu_root = Some(object);
-        }
-    }
-    // SAFETY: as above; the cached value is only read here.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    set_object_out(resolved.engine(), out, inst.menu_root.as_ref());
-    0
-}
-
-/// `Window.drawDevice` — the stored draw-device object, or `null` when none
-/// was installed (reference `WindowImpl.cpp:2300-2316` returns
-/// `GetDrawDeviceObject()`).
-extern "C" fn window_draw_device_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.drawDevice: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let host = resolved.engine();
-    match inst.draw_device.as_ref() {
-        Some(object) => set_object_out(host, out, Some(object)),
-        None => set_null(out),
-    }
-    0
-}
-
-/// `Window.drawDevice = value` — store a draw-device object (reference
-/// `WindowImpl.cpp:2300-2316` calls `SetDrawDeviceObject`, which reads the
-/// object's `interface`, `WindowIntf.cpp:255-292`). A non-object value is
-/// ignored; an object whose `interface` cannot be read or is zero raises.
-extern "C" fn window_draw_device_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let value = unsafe { &*value };
-    if value.ty != VAL_OBJECT {
-        return 0;
-    }
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.drawDevice: compat context is not bound");
-    };
-    let host = resolved.engine();
-    let object = match host.retain_object_arg(value) {
-        Ok(object) => object,
-        Err(_) => {
-            return report_error(
-                out_error,
-                "Window.drawDevice: cannot retrieve the interface from the draw device",
-            );
-        }
-    };
-    match host.member(object.raw_id(), "interface") {
-        Ok(TjsValue::Integer(interface)) if interface != 0 => {
-            // `invalidate_retained` runs the previous object's script
-            // `finalize`, which may read or write `window.drawDevice` and
-            // re-enter this callback, so the `WindowInst` borrow is released
-            // before dispatching. The stored device object is replaced
-            // (`WindowIntf.cpp:255-292`).
-            let previous = {
-                // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-                let inst = unsafe { &mut *(instance as *mut WindowInst) };
-                inst.draw_device.replace(object)
-            };
-            if let Some(previous) = previous
-                && let Err(error) = host.invalidate_retained(previous.raw_id())
-            {
-                log::warn!("Window.drawDevice: invalidate failed: {error}");
-            }
-            0
-        }
-        Ok(_) | Err(_) => report_error(
-            out_error,
-            "Window.drawDevice: cannot retrieve the interface from the draw device",
-        ),
-    }
-}
-
-/// `Window.displayOrientation` — `orientLandscape` (reference
-/// `TVPWindow.h:138`, enum `TVPWindow.h:25-28`:
-/// `orientUnknown = 0, orientPortrait = 1, orientLandscape = 2`).
-extern "C" fn window_display_orientation_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, 2);
-    0
-}
-
-/// `Window.displayRotate` — `0` (reference `TVPWindow.h:137`).
-extern "C" fn window_display_rotate_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, 0);
-    0
-}
-
-/// Apply one `registerMessageReceiver` call: mode `0` (`wrmRegister`) pushes
-/// the `(proc, userdata)` pair, mode `1` (`wrmUnregister`) removes the first
-/// matching pair, and any other mode is a no-op (reference `WindowImpl.h:20`,
-/// `WindowImpl.cpp:2150-2163`).
+/// Apply one `registerMessageReceiver` call: mode `0` registers the
+/// `(proc, userdata)` pair, mode `1` removes the first matching pair, and any
+/// other mode changes nothing.
 fn apply_message_receiver_mode(
     receivers: &mut Vec<(i64, i64)>,
     mode: i64,
@@ -2393,598 +636,1918 @@ fn apply_message_receiver_mode(
     }
 }
 
-/// `Window.registerMessageReceiver(mode, recv, handler)` — record the
-/// registration (reference `WindowImpl.cpp:2150-2163`, which forwards to the
-/// platform form, `WindowImpl.cpp:1461-1467`). Fewer than three arguments
-/// raises; a bound context never raises.
-extern "C" fn window_register_message_receiver(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 3 {
-        return report_error(
-            out_error,
-            "Window.registerMessageReceiver requires 3 arguments",
-        );
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let mode = value_as_i64(&a[0]);
-    let proc = value_as_i64(&a[1]);
-    let userdata = value_as_i64(&a[2]);
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    apply_message_receiver_mode(&mut inst.message_receivers, mode, proc, userdata);
-    set_void(out);
-    0
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+/// Register `object` under `id` so cross-object properties hand it back.
+///
+/// The entry is a non-owning handle: a window the script drops reaches a
+/// count of zero and its teardown runs.
+fn register_window_object(ctx: &CompatCtx, id: u32, object: &Rc<dyn Dispatch>) {
+    services(ctx)
+        .state::<VisualState>()
+        .objects
+        .windows
+        .insert(id, ObjectHandle::runtime(object));
 }
 
-/// `Window.findFullScreenCandidates(...)` — the reference validates five
-/// arguments and otherwise returns `TJS_S_OK` with no result; its body is
-/// disabled (`#if 0`) (reference `WindowImpl.cpp:2129-2148`).
-extern "C" fn window_find_full_screen_candidates(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 5 {
-        return report_error(
-            out_error,
-            "Window.findFullScreenCandidates requires 5 arguments",
-        );
+/// Release the per-window state: the `Window.add` registry, the scene-id →
+/// script-object handle and the mouse-velocity sample.
+///
+/// Every registered object is invalidated, which runs its script `finalize`
+/// before the native teardown, and the retained values are released when the
+/// list drops.
+fn release_window_objects(ctx: &CompatCtx, host: &Tjs2Engine, id: u32) {
+    let registered = {
+        let services = services(ctx);
+        services.state::<MouseVelocityState>().last.remove(&id);
+        let mut state = services.state::<VisualState>();
+        state.objects.windows.remove(&id);
+        state.window_objects.remove(&id)
+    };
+    if let Some(registered) = registered {
+        for entry in &registered {
+            if let Err(error) = host.invalidate_retained(entry.value.raw_id()) {
+                log::warn!("compat.layer: the registered object could not be invalidated: {error}");
+            }
+        }
     }
-    set_void(out);
-    0
 }
 
-/// `Window.layerTreeOwnerInterface` — the window object itself is the layer
-/// tree owner (the reference returns the `iTVPLayerTreeOwner` implemented by
-/// `tTJSNI_Window`). Returning the owner object keeps the L3 surface free of
-/// raw interface addresses and does not depend on the `BitmapLayerTreeOwner`
-/// class; the two coordinate by member name only.
-extern "C" fn window_layer_tree_owner_interface_get(
+/// Unregister the window and release everything it owns.
+///
+/// The window's **layers are not touched**: a layer's native state belongs to
+/// its own script object, so the layers are torn down by their own
+/// invalidation, never by the window's.
+fn release_window(engine: *mut c_void, id: u32, device: Option<DetachedValue>) {
+    let Ok((resolved, ctx)) = bound(engine) else {
+        return;
+    };
+    release_window_objects(&ctx, resolved.engine(), id);
+    if let Some(device) = device
+        && let Err(error) = resolved.engine().invalidate_retained(device.raw_id())
+    {
+        log::warn!("compat.layer: the draw device could not be invalidated: {error}");
+    }
+    if let Ok(scene) = scene_mut(&ctx) {
+        scene.remove_window(id);
+    }
+}
+
+/// Make a window object whose payload owns a scene window.
+///
+/// A window's fields are usable from the moment it is created; only the
+/// manager registration and the default draw device wait for the constructor.
+/// A script subclass may touch a `Window` member before it calls
+/// `super.Window(...)`, so the scene window exists from creation, at the
+/// default client size.
+fn make_object(
+    class: &Rc<NativeClass>,
     engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, _ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Window.layerTreeOwnerInterface: compat context is not bound",
-        );
+) -> Result<Rc<WindowObject>, ObjectError> {
+    let mut payload = WindowInst::default();
+    if let Ok((_resolved, ctx)) = bound(engine)
+        && let Ok(scene) = scene_mut(&ctx)
+    {
+        payload.id = Some(scene.add_window(String::new(), DEFAULT_WINDOW_SIZE));
+    }
+    let instance = NativeInstance::new(class, "Window", payload);
+    let object = Rc::new(WindowObject { engine, instance });
+    let native: Rc<dyn NativeObject> = object.clone();
+    // The class files the object under its own identity, so a member call on
+    // any receiver it answers resolves this payload.
+    class.index_for(object.as_ref() as &dyn Dispatch, &native);
+    {
+        let dispatch: Rc<dyn Dispatch> = object.clone();
+        object.cell()?.borrow_mut().self_dispatch = Some(Rc::downgrade(&dispatch));
+    }
+    Ok(object)
+}
+
+/// The default draw device every window installs at construction.
+fn default_draw_device(host: &Tjs2Engine, ctx: &CompatCtx) -> Result<DetachedValue, ObjectError> {
+    match ScriptScope::new(host, ctx).evaluate(
+        "new Window.BasicDrawDevice()",
+        "Window",
+        ScriptOptions::default(),
+    ) {
+        Ok(RetainedValue::Object(object)) => Ok(object),
+        Ok(RetainedValue::Value(_)) => Err(engine_error("Internal error")),
+        Err(error) => {
+            log::warn!("compat.layer: the default draw device could not be created: {error}");
+            Err(engine_error("Internal error"))
+        }
+    }
+}
+
+/// `Window(...)` — join the window to the scene and install its default draw
+/// device.
+fn construct_window(
+    engine: *mut c_void,
+    instance: &Rc<dyn NativeObject>,
+    receiver: &Rc<dyn Dispatch>,
+) -> Result<(), ObjectError> {
+    let (resolved, ctx) = bind(engine, "Window")?;
+    let cell = payload_cell(instance.as_ref())?;
+    let id = {
+        let mut payload = cell.borrow_mut();
+        if payload.attached {
+            return Err(engine_error("Window: this window is already constructed"));
+        }
+        match payload.id {
+            Some(id) => id,
+            None => {
+                let id = scene_mut(&ctx)
+                    .map_err(engine_error)?
+                    .add_window(String::new(), DEFAULT_WINDOW_SIZE);
+                payload.id = Some(id);
+                id
+            }
+        }
+    };
+    register_window_object(&ctx, id, receiver);
+    // The draw device is a script object: build it before the payload borrow,
+    // so no member can re-enter the payload while it is held.
+    let device = default_draw_device(resolved.engine(), &ctx)?;
+    let mut payload = cell.borrow_mut();
+    payload.draw_device = Some(device);
+    payload.attached = true;
+    log::trace!("compat.layer: window constructed id={id}");
+    Ok(())
+}
+
+/// Install the class-named constructor on a receiver.
+///
+/// The constructor runs on the instance already filed for the receiver, so a
+/// subclass that does not call its base does not construct it.
+fn install_constructor(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    engine: *mut c_void,
+) -> Result<(), ObjectError> {
+    let bound_receiver = Rc::clone(receiver);
+    class.install_named_constructor(receiver, move |_arguments, instance| {
+        construct_window(engine, instance, &bound_receiver)?;
+        Ok(Variant::Void)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Methods
+// ---------------------------------------------------------------------------
+
+/// `Window.close()` — drop the window record and release what it registered.
+fn close(engine: *mut c_void, payload: &mut WindowInst) -> Result<Variant, ObjectError> {
+    let Some(window) = payload.id.take() else {
+        return Err(engine_error("Window.close: this window is not constructed"));
+    };
+    let device = payload.draw_device.take();
+    // The registered objects' `finalize` runs game script, so it waits for this
+    // member's payload borrow to end.
+    owning_dispatch(payload)?.defer(Box::new(move || {
+        release_window(engine, window, device);
+        Ok(Variant::Void)
+    }))?;
+    Ok(Variant::Void)
+}
+
+/// `Window.add(obj)` — register an object whose lifetime is tied to the
+/// window. The window retains `obj` and invalidates it when the window is torn
+/// down; adding the same closure twice is a no-op.
+fn add(
+    engine: *mut c_void,
+    payload: &WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Window.add requires 1 argument"));
+    }
+    let (resolved, ctx) = bind(engine, "add")?;
+    let value = &arguments[0];
+    let Some(object) = object_of(value) else {
+        return Err(engine_error("Window.add requires an object argument"));
+    };
+    // Identity is the object plus the closure receiver it was handed as.
+    let receiver = match value {
+        Variant::Object(closure) => closure.objthis(),
+        _ => None,
+    };
+    let identity = (
+        Rc::as_ptr(object) as *const () as usize,
+        receiver
+            .as_ref()
+            .map_or(0, |handle| Rc::as_ptr(handle) as *const () as usize),
+    );
+    let host = resolved.engine();
+    let retained = retain_object(host, &services(&ctx).script_globals(), value)?;
+    let window = payload
+        .id
+        .ok_or_else(|| engine_error("Window.add: this window is not constructed"))?;
+    let mut registered = services(&ctx).state::<VisualState>();
+    let entries = registered.window_objects.entry(window).or_default();
+    if entries.iter().any(|entry| entry.identity == identity) {
+        return Ok(Variant::Void);
+    }
+    entries.push(RegisteredWindowObject {
+        identity,
+        value: retained,
+    });
+    Ok(Variant::Void)
+}
+
+/// `Window.remove(obj)` — unregister a `Window.add`ed object.
+fn remove(
+    engine: *mut c_void,
+    payload: &WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Window.remove requires 1 argument"));
+    }
+    let (_resolved, ctx) = bind(engine, "remove")?;
+    let value = &arguments[0];
+    let Some(object) = object_of(value) else {
+        return Err(engine_error("Window.remove requires an object argument"));
+    };
+    let receiver = match value {
+        Variant::Object(closure) => closure.objthis(),
+        _ => None,
+    };
+    let identity = (
+        Rc::as_ptr(object) as *const () as usize,
+        receiver
+            .as_ref()
+            .map_or(0, |handle| Rc::as_ptr(handle) as *const () as usize),
+    );
+    let window = payload
+        .id
+        .ok_or_else(|| engine_error("Window.remove: this window is not constructed"))?;
+    let registered = services(&ctx);
+    if let Some(entries) = registered
+        .state::<VisualState>()
+        .window_objects
+        .get_mut(&window)
+    {
+        entries.retain(|entry| entry.identity != identity);
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.bringToFront()` — record a host raise request.
+fn bring_to_front(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "bringToFront")?;
+    if let Some(id) = payload.id {
+        services(&ctx)
+            .state::<VisualState>()
+            .bring_to_front
+            .push(id);
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.update([type])` — mark every layer of the window for repaint and
+/// record a host redraw request.
+fn update(
+    engine: *mut c_void,
+    payload: &WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "update")?;
+    let update_type = if arguments.len() >= 2 {
+        match &arguments[1] {
+            Variant::Void => 0,
+            _ => window_i32(variant_integer(&arguments[0]), "update")?,
+        }
+    } else {
+        0
+    };
+    let id = payload
+        .id
+        .ok_or_else(|| engine_error("Window.update: this window is not constructed"))?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    for layer_id in scene.window_layer_order(id) {
+        if let Some(layer) = scene.layer_mut(layer_id) {
+            layer.pending_paint = true;
+        }
+    }
+    services(&ctx)
+        .state::<VisualState>()
+        .update_requests
+        .push((id, update_type));
+    Ok(Variant::Void)
+}
+
+/// `Window.setSize(width, height)` and `Window.setInnerSize(width, height)`.
+fn set_size(
+    engine: *mut c_void,
+    payload: &WindowInst,
+    arguments: &[Variant],
+    member: &str,
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Window.setSize requires 2 arguments"));
+    }
+    full_screen_guard(payload)?;
+    let (_resolved, ctx) = bind(engine, member)?;
+    let width = window_u32(variant_integer(&arguments[0]), "setSize")?;
+    let height = window_u32(variant_integer(&arguments[1]), "setSize")?;
+    // The size lives on the form, which does not exist before the constructor
+    // runs, so a pre-construction write is a no-op.
+    if !payload.attached {
+        return Ok(Variant::Void);
+    }
+    let id = payload
+        .id
+        .ok_or_else(|| engine_error("Window.setSize: this window is not constructed"))?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    if let Some(window) = scene.window_mut(id) {
+        window.inner_size = (width, height);
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.setPos(left, top)`.
+fn set_pos(
+    _engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Window.setPos requires 2 arguments"));
+    }
+    full_screen_guard(payload)?;
+    payload.left = window_i32(variant_integer(&arguments[0]), "setPos")?;
+    payload.top = window_i32(variant_integer(&arguments[1]), "setPos")?;
+    Ok(Variant::Void)
+}
+
+/// `Window.setMinSize(width, height)`.
+fn set_min_size(
+    _engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Window.setMinSize requires 2 arguments"));
+    }
+    full_screen_guard(payload)?;
+    payload.min_width = window_i32(variant_integer(&arguments[0]), "setMinSize")?;
+    payload.min_height = window_i32(variant_integer(&arguments[1]), "setMinSize")?;
+    Ok(Variant::Void)
+}
+
+/// `Window.setMaxSize(width, height)`.
+fn set_max_size(
+    _engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Window.setMaxSize requires 2 arguments"));
+    }
+    full_screen_guard(payload)?;
+    payload.max_width = window_i32(variant_integer(&arguments[0]), "setMaxSize")?;
+    payload.max_height = window_i32(variant_integer(&arguments[1]), "setMaxSize")?;
+    Ok(Variant::Void)
+}
+
+/// `Window.setZoom(numer, denom)` — the ratio is stored in lowest terms for
+/// the script to read back.
+fn set_zoom(
+    _engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Window.setZoom requires 2 arguments"));
+    }
+    let (numer, denom) = reduce_zoom(
+        variant_integer(&arguments[0]),
+        variant_integer(&arguments[1]),
+    );
+    payload.zoom_numer = numer;
+    payload.zoom_denom = denom;
+    Ok(Variant::Void)
+}
+
+/// `Window.showModal([modal])` — record the modal state.
+fn show_modal(
+    _engine: *mut c_void,
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    full_screen_guard(payload)?;
+    payload.modal = match arguments.first() {
+        Some(value) => variant_bool(value),
+        None => true,
+    };
+    Ok(Variant::Void)
+}
+
+/// `Window.setMaskRegion(threshold)` — the window keeps no mask region, so the
+/// call only requires the primary layer.
+fn set_mask_region(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "setMaskRegion")?;
+    let Some(id) = payload.id else {
+        // A window without a scene record has no layer to check.
+        return Ok(Variant::Void);
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    if !scene
+        .window(id)
+        .is_some_and(|window| window.primary_layer.is_some())
+    {
+        return Err(engine_error("Window has no layer"));
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.hideMouseCursor()` — record the cursor-hidden state.
+fn hide_mouse_cursor(payload: &mut WindowInst) -> Result<Variant, ObjectError> {
+    payload.mouse_cursor_state = 2;
+    Ok(Variant::Void)
+}
+
+/// `Window.registerMessageReceiver(mode, recv, handler)` — record the
+/// registration.
+fn register_message_receiver(
+    payload: &mut WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error(
+            "Window.registerMessageReceiver requires 3 arguments",
+        ));
+    }
+    apply_message_receiver_mode(
+        &mut payload.message_receivers,
+        variant_integer(&arguments[0]),
+        variant_integer(&arguments[1]),
+        variant_integer(&arguments[2]),
+    );
+    Ok(Variant::Void)
+}
+
+/// `Window.findFullScreenCandidates(...)` — validated and otherwise inert: the
+/// body writes nothing.
+fn find_full_screen_candidates(arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.len() < 5 {
+        return Err(engine_error(
+            "Window.findFullScreenCandidates requires 5 arguments",
+        ));
+    }
+    Ok(Variant::Void)
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+/// Read `params.key` / `params.shift` as an integer. A missing member raises
+/// the needs-parameter error.
+fn read_param_int(
+    engine: &Tjs2Engine,
+    object: Tjs2ValueId,
+    event: &str,
+    param: &str,
+) -> Result<i64, String> {
+    let value = engine
+        .member(object, param)
+        .map_err(|_| format!("Specified event {event} needs parameter {param}"))?;
+    match value {
+        TjsValue::Integer(value) => Ok(value),
+        TjsValue::Real(value) => Ok(value as i64),
+        TjsValue::String(text) => Ok(tjs_string_to_integer(&text)),
+        TjsValue::Void => Ok(0),
+        TjsValue::Octet(_) => Err("value is an octet, not an integer".to_string()),
+        TjsValue::Object | TjsValue::Retained(_) => {
+            Err("value is an object, not an integer".to_string())
+        }
+    }
+}
+
+/// `Window.postInputEvent(name[, params])` — post a synthetic input event to
+/// the window and its focused layer.
+///
+/// Only `onKeyDown`, `onKeyUp` and `onKeyPress` are accepted, and `params.key`
+/// (plus `params.shift` for down/up) is handed to the same event the input
+/// adapter posts.
+fn post_input_event(
+    engine: *mut c_void,
+    arguments: &[Variant],
+) -> Result<crate::TjsEvent, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Window.postInputEvent requires an event name"));
+    }
+    let (resolved, ctx) = bind(engine, "postInputEvent")?;
+    let name = variant_string(&arguments[0]);
+    let object_id = |params: &Variant| -> Result<Tjs2ValueId, ObjectError> {
+        if !matches!(params, Variant::Object(closure) if !closure.is_null()) {
+            return Err(engine_error(format!(
+                "Specified event {name} needs parameter"
+            )));
+        }
+        let host = resolved.engine();
+        let object = retain_object(host, &services(&ctx).script_globals(), params)
+            .map_err(|error| engine_error(format!("Window.postInputEvent: {error}")))?;
+        let id = object.raw_id();
+        std::mem::forget(object);
+        Ok(id)
+    };
+    let event = match name.as_str() {
+        "onKeyDown" | "onKeyUp" => {
+            let params = arguments
+                .get(1)
+                .ok_or_else(|| engine_error(format!("Specified event {name} needs parameter")))?;
+            let id = object_id(params)?;
+            let key = read_param_int(resolved.engine(), id, &name, "key")
+                .map_err(|error| engine_error(format!("Window.postInputEvent: {error}")))?;
+            let shift = read_param_int(resolved.engine(), id, &name, "shift")
+                .map_err(|error| engine_error(format!("Window.postInputEvent: {error}")))?;
+            // The window takes the low 16 bits of the key.
+            let key = low_bits(key, 16);
+            let shift = if name == "onKeyUp" {
+                crate::event::key_up_shift(&ctx, shift)
+            } else {
+                shift
+            };
+            crate::TjsEvent {
+                name: if name == "onKeyDown" {
+                    "onKeyDown"
+                } else {
+                    "onKeyUp"
+                },
+                args: vec![
+                    crate::EventValue::Int(key),
+                    crate::EventValue::Int(shift),
+                    crate::EventValue::Int(1),
+                ],
+            }
+        }
+        "onKeyPress" => {
+            let params = arguments
+                .get(1)
+                .ok_or_else(|| engine_error(format!("Specified event {name} needs parameter")))?;
+            let id = object_id(params)?;
+            let key = read_param_int(resolved.engine(), id, &name, "key")
+                .map_err(|error| engine_error(format!("Window.postInputEvent: {error}")))?;
+            // The low 8 bits are a signed character widened to the 16-bit
+            // code unit the window carries.
+            let low = low_bits(key, 8);
+            let signed = if low >= 128 { low - 256 } else { low };
+            let unit = u16::try_from(signed & 0xffff)
+                .map_err(|_| engine_error("Window.postInputEvent: the key is out of the range"))?;
+            let character = String::from_utf16_lossy(&[unit]);
+            crate::TjsEvent {
+                name: "onKeyPress",
+                args: vec![crate::EventValue::Str(character), crate::EventValue::Int(1)],
+            }
+        }
+        _ => {
+            return Err(engine_error(format!(
+                "Specified event name {name} is unknown"
+            )));
+        }
+    };
+    Ok(event)
+}
+
+/// `Window.getTouchPoint(id)` — a dictionary
+/// `{ startX, startY, x, y, ID }` for the contact. The argument may be a
+/// contact id or a 0-based index into the contacts sorted by id.
+fn get_touch_point(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Window.getTouchPoint requires 1 argument"));
+    }
+    let (resolved, ctx) = bind(engine, "getTouchPoint")?;
+    let input = input_ref(&ctx).map_err(engine_error)?;
+    let Some(id) = resolve_touch_id(input, variant_integer(&arguments[0])) else {
+        return Err(engine_error("Window.getTouchPoint: no such touch contact"));
+    };
+    let Some(contact) = input.touch_contact(id) else {
+        return Err(engine_error("Window.getTouchPoint: no such touch contact"));
     };
     let host = resolved.engine();
-    if objthis.is_null() {
-        set_null(out);
-        return 0;
+    let dict = event_dictionary(host).map_err(|error| {
+        engine_error(format!(
+            "Window.getTouchPoint: cannot build the result object: {error}"
+        ))
+    })?;
+    let entries: [(&str, TjsValue); 5] = [
+        ("startX", TjsValue::Real(f64::from(contact.start_pos.0))),
+        ("startY", TjsValue::Real(f64::from(contact.start_pos.1))),
+        ("x", TjsValue::Real(f64::from(contact.point.pos.0))),
+        ("y", TjsValue::Real(f64::from(contact.point.pos.1))),
+        ("ID", TjsValue::Integer(contact.point.id as i64)),
+    ];
+    for (key, value) in entries {
+        host.set_member(dict.raw_id(), key, &value)
+            .map_err(|error| engine_error(format!("Window.getTouchPoint: {error}")))?;
     }
-    match host.retain_object_detached(objthis) {
-        Ok(object) => {
-            set_object_out(host, out, Some(&object));
-            0
+    detached_variant(host, dict)
+}
+
+/// `Window.getTouchVelocity(id)` — a dictionary `{ x, y, speed }` for the
+/// contact, or TJS `null` when it is not active.
+fn get_touch_velocity(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Window.getTouchVelocity requires 1 argument"));
+    }
+    let (resolved, ctx) = bind(engine, "getTouchVelocity")?;
+    let input = input_ref(&ctx).map_err(engine_error)?;
+    let Some(id) = resolve_touch_id(input, variant_integer(&arguments[0])) else {
+        return Ok(null_object());
+    };
+    let (vx, vy) = input.touch_velocity(id).unwrap_or((0.0, 0.0));
+    let speed = input.touch_speed(id).unwrap_or(0.0);
+    let host = resolved.engine();
+    let dict = event_dictionary(host).map_err(|error| {
+        engine_error(format!(
+            "Window.getTouchVelocity: cannot build the result object: {error}"
+        ))
+    })?;
+    let entries: [(&str, TjsValue); 3] = [
+        ("x", TjsValue::Real(f64::from(vx))),
+        ("y", TjsValue::Real(f64::from(vy))),
+        ("speed", TjsValue::Real(f64::from(speed))),
+    ];
+    for (key, value) in entries {
+        host.set_member(dict.raw_id(), key, &value)
+            .map_err(|error| engine_error(format!("Window.getTouchVelocity: {error}")))?;
+    }
+    detached_variant(host, dict)
+}
+
+/// `Window.getMouseVelocity(x, y, speed)` — the pointer delta since the
+/// previous sample, written into the caller's out-parameters, with the boolean
+/// result.
+fn get_mouse_velocity(
+    engine: *mut c_void,
+    payload: &WindowInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("Window.getMouseVelocity requires 3 arguments"));
+    }
+    let (resolved, ctx) = bind(engine, "getMouseVelocity")?;
+    let input = input_ref(&ctx).map_err(engine_error)?;
+    let (x, y) = input.pointer();
+    let id = payload
+        .id
+        .ok_or_else(|| engine_error("Window.getMouseVelocity: this window is not constructed"))?;
+    let (vx, vy) = {
+        let mut state = services(&ctx).state::<MouseVelocityState>();
+        match state.last.insert(id, (x, y)) {
+            Some((px, py)) => (x - px, y - py),
+            None => (0.0, 0.0),
         }
-        Err(error) => report_error(
-            out_error,
-            &format!("Window.layerTreeOwnerInterface: {error}"),
-        ),
+    };
+    let speed = (vx * vx + vy * vy).sqrt();
+    let host = resolved.engine();
+    for (index, value) in [f64::from(vx), f64::from(vy), f64::from(speed)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Err(error) = host.set_arg(index, &TjsValue::Real(value)) {
+            return Err(engine_error(format!("Window.getMouseVelocity: {error}")));
+        }
+    }
+    Ok(Variant::Integer(i64::from(vx != 0.0 || vy != 0.0)))
+}
+
+/// `Window.resetMouseVelocity()` — drop the pointer sample for this window.
+fn reset_mouse_velocity(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "resetMouseVelocity")?;
+    let id = payload
+        .id
+        .ok_or_else(|| engine_error("Window.resetMouseVelocity: this window is not constructed"))?;
+    services(&ctx)
+        .state::<MouseVelocityState>()
+        .last
+        .remove(&id);
+    Ok(Variant::Void)
+}
+
+// ---------------------------------------------------------------------------
+// Event handlers
+// ---------------------------------------------------------------------------
+
+/// One named member of the action event dictionary and the positional
+/// argument it is copied from.
+type EventMember = (&'static str, usize);
+
+/// Copy one argument into an event-dictionary member, keeping its type.
+fn set_event_member(
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    event: Tjs2ValueId,
+    name: &str,
+    value: &Variant,
+) -> Result<(), ObjectError> {
+    let write = |value: TjsValue| {
+        host.set_member(event, name, &value)
+            .map_err(|error| engine_error(format!("Window: {error}")))
+    };
+    match value {
+        Variant::Void => write(TjsValue::Void),
+        Variant::Integer(number) => write(TjsValue::Integer(*number)),
+        Variant::Real(number) => write(TjsValue::Real(*number)),
+        Variant::String(text) => write(TjsValue::String(text.to_string())),
+        Variant::Octet(_) => Err(engine_error("value is an octet, not a script value")),
+        Variant::Object(_) => {
+            let retained = retain_object(host, globals, value)?;
+            let id = retained.raw_id().as_ptr() as u64;
+            let result = host.set_member(event, name, &TjsValue::Retained(id));
+            drop(retained);
+            result.map_err(|error| engine_error(format!("Window: {error}")))
+        }
     }
 }
 
-// `borderStyle`/`stayOnTop` are per-window facts with no host side effect, so
-// they round-trip through the instance payload like `left`/`top`.
-window_i64_prop!(
-    window_border_style_get,
-    window_border_style_set,
-    border_style,
-    guarded
-);
-window_bool_prop!(window_stay_on_top_get, window_stay_on_top_set, stay_on_top);
-
-/// `Window.touchScaleThreshold` (reference default `5`).
-extern "C" fn window_touch_scale_threshold_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    set_real(out, inst.touch_scale_threshold);
-    0
+/// The object an action event is dispatched to.
+///
+/// The event belongs to the object the engine delivered it to; a receiver the
+/// runtime holds is the window object itself.
+fn action_target(
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    payload: &WindowInst,
+    objthis: Option<&dyn Dispatch>,
+) -> Result<DetachedValue, ObjectError> {
+    if let Some(object) = objthis
+        && let Some(id) = object.engine_id()
+    {
+        return host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("Window: {error}")));
+    }
+    let object = owning_dispatch(payload)?;
+    retain_host_object(host, &object, globals)
+        .map_err(|error| engine_error(format!("Window: {error}")))
 }
 
-extern "C" fn window_touch_scale_threshold_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    inst.touch_scale_threshold = value_as_f64(unsafe { &*value });
-    0
+/// Build the action event dictionary, copy the named members into it and queue
+/// `owner.action(event)`.
+///
+/// The dictionary carries `type` and `target`; each handler adds the members
+/// its event names. The call runs game script, so it waits for this member's
+/// payload borrow to end, and its result is discarded.
+fn dispatch_action_event(
+    engine: *mut c_void,
+    payload: &WindowInst,
+    objthis: Option<&dyn Dispatch>,
+    event_type: &str,
+    arguments: &[Variant],
+    members: &[EventMember],
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, event_type)?;
+    let host = resolved.engine();
+    let globals = services(&ctx).script_globals();
+    let owner = action_target(host, &globals, payload, objthis)?;
+    if !object_is_valid(host, &owner) {
+        return Ok(Variant::Void);
+    }
+    let event = event_dictionary(host).map_err(|error| {
+        engine_error(format!(
+            "Window.{event_type}: cannot build the event: {error}"
+        ))
+    })?;
+    host.set_member(
+        event.raw_id(),
+        "type",
+        &TjsValue::String(event_type.to_string()),
+    )
+    .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
+    let target = host
+        .duplicate_retained(owner.raw_id())
+        .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
+    let target_id = target.raw_id().as_ptr() as u64;
+    host.set_member(event.raw_id(), "target", &TjsValue::Retained(target_id))
+        .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
+    for &(name, index) in members {
+        if let Some(value) = arguments.get(index) {
+            set_event_member(host, &globals, event.raw_id(), name, value)?;
+        }
+    }
+    let event_copy = host
+        .duplicate_retained(event.raw_id())
+        .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
+    let failure = format!("Window.{event_type}: the action dispatch failed");
+    owning_dispatch(payload)?.defer(Box::new(move || {
+        let result = host.call_member(
+            owner.raw_id(),
+            "action",
+            &[TjsValue::Retained(event_copy.raw_id().as_ptr() as u64)],
+        );
+        if let Err(error) = result {
+            log::debug!("compat.layer: {failure}: {error}");
+        }
+        drop(event_copy);
+        drop(owner);
+        Ok(Variant::Void)
+    }))?;
+    Ok(Variant::Void)
 }
 
-/// `Window.touchRotateThreshold` (reference default `5`).
-extern "C" fn window_touch_rotate_threshold_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    set_real(out, inst.touch_rotate_threshold);
-    0
+/// One `Window.on*` handler that forwards to the object's `action` member.
+fn action_event(
+    engine: *mut c_void,
+    event: &'static str,
+    argcount: usize,
+    members: &'static [EventMember],
+) -> MemberFn {
+    native_seam::instance(move |payload: &mut WindowInst, arguments, objthis| {
+        if arguments.len() < argcount {
+            return Err(engine_error(format!(
+                "Window.{event}: requires {argcount} arguments"
+            )));
+        }
+        dispatch_action_event(engine, payload, objthis, event, arguments, members)
+    })
 }
 
-extern "C" fn window_touch_rotate_threshold_set(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    inst.touch_rotate_threshold = value_as_f64(unsafe { &*value });
-    0
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+/// `Window.visible`.
+fn visible_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "visible")?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Integer(0));
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(
+        scene.window(id).is_some_and(|w| w.visible),
+    )))
 }
+
+/// `Window.visible = value`.
+fn visible_set(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "visible")?;
+    full_screen_guard(payload)?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let visible = variant_bool(value);
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    if let Some(window) = scene.window_mut(id) {
+        window.visible = visible;
+    }
+    // The scene draws its windows in the order it holds them, so showing a
+    // window also brings it to the front.
+    if visible {
+        scene.bring_window_to_front(id);
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.caption`.
+fn caption_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "caption")?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    let title = scene
+        .window(id)
+        .map(|w| w.title.clone())
+        .unwrap_or_default();
+    Ok(Variant::String(TjsString::from(title)))
+}
+
+/// `Window.caption = text`.
+fn caption_set(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "caption")?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let title = variant_string(value);
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    if let Some(window) = scene.window_mut(id) {
+        window.title = title;
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.width`/`Window.innerWidth` — the window's client width.
+fn width_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "width")?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(
+        scene.window(id).map_or(0, |w| w.inner_size.0),
+    )))
+}
+
+/// `Window.width = value`.
+fn width_set(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "width")?;
+    full_screen_guard(payload)?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let width = window_u32(variant_integer(value), "width")?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    if let Some(window) = scene.window_mut(id) {
+        window.inner_size.0 = width;
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.height`/`Window.innerHeight` — the window's client height.
+fn height_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "height")?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(
+        scene.window(id).map_or(0, |w| w.inner_size.1),
+    )))
+}
+
+/// `Window.height = value`.
+fn height_set(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "height")?;
+    full_screen_guard(payload)?;
+    let Some(id) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let height = window_u32(variant_integer(value), "height")?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    if let Some(window) = scene.window_mut(id) {
+        window.inner_size.1 = height;
+    }
+    Ok(Variant::Void)
+}
+
+/// `Window.focusedLayer` — the window's focused layer object, or `null`.
+fn focused_layer_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, "focusedLayer")?;
+    let Some(id) = payload.id else {
+        return Ok(null_object());
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    let host = resolved.engine();
+    let Some(layer) = scene.window(id).and_then(|w| w.focused_layer) else {
+        return Ok(null_object());
+    };
+    registered_object(&ctx, host, ObjectKind::Layer, layer)
+}
+
+/// `Window.focusedLayer = layer` — focus the layer (null/void clears it).
+fn focused_layer_set(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, "focusedLayer")?;
+    let Some(window) = payload.id else {
+        return Ok(Variant::Void);
+    };
+    let layer = match value {
+        Variant::Integer(id) => u32::try_from(*id).ok(),
+        Variant::Real(id) => u32::try_from(*id as i64).ok(),
+        Variant::Object(closure) if closure.is_null() => None,
+        Variant::Object(_) => match object_argument_id(resolved.engine(), value, &["Layer"])
+            .map_err(|error| engine_error(format!("Window.focusedLayer: {error}")))?
+        {
+            Some(layer) => Some(layer),
+            None => {
+                return Err(engine_error(
+                    "Window.focusedLayer: expected a native Layer object",
+                ));
+            }
+        },
+        Variant::Void | Variant::String(_) | Variant::Octet(_) => None,
+    };
+    // The focus transition delivers `onBlur`/`onFocus`, so it waits for this
+    // member's payload borrow to end.
+    owning_dispatch(payload)?.defer(Box::new(move || {
+        match layer {
+            Some(layer) => {
+                focus_layer_in_input_domain(&ctx, window, layer, false);
+            }
+            None => {
+                clear_layer_focus(&ctx, window, false);
+            }
+        }
+        Ok(Variant::Void)
+    }))?;
+    Ok(Variant::Void)
+}
+
+/// `Window.primaryLayer` — the window's primary layer object.
+///
+/// Raises when the window has no primary layer; `null` only when the primary
+/// layer has no script object.
+fn primary_layer_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, "primaryLayer")?;
+    let Some(id) = payload.id else {
+        return Ok(null_object());
+    };
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    let Some(primary) = scene.window(id).and_then(|w| w.primary_layer) else {
+        return Err(engine_error("Window has no layer"));
+    };
+    registered_object(&ctx, resolved.engine(), ObjectKind::Layer, primary)
+}
+
+/// `Window.mainWindow` (a class member) — the scene's first window object.
+fn main_window_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (resolved, ctx) = bind(engine, "mainWindow")?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    let Some(id) = scene.windows.first().map(|w| w.id) else {
+        return Ok(null_object());
+    };
+    registered_object(&ctx, resolved.engine(), ObjectKind::Window, id)
+}
+
+/// `Window.touchPointCount` — the number of active touch contacts.
+fn touch_point_count_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "touchPointCount")?;
+    let input = input_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(input.touch_point_count() as i64))
+}
+
+/// `Window.HWND` — the window's opaque native-instance handle.
+fn hwnd_get(payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let instance = payload as *const WindowInst;
+    Ok(Variant::Integer(instance as i64))
+}
+
+/// `Window.menu` — the per-window root `MenuItem`, built on first read and
+/// kept.
+fn menu_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bind(engine, "menu")?;
+    if let Some(root) = payload.menu_root.borrow().as_ref() {
+        return Ok(bound_object(Rc::clone(root)));
+    }
+    let receiver = owning_dispatch(payload)?;
+    let window = bound_object(Rc::clone(&receiver));
+    let arguments = [window.clone(), window];
+    let created = crate::natives::menu_item::create_root(&ctx, engine, &arguments)
+        .map_err(|error| engine_error(format!("Window.menu: {error}")))?;
+    let Variant::Object(closure) = created else {
+        return Err(engine_error("Window.menu: the root is not an object"));
+    };
+    let root = closure
+        .object()
+        .cloned()
+        .ok_or_else(|| engine_error("Window.menu: the root is not an object"))?;
+    *payload.menu_root.borrow_mut() = Some(Rc::clone(&root));
+    Ok(bound_object(root))
+}
+
+/// `Window.drawDevice`.
+fn draw_device_get(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
+    let (resolved, _ctx) = bind(engine, "drawDevice")?;
+    match payload.draw_device.as_ref() {
+        Some(object) => object_variant(resolved.engine(), object.raw_id()),
+        None => Ok(null_object()),
+    }
+}
+
+/// `Window.drawDevice = value` — store a draw-device object.
+///
+/// A non-object value is ignored; an object whose `interface` cannot be read
+/// or is zero raises. The stored object replaces the previous one, whose
+/// `finalize` runs when the replacement is released.
+fn draw_device_set(
+    engine: *mut c_void,
+    payload: &mut WindowInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    if !matches!(value, Variant::Object(_)) {
+        return Ok(Variant::Void);
+    }
+    let (resolved, ctx) = bind(engine, "drawDevice")?;
+    let host = resolved.engine();
+    let object = retain_object(host, &services(&ctx).script_globals(), value).map_err(|_| {
+        engine_error("Window.drawDevice: cannot retrieve the interface from the draw device")
+    })?;
+    match host.member(object.raw_id(), "interface") {
+        Ok(TjsValue::Integer(interface)) if interface != 0 => {
+            let previous = payload.draw_device.replace(object);
+            if let Some(previous) = previous {
+                // The release runs the previous device's `finalize`, so it
+                // waits for this member's payload borrow to end.
+                owning_dispatch(payload)?.defer(Box::new(move || {
+                    if let Err(error) = host.invalidate_retained(previous.raw_id()) {
+                        log::warn!("compat.layer: the previous draw device could not be invalidated: {error}");
+                    }
+                    drop(previous);
+                    Ok(Variant::Void)
+                }))?;
+            }
+            Ok(Variant::Void)
+        }
+        Ok(_) => Err(engine_error(
+            "Window.drawDevice: cannot retrieve the interface from the draw device",
+        )),
+        Err(error) => {
+            log::warn!("compat.layer: the draw device interface could not be read: {error}");
+            Err(engine_error(
+                "Window.drawDevice: cannot retrieve the interface from the draw device",
+            ))
+        }
+    }
+}
+
+/// `Window.layerTreeOwnerInterface` — the window object itself.
+fn layer_tree_owner_get(payload: &WindowInst) -> Result<Variant, ObjectError> {
+    Ok(bound_object(owning_dispatch(payload)?))
+}
+
+// ---------------------------------------------------------------------------
+// Host request drains
+// ---------------------------------------------------------------------------
 
 /// Drain the queued `Window.bringToFront` requests (`(window_id)`).
 ///
-/// The queue is emptied; the returned window ids are the scene ids the
-/// script asked to raise.
+/// The queue is emptied; the returned window ids are the scene ids the script
+/// asked to raise.
 pub fn take_bring_to_front_requests(services: &crate::CompatServices) -> Vec<u32> {
     std::mem::take(&mut services.state::<VisualState>().bring_to_front)
 }
 
 /// Drain the queued `Window.update` requests (`(window_id, update_type)`).
 ///
-/// The queue is emptied; the returned pairs are the scene ids the script
-/// asked to redraw and the update type it passed.
+/// The queue is emptied; the returned pairs are the scene ids the script asked
+/// to redraw and the update type it passed.
 pub fn take_update_requests(services: &crate::CompatServices) -> Vec<(u32, i32)> {
     std::mem::take(&mut services.state::<VisualState>().update_requests)
 }
 
+// ---------------------------------------------------------------------------
+// The one Rust member table
+// ---------------------------------------------------------------------------
+
+/// A read-only `Window` property backed by the payload.
+fn read_property(
+    get: fn(*mut c_void, &WindowInst) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| get(engine, payload),
+        None::<fn(&mut WindowInst, &Variant) -> Result<Variant, ObjectError>>,
+        class_only,
+    )
+}
+
+/// A writable `Window` property backed by the payload.
+fn write_property(
+    get: fn(*mut c_void, &WindowInst) -> Result<Variant, ObjectError>,
+    set: fn(*mut c_void, &mut WindowInst, &Variant) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| get(engine, payload),
+        Some(move |payload: &mut WindowInst, value: &Variant| set(engine, payload, value)),
+        class_only,
+    )
+}
+
+/// A writable `Window` property whose value the payload holds directly.
+fn field_property(
+    field: fn(&WindowInst) -> i64,
+    store: fn(&mut WindowInst, i32),
+    member: &'static str,
+    guarded: bool,
+) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| Ok(Variant::Integer(field(payload))),
+        Some(
+            move |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                if guarded {
+                    full_screen_guard(payload)?;
+                }
+                store(payload, window_i32(variant_integer(value), member)?);
+                Ok(Variant::Void)
+            },
+        ),
+        class_only,
+    )
+}
+
+/// A writable `Window` boolean property whose value the payload holds.
+fn flag_property(field: fn(&WindowInst) -> bool, store: fn(&mut WindowInst, bool)) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| Ok(Variant::Integer(i64::from(field(payload)))),
+        Some(
+            move |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                store(payload, variant_bool(value));
+                Ok(Variant::Void)
+            },
+        ),
+        class_only,
+    )
+}
+
+/// A writable `Window` real property whose value the payload holds.
+fn real_property(field: fn(&WindowInst) -> f64, store: fn(&mut WindowInst, f64)) -> MemberFn {
+    native_seam::property::<WindowInst>(
+        move |payload| Ok(Variant::Real(field(payload))),
+        Some(
+            move |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                store(payload, value_as_f64(value));
+                Ok(Variant::Void)
+            },
+        ),
+        class_only,
+    )
+}
+
+/// The class object and member table this class publishes.
+fn window_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+
+    // The constructor-name member is installed per receiver, and `finalize`
+    // releases everything the window owns.
+    table.push((
+        "finalize",
+        native_seam::instance(move |payload: &mut WindowInst, _arguments, _objthis| {
+            let Some(window) = payload.id.take() else {
+                return Ok(Variant::Void);
+            };
+            let device = payload.draw_device.take();
+            let receiver = owning_dispatch(payload)?;
+            receiver.defer(Box::new(move || {
+                release_window(engine, window, device);
+                Ok(Variant::Void)
+            }))?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "close",
+        native_seam::instance(move |payload: &mut WindowInst, _arguments, _objthis| {
+            close(engine, payload)
+        }),
+    ));
+    table.push((
+        "beginMove",
+        native_seam::instance(|payload: &mut WindowInst, _arguments, _objthis| {
+            full_screen_guard(payload)?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "bringToFront",
+        native_seam::instance(move |payload: &mut WindowInst, _arguments, _objthis| {
+            bring_to_front(engine, payload)
+        }),
+    ));
+    table.push((
+        "update",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            update(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "add",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            add(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "remove",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            remove(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "setSize",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            set_size(engine, payload, arguments, "setSize")
+        }),
+    ));
+    table.push((
+        "setInnerSize",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            set_size(engine, payload, arguments, "setInnerSize")
+        }),
+    ));
+    table.push((
+        "setPos",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            set_pos(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "setLayerPos",
+        native_seam::instance(|_payload: &mut WindowInst, arguments, _objthis| {
+            if arguments.len() < 2 {
+                return Err(engine_error("Window.setLayerPos requires 2 arguments"));
+            }
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "setMinSize",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            set_min_size(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "setMaxSize",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            set_max_size(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "setZoom",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            set_zoom(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "showModal",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            show_modal(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "setMaskRegion",
+        native_seam::instance(move |payload: &mut WindowInst, _arguments, _objthis| {
+            set_mask_region(engine, payload)
+        }),
+    ));
+    table.push((
+        "removeMaskRegion",
+        native_seam::instance(|_payload: &mut WindowInst, _arguments, _objthis| {
+            // The window keeps no mask region, so there is nothing to remove.
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "hideMouseCursor",
+        native_seam::instance(|payload: &mut WindowInst, _arguments, _objthis| {
+            hide_mouse_cursor(payload)
+        }),
+    ));
+    table.push((
+        "postInputEvent",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            let event = post_input_event(engine, arguments)?;
+            let receiver = owning_dispatch(payload)?;
+            // The dispatch delivers game script, so it waits for this member's
+            // payload borrow to end.
+            receiver.defer(Box::new(move || {
+                let Ok((_resolved, mut ctx)) = bound(engine) else {
+                    return Err(engine_error(
+                        "Window.postInputEvent: compat context is not bound",
+                    ));
+                };
+                crate::EventAdapter::new()
+                    .dispatch(&mut ctx, &event)
+                    .map_err(|error| engine_error(format!("Window.postInputEvent: {error}")))?;
+                Ok(Variant::Void)
+            }))?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "getTouchPoint",
+        native_seam::instance(move |_payload: &mut WindowInst, arguments, _objthis| {
+            get_touch_point(engine, arguments)
+        }),
+    ));
+    table.push((
+        "getTouchVelocity",
+        native_seam::instance(move |_payload: &mut WindowInst, arguments, _objthis| {
+            get_touch_velocity(engine, arguments)
+        }),
+    ));
+    table.push((
+        "getMouseVelocity",
+        native_seam::instance(move |payload: &mut WindowInst, arguments, _objthis| {
+            get_mouse_velocity(engine, payload, arguments)
+        }),
+    ));
+    table.push((
+        "resetMouseVelocity",
+        native_seam::instance(move |payload: &mut WindowInst, _arguments, _objthis| {
+            reset_mouse_velocity(engine, payload)
+        }),
+    ));
+    table.push((
+        "registerMessageReceiver",
+        native_seam::instance(|payload: &mut WindowInst, arguments, _objthis| {
+            register_message_receiver(payload, arguments)
+        }),
+    ));
+    table.push((
+        "findFullScreenCandidates",
+        native_seam::instance(|_payload: &mut WindowInst, arguments, _objthis| {
+            find_full_screen_candidates(arguments)
+        }),
+    ));
+
+    // The event handlers.
+    table.push(("onActivate", action_event(engine, "onActivate", 0, &[])));
+    table.push((
+        "onClick",
+        action_event(engine, "onClick", 2, &[("x", 0), ("y", 1)]),
+    ));
+    table.push((
+        "onCloseQuery",
+        native_seam::instance(|_payload: &mut WindowInst, _arguments, _objthis| {
+            // The default body does nothing; a script assignment shadows it
+            // through the instance's own member.
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push(("onDeactivate", action_event(engine, "onDeactivate", 0, &[])));
+    table.push((
+        "onDisplayRotate",
+        action_event(
+            engine,
+            "onDisplayRotate",
+            5,
+            &[
+                ("orientation", 0),
+                ("angle", 1),
+                ("bpp", 2),
+                ("width", 3),
+                ("height", 4),
+            ],
+        ),
+    ));
+    table.push((
+        "onDoubleClick",
+        action_event(engine, "onDoubleClick", 2, &[("x", 0), ("y", 1)]),
+    ));
+    table.push((
+        "onFileDrop",
+        action_event(engine, "onFileDrop", 1, &[("files", 0)]),
+    ));
+    table.push((
+        "onKeyDown",
+        action_event(engine, "onKeyDown", 2, &[("key", 0), ("shift", 1)]),
+    ));
+    table.push((
+        "onKeyPress",
+        action_event(engine, "onKeyPress", 1, &[("key", 0)]),
+    ));
+    table.push((
+        "onKeyUp",
+        action_event(engine, "onKeyUp", 2, &[("key", 0), ("shift", 1)]),
+    ));
+    table.push((
+        "onMouseDown",
+        action_event(
+            engine,
+            "onMouseDown",
+            4,
+            &[("x", 0), ("y", 1), ("button", 2), ("shift", 3)],
+        ),
+    ));
+    table.push(("onMouseEnter", action_event(engine, "onMouseEnter", 0, &[])));
+    table.push(("onMouseLeave", action_event(engine, "onMouseLeave", 0, &[])));
+    table.push((
+        "onMouseMove",
+        action_event(
+            engine,
+            "onMouseMove",
+            3,
+            &[("x", 0), ("y", 1), ("shift", 2)],
+        ),
+    ));
+    table.push((
+        "onMouseUp",
+        action_event(
+            engine,
+            "onMouseUp",
+            4,
+            &[("x", 0), ("y", 1), ("button", 2), ("shift", 3)],
+        ),
+    ));
+    table.push((
+        "onMouseWheel",
+        action_event(
+            engine,
+            "onMouseWheel",
+            4,
+            &[("shift", 0), ("delta", 1), ("x", 2), ("y", 3)],
+        ),
+    ));
+    table.push(("onMultiTouch", action_event(engine, "onMultiTouch", 0, &[])));
+    table.push(("onPopupHide", action_event(engine, "onPopupHide", 0, &[])));
+    table.push(("onResize", action_event(engine, "onResize", 0, &[])));
+    table.push((
+        "onTouchDown",
+        action_event(
+            engine,
+            "onTouchDown",
+            5,
+            &[("x", 0), ("y", 1), ("cx", 2), ("cy", 3), ("id", 4)],
+        ),
+    ));
+    table.push((
+        "onTouchMove",
+        action_event(
+            engine,
+            "onTouchMove",
+            5,
+            &[("x", 0), ("y", 1), ("cx", 2), ("cy", 3), ("id", 4)],
+        ),
+    ));
+    table.push((
+        "onTouchRotate",
+        action_event(
+            engine,
+            "onTouchRotate",
+            6,
+            &[
+                ("startangle", 0),
+                ("currentangle", 1),
+                ("distance", 2),
+                ("cx", 3),
+                ("cy", 4),
+                ("flag", 5),
+            ],
+        ),
+    ));
+    table.push((
+        "onTouchScaling",
+        action_event(
+            engine,
+            "onTouchScaling",
+            5,
+            &[
+                ("startdistance", 0),
+                ("currentdistance", 1),
+                ("cx", 2),
+                ("cy", 3),
+                ("flag", 4),
+            ],
+        ),
+    ));
+    table.push((
+        "onTouchUp",
+        action_event(
+            engine,
+            "onTouchUp",
+            5,
+            &[("x", 0), ("y", 1), ("cx", 2), ("cy", 3), ("id", 4)],
+        ),
+    ));
+
+    // The properties.
+    table.push(("visible", write_property(visible_get, visible_set, engine)));
+    table.push(("caption", write_property(caption_get, caption_set, engine)));
+    table.push(("width", write_property(width_get, width_set, engine)));
+    table.push(("innerWidth", write_property(width_get, width_set, engine)));
+    table.push(("height", write_property(height_get, height_set, engine)));
+    table.push((
+        "innerHeight",
+        write_property(height_get, height_set, engine),
+    ));
+    table.push((
+        "left",
+        field_property(
+            |payload| i64::from(payload.left),
+            |payload, value| payload.left = value,
+            "left",
+            true,
+        ),
+    ));
+    table.push((
+        "top",
+        field_property(
+            |payload| i64::from(payload.top),
+            |payload, value| payload.top = value,
+            "top",
+            true,
+        ),
+    ));
+    table.push((
+        "layerLeft",
+        native_seam::property::<WindowInst>(
+            |_payload| Ok(Variant::Integer(0)),
+            Some(
+                |_payload: &mut WindowInst, _value: &Variant| -> Result<Variant, ObjectError> {
+                    Ok(Variant::Void)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "layerTop",
+        native_seam::property::<WindowInst>(
+            |_payload| Ok(Variant::Integer(0)),
+            Some(
+                |_payload: &mut WindowInst, _value: &Variant| -> Result<Variant, ObjectError> {
+                    Ok(Variant::Void)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "innerSunken",
+        native_seam::property::<WindowInst>(
+            |_payload| Ok(Variant::Integer(0)),
+            Some(
+                move |payload: &mut WindowInst, _value: &Variant| -> Result<Variant, ObjectError> {
+                    full_screen_guard(payload)?;
+                    Ok(Variant::Void)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "showScrollBars",
+        native_seam::property::<WindowInst>(
+            |_payload| Ok(Variant::Integer(1)),
+            Some(
+                |_payload: &mut WindowInst, _value: &Variant| -> Result<Variant, ObjectError> {
+                    Ok(Variant::Void)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "minWidth",
+        field_property(
+            |payload| i64::from(payload.min_width),
+            |payload, value| payload.min_width = value,
+            "minWidth",
+            true,
+        ),
+    ));
+    table.push((
+        "minHeight",
+        field_property(
+            |payload| i64::from(payload.min_height),
+            |payload, value| payload.min_height = value,
+            "minHeight",
+            true,
+        ),
+    ));
+    table.push((
+        "maxWidth",
+        field_property(
+            |payload| i64::from(payload.max_width),
+            |payload, value| payload.max_width = value,
+            "maxWidth",
+            true,
+        ),
+    ));
+    table.push((
+        "maxHeight",
+        field_property(
+            |payload| i64::from(payload.max_height),
+            |payload, value| payload.max_height = value,
+            "maxHeight",
+            true,
+        ),
+    ));
+    table.push((
+        "focusable",
+        flag_property(
+            |payload| payload.focusable,
+            |payload, value| payload.focusable = value,
+        ),
+    ));
+    table.push((
+        "zoomNumer",
+        native_seam::property::<WindowInst>(
+            |payload| Ok(Variant::Integer(payload.zoom_numer)),
+            Some(
+                |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                    let (numer, denom) = reduce_zoom(variant_integer(value), payload.zoom_denom);
+                    payload.zoom_numer = numer;
+                    payload.zoom_denom = denom;
+                    Ok(Variant::Void)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "zoomDenom",
+        native_seam::property::<WindowInst>(
+            |payload| Ok(Variant::Integer(payload.zoom_denom)),
+            Some(
+                |payload: &mut WindowInst, value: &Variant| -> Result<Variant, ObjectError> {
+                    let (numer, denom) = reduce_zoom(payload.zoom_numer, variant_integer(value));
+                    payload.zoom_numer = numer;
+                    payload.zoom_denom = denom;
+                    Ok(Variant::Void)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "fullScreen",
+        flag_property(
+            |payload| payload.full_screen,
+            |payload, value| payload.full_screen = value,
+        ),
+    ));
+    table.push((
+        "waitVSync",
+        flag_property(
+            |payload| payload.wait_vsync,
+            |payload, value| payload.wait_vsync = value,
+        ),
+    ));
+    table.push((
+        "enableTouch",
+        flag_property(
+            |payload| payload.enable_touch,
+            |payload, value| payload.enable_touch = value,
+        ),
+    ));
+    table.push((
+        "hintDelay",
+        field_property(
+            |payload| i64::from(payload.hint_delay),
+            |payload, value| payload.hint_delay = value,
+            "hintDelay",
+            false,
+        ),
+    ));
+    table.push((
+        "mouseCursorState",
+        field_property(
+            |payload| i64::from(payload.mouse_cursor_state),
+            |payload, value| payload.mouse_cursor_state = value,
+            "mouseCursorState",
+            false,
+        ),
+    ));
+    table.push((
+        "imeMode",
+        field_property(
+            |payload| i64::from(payload.ime_mode),
+            |payload, value| payload.ime_mode = value,
+            "imeMode",
+            false,
+        ),
+    ));
+    table.push((
+        "useMouseKey",
+        flag_property(
+            |payload| payload.use_mouse_key,
+            |payload, value| payload.use_mouse_key = value,
+        ),
+    ));
+    table.push((
+        "trapKey",
+        flag_property(
+            |payload| payload.trap_key,
+            |payload, value| payload.trap_key = value,
+        ),
+    ));
+    table.push((
+        "focusedLayer",
+        write_property(focused_layer_get, focused_layer_set, engine),
+    ));
+    table.push(("primaryLayer", read_property(primary_layer_get, engine)));
+    table.push((
+        "touchPointCount",
+        native_seam::property::<WindowInst>(
+            move |_payload| touch_point_count_get(engine),
+            None::<fn(&mut WindowInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "HWND",
+        native_seam::property::<WindowInst>(
+            hwnd_get,
+            None::<fn(&mut WindowInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push(("menu", read_property(menu_get, engine)));
+    table.push((
+        "drawDevice",
+        write_property(draw_device_get, draw_device_set, engine),
+    ));
+    table.push((
+        "borderStyle",
+        field_property(
+            |payload| i64::from(payload.border_style),
+            |payload, value| payload.border_style = value,
+            "borderStyle",
+            true,
+        ),
+    ));
+    table.push((
+        "displayOrientation",
+        native_seam::property::<WindowInst>(
+            |_payload| Ok(Variant::Integer(2)),
+            None::<fn(&mut WindowInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "displayRotate",
+        native_seam::property::<WindowInst>(
+            |_payload| Ok(Variant::Integer(0)),
+            None::<fn(&mut WindowInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    table.push((
+        "stayOnTop",
+        flag_property(
+            |payload| payload.stay_on_top,
+            |payload, value| payload.stay_on_top = value,
+        ),
+    ));
+    table.push((
+        "touchScaleThreshold",
+        real_property(
+            |payload| payload.touch_scale_threshold,
+            |payload, value| payload.touch_scale_threshold = value,
+        ),
+    ));
+    table.push((
+        "touchRotateThreshold",
+        real_property(
+            |payload| payload.touch_rotate_threshold,
+            |payload, value| payload.touch_rotate_threshold = value,
+        ),
+    ));
+    table.push((
+        "layerTreeOwnerInterface",
+        native_seam::property::<WindowInst>(
+            layer_tree_owner_get,
+            None::<fn(&mut WindowInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    ));
+    // The class-object member: the scene's first window.
+    table.push((
+        "mainWindow",
+        native_seam::class_property(
+            move || main_window_get(engine),
+            None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+        ),
+    ));
+
+    let class = NativeClass::new(
+        "Window",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, _arguments| {
+            let object = make_object(class, engine)?;
+            {
+                let native: Rc<dyn NativeObject> = object.clone();
+                let receiver: Rc<dyn Dispatch> = object.clone();
+                construct_window(engine, &native, &receiver)?;
+            }
+            let receiver: Rc<dyn Dispatch> = object;
+            let bound_receiver = receiver.clone();
+            install_constructor(class, &bound_receiver, engine)?;
+            Ok(bound_object(receiver))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let object = make_object(class, engine)?;
+        let native: Rc<dyn NativeObject> = object.clone();
+        class.index_for(receiver.as_ref(), &native);
+        install_constructor(class, receiver, engine)?;
+        let dispatch: Rc<dyn Dispatch> = object;
+        Ok(Some(dispatch))
+    });
+    class
+}
+
+/// Register the `Window` class on the VM.
 pub(super) fn register_window_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Window",
-        create: window_create,
-        destroy: window_destroy,
-        invalidate: Some(window_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Window",
-                f: window_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "close",
-                f: window_close,
-            },
-            NativeInstanceMethodDef {
-                name: "beginMove",
-                f: window_begin_move,
-            },
-            NativeInstanceMethodDef {
-                name: "bringToFront",
-                f: window_bring_to_front,
-            },
-            NativeInstanceMethodDef {
-                name: "update",
-                f: window_update,
-            },
-            NativeInstanceMethodDef {
-                name: "add",
-                f: window_add,
-            },
-            NativeInstanceMethodDef {
-                name: "remove",
-                f: window_remove,
-            },
-            NativeInstanceMethodDef {
-                name: "setSize",
-                f: window_set_size,
-            },
-            NativeInstanceMethodDef {
-                name: "setInnerSize",
-                f: window_set_inner_size_method,
-            },
-            NativeInstanceMethodDef {
-                name: "setPos",
-                f: window_set_pos,
-            },
-            NativeInstanceMethodDef {
-                name: "setLayerPos",
-                f: window_set_layer_pos,
-            },
-            NativeInstanceMethodDef {
-                name: "setMinSize",
-                f: window_set_min_size,
-            },
-            NativeInstanceMethodDef {
-                name: "setMaxSize",
-                f: window_set_max_size,
-            },
-            NativeInstanceMethodDef {
-                name: "setZoom",
-                f: window_set_zoom,
-            },
-            NativeInstanceMethodDef {
-                name: "showModal",
-                f: window_show_modal,
-            },
-            NativeInstanceMethodDef {
-                name: "setMaskRegion",
-                f: window_set_mask_region,
-            },
-            NativeInstanceMethodDef {
-                name: "removeMaskRegion",
-                f: window_remove_mask_region,
-            },
-            NativeInstanceMethodDef {
-                name: "hideMouseCursor",
-                f: window_hide_mouse_cursor,
-            },
-            NativeInstanceMethodDef {
-                name: "postInputEvent",
-                f: window_post_input_event,
-            },
-            NativeInstanceMethodDef {
-                name: "getTouchPoint",
-                f: window_get_touch_point,
-            },
-            NativeInstanceMethodDef {
-                name: "getTouchVelocity",
-                f: window_get_touch_velocity,
-            },
-            NativeInstanceMethodDef {
-                name: "getMouseVelocity",
-                f: window_get_mouse_velocity,
-            },
-            NativeInstanceMethodDef {
-                name: "resetMouseVelocity",
-                f: window_reset_mouse_velocity,
-            },
-            NativeInstanceMethodDef {
-                name: "registerMessageReceiver",
-                f: window_register_message_receiver,
-            },
-            NativeInstanceMethodDef {
-                name: "findFullScreenCandidates",
-                f: window_find_full_screen_candidates,
-            },
-            NativeInstanceMethodDef {
-                name: "onActivate",
-                f: window_on_activate,
-            },
-            NativeInstanceMethodDef {
-                name: "onClick",
-                f: window_on_click,
-            },
-            NativeInstanceMethodDef {
-                name: "onCloseQuery",
-                f: window_noop_handler,
-            },
-            NativeInstanceMethodDef {
-                name: "onDeactivate",
-                f: window_on_deactivate,
-            },
-            NativeInstanceMethodDef {
-                name: "onDisplayRotate",
-                f: window_on_display_rotate,
-            },
-            NativeInstanceMethodDef {
-                name: "onDoubleClick",
-                f: window_on_double_click,
-            },
-            NativeInstanceMethodDef {
-                name: "onFileDrop",
-                f: window_on_file_drop,
-            },
-            NativeInstanceMethodDef {
-                name: "onKeyDown",
-                f: window_on_key_down,
-            },
-            NativeInstanceMethodDef {
-                name: "onKeyPress",
-                f: window_on_key_press,
-            },
-            NativeInstanceMethodDef {
-                name: "onKeyUp",
-                f: window_on_key_up,
-            },
-            NativeInstanceMethodDef {
-                name: "onMouseDown",
-                f: window_on_mouse_down,
-            },
-            NativeInstanceMethodDef {
-                name: "onMouseEnter",
-                f: window_on_mouse_enter,
-            },
-            NativeInstanceMethodDef {
-                name: "onMouseLeave",
-                f: window_on_mouse_leave,
-            },
-            NativeInstanceMethodDef {
-                name: "onMouseMove",
-                f: window_on_mouse_move,
-            },
-            NativeInstanceMethodDef {
-                name: "onMouseUp",
-                f: window_on_mouse_up,
-            },
-            NativeInstanceMethodDef {
-                name: "onMouseWheel",
-                f: window_on_mouse_wheel,
-            },
-            NativeInstanceMethodDef {
-                name: "onMultiTouch",
-                f: window_on_multi_touch,
-            },
-            NativeInstanceMethodDef {
-                name: "onPopupHide",
-                f: window_on_popup_hide,
-            },
-            NativeInstanceMethodDef {
-                name: "onResize",
-                f: window_on_resize,
-            },
-            NativeInstanceMethodDef {
-                name: "onTouchDown",
-                f: window_on_touch_down,
-            },
-            NativeInstanceMethodDef {
-                name: "onTouchMove",
-                f: window_on_touch_move,
-            },
-            NativeInstanceMethodDef {
-                name: "onTouchRotate",
-                f: window_on_touch_rotate,
-            },
-            NativeInstanceMethodDef {
-                name: "onTouchScaling",
-                f: window_on_touch_scaling,
-            },
-            NativeInstanceMethodDef {
-                name: "onTouchUp",
-                f: window_on_touch_up,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "visible",
-                get: Some(window_visible_get),
-                set: Some(window_visible_set),
-            },
-            NativeInstancePropertyDef {
-                name: "caption",
-                get: Some(window_caption_get),
-                set: Some(window_caption_set),
-            },
-            NativeInstancePropertyDef {
-                name: "width",
-                get: Some(window_width_get),
-                set: Some(window_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "height",
-                get: Some(window_height_get),
-                set: Some(window_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "innerWidth",
-                get: Some(window_width_get),
-                set: Some(window_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "innerHeight",
-                get: Some(window_height_get),
-                set: Some(window_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "left",
-                get: Some(window_left_get),
-                set: Some(window_left_set),
-            },
-            NativeInstancePropertyDef {
-                name: "top",
-                get: Some(window_top_get),
-                set: Some(window_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "layerLeft",
-                get: Some(window_layer_left_get),
-                set: Some(window_ignored_prop_set),
-            },
-            NativeInstancePropertyDef {
-                name: "layerTop",
-                get: Some(window_layer_top_get),
-                set: Some(window_ignored_prop_set),
-            },
-            NativeInstancePropertyDef {
-                name: "innerSunken",
-                get: Some(window_inner_sunken_get),
-                set: Some(window_inner_sunken_set),
-            },
-            NativeInstancePropertyDef {
-                name: "minWidth",
-                get: Some(window_min_width_get),
-                set: Some(window_min_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "minHeight",
-                get: Some(window_min_height_get),
-                set: Some(window_min_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "maxWidth",
-                get: Some(window_max_width_get),
-                set: Some(window_max_width_set),
-            },
-            NativeInstancePropertyDef {
-                name: "maxHeight",
-                get: Some(window_max_height_get),
-                set: Some(window_max_height_set),
-            },
-            NativeInstancePropertyDef {
-                name: "focusable",
-                get: Some(window_focusable_get),
-                set: Some(window_focusable_set),
-            },
-            NativeInstancePropertyDef {
-                name: "zoomNumer",
-                get: Some(window_zoom_numer_get),
-                set: Some(window_zoom_numer_set),
-            },
-            NativeInstancePropertyDef {
-                name: "zoomDenom",
-                get: Some(window_zoom_denom_get),
-                set: Some(window_zoom_denom_set),
-            },
-            NativeInstancePropertyDef {
-                name: "fullScreen",
-                get: Some(window_full_screen_get),
-                set: Some(window_full_screen_set),
-            },
-            NativeInstancePropertyDef {
-                name: "waitVSync",
-                get: Some(window_wait_vsync_get),
-                set: Some(window_wait_vsync_set),
-            },
-            NativeInstancePropertyDef {
-                name: "enableTouch",
-                get: Some(window_enable_touch_get),
-                set: Some(window_enable_touch_set),
-            },
-            NativeInstancePropertyDef {
-                name: "hintDelay",
-                get: Some(window_hint_delay_get),
-                set: Some(window_hint_delay_set),
-            },
-            NativeInstancePropertyDef {
-                name: "mouseCursorState",
-                get: Some(window_mouse_cursor_state_get),
-                set: Some(window_mouse_cursor_state_set),
-            },
-            NativeInstancePropertyDef {
-                name: "imeMode",
-                get: Some(window_ime_mode_get),
-                set: Some(window_ime_mode_set),
-            },
-            NativeInstancePropertyDef {
-                name: "useMouseKey",
-                get: Some(window_use_mouse_key_get),
-                set: Some(window_use_mouse_key_set),
-            },
-            NativeInstancePropertyDef {
-                name: "trapKey",
-                get: Some(window_trap_key_get),
-                set: Some(window_trap_key_set),
-            },
-            NativeInstancePropertyDef {
-                name: "focusedLayer",
-                get: Some(window_focused_layer_get),
-                set: Some(window_focused_layer_set),
-            },
-            NativeInstancePropertyDef {
-                name: "primaryLayer",
-                get: Some(window_primary_layer_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "touchPointCount",
-                get: Some(window_touch_point_count_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "HWND",
-                get: Some(window_hwnd_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "menu",
-                get: Some(window_menu_get),
-                // Reference `WindowMenuProperty::PropSet` returns
-                // `TJS_E_ACCESSDENYED` (`impl/MenuItemImpl.cpp:84-91`); a
-                // read-only property registration produces the same error.
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "drawDevice",
-                get: Some(window_draw_device_get),
-                set: Some(window_draw_device_set),
-            },
-            NativeInstancePropertyDef {
-                name: "borderStyle",
-                get: Some(window_border_style_get),
-                set: Some(window_border_style_set),
-            },
-            NativeInstancePropertyDef {
-                name: "displayOrientation",
-                get: Some(window_display_orientation_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "displayRotate",
-                get: Some(window_display_rotate_get),
-                set: None,
-            },
-            NativeInstancePropertyDef {
-                name: "stayOnTop",
-                get: Some(window_stay_on_top_get),
-                set: Some(window_stay_on_top_set),
-            },
-            NativeInstancePropertyDef {
-                name: "showScrollBars",
-                get: Some(window_show_scroll_bars_get),
-                set: Some(window_ignored_prop_set),
-            },
-            NativeInstancePropertyDef {
-                name: "touchScaleThreshold",
-                get: Some(window_touch_scale_threshold_get),
-                set: Some(window_touch_scale_threshold_set),
-            },
-            NativeInstancePropertyDef {
-                name: "touchRotateThreshold",
-                get: Some(window_touch_rotate_threshold_get),
-                set: Some(window_touch_rotate_threshold_set),
-            },
-            NativeInstancePropertyDef {
-                name: "layerTreeOwnerInterface",
-                get: Some(window_layer_tree_owner_interface_get),
-                set: None,
-            },
-        ],
-    })?;
-    // `mainWindow` is a static member of the reference `Window` class, so it
-    // is attached to the class object rather than copied onto instances.
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Window",
-        methods: Vec::new(),
-        properties: vec![NativePropertyDef {
-            name: "mainWindow",
-            get: Some(window_main_window_get),
-            set: None,
-        }],
-    })?;
-    Ok(())
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    super::common::register_seam_class(ctx, window_class(engine))
 }
 
 #[cfg(test)]
@@ -2994,12 +2557,12 @@ mod tests {
     #[test]
     fn message_receiver_modes_update_the_list() {
         let mut inst = WindowInst::default();
-        // Mode 0 (`wrmRegister`) appends the `(proc, userdata)` pair.
+        // Mode 0 registers the `(proc, userdata)` pair.
         apply_message_receiver_mode(&mut inst.message_receivers, 0, 1, 2);
         apply_message_receiver_mode(&mut inst.message_receivers, 0, 3, 4);
         assert_eq!(inst.message_receivers, vec![(1, 2), (3, 4)]);
 
-        // Mode 1 (`wrmUnregister`) removes the first matching pair.
+        // Mode 1 removes the first matching pair.
         apply_message_receiver_mode(&mut inst.message_receivers, 1, 1, 2);
         assert_eq!(inst.message_receivers, vec![(3, 4)]);
 

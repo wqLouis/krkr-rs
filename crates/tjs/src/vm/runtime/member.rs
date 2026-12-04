@@ -89,7 +89,7 @@ struct Member<V> {
 
 impl<V> Member<V> {
     /// Whether this member is the one `hash` and `name` denote.
-    #[inline]
+    #[inline(always)]
     fn matches(&self, hash: u32, name: &TjsString) -> bool {
         self.hash == hash && self.name.as_utf16() == name.as_utf16()
     }
@@ -413,9 +413,15 @@ impl<V> MemberMap<V> {
     #[inline(always)]
     fn find(&self, hash: u32, name: &TjsString) -> Option<Location> {
         let bucket = self.bucket_of(hash);
+        let slot = &self.buckets[bucket];
+        if let Some(primary) = slot.primary.as_ref()
+            && primary.matches(hash, name)
+        {
+            return Some(Location::Primary(bucket));
+        }
         let mut previous = NO_MEMBER;
         let mut distance = 0;
-        let mut index = self.buckets[bucket].chain.get();
+        let mut index = slot.chain.get();
         while index != NO_MEMBER {
             let member = self.overflow(index);
             if member.matches(hash, name) {
@@ -429,10 +435,7 @@ impl<V> MemberMap<V> {
             distance += 1;
             index = member.next.get();
         }
-        match self.buckets[bucket].primary.as_ref() {
-            Some(member) if member.matches(hash, name) => Some(Location::Primary(bucket)),
-            _ => None,
-        }
+        None
     }
 
     /// Moves the chain member at `index` to the head of its bucket's chain.

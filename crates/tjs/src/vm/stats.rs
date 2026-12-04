@@ -13,13 +13,12 @@
 //! The counters are process-global: the VM is single-threaded and keeps its
 //! state in globals.
 
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::vm::codegen::CodegenError;
 use crate::vm::codegen::context::ContextType;
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::parser::Commands;
 
 /// Whether the front end measures itself.
@@ -191,40 +190,40 @@ macro_rules! timed_commands {
 }
 
 timed_commands! {
-    create_expr_code(node: &Rc<Node>) -> Result<(), CodegenError>;
+    create_expr_code(node: NodeRef<'_>) -> Result<(), CodegenError>;
     add_local_variable(name: &str, init: i32);
-    init_local_variable(name: &str, node: &Rc<Node>) -> Result<(), CodegenError>;
-    add_function_decl_arg(name: &str, node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
+    init_local_variable(name: &str, node: NodeRef<'_>) -> Result<(), CodegenError>;
+    add_function_decl_arg(name: &str, node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
     add_function_decl_arg_collapse(name: Option<&str>);
     set_property_decl_arg(name: &str);
-    push_context(name: Option<&[u16]>, kind: ContextType) -> usize;
+    push_context(name: Option<&str>, kind: ContextType) -> usize;
     pop_context() -> Result<(), CodegenError>;
     enter_if_code();
-    create_if_expr_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
+    create_if_expr_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
     exit_if_code() -> Result<(), CodegenError>;
     enter_else_code();
     exit_else_code() -> Result<(), CodegenError>;
     enter_while_code(do_while: bool);
-    create_while_expr_code(node: Option<&Rc<Node>>, do_while: bool) -> Result<(), CodegenError>;
+    create_while_expr_code(node: Option<NodeRef<'_>>, do_while: bool) -> Result<(), CodegenError>;
     exit_while_code(do_while: bool) -> Result<(), CodegenError>;
     enter_for_code();
-    create_for_expr_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
-    set_for_third_expr_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
+    create_for_expr_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
+    set_for_third_expr_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
     exit_for_code() -> Result<(), CodegenError>;
-    enter_switch_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
+    enter_switch_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
     exit_switch_code() -> Result<(), CodegenError>;
-    process_case_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
-    enter_with_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
+    process_case_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
+    enter_with_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
     exit_with_code() -> Result<(), CodegenError>;
     enter_try_code();
     enter_catch_code(name: Option<&str>) -> Result<(), CodegenError>;
     exit_try_code() -> Result<(), CodegenError>;
-    process_throw_code(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
+    process_throw_code(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
     do_break() -> Result<(), CodegenError>;
     do_continue() -> Result<(), CodegenError>;
     do_debugger();
-    return_from_func(node: Option<&Rc<Node>>) -> Result<(), CodegenError>;
-    create_extends_expr_code(node: Option<&Rc<Node>>, hold: bool) -> Result<(), CodegenError>;
+    return_from_func(node: Option<NodeRef<'_>>) -> Result<(), CodegenError>;
+    create_extends_expr_code(node: Option<NodeRef<'_>>, hold: bool) -> Result<(), CodegenError>;
     enter_block();
     exit_block();
 }

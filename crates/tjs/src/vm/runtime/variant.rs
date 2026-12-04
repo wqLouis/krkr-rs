@@ -246,6 +246,28 @@ impl Variant {
         std::mem::forget(self);
     }
 
+    /// Writes an integer into this slot, updating the payload in place when the
+    /// slot already holds an integer.
+    #[inline(always)]
+    pub(crate) fn store_integer(&mut self, value: i64) {
+        if let Self::Integer(slot) = self {
+            *slot = value;
+        } else {
+            self.replace(Self::Integer(value));
+        }
+    }
+
+    /// Writes a real into this slot, updating the payload in place when the
+    /// slot already holds a real.
+    #[inline(always)]
+    pub(crate) fn store_real(&mut self, value: f64) {
+        if let Self::Real(slot) = self {
+            *slot = value;
+        } else {
+            self.replace(Self::Real(value));
+        }
+    }
+
     /// Writes the new value into this one, releasing the value it held.
     ///
     /// The value it held is released exactly once, and the value it takes is
@@ -334,6 +356,7 @@ impl From<Closure> for Variant {
 }
 
 impl From<Number> for Variant {
+    #[inline(always)]
     fn from(number: Number) -> Self {
         match number {
             Number::Integer(value) => Self::Integer(value),
@@ -445,19 +468,35 @@ impl Variant {
     /// including an infinity or not-a-number, converts to [`i64::MIN`]. The
     /// upper bound is exclusive because the greatest integer rounds up to
     /// `2^63` when represented as a real.
+    #[inline(always)]
     pub fn to_integer(&self) -> Result<i64, VariantError> {
-        if matches!(self, Self::Object(_) | Self::Octet(_)) {
-            return Err(self.refused(Target::Integer));
+        match self {
+            Self::Integer(value) => Ok(*value),
+            Self::Void => Ok(0),
+            Self::Real(value) => Ok(integer_of_real(*value)),
+            Self::String(text) => match text.to_number() {
+                Ok(number) => Ok(integer_of(number)),
+                Err(NumberError::NotANumber) => Ok(0),
+                Err(NumberError::RealOutOfRange) => Err(self.refused(Target::Integer)),
+            },
+            Self::Octet(_) | Self::Object(_) => Err(self.refused(Target::Integer)),
         }
-        Ok(integer_of(self.to_number()?))
     }
 
     /// The value as a real.
+    #[inline(always)]
     pub fn to_real(&self) -> Result<f64, VariantError> {
-        if matches!(self, Self::Object(_) | Self::Octet(_)) {
-            return Err(self.refused(Target::Real));
+        match self {
+            Self::Real(value) => Ok(*value),
+            Self::Integer(value) => Ok(*value as f64),
+            Self::Void => Ok(0.0),
+            Self::String(text) => match text.to_number() {
+                Ok(number) => Ok(number.to_real()),
+                Err(NumberError::NotANumber) => Ok(0.0),
+                Err(NumberError::RealOutOfRange) => Err(self.refused(Target::Real)),
+            },
+            Self::Octet(_) | Self::Object(_) => Err(self.refused(Target::Real)),
         }
-        Ok(self.to_number()?.to_real())
     }
 
     /// The value as an octet.
@@ -471,6 +510,25 @@ impl Variant {
             Self::Integer(_) | Self::Real(_) | Self::String(_) | Self::Object(_) => {
                 Err(self.refused(Target::Octet))
             }
+        }
+    }
+
+    /// The value when it is a number, without converting another kind.
+    #[inline(always)]
+    fn number(&self) -> Option<Number> {
+        match self {
+            Self::Integer(value) => Some(Number::Integer(*value)),
+            Self::Real(value) => Some(Number::Real(*value)),
+            Self::Void | Self::String(_) | Self::Octet(_) | Self::Object(_) => None,
+        }
+    }
+
+    /// The integer a value reads as, taking an integer directly.
+    #[inline(always)]
+    fn integer_or_convert(&self) -> Result<i64, VariantError> {
+        match self {
+            Self::Integer(value) => Ok(*value),
+            _ => self.to_integer(),
         }
     }
 
@@ -490,23 +548,35 @@ impl Variant {
     pub fn add_numbers(&self, other: &Self, out: &mut Self) -> bool {
         match (self, other) {
             (Self::Integer(left), Self::Integer(right)) => {
-                out.replace(Self::Integer(left.wrapping_add(*right)));
-                true
-            }
-            (Self::Integer(left), Self::Real(right)) => {
-                out.replace(Self::Real(*left as f64 + right));
-                true
-            }
-            (Self::Real(left), Self::Integer(right)) => {
-                out.replace(Self::Real(left + *right as f64));
+                out.store_integer(left.wrapping_add(*right));
                 true
             }
             (Self::Real(left), Self::Real(right)) => {
-                out.replace(Self::Real(left + right));
+                out.store_real(left + right);
+                true
+            }
+            (Self::Integer(left), Self::Real(right)) => {
+                out.store_real(*left as f64 + right);
+                true
+            }
+            (Self::Real(left), Self::Integer(right)) => {
+                out.store_real(left + *right as f64);
                 true
             }
             _ => false,
         }
+    }
+
+    /// The value of `self + other`, written into `out`.
+    ///
+    /// The two operands are read before the answer is written, so `out` must
+    /// not be either of them.
+    #[inline(always)]
+    pub(crate) fn add_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        if self.add_numbers(other, out) {
+            return Ok(());
+        }
+        add_other(self, other, out)
     }
 
     /// The value of `self + other`.
@@ -517,79 +587,123 @@ impl Variant {
     /// kind. Everything else adds as a real.
     pub fn add(&self, other: &Self) -> Result<Self, VariantError> {
         let mut answer = Self::Void;
-        if self.add_numbers(other, &mut answer) {
-            return Ok(answer);
+        self.add_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self - other`, written into `out`.
+    ///
+    /// Two integers subtract as integers and every other pair subtracts as a
+    /// real. `out` must not be either operand.
+    #[inline(always)]
+    pub(crate) fn subtract_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => {
+                out.store_integer(left.wrapping_sub(*right));
+                Ok(())
+            }
+            (Self::Real(left), Self::Real(right)) => {
+                out.store_real(left - right);
+                Ok(())
+            }
+            (Self::Integer(left), Self::Real(right)) => {
+                out.store_real(*left as f64 - right);
+                Ok(())
+            }
+            (Self::Real(left), Self::Integer(right)) => {
+                out.store_real(left - *right as f64);
+                Ok(())
+            }
+            _ => subtract_other(self, other, out),
         }
-        if matches!(self, Self::String(_)) || matches!(other, Self::String(_)) {
-            let left = self.to_string()?;
-            let right = other.to_string()?;
-            return Ok(Self::String(left.concat(&right)));
-        }
-        if let Self::Octet(left) = self
-            && let Self::Octet(right) = other
-        {
-            return Ok(Self::Octet(Octet::from_two(
-                left.as_slice(),
-                right.as_slice(),
-            )));
-        }
-        if matches!(self, Self::Void)
-            && let Self::Integer(value) = other
-        {
-            return Ok(Self::Integer(*value));
-        }
-        if matches!(self, Self::Void)
-            && let Self::Real(value) = other
-        {
-            return Ok(Self::Real(*value));
-        }
-        if matches!(other, Self::Void) && matches!(self, Self::Integer(_) | Self::Real(_)) {
-            return Ok(self.clone());
-        }
-        Ok(Self::Real(self.to_real()? + other.to_real()?))
     }
 
     /// The value of `self - other`: two integers subtract, every other pair
     /// subtracts as a real.
     pub fn subtract(&self, other: &Self) -> Result<Self, VariantError> {
-        let left = self.to_number()?;
-        let right = other.to_number()?;
-        match (left, right) {
-            (Number::Integer(left), Number::Integer(right)) => {
-                Ok(Self::Integer(left.wrapping_sub(right)))
+        let mut answer = Self::Void;
+        self.subtract_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self * other`, written into `out`.
+    ///
+    /// Two integers multiply as integers and every other pair multiplies as a
+    /// real. `out` must not be either operand.
+    #[inline(always)]
+    pub(crate) fn multiply_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => {
+                out.store_integer(left.wrapping_mul(*right));
+                Ok(())
             }
-            (left, right) => Ok(Self::Real(left.to_real() - right.to_real())),
+            (Self::Real(left), Self::Real(right)) => {
+                out.store_real(left * right);
+                Ok(())
+            }
+            (Self::Integer(left), Self::Real(right)) => {
+                out.store_real(*left as f64 * right);
+                Ok(())
+            }
+            (Self::Real(left), Self::Integer(right)) => {
+                out.store_real(left * *right as f64);
+                Ok(())
+            }
+            _ => multiply_other(self, other, out),
         }
     }
 
     /// The value of `self * other`: two integers multiply, every other pair
     /// multiplies as a real.
     pub fn multiply(&self, other: &Self) -> Result<Self, VariantError> {
-        let left = self.to_number()?;
-        let right = other.to_number()?;
-        match (left, right) {
-            (Number::Integer(left), Number::Integer(right)) => {
-                Ok(Self::Integer(left.wrapping_mul(right)))
-            }
-            (left, right) => Ok(Self::Real(left.to_real() * right.to_real())),
+        let mut answer = Self::Void;
+        self.multiply_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self / other`, written into `out`.
+    ///
+    /// A quotient is a real division, so a divisor of zero is an infinity or a
+    /// not-a-number rather than an error. `out` must not be either operand.
+    #[inline(always)]
+    pub(crate) fn divide_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        if let (Some(left), Some(right)) = (self.number(), other.number()) {
+            out.replace(Self::from(left.divide(right)));
+            return Ok(());
         }
+        divide_other(self, other, out)
     }
 
     /// The value of `self / other`: a real division, so a divisor of zero is
     /// an infinity or a not-a-number rather than an error.
     pub fn divide(&self, other: &Self) -> Result<Self, VariantError> {
-        Ok(Self::Real(self.to_real()? / other.to_real()?))
+        let mut answer = Self::Void;
+        self.divide_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self \ other`, written into `out`.
+    ///
+    /// Integer division converts the divisor before the dividend. `out` must
+    /// not be either operand.
+    #[inline(always)]
+    pub(crate) fn idivide_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        let divisor = other.integer_or_convert()?;
+        let dividend = self.integer_or_convert()?;
+        out.replace(Self::idivide_integers(dividend, divisor)?);
+        Ok(())
     }
 
     /// The value of `self \ other`: an integer division, whose divisor of
     /// zero raises.
     pub fn idivide(&self, other: &Self) -> Result<Self, VariantError> {
-        let right = other.to_integer()?;
-        let left = self.to_integer()?;
-        Self::idivide_integers(left, right)
+        let mut answer = Self::Void;
+        self.idivide_into(other, &mut answer)?;
+        Ok(answer)
     }
 
     /// The quotient of two integers, whose divisor of zero raises.
+    #[inline(always)]
     pub(crate) fn idivide_integers(left: i64, right: i64) -> Result<Self, VariantError> {
         if right == 0 {
             return Err(VariantError::DivideByZero);
@@ -600,18 +714,41 @@ impl Variant {
         }
     }
 
+    /// The value of `self % other`, written into `out`.
+    ///
+    /// A remainder converts the divisor first and rejects a zero divisor before
+    /// converting the dividend. `out` must not be either operand.
+    #[inline(always)]
+    pub(crate) fn remainder_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        if let (Self::Integer(dividend), Self::Integer(divisor)) = (self, other) {
+            if *divisor == 0 {
+                return Err(VariantError::DivideByZero);
+            }
+            if *dividend == i64::MIN && *divisor == -1 {
+                return Err(VariantError::IntegerOutOfRange);
+            }
+            out.store_integer(dividend % divisor);
+            return Ok(());
+        }
+        let divisor = other.integer_or_convert()?;
+        if divisor == 0 {
+            return Err(VariantError::DivideByZero);
+        }
+        let dividend = self.integer_or_convert()?;
+        out.replace(Self::remainder_integers(dividend, divisor)?);
+        Ok(())
+    }
+
     /// The value of `self % other`: the truncating remainder of two integers,
     /// whose divisor of zero raises.
     pub fn remainder(&self, other: &Self) -> Result<Self, VariantError> {
-        let right = other.to_integer()?;
-        if right == 0 {
-            return Err(VariantError::DivideByZero);
-        }
-        let left = self.to_integer()?;
-        Self::remainder_integers(left, right)
+        let mut answer = Self::Void;
+        self.remainder_into(other, &mut answer)?;
+        Ok(answer)
     }
 
     /// The remainder of two integers with a non-zero divisor.
+    #[inline(always)]
     pub(crate) fn remainder_integers(left: i64, right: i64) -> Result<Self, VariantError> {
         match left.checked_rem(right) {
             Some(remainder) => Ok(Self::Integer(remainder)),
@@ -619,36 +756,89 @@ impl Variant {
         }
     }
 
+    /// The value of `self & other`, written into `out`.
+    #[inline(always)]
+    pub(crate) fn bit_and_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        out.replace(Self::Integer(
+            self.integer_or_convert()? & other.integer_or_convert()?,
+        ));
+        Ok(())
+    }
+
     /// The value of `self & other`, on the two integers.
     pub fn bit_and(&self, other: &Self) -> Result<Self, VariantError> {
-        Ok(Self::Integer(self.to_integer()? & other.to_integer()?))
+        let mut answer = Self::Void;
+        self.bit_and_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self | other`, written into `out`.
+    #[inline(always)]
+    pub(crate) fn bit_or_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        out.replace(Self::Integer(
+            self.integer_or_convert()? | other.integer_or_convert()?,
+        ));
+        Ok(())
     }
 
     /// The value of `self | other`, on the two integers.
     pub fn bit_or(&self, other: &Self) -> Result<Self, VariantError> {
-        Ok(Self::Integer(self.to_integer()? | other.to_integer()?))
+        let mut answer = Self::Void;
+        self.bit_or_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self ^ other`, written into `out`.
+    #[inline(always)]
+    pub(crate) fn bit_xor_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        out.replace(Self::Integer(
+            self.integer_or_convert()? ^ other.integer_or_convert()?,
+        ));
+        Ok(())
     }
 
     /// The value of `self ^ other`, on the two integers.
     pub fn bit_xor(&self, other: &Self) -> Result<Self, VariantError> {
-        Ok(Self::Integer(self.to_integer()? ^ other.to_integer()?))
+        let mut answer = Self::Void;
+        self.bit_xor_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self << other`, written into `out`.
+    #[inline(always)]
+    pub(crate) fn shift_left_into(&self, other: &Self, out: &mut Self) -> Result<(), VariantError> {
+        let value = self.integer_or_convert()?;
+        let count = other.integer_or_convert()?;
+        out.replace(Self::Integer(value.wrapping_shl(shift_count(count))));
+        Ok(())
     }
 
     /// The value of `self << other`, on the two integers.
     pub fn shift_left(&self, other: &Self) -> Result<Self, VariantError> {
-        Ok(Self::Integer(
-            self.to_integer()?
-                .wrapping_shl(shift_count(other.to_integer()?)),
-        ))
+        let mut answer = Self::Void;
+        self.shift_left_into(other, &mut answer)?;
+        Ok(answer)
+    }
+
+    /// The value of `self >> other`, written into `out`.
+    #[inline(always)]
+    pub(crate) fn shift_right_into(
+        &self,
+        other: &Self,
+        out: &mut Self,
+    ) -> Result<(), VariantError> {
+        let value = self.integer_or_convert()?;
+        let count = other.integer_or_convert()?;
+        out.replace(Self::Integer(value.wrapping_shr(shift_count(count))));
+        Ok(())
     }
 
     /// The value of `self >> other`: an arithmetic shift, on the two
     /// integers.
     pub fn shift_right(&self, other: &Self) -> Result<Self, VariantError> {
-        Ok(Self::Integer(
-            self.to_integer()?
-                .wrapping_shr(shift_count(other.to_integer()?)),
-        ))
+        let mut answer = Self::Void;
+        self.shift_right_into(other, &mut answer)?;
+        Ok(answer)
     }
 
     /// The value of `self + 1`.
@@ -718,13 +908,23 @@ impl Variant {
     /// integer zero, the real zero and the empty text, and nothing else. A
     /// not-a-number is equal to nothing, and an octet is equal only to
     /// another octet.
+    #[inline(always)]
     pub fn equals(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Void, Self::Void) => return true,
-            (Self::Integer(left), Self::Integer(right)) => return left == right,
-            (Self::Real(left), Self::Real(right)) => return left == right,
+            (Self::Integer(left), Self::Integer(right)) => left == right,
+            (Self::String(left), Self::String(right)) => left == right,
+            (Self::Real(left), Self::Real(right)) => left == right,
+            (Self::Void, Self::Void) => true,
+            _ => self.equals_other(other),
+        }
+    }
+
+    /// Equality for pairs outside the common same-kind fast path.
+    #[cold]
+    #[inline(never)]
+    fn equals_other(&self, other: &Self) -> bool {
+        match (self, other) {
             (Self::Octet(left), Self::Octet(right)) => return left == right,
-            (Self::String(left), Self::String(right)) => return left == right,
             (Self::Object(left), Self::Object(right)) => return left.same_object(right),
             _ => {}
         }
@@ -753,16 +953,15 @@ impl Variant {
     /// as a number. `None` is an unordered pair: one operand is a
     /// not-a-number, and both `<` and `>` answer false for it. An octet and
     /// an object are not ordered at all.
-    #[inline]
+    #[inline(always)]
     pub fn compare(&self, other: &Self) -> Result<Option<Ordering>, VariantError> {
-        if let Self::String(left) = self
-            && let Self::String(right) = other
-        {
-            return Ok(Some(left.cmp(right)));
-        }
-        match self.order_numbers(other) {
-            Some(order) => Ok(order),
-            None => self.compare_as_real(other),
+        match (self, other) {
+            (Self::Integer(left), Self::Integer(right)) => Ok(Some(left.cmp(right))),
+            (Self::Real(left), Self::Real(right)) => Ok(left.partial_cmp(right)),
+            (Self::Integer(left), Self::Real(right)) => Ok((*left as f64).partial_cmp(right)),
+            (Self::Real(left), Self::Integer(right)) => Ok(left.partial_cmp(&(*right as f64))),
+            (Self::String(left), Self::String(right)) => Ok(Some(left.cmp(right))),
+            _ => self.compare_as_real(other),
         }
     }
 
@@ -792,6 +991,100 @@ impl Variant {
         let right = other.to_real()?;
         Ok(left.partial_cmp(&right))
     }
+}
+
+/// The pairs `+` does not answer from two numbers.
+#[inline(never)]
+fn add_other(left: &Variant, right: &Variant, out: &mut Variant) -> Result<(), VariantError> {
+    match (left, right) {
+        (Variant::String(text), Variant::Integer(number)) => {
+            out.replace(Variant::String(text.concat_integer(*number)));
+            return Ok(());
+        }
+        (Variant::Integer(number), Variant::String(text)) => {
+            out.replace(Variant::String(TjsString::integer_concat(*number, text)));
+            return Ok(());
+        }
+        (Variant::String(left), Variant::String(right)) => {
+            out.replace(Variant::String(left.concat(right)));
+            return Ok(());
+        }
+        _ => {}
+    }
+    if matches!(left, Variant::String(_)) || matches!(right, Variant::String(_)) {
+        let left = left.to_string()?;
+        let right = right.to_string()?;
+        out.replace(Variant::String(left.concat(&right)));
+        return Ok(());
+    }
+    if let (Variant::Octet(left), Variant::Octet(right)) = (left, right) {
+        out.replace(Variant::Octet(Octet::from_two(
+            left.as_slice(),
+            right.as_slice(),
+        )));
+        return Ok(());
+    }
+    match (left, right) {
+        (Variant::Void, Variant::Integer(_) | Variant::Real(_))
+        | (Variant::Integer(_) | Variant::Real(_), Variant::Void) => {
+            out.replace(if matches!(left, Variant::Void) {
+                right.clone()
+            } else {
+                left.clone()
+            });
+            return Ok(());
+        }
+        _ => {}
+    }
+    out.replace(Variant::Real(left.to_real()? + right.to_real()?));
+    Ok(())
+}
+
+/// The pairs `-` does not answer from two numbers.
+#[inline(never)]
+fn subtract_other(left: &Variant, right: &Variant, out: &mut Variant) -> Result<(), VariantError> {
+    out.replace(Variant::from(
+        left.to_number()?.subtract(right.to_number()?),
+    ));
+    Ok(())
+}
+
+/// The pairs `*` does not answer from two numbers.
+#[inline(never)]
+fn multiply_other(left: &Variant, right: &Variant, out: &mut Variant) -> Result<(), VariantError> {
+    match (left, right) {
+        (Variant::String(text), Variant::Integer(rhs)) => {
+            match text.to_number() {
+                Ok(Number::Integer(lhs)) => out.store_integer(lhs.wrapping_mul(*rhs)),
+                Ok(Number::Real(lhs)) => out.store_real(lhs * (*rhs as f64)),
+                Err(NumberError::NotANumber) => out.store_integer(0),
+                Err(NumberError::RealOutOfRange) => return Err(left.refused(Target::Number)),
+            }
+            return Ok(());
+        }
+        (Variant::Integer(lhs), Variant::String(text)) => {
+            match text.to_number() {
+                Ok(Number::Integer(rhs)) => out.store_integer(lhs.wrapping_mul(rhs)),
+                Ok(Number::Real(rhs)) => out.store_real((*lhs as f64) * rhs),
+                Err(NumberError::NotANumber) => out.store_integer(0),
+                Err(NumberError::RealOutOfRange) => return Err(right.refused(Target::Number)),
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    out.replace(Variant::from(
+        left.to_number()?.multiply(right.to_number()?),
+    ));
+    Ok(())
+}
+
+/// The pairs `/` does not answer from two numbers.
+#[cold]
+#[inline(never)]
+fn divide_other(left: &Variant, right: &Variant, out: &mut Variant) -> Result<(), VariantError> {
+    out.replace(Variant::Real(left.to_real()? / right.to_real()?));
+    Ok(())
 }
 
 /// The integer a number converts to, with the language's truncation.

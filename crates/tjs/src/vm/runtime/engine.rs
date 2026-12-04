@@ -39,6 +39,7 @@ use crate::vm::runtime::exec::source::ScriptText;
 use crate::vm::runtime::exec::throw::Unwind;
 use crate::vm::runtime::exec::throw::{self, FrameTrace};
 use crate::vm::runtime::exec::{Fault, Machine};
+use crate::vm::runtime::global::GlobalObject;
 use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
@@ -259,57 +260,33 @@ pub fn host_value(answer: Variant) -> Result<TjsValue, AnswerError> {
 
 /// The retained value a runtime answer crosses as.
 ///
-/// Scalars cross as themselves. An object crosses as a retention of its engine
-/// handle, and `null` crosses as a retention of `null`. An object the Rust
-/// object model owns is published as an engine object whose store keeps the
-/// object itself, so the answer keeps working after the call that made it.
+/// Scalars cross as themselves. An object crosses as a name for the value in
+/// the engine's own table, so the answer keeps working after the call that
+/// made it and is released by its own handle.
 ///
 /// # Errors
 ///
-/// [`AnswerError::Retain`] when the engine refuses the retention or the
-/// object's members cannot be published.
+/// [`AnswerError::Retain`] when the engine has no name left for the value.
 pub fn retained_value(engine: &Tjs2Engine, answer: Variant) -> Result<RetainedValue, AnswerError> {
-    retained_value_with_members(engine, answer, &global_members())
+    engine
+        .retain_variant_rust(answer)
+        .map_err(AnswerError::Retain)
 }
 
-/// The retained value a runtime answer crosses as, in `globals`'s scope.
+/// The retained value a runtime answer crosses as.
 ///
-/// This is [`retained_value`] with the scope that keeps the object a
-/// Rust-owned answer stands for.
+/// This is [`retained_value`]; the scope is the one the script ran in and does
+/// not own the retention.
 ///
 /// # Errors
 ///
-/// [`AnswerError::Retain`] when the engine refuses the retention or the
-/// object's members cannot be published.
+/// [`AnswerError::Retain`] when the engine has no name left for the value.
 pub fn retained_value_with_members(
     engine: &Tjs2Engine,
     answer: Variant,
-    globals: &SharedGlobals,
+    _globals: &SharedGlobals,
 ) -> Result<RetainedValue, AnswerError> {
-    match answer {
-        Variant::Void => Ok(RetainedValue::Value(TjsValue::Void)),
-        Variant::Integer(value) => Ok(RetainedValue::Value(TjsValue::Integer(value))),
-        Variant::Real(value) => Ok(RetainedValue::Value(TjsValue::Real(value))),
-        Variant::String(text) => Ok(RetainedValue::Value(TjsValue::String(text.to_string()))),
-        Variant::Octet(octet) => Ok(RetainedValue::Value(TjsValue::Octet(
-            octet.as_slice().to_vec(),
-        ))),
-        Variant::Object(closure) => match closure.object() {
-            None => engine
-                .retain_null()
-                .map(RetainedValue::Object)
-                .map_err(AnswerError::Retain),
-            Some(object) => match object.engine_id() {
-                Some(id) => engine
-                    .duplicate_retained(id)
-                    .map(RetainedValue::Object)
-                    .map_err(AnswerError::Retain),
-                None => crate::vm::runtime::bridge::retain_host_object(engine, object, globals)
-                    .map(RetainedValue::Object)
-                    .map_err(|error| AnswerError::Retain(error.to_string())),
-            },
-        },
-    }
+    retained_value(engine, answer)
 }
 
 /// The engine id a variant's object carries, if it carries one.
@@ -380,7 +357,34 @@ pub fn run_with_members_options(
     let block = Block::build(&image).map_err(|error| {
         ScriptFailure::before_run(error.into(), name, script, options.lineofs, None)
     })?;
-    run_block(engine, block, globals, name, script, options)
+    run_block(engine, block, globals, name, script, options, None)
+}
+
+/// Compiles `script` and runs it against `global`, a Rust object this engine
+/// owns.
+///
+/// The engine's global object is not consulted: a Rust executor that owns its
+/// scope needs no retention in the compiled VM.
+///
+/// # Errors
+///
+/// The compile's failure, the builder's, the code's, or an object entry's; a
+/// code failure carries the frames it passed.
+pub fn run_with_own_global(
+    engine: Rc<Tjs2Engine>,
+    script: &str,
+    name: &str,
+    globals: SharedGlobals,
+    _global: Rc<GlobalObject>,
+    options: ScriptOptions,
+) -> Result<Variant, ScriptFailure> {
+    let image = compile(script, name).map_err(|error| {
+        ScriptFailure::before_run(error.into(), name, script, options.lineofs, None)
+    })?;
+    let block = Block::build(&image).map_err(|error| {
+        ScriptFailure::before_run(error.into(), name, script, options.lineofs, None)
+    })?;
+    run_block(engine, block, globals, name, script, options, None)
 }
 
 /// Runs a block a caller built instead of compiled.
@@ -402,7 +406,7 @@ pub fn run_loaded_with_members_options(
     name: &str,
     options: ScriptOptions,
 ) -> Result<Variant, ScriptFailure> {
-    run_block(engine, block, globals, name, "", options)
+    run_block(engine, block, globals, name, "", options, None)
 }
 
 /// Compiles `expression` and runs its top-level context.
@@ -457,7 +461,32 @@ pub fn eval_with_members_options(
     let block = Block::build(&image).map_err(|error| {
         ScriptFailure::before_run(error.into(), name, expression, options.lineofs, None)
     })?;
-    run_block(engine, block, globals, name, expression, options)
+    run_block(engine, block, globals, name, expression, options, None)
+}
+
+/// Compiles `expression` and runs it against `global`, a Rust object this
+/// engine owns.
+///
+/// # Errors
+///
+/// The compile's failure, the builder's, the code's, or an object entry's; a
+/// code failure carries the frames it passed.
+pub fn eval_with_own_global(
+    engine: Rc<Tjs2Engine>,
+    expression: &str,
+    name: &str,
+    globals: SharedGlobals,
+    _global: Rc<GlobalObject>,
+    options: ScriptOptions,
+) -> Result<Variant, ScriptFailure> {
+    let image =
+        compile_expression_result(expression, name, options.result_needed).map_err(|error| {
+            ScriptFailure::before_run(error.into(), name, expression, options.lineofs, None)
+        })?;
+    let block = Block::build(&image).map_err(|error| {
+        ScriptFailure::before_run(error.into(), name, expression, options.lineofs, None)
+    })?;
+    run_block(engine, block, globals, name, expression, options, None)
 }
 
 /// Runs a built block's top-level context against the scope's global object.
@@ -468,8 +497,9 @@ fn run_block(
     name: &str,
     source: &str,
     options: ScriptOptions,
+    own_global: Option<Rc<GlobalObject>>,
 ) -> Result<Variant, ScriptFailure> {
-    let global = match scope_global(&globals) {
+    let global = match own_global.or_else(|| scope_global(&globals)) {
         Some(global) => global,
         None => {
             let value = engine.global_object().map_err(|error| {

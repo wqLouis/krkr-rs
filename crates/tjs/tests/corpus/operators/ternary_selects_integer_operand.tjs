@@ -1,0 +1,5 @@
+// A ternary yields the operand it selects, and an integer operand concatenates as its digits.
+// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1092
+// `w` is a call the generator cannot fold, so the ternary runs.
+function w(x) { return x; }
+out = '' + (w(1) > 0 ? 1 : 0);

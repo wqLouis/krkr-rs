@@ -819,7 +819,7 @@ mod tests {
         let _vm_lock = crate::vm::runtime::test_support::vm_lock();
         let engine = crate::Tjs2Engine::new().expect("create engine");
         engine
-            .exec_script_rust(
+            .exec_script(
                 "function rethrowNative() { \
                  try { var unused = null.k; } catch (e) { throw e; } \
                  } \
@@ -831,15 +831,17 @@ mod tests {
             )
             .expect("install the functions");
         let native = engine
-            .eval("rethrowNative()", "call")
-            .expect_err("the native raise reaches the caller");
+            .eval_retained("rethrowNative()", "call")
+            .err()
+            .expect("the native raise reaches the caller");
         assert!(
             native.to_string().contains("Accessing to nullptr object"),
             "the rethrown native raise lost its message: {native}"
         );
         let named = engine
-            .eval("rethrowNamed()", "call")
-            .expect_err("the named exception reaches the caller");
+            .eval_retained("rethrowNamed()", "call")
+            .err()
+            .expect("the named exception reaches the caller");
         assert!(
             named.to_string().contains("payload-text"),
             "the rethrown exception lost its message: {named}"

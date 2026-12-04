@@ -41,45 +41,71 @@ use std::ffi::c_void;
 use crate::engine_api::BitmapState;
 use crate::engine_api::layer_ops::{self, RectI};
 use api::geometry::PixelRegion;
-use tjs::{NativeInstanceMembers, VAL_INTEGER, VAL_REAL, VAL_STRING, VAL_VOID, Value};
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use super::layer_ex::{bound, layer_from_objthis, scene_mut};
-use crate::CompatCtx;
-use crate::CompatError;
+use super::layer_ex::{engine_error, loose_integer, loose_real, scene_mut};
+use crate::native_util::services;
+use crate::natives::visual::LayerInst;
+use crate::{CompatCtx, CompatError};
 
 /// Register the plugin's members on the host's `Layer` class.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let mut methods = colorize::layer_method_defs();
-    methods.extend(modulate::layer_method_defs());
-    methods.extend(noise::layer_method_defs());
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Layer",
-        methods,
-        properties: Vec::new(),
-    })?;
-    Ok(())
-}
-
-/// The scene id of the layer a member was called on, and the context to work
-/// in.
-///
-/// # Errors
-///
-/// Returns a message when the binding is not installed or when the receiver
-/// is not a layer.
-pub(super) fn receiver(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    method: &str,
-) -> Result<(CompatCtx, u32), String> {
-    let (resolved, ctx) =
-        bound(engine).map_err(|_| format!("Layer.{method}: compat context is not bound"))?;
-    let id = match layer_from_objthis(resolved.engine(), objthis) {
-        Ok(Some(id)) => id,
-        Ok(None) => return Err(format!("Layer.{method}: the receiver is not a Layer")),
-        Err(error) => return Err(format!("Layer.{method}: {error}")),
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
     };
-    Ok((ctx, id))
+    add_member(
+        "colorize",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("Layer.colorize: the receiver is not a Layer"))?;
+                colorize::colorize_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "modulate",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("Layer.modulate: the receiver is not a Layer"))?;
+                modulate::modulate_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "noise",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("Layer.noise: the receiver is not a Layer"))?;
+                noise::noise_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    add_member(
+        "generateWhiteNoise",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload.scene_id().ok_or_else(|| {
+                    engine_error("Layer.generateWhiteNoise: the receiver is not a Layer")
+                })?;
+                noise::generate_white_noise_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
+    Ok(())
 }
 
 /// Run `f` over the layer's main image, inside the clip rectangle.
@@ -185,17 +211,14 @@ pub(super) fn for_each_pixel(
 ///
 /// A real is truncated toward zero and a string that reads as a number
 /// becomes that number; a value with no numeric conversion is an error.
-pub(super) fn integer_arg(value: &Value, method: &str, name: &str) -> Result<i64, String> {
-    match value.ty {
-        VAL_INTEGER => Ok(value.integer),
-        VAL_REAL => Ok(value.real as i64),
-        VAL_STRING => Ok(crate::natives::system::tjs_string_to_integer(
-            &crate::native_util::value_as_string(value),
-        )),
-        VAL_VOID => Ok(0),
-        _ => Err(format!(
+pub(super) fn integer_arg(value: &Variant, method: &str, name: &str) -> Result<i64, ObjectError> {
+    match value {
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Void => {
+            Ok(loose_integer(value))
+        }
+        Variant::Octet(_) | Variant::Object(_) => Err(engine_error(format!(
             "Layer.{method}: the {name} argument is not a number"
-        )),
+        ))),
     }
 }
 
@@ -203,17 +226,14 @@ pub(super) fn integer_arg(value: &Value, method: &str, name: &str) -> Result<i64
 ///
 /// A string that reads as a number becomes that number; a value with no
 /// numeric conversion is an error.
-pub(super) fn real_arg(value: &Value, method: &str, name: &str) -> Result<f64, String> {
-    match value.ty {
-        VAL_INTEGER => Ok(value.integer as f64),
-        VAL_REAL => Ok(value.real),
-        VAL_STRING => Ok(crate::natives::system::tjs_string_to_real(
-            &crate::native_util::value_as_string(value),
-        )),
-        VAL_VOID => Ok(0.0),
-        _ => Err(format!(
+pub(super) fn real_arg(value: &Variant, method: &str, name: &str) -> Result<f64, ObjectError> {
+    match value {
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Void => {
+            Ok(loose_real(value))
+        }
+        Variant::Octet(_) | Variant::Object(_) => Err(engine_error(format!(
             "Layer.{method}: the {name} argument is not a number"
-        )),
+        ))),
     }
 }
 

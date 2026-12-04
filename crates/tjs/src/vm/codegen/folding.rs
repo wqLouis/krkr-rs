@@ -10,9 +10,7 @@
 //! the shape it was written with, and the generator refuses it when it
 //! meets the node, with the engine's own message.
 
-use std::rc::Rc;
-
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::NodeRef;
 use crate::vm::codegen::token;
 use crate::vm::codegen::value::{Raise, Target, Value};
 
@@ -61,19 +59,30 @@ pub fn fold_binary(opcode: i32, left: &Value, right: &Value) -> Option<Value> {
 ///
 /// The node is folded the way the parser folds it — the same fold, over
 /// the same operands — and the fold refuses when the engine refuses.
-pub fn refusal_of(node: &Rc<Node>) -> Option<Raise> {
+#[inline]
+pub fn refusal_of(node: NodeRef<'_>) -> Option<Raise> {
     match node.len() {
         1 => {
-            let operand = constant(node.child(0))?;
-            match fold_unary_operation(node.opcode, &operand) {
+            let child = node.child(0)?;
+            if !child.is_const() {
+                return None;
+            }
+            let operand = child.value()?;
+            match fold_unary_operation(node.opcode(), operand) {
                 Fold::Refused(raise) => Some(raise),
                 Fold::Unfolded | Fold::Value(_) => None,
             }
         }
         2 => {
-            let left = constant(node.child(0))?;
-            let right = constant(node.child(1))?;
-            match fold_binary_operation(node.opcode, &left, &right) {
+            let left_node = node.child(0)?;
+            let right_node = node.child(1)?;
+            if !left_node.is_const() || !right_node.is_const() {
+                return None;
+            }
+            let (Some(left), Some(right)) = (left_node.value(), right_node.value()) else {
+                return None;
+            };
+            match fold_binary_operation(node.opcode(), left, right) {
                 Fold::Refused(raise) => Some(raise),
                 Fold::Unfolded | Fold::Value(_) => None,
             }
@@ -416,83 +425,51 @@ fn compare_ordered(left: &Value, right: &Value) -> Result<i32, Raise> {
     })
 }
 
-/// Whether the node is a constant.
-fn is_const(node: Option<&Rc<Node>>) -> bool {
-    node.is_some_and(|node| node.opcode == token::T_CONSTVAL)
-}
-
-/// The value of a constant node.
-fn const_value(node: Option<&Rc<Node>>) -> Option<Value> {
-    node.and_then(|node| node.value().cloned())
-}
-
-/// The value of a node, when the node is a constant.
-fn constant(node: Option<&Rc<Node>>) -> Option<Value> {
-    let node = node?;
-    if !node.is_const() {
-        return None;
-    }
-    node.value().cloned()
-}
-
-/// Makes a node with an opcode, folding it when the operand folds.
-pub fn make_np1(opcode: i32, position: i32, child: Option<&Rc<Node>>) -> Rc<Node> {
-    if is_const(child)
-        && let Some(value) = const_value(child)
-        && let Some(folded) = fold_unary(opcode, &value)
-    {
-        return Node::with_value(token::T_CONSTVAL, position, folded);
-    }
-    let mut node = Node::new(opcode, position);
-    if let Some(child) = child {
-        crate::vm::codegen::node::add_child(&mut node, child.clone());
-    }
-    node
-}
-
-/// Makes a node with an opcode and two children, folding it when the
-/// operands fold.
-pub fn make_np2(
-    opcode: i32,
-    position: i32,
-    child1: Option<&Rc<Node>>,
-    child2: Option<&Rc<Node>>,
-) -> Rc<Node> {
-    if is_const(child1)
-        && is_const(child2)
-        && let (Some(left), Some(right)) = (const_value(child1), const_value(child2))
-        && let Some(folded) = fold_binary(opcode, &left, &right)
-    {
-        return Node::with_value(token::T_CONSTVAL, position, folded);
-    }
-    let mut node = Node::new(opcode, position);
-    if let Some(child) = child1 {
-        crate::vm::codegen::node::add_child(&mut node, child.clone());
-    }
-    if let Some(child) = child2 {
-        crate::vm::codegen::node::add_child(&mut node, child.clone());
-    }
-    node
-}
-
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-
-    use crate::vm::codegen::node::Node;
+    use crate::vm::codegen::node::{NodeId, NodeTree};
     use crate::vm::codegen::token;
     use crate::vm::codegen::value::{ObjectId, Value};
 
-    use super::{fold_binary, make_np1, make_np2, refusal_of};
+    use super::{fold_binary, fold_unary, refusal_of};
+
+    /// Creates a folded or unfolded unary node in `tree`.
+    fn make_np1(tree: &mut NodeTree, opcode: i32, position: i32, child: NodeId) -> NodeId {
+        let view = tree.get(child);
+        if view.is_const()
+            && let Some(value) = view.value()
+            && let Some(folded) = fold_unary(opcode, value)
+        {
+            return tree.make_val(token::T_CONSTVAL, position, folded);
+        }
+        tree.make_with_children(opcode, position, 1, [Some(child), None, None])
+    }
+
+    /// Creates a folded or unfolded binary node in `tree`.
+    fn make_np2(
+        tree: &mut NodeTree,
+        opcode: i32,
+        position: i32,
+        left: NodeId,
+        right: NodeId,
+    ) -> NodeId {
+        let left_view = tree.get(left);
+        let right_view = tree.get(right);
+        if left_view.is_const()
+            && right_view.is_const()
+            && let (Some(l), Some(r)) = (left_view.value(), right_view.value())
+            && let Some(folded) = fold_binary(opcode, l, r)
+        {
+            return tree.make_val(token::T_CONSTVAL, position, folded);
+        }
+        tree.make_with_children(opcode, position, 2, [Some(left), Some(right), None])
+    }
 
     /// The node of a constant operation.
-    fn node(opcode: i32, left: Value, right: Value) -> Rc<Node> {
-        make_np2(
-            opcode,
-            0,
-            Some(&Node::with_value(token::T_CONSTVAL, 0, left)),
-            Some(&Node::with_value(token::T_CONSTVAL, 0, right)),
-        )
+    fn node(tree: &mut NodeTree, opcode: i32, left: Value, right: Value) -> NodeId {
+        let l = tree.make_val(token::T_CONSTVAL, 0, left);
+        let r = tree.make_val(token::T_CONSTVAL, 0, right);
+        make_np2(tree, opcode, 0, l, r)
     }
 
     /// The remainder of two constants refuses a zero divisor.
@@ -505,12 +482,14 @@ mod tests {
     /// reference/krkr2/cpp/core/tjs2/tjsError.h:308).
     #[test]
     fn a_remainder_by_zero_is_refused() {
-        let refusal = refusal_of(&node(
+        let mut tree = NodeTree::new();
+        let n = node(
+            &mut tree,
             token::T_PERCENT,
             Value::Integer(0),
             Value::Integer(0),
-        ))
-        .expect("the zero divisor is refused");
+        );
+        let refusal = refusal_of(tree.get(n)).expect("the zero divisor is refused");
         assert_eq!(refusal.to_string(), "Division by zero");
     }
 
@@ -524,12 +503,14 @@ mod tests {
     /// reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:146).
     #[test]
     fn a_quotient_of_an_object_is_refused() {
-        let refusal = refusal_of(&node(
+        let mut tree = NodeTree::new();
+        let n = node(
+            &mut tree,
             token::T_SLASH,
             Value::Object(ObjectId::NULL),
             Value::Integer(0),
-        ))
-        .expect("the conversion is refused");
+        );
+        let refusal = refusal_of(tree.get(n)).expect("the conversion is refused");
         assert_eq!(
             refusal.to_string(),
             "Cannot convert the variable type ((object)(object 0x0:0x0) to real)"
@@ -544,9 +525,10 @@ mod tests {
     /// reference/krkr2/cpp/core/tjs2/tjsVariant.h:862).
     #[test]
     fn a_complement_of_an_object_is_refused() {
-        let operand = Node::with_value(token::T_CONSTVAL, 0, Value::Object(ObjectId::NULL));
-        let node = make_np1(token::T_TILDE, 0, Some(&operand));
-        let refusal = refusal_of(&node).expect("the conversion is refused");
+        let mut tree = NodeTree::new();
+        let operand = tree.make_val(token::T_CONSTVAL, 0, Value::Object(ObjectId::NULL));
+        let n = make_np1(&mut tree, token::T_TILDE, 0, operand);
+        let refusal = refusal_of(tree.get(n)).expect("the conversion is refused");
         assert_eq!(
             refusal.to_string(),
             "Cannot convert the variable type ((object)(object 0x0:0x0) to int)"

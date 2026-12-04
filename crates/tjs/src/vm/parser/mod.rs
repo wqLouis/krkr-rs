@@ -39,10 +39,8 @@ mod nodes;
 pub use error::ParseError;
 pub use nodes::Nodes;
 
-use std::rc::Rc;
-
 use crate::vm::codegen::context::ContextType;
-use crate::vm::codegen::node::Node;
+use crate::vm::codegen::node::{NodeId, NodeRef, utf16_to_string_fast};
 use crate::vm::codegen::token;
 use crate::vm::codegen::value::{ObjectId, Value};
 use crate::vm::lexer::{Lexer, Token, TokenKind, ValueRef};
@@ -62,8 +60,10 @@ const LOOKAHEAD: usize = 4;
 /// names are the generator's names.
 pub trait Commands {
     /// The code of an expression that stands on its own.
-    fn create_expr_code(&mut self, node: &Rc<Node>)
-    -> Result<(), crate::vm::codegen::CodegenError>;
+    fn create_expr_code(
+        &mut self,
+        node: NodeRef<'_>,
+    ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// A local variable of the context.
     fn add_local_variable(&mut self, name: &str, init: i32);
@@ -72,14 +72,14 @@ pub trait Commands {
     fn init_local_variable(
         &mut self,
         name: &str,
-        node: &Rc<Node>,
+        node: NodeRef<'_>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// A declared argument of a function.
     fn add_function_decl_arg(
         &mut self,
         name: &str,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// The collapsed argument of a function.
@@ -89,7 +89,7 @@ pub trait Commands {
     fn set_property_decl_arg(&mut self, name: &str);
 
     /// Opens a code context.
-    fn push_context(&mut self, name: Option<&[u16]>, kind: ContextType) -> usize;
+    fn push_context(&mut self, name: Option<&str>, kind: ContextType) -> usize;
 
     /// Opens a code context the block does not hold.
     ///
@@ -100,7 +100,7 @@ pub trait Commands {
     ///
     /// The context is opened with no name: every context has a name, and the
     /// name of a context the block does not hold is never read.
-    fn push_unheld_context(&mut self, _name: Option<&[u16]>, kind: ContextType) -> usize {
+    fn push_unheld_context(&mut self, _name: Option<&str>, kind: ContextType) -> usize {
         self.push_context(None, kind)
     }
 
@@ -113,7 +113,7 @@ pub trait Commands {
     /// The code of the condition of an `if`.
     fn create_if_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// Closes an `if`.
@@ -131,7 +131,7 @@ pub trait Commands {
     /// The code of the condition of a `while` loop.
     fn create_while_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         do_while: bool,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
@@ -144,13 +144,13 @@ pub trait Commands {
     /// The code of the condition of a `for` loop.
     fn create_for_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// The code of the third clause of a `for` loop.
     fn set_for_third_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// Closes a `for` loop.
@@ -159,7 +159,7 @@ pub trait Commands {
     /// Opens a `switch`.
     fn enter_switch_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// Closes a `switch`.
@@ -168,13 +168,13 @@ pub trait Commands {
     /// The code of a `case` or of a `default`.
     fn process_case_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// Opens a `with`.
     fn enter_with_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// Closes a `with`.
@@ -195,7 +195,7 @@ pub trait Commands {
     /// The code of a `throw`.
     fn process_throw_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// The code of a `break`.
@@ -210,13 +210,13 @@ pub trait Commands {
     /// The code of a `return`.
     fn return_from_func(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
     /// The code of the super class of a class.
     fn create_extends_expr_code(
         &mut self,
-        node: Option<&Rc<Node>>,
+        node: Option<NodeRef<'_>>,
         hold: bool,
     ) -> Result<(), crate::vm::codegen::CodegenError>;
 
@@ -248,9 +248,9 @@ enum CallArg {
     ExpandStar,
     /// The argument expands the arguments of the call, and holds the
     /// expression that ends with the star.
-    Expand(usize),
+    Expand(NodeId),
     /// The argument is an expression.
-    Node(usize),
+    Node(NodeId),
 }
 
 /// A priority expression the parser made.
@@ -262,7 +262,7 @@ enum CallArg {
 struct PriorityExpr {
     /// The place the node of the expression has in the tree the parser
     /// made.
-    index: usize,
+    index: NodeId,
     /// Whether the chain ends with a call.
     called: bool,
 }
@@ -270,8 +270,6 @@ struct PriorityExpr {
 /// What the parser produced.
 #[derive(Clone, Debug)]
 pub struct Parsed {
-    /// The nodes the parser made, in the order it made them.
-    pub nodes: Vec<Rc<Node>>,
     /// The number of failures the parser reported.
     pub error_count: usize,
     /// The first failure the parser reported.
@@ -305,7 +303,9 @@ pub struct Parser<'a, C: Commands> {
     /// The nodes the parser made.
     nodes: Nodes,
     /// The nodes the inline array and the inline dictionary are built in.
-    current_nodes: Vec<usize>,
+    current_nodes: Vec<NodeId>,
+    /// Monotonic object-identity counter for `(const)[...]` / `(const)%[...]` literals.
+    next_const_id: u64,
     /// The kinds of the contexts the parser has opened.
     ///
     /// The parser opens a context for every function, class, property and
@@ -331,6 +331,7 @@ impl<'a, C: Commands> Parser<'a, C> {
             at_end: false,
             nodes: Nodes::default(),
             current_nodes: Vec::new(),
+            next_const_id: 1,
             contexts: Vec::new(),
             error_count: 0,
             first_error: None,
@@ -354,7 +355,6 @@ impl<'a, C: Commands> Parser<'a, C> {
             }
         }
         Parsed {
-            nodes: self.nodes.into_vec(),
             error_count: self.error_count,
             first_error: self.first_error,
         }
@@ -368,10 +368,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     // -- the token stream --------------------------------------------------
 
     /// Reads tokens until the buffer holds the given number of them.
-    ///
-    /// The buffer holds the token the parser looks at most of the time,
-    /// so the check is the whole of the work: the tokens are read by
-    /// [`Self::fill_more`].
+    #[inline(always)]
     fn fill(&mut self, count: usize) {
         if self.lookahead_len >= count || self.at_end {
             return;
@@ -402,38 +399,36 @@ impl<'a, C: Commands> Parser<'a, C> {
         }
     }
 
-    /// The token the parser looks at.
-    fn peek(&mut self) -> Option<Token> {
-        self.fill(1);
-        self.lookahead[0]
-    }
-
     /// The kind of the token the parser looks at.
+    #[inline(always)]
     fn peek_kind(&mut self) -> Option<TokenKind> {
-        self.peek().map(|token| token.kind)
+        if self.lookahead_len == 0 && !self.at_end {
+            self.fill_more(1);
+        }
+        if self.lookahead_len > 0 {
+            self.lookahead[0].map(|token| token.kind)
+        } else {
+            None
+        }
     }
 
     /// The token after the one the parser looks at.
+    #[inline(always)]
     fn peek_second(&mut self) -> Option<Token> {
         self.fill(2);
         self.lookahead.get(1).copied().flatten()
     }
 
     /// The token after the one the parser looks at, and the one after it.
+    #[inline(always)]
     fn peek_third(&mut self) -> Option<Token> {
         self.fill(3);
         self.lookahead.get(2).copied().flatten()
     }
 
     /// Reads the token at the given place again, as a regular expression.
-    ///
-    /// The token is a slash that starts a regular expression: the
-    /// analyser must read it as one, and it reads it again from the slash
-    /// (`crates/tjs/rust/script/src/lexer/mod.rs:520-528`).
     fn read_regexp_again(&mut self, index: usize) {
         self.lexer.expect_regexp();
-        // the token at `index` leaves the buffer, and the ones after it
-        // move down
         let last = self.lookahead_len;
         if index < last {
             for place in index..last - 1 {
@@ -446,7 +441,16 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// Consumes the token the parser looks at.
+    #[inline(always)]
     fn advance(&mut self) -> Option<Token> {
+        if self.lookahead_len == 1 {
+            self.lookahead_len = 0;
+            return self.lookahead[0].take();
+        }
+        self.advance_slow()
+    }
+
+    fn advance_slow(&mut self) -> Option<Token> {
         self.fill(1);
         let token = self.lookahead[0].take()?;
         for place in 1..self.lookahead_len {
@@ -458,6 +462,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// The place in the script the analyser is at.
+    #[inline(always)]
     fn position(&self) -> i32 {
         self.lexer.current_position() as i32
     }
@@ -628,9 +633,10 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// The name a token carries.
+    #[inline]
     fn name_of(&self, token: &Token) -> String {
         match self.lexer.value(token) {
-            Some(ValueRef::String(units)) => String::from_utf16_lossy(units),
+            Some(ValueRef::String(units)) => utf16_to_string_fast(units),
             _ => String::new(),
         }
     }
@@ -641,7 +647,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     ///
     /// The block holds the context when the parent holds it, and the
     /// parent is the context the parser is in.
-    fn open_context(&mut self, name: Option<&[u16]>, kind: ContextType) -> usize {
+    fn open_context(&mut self, name: Option<&str>, kind: ContextType) -> usize {
         let parent = self.contexts.last().copied();
         let index = if kind.block_holds(parent) {
             self.commands.push_context(name, kind)
@@ -672,8 +678,7 @@ impl<'a, C: Commands> Parser<'a, C> {
 
     /// The global definitions.
     fn global_list(&mut self) -> Result<(), ParseError> {
-        let name: Vec<u16> = "global".encode_utf16().collect();
-        self.open_context(Some(&name), ContextType::TopLevel);
+        self.open_context(Some("global"), ContextType::TopLevel);
         let result = self.def_list();
         self.close_context()?;
         result
@@ -750,6 +755,14 @@ impl<'a, C: Commands> Parser<'a, C> {
 
     /// A statement.
     fn statement(&mut self) -> Result<(), ParseError> {
+        let mark = self.nodes.mark();
+        let result = self.statement_inner();
+        self.nodes.truncate(mark);
+        result
+    }
+
+    /// Parses one statement without rolling back `self.nodes`.
+    fn statement_inner(&mut self) -> Result<(), ParseError> {
         match self.peek_kind() {
             Some(TokenKind::Semicolon) => {
                 self.advance();
@@ -976,8 +989,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     fn func_def(&mut self) -> Result<(), ParseError> {
         self.advance();
         let name = self.expect_symbol()?;
-        let units: Vec<u16> = name.encode_utf16().collect();
-        self.open_context(Some(&units), ContextType::Function);
+        self.open_context(Some(&name), ContextType::Function);
         self.commands.enter_block();
         let result = (|| {
             self.func_decl_arg_opt()?;
@@ -1013,9 +1025,19 @@ impl<'a, C: Commands> Parser<'a, C> {
                     }
                     if self.peek_kind() == Some(TokenKind::Equal) {
                         self.advance();
-                        let node = self.expr_no_comma()?;
-                        self.commands
-                            .add_function_decl_arg(&name, Some(self.nodes.node_ref(node)))?;
+                        let mark = self.nodes.mark();
+                        let node = match self.expr_no_comma() {
+                            Ok(node) => node,
+                            Err(error) => {
+                                self.nodes.truncate(mark);
+                                return Err(error);
+                            }
+                        };
+                        let res = self
+                            .commands
+                            .add_function_decl_arg(&name, Some(self.nodes.node_ref(node)));
+                        self.nodes.truncate(mark);
+                        res?;
                     } else {
                         self.commands.add_function_decl_arg(&name, None)?;
                     }
@@ -1037,8 +1059,7 @@ impl<'a, C: Commands> Parser<'a, C> {
         self.advance();
         let name = self.expect_symbol()?;
         self.expect(TokenKind::LeftBrace)?;
-        let units: Vec<u16> = name.encode_utf16().collect();
-        self.open_context(Some(&units), ContextType::Property);
+        self.open_context(Some(&name), ContextType::Property);
         let result = self.property_handler_def_list();
         self.close_context()?;
         result?;
@@ -1069,8 +1090,7 @@ impl<'a, C: Commands> Parser<'a, C> {
         let name = self.expect_symbol()?;
         self.variable_type()?;
         self.expect(TokenKind::RightParenthesis)?;
-        let units: Vec<u16> = "(setter)".encode_utf16().collect();
-        self.open_context(Some(&units), ContextType::PropertySetter);
+        self.open_context(Some("(setter)"), ContextType::PropertySetter);
         self.commands.enter_block();
         self.commands.set_property_decl_arg(&name);
         let result = self.block();
@@ -1087,8 +1107,7 @@ impl<'a, C: Commands> Parser<'a, C> {
             self.expect(TokenKind::RightParenthesis)?;
         }
         self.variable_type()?;
-        let units: Vec<u16> = "(getter)".encode_utf16().collect();
-        self.open_context(Some(&units), ContextType::PropertyGetter);
+        self.open_context(Some("(getter)"), ContextType::PropertyGetter);
         self.commands.enter_block();
         let result = self.block();
         self.commands.exit_block();
@@ -1100,8 +1119,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     fn class_def(&mut self) -> Result<(), ParseError> {
         self.advance();
         let name = self.expect_symbol()?;
-        let units: Vec<u16> = name.encode_utf16().collect();
-        self.open_context(Some(&units), ContextType::Class);
+        self.open_context(Some(&name), ContextType::Class);
         let result = (|| {
             self.class_extender()?;
             self.block()
@@ -1241,12 +1259,12 @@ impl<'a, C: Commands> Parser<'a, C> {
     // -- the expressions ----------------------------------------------------
 
     /// An expression that holds no comma.
-    fn expr_no_comma(&mut self) -> Result<usize, ParseError> {
+    fn expr_no_comma(&mut self) -> Result<NodeId, ParseError> {
         self.assign_expr()
     }
 
     /// An expression.
-    fn expr(&mut self) -> Result<usize, ParseError> {
+    fn expr(&mut self) -> Result<NodeId, ParseError> {
         let node = self.comma_expr()?;
         if self.peek_kind() == Some(TokenKind::If) {
             self.advance();
@@ -1260,7 +1278,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// A comma expression.
-    fn comma_expr(&mut self) -> Result<usize, ParseError> {
+    fn comma_expr(&mut self) -> Result<NodeId, ParseError> {
         let mut node = self.assign_expr()?;
         while self.peek_kind() == Some(TokenKind::Comma) {
             self.advance();
@@ -1274,7 +1292,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// An assignment.
-    fn assign_expr(&mut self) -> Result<usize, ParseError> {
+    fn assign_expr(&mut self) -> Result<NodeId, ParseError> {
         let node = self.cond_expr()?;
         let opcode = match self.peek_kind() {
             Some(TokenKind::Swap) => token::T_SWAP,
@@ -1298,15 +1316,14 @@ impl<'a, C: Commands> Parser<'a, C> {
         self.advance();
         let right = self.assign_expr()?;
         let position = self.position();
-        let index = self
+        Ok(self
             .nodes
-            .make_np2(opcode, position, Some(node), Some(right));
-        Ok(index)
+            .make_np2(opcode, position, Some(node), Some(right)))
     }
 
     /// A conditional expression.
-    fn cond_expr(&mut self) -> Result<usize, ParseError> {
-        let node = self.logical_or_expr()?;
+    fn cond_expr(&mut self) -> Result<NodeId, ParseError> {
+        let node = self.binary_expr(1)?;
         if self.peek_kind() != Some(TokenKind::Question) {
             return Ok(node);
         }
@@ -1315,191 +1332,30 @@ impl<'a, C: Commands> Parser<'a, C> {
         self.expect(TokenKind::Colon)?;
         let else_branch = self.cond_expr()?;
         let position = self.position();
-        let index = self.nodes.make_np3(
+        Ok(self.nodes.make_np3(
             token::T_QUESTION,
             position,
             Some(node),
             Some(then_branch),
             Some(else_branch),
-        );
-        Ok(index)
+        ))
     }
 
-    /// A logical or.
-    fn logical_or_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.logical_and_expr()?;
-        while self.peek_kind() == Some(TokenKind::LogicalOr) {
-            self.advance();
-            let right = self.logical_and_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(token::T_LOGICALOR, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// A logical and.
-    fn logical_and_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.inclusive_or_expr()?;
-        while self.peek_kind() == Some(TokenKind::LogicalAnd) {
-            self.advance();
-            let right = self.inclusive_or_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(token::T_LOGICALAND, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// An inclusive or.
-    fn inclusive_or_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.exclusive_or_expr()?;
-        while self.peek_kind() == Some(TokenKind::VerticalBar) {
-            self.advance();
-            let right = self.exclusive_or_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(token::T_VERTLINE, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// An exclusive or.
-    fn exclusive_or_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.and_expr()?;
-        while self.peek_kind() == Some(TokenKind::Chevron) {
-            self.advance();
-            let right = self.and_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(token::T_CHEVRON, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// An and.
-    fn and_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.identical_expr()?;
-        while self.peek_kind() == Some(TokenKind::Ampersand) {
-            self.advance();
-            let right = self.identical_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(token::T_AMPERSAND, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// An identity test.
-    fn identical_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.compare_expr()?;
-        loop {
-            let opcode = match self.peek_kind() {
-                Some(TokenKind::NotEqual) => token::T_NOTEQUAL,
-                Some(TokenKind::EqualEqual) => token::T_EQUALEQUAL,
-                Some(TokenKind::DiscriminantNotEqual) => token::T_DISCNOTEQUAL,
-                Some(TokenKind::DiscriminantEqual) => token::T_DISCEQUAL,
-                _ => break,
-            };
-            self.advance();
-            let right = self.compare_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(opcode, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// A comparison.
-    fn compare_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.shift_expr()?;
-        loop {
-            let opcode = match self.peek_kind() {
-                Some(TokenKind::LessThan) => token::T_LT,
-                Some(TokenKind::GreaterThan) => token::T_GT,
-                Some(TokenKind::LessOrEqual) => token::T_LTOREQUAL,
-                Some(TokenKind::GreaterOrEqual) => token::T_GTOREQUAL,
-                _ => break,
-            };
-            self.advance();
-            let right = self.shift_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(opcode, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// A shift.
-    fn shift_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.add_sub_expr()?;
-        loop {
-            let opcode = match self.peek_kind() {
-                Some(TokenKind::RightArithmeticShift) => token::T_RARITHSHIFT,
-                Some(TokenKind::LeftBitShift) => token::T_LARITHSHIFT,
-                Some(TokenKind::RightBitShift) => token::T_RBITSHIFT,
-                _ => break,
-            };
-            self.advance();
-            let right = self.add_sub_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(opcode, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// An addition or a subtraction.
-    fn add_sub_expr(&mut self) -> Result<usize, ParseError> {
-        let mut node = self.mul_div_expr()?;
-        loop {
-            let opcode = match self.peek_kind() {
-                Some(TokenKind::Plus) => token::T_PLUS,
-                Some(TokenKind::Minus) => token::T_MINUS,
-                _ => break,
-            };
-            self.advance();
-            let right = self.mul_div_expr()?;
-            let position = self.position();
-            node = self
-                .nodes
-                .make_np2(opcode, position, Some(node), Some(right));
-        }
-        Ok(node)
-    }
-
-    /// A multiplication or a division.
-    ///
-    /// The multiplication takes the operand that follows it, and not the
-    /// whole expression on its right.
-    ///
-    /// The star that ends an argument is not a multiplication: the token
-    /// that follows the star tells the two apart.
-    fn mul_div_expr(&mut self) -> Result<usize, ParseError> {
+    /// Precedence-climbing loop across binary operators from `||` (1) to `*`/`/` (10).
+    fn binary_expr(&mut self, min_prec: u8) -> Result<NodeId, ParseError> {
         let mut node = self.unary_expr()?;
-        loop {
-            let opcode = match self.peek_kind() {
-                Some(TokenKind::Percent) => token::T_PERCENT,
-                Some(TokenKind::Slash) => token::T_SLASH,
-                Some(TokenKind::Backslash) => token::T_BACKSLASH,
-                Some(TokenKind::Asterisk) => {
-                    if !self.operand_follows() {
-                        break;
-                    }
-                    token::T_ASTERISK
-                }
-                _ => break,
+        while let Some(kind) = self.peek_kind() {
+            let Some((prec, opcode)) = binary_op_info(kind) else {
+                break;
             };
+            if prec < min_prec {
+                break;
+            }
+            if kind == TokenKind::Asterisk && !self.operand_follows() {
+                break;
+            }
             self.advance();
-            let right = self.unary_expr()?;
+            let right = self.binary_expr(prec + 1)?;
             let position = self.position();
             node = self
                 .nodes
@@ -1556,7 +1412,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// A unary expression.
-    fn unary_expr(&mut self) -> Result<usize, ParseError> {
+    fn unary_expr(&mut self) -> Result<NodeId, ParseError> {
         let opcode = match self.peek_kind() {
             Some(TokenKind::Exclamation) => Some(token::T_EXCRAMATION),
             Some(TokenKind::Tilde) => Some(token::T_TILDE),
@@ -1575,40 +1431,32 @@ impl<'a, C: Commands> Parser<'a, C> {
             Some(TokenKind::Int) => Some(token::T_INT),
             Some(TokenKind::Real) => Some(token::T_REAL),
             Some(TokenKind::String) => Some(token::T_STRING),
+            Some(TokenKind::LeftParenthesis) if self.cast_ahead() => {
+                self.advance();
+                let keyword = self.advance();
+                let opcode = match keyword.map(|token| token.kind) {
+                    Some(TokenKind::Int) => token::T_INT,
+                    Some(TokenKind::Real) => token::T_REAL,
+                    _ => token::T_STRING,
+                };
+                self.expect(TokenKind::RightParenthesis)?;
+                let operand = self.unary_expr()?;
+                let position = self.position();
+                return Ok(self.nodes.make_np1(opcode, position, Some(operand)));
+            }
+            Some(TokenKind::New) => {
+                self.advance();
+                let index = self.func_call_expr()?;
+                self.nodes.set_opcode(index, token::T_NEW);
+                return Ok(index);
+            }
             _ => None,
         };
         if let Some(opcode) = opcode {
             self.advance();
             let operand = self.unary_expr()?;
             let position = self.position();
-            let index = self.nodes.make_np1(opcode, position, Some(operand));
-            return Ok(index);
-        }
-
-        // the cast: the type that follows the parenthesis is read, so the
-        // parser reads the token that follows it too
-        if self.peek_kind() == Some(TokenKind::LeftParenthesis) && self.cast_ahead() {
-            self.advance();
-            let keyword = self.advance();
-            let opcode = match keyword.map(|token| token.kind) {
-                Some(TokenKind::Int) => token::T_INT,
-                Some(TokenKind::Real) => token::T_REAL,
-                _ => token::T_STRING,
-            };
-            self.expect(TokenKind::RightParenthesis)?;
-            let operand = self.unary_expr()?;
-            let position = self.position();
-            let index = self.nodes.make_np1(opcode, position, Some(operand));
-            return Ok(index);
-        }
-
-        // the new operator takes a call: the grammar gives the new a
-        // call expression, and a priority expression is not one
-        if self.peek_kind() == Some(TokenKind::New) {
-            self.advance();
-            let index = self.func_call_expr()?;
-            self.nodes.set_opcode(index, token::T_NEW);
-            return Ok(index);
+            return Ok(self.nodes.make_np1(opcode, position, Some(operand)));
         }
 
         let node = self.incontextof_expr()?;
@@ -1616,26 +1464,23 @@ impl<'a, C: Commands> Parser<'a, C> {
             Some(TokenKind::IsValid) => {
                 self.advance();
                 let position = self.position();
-                let index = self.nodes.make_np1(token::T_ISVALID, position, Some(node));
-                Ok(index)
+                Ok(self.nodes.make_np1(token::T_ISVALID, position, Some(node)))
             }
             Some(TokenKind::InstanceOf) => {
                 self.advance();
                 let right = self.unary_expr()?;
                 let position = self.position();
-                let index =
-                    self.nodes
-                        .make_np2(token::T_INSTANCEOF, position, Some(node), Some(right));
-                Ok(index)
+                Ok(self
+                    .nodes
+                    .make_np2(token::T_INSTANCEOF, position, Some(node), Some(right)))
             }
             Some(TokenKind::In) => {
                 self.advance();
                 let right = self.unary_expr()?;
                 let position = self.position();
-                let index = self
+                Ok(self
                     .nodes
-                    .make_np2(token::T_IN, position, Some(node), Some(right));
-                Ok(index)
+                    .make_np2(token::T_IN, position, Some(node), Some(right)))
             }
             _ => Ok(node),
         }
@@ -1679,7 +1524,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// An `incontextof` expression.
-    fn incontextof_expr(&mut self) -> Result<usize, ParseError> {
+    fn incontextof_expr(&mut self) -> Result<NodeId, ParseError> {
         let PriorityExpr { mut index, .. } = self.priority_expr()?;
         while self.peek_kind() == Some(TokenKind::InContextOf) {
             self.advance();
@@ -1706,7 +1551,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     ///
     /// The chain ends with a call when the last of the operators is the
     /// one that opens a parenthesis.
-    fn priority_expr_tail(&mut self, first: usize) -> Result<PriorityExpr, ParseError> {
+    fn priority_expr_tail(&mut self, first: NodeId) -> Result<PriorityExpr, ParseError> {
         let mut index = first;
         let mut called = false;
         loop {
@@ -1728,9 +1573,11 @@ impl<'a, C: Commands> Parser<'a, C> {
                     self.lexer.expect_bare_word();
                     let token = self.expect(TokenKind::Symbol)?;
                     let position = self.position();
-                    let name = self.nodes.make_np0(token::T_CONSTVAL, position);
-                    let value = Value::String(self.name_of(&token));
-                    self.nodes.set_value(name, value);
+                    let name = self.nodes.make_val(
+                        token::T_CONSTVAL,
+                        position,
+                        Value::String(self.name_of(&token)),
+                    );
                     index = self
                         .nodes
                         .make_np2(token::T_DOT, position, Some(index), Some(name));
@@ -1774,7 +1621,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// The first part of a priority expression.
-    fn priority_expr_primary(&mut self) -> Result<usize, ParseError> {
+    fn priority_expr_primary(&mut self) -> Result<NodeId, ParseError> {
         match self.peek_kind() {
             Some(TokenKind::LeftParenthesis) => {
                 self.advance();
@@ -1792,9 +1639,11 @@ impl<'a, C: Commands> Parser<'a, C> {
                 self.lexer.expect_bare_word();
                 let token = self.expect(TokenKind::Symbol)?;
                 let position = self.position();
-                let name = self.nodes.make_np0(token::T_CONSTVAL, position);
-                let value = Value::String(self.name_of(&token));
-                self.nodes.set_value(name, value);
+                let name = self.nodes.make_val(
+                    token::T_CONSTVAL,
+                    position,
+                    Value::String(self.name_of(&token)),
+                );
                 Ok(self.nodes.make_np1(token::T_WITHDOT, position, Some(name)))
             }
             _ => self.factor_expr(),
@@ -1807,7 +1656,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     /// priority expression and the arguments that follow it. A priority
     /// expression whose chain ends with something else than a call is not
     /// a call, and the operator refuses it.
-    fn func_call_expr(&mut self) -> Result<usize, ParseError> {
+    fn func_call_expr(&mut self) -> Result<NodeId, ParseError> {
         let PriorityExpr { index, called } = self.priority_expr()?;
         if !called {
             return Err(self.syntax_error("'('"));
@@ -1816,7 +1665,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// The arguments of a call.
-    fn call_arg_list(&mut self) -> Result<usize, ParseError> {
+    fn call_arg_list(&mut self) -> Result<NodeId, ParseError> {
         if self.peek_kind() == Some(TokenKind::Omit) {
             self.advance();
             let position = self.position();
@@ -1854,7 +1703,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     /// The token that follows the argument is read before the argument is
     /// reduced, so the node the argument makes is placed after that
     /// token.
-    fn call_arg_node(&mut self, argument: CallArg, position: i32) -> Option<usize> {
+    fn call_arg_node(&mut self, argument: CallArg, position: i32) -> Option<NodeId> {
         match argument {
             CallArg::Empty => None,
             CallArg::ExpandStar => Some(self.nodes.make_np1(token::T_EXPANDARG, position, None)),
@@ -1888,23 +1737,19 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// A factor.
-    fn factor_expr(&mut self) -> Result<usize, ParseError> {
+    fn factor_expr(&mut self) -> Result<NodeId, ParseError> {
         match self.peek_kind() {
             Some(TokenKind::ConstVal) => {
                 let token = self.advance().unwrap_or(Token::new(TokenKind::ConstVal));
                 let position = self.position();
-                let index = self.nodes.make_np0(token::T_CONSTVAL, position);
                 let value = self.value_of(&token);
-                self.nodes.set_value(index, value);
-                Ok(index)
+                Ok(self.nodes.make_val(token::T_CONSTVAL, position, value))
             }
             Some(TokenKind::Symbol) => {
                 let token = self.advance().unwrap_or(Token::new(TokenKind::Symbol));
                 let position = self.position();
-                let index = self.nodes.make_np0(token::T_SYMBOL, position);
                 let value = Value::String(self.name_of(&token));
-                self.nodes.set_value(index, value);
-                Ok(index)
+                Ok(self.nodes.make_val(token::T_SYMBOL, position, value))
             }
             Some(TokenKind::This) => {
                 self.advance();
@@ -1932,10 +1777,8 @@ impl<'a, C: Commands> Parser<'a, C> {
             Some(TokenKind::Regexp) => {
                 let token = self.advance().unwrap_or(Token::new(TokenKind::Regexp));
                 let position = self.position();
-                let index = self.nodes.make_np0(token::T_REGEXP, position);
                 let value = self.value_of(&token);
-                self.nodes.set_value(index, value);
-                Ok(index)
+                Ok(self.nodes.make_val(token::T_REGEXP, position, value))
             }
             Some(TokenKind::Slash) | Some(TokenKind::SlashAssign) => {
                 // a regular expression: the analyser reads it after the
@@ -1944,32 +1787,30 @@ impl<'a, C: Commands> Parser<'a, C> {
                 self.advance();
                 let token = self.advance().unwrap_or(Token::new(TokenKind::Regexp));
                 let position = self.position();
-                let index = self.nodes.make_np0(token::T_REGEXP, position);
                 let value = self.value_of(&token);
-                self.nodes.set_value(index, value);
-                Ok(index)
+                Ok(self.nodes.make_val(token::T_REGEXP, position, value))
             }
             _ => Err(self.syntax_error("a value")),
         }
     }
 
     /// The value a token carries.
+    #[inline]
     fn value_of(&self, token: &Token) -> Value {
         match self.lexer.value(token) {
             Some(ValueRef::Null) => Value::Object(ObjectId::NULL),
             Some(ValueRef::Integer(value)) => Value::Integer(value),
             Some(ValueRef::Real(value)) => Value::Real(value),
-            Some(ValueRef::String(units)) => Value::String(String::from_utf16_lossy(units)),
+            Some(ValueRef::String(units)) => Value::String(utf16_to_string_fast(units)),
             Some(ValueRef::Octet(bytes)) => Value::Octet(bytes.to_vec()),
             None => Value::Void,
         }
     }
 
     /// A function expression.
-    fn func_expr_def(&mut self) -> Result<usize, ParseError> {
+    fn func_expr_def(&mut self) -> Result<NodeId, ParseError> {
         self.advance();
-        let units: Vec<u16> = "(anonymous)".encode_utf16().collect();
-        let context = self.open_context(Some(&units), ContextType::ExprFunction);
+        let context = self.open_context(Some("(anonymous)"), ContextType::ExprFunction);
         self.commands.enter_block();
         let result = (|| {
             self.func_decl_arg_opt()?;
@@ -1980,15 +1821,15 @@ impl<'a, C: Commands> Parser<'a, C> {
         self.close_context()?;
         result?;
         let position = self.position();
-        let index = self.nodes.make_np0(token::T_CONSTVAL, position);
         // the value of the expression is the context the function was
         // compiled into; the context is named by its place in the block
-        self.nodes.set_value(index, Value::Context(context));
-        Ok(index)
+        Ok(self
+            .nodes
+            .make_val(token::T_CONSTVAL, position, Value::Context(context)))
     }
 
     /// An inline array.
-    fn inline_array(&mut self) -> Result<usize, ParseError> {
+    fn inline_array(&mut self) -> Result<NodeId, ParseError> {
         self.advance();
         let position = self.position();
         let index = self.nodes.make_np0(token::T_INLINEARRAY, position);
@@ -2017,7 +1858,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// One element of an inline array.
-    fn array_elm(&mut self) -> Result<usize, ParseError> {
+    fn array_elm(&mut self) -> Result<NodeId, ParseError> {
         match self.peek_kind() {
             Some(TokenKind::RightBracket) | Some(TokenKind::Comma) => {
                 let position = self.position();
@@ -2036,11 +1877,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     /// The token that follows the name tells the two forms of the element
     /// apart.
     fn name_has_colon(&mut self) -> bool {
-        self.fill(2);
-        self.lookahead
-            .get(1)
-            .copied()
-            .flatten()
+        self.peek_second()
             .is_some_and(|token| token.kind == TokenKind::Colon)
     }
 
@@ -2049,7 +1886,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     /// The `(const)` form is the one a live object is built for. The
     /// `const` is read and the `)` is expected; the array and the
     /// dictionary follow it.
-    fn const_inline(&mut self) -> Result<usize, ParseError> {
+    fn const_inline(&mut self) -> Result<NodeId, ParseError> {
         self.advance();
         self.expect(TokenKind::RightParenthesis)?;
         // the grammar makes the node after the bracket is read, so the
@@ -2064,22 +1901,27 @@ impl<'a, C: Commands> Parser<'a, C> {
         };
         self.expect(TokenKind::LeftBracket)?;
         let position = self.position();
-        let index = self.nodes.make_np0(token::T_CONSTVAL, position);
-        // the object the grammar builds is one object, and two constant
-        // arrays are two objects: the identity tells them apart
-        let identity = ObjectId(index as u64);
+        // Two constant inline objects must retain distinct identities even when
+        // statement rollback reuses node slot indices.
+        let identity = ObjectId(self.next_const_id);
+        self.next_const_id += 1;
         if dictionary {
             let entries = self.const_dic_elm_list()?;
             self.expect(TokenKind::RightBracket)?;
-            self.nodes
-                .set_value(index, Value::ConstDictionary { identity, entries });
+            Ok(self.nodes.make_val(
+                token::T_CONSTVAL,
+                position,
+                Value::ConstDictionary { identity, entries },
+            ))
         } else {
             let elements = self.const_array_elm_list()?;
             self.expect(TokenKind::RightBracket)?;
-            self.nodes
-                .set_value(index, Value::ConstArray { identity, elements });
+            Ok(self.nodes.make_val(
+                token::T_CONSTVAL,
+                position,
+                Value::ConstArray { identity, elements },
+            ))
         }
-        Ok(index)
     }
 
     /// The elements of a constant inline array.
@@ -2210,7 +2052,7 @@ impl<'a, C: Commands> Parser<'a, C> {
     }
 
     /// An inline dictionary.
-    fn inline_dic(&mut self) -> Result<usize, ParseError> {
+    fn inline_dic(&mut self) -> Result<NodeId, ParseError> {
         self.advance();
         self.expect(TokenKind::LeftBracket)?;
         let position = self.position();
@@ -2255,15 +2097,16 @@ impl<'a, C: Commands> Parser<'a, C> {
     ///
     /// The element is a name and a value, and the name and the value are
     /// told apart by the `:` that follows the name.
-    fn dic_elm(&mut self) -> Result<usize, ParseError> {
+    fn dic_elm(&mut self) -> Result<NodeId, ParseError> {
         if self.peek_kind() == Some(TokenKind::Symbol) && self.name_has_colon() {
             let token = self.advance().unwrap_or(Token::new(TokenKind::Symbol));
             self.expect(TokenKind::Colon)?;
             let value = self.expr_no_comma()?;
             let position = self.position();
-            let name = self.nodes.make_np0(token::T_CONSTVAL, position);
             let text = self.name_of(&token);
-            self.nodes.set_value(name, Value::String(text));
+            let name = self
+                .nodes
+                .make_val(token::T_CONSTVAL, position, Value::String(text));
             return Ok(self
                 .nodes
                 .make_np2(token::T_DICELM, position, Some(name), Some(value)));
@@ -2276,6 +2119,36 @@ impl<'a, C: Commands> Parser<'a, C> {
             .nodes
             .make_np2(token::T_DICELM, position, Some(name), Some(value)))
     }
+}
+
+/// Binary operator precedence (`1..=10`) and AST node opcode for Pratt climbing.
+#[inline(always)]
+fn binary_op_info(kind: TokenKind) -> Option<(u8, i32)> {
+    Some(match kind {
+        TokenKind::LogicalOr => (1, token::T_LOGICALOR),
+        TokenKind::LogicalAnd => (2, token::T_LOGICALAND),
+        TokenKind::VerticalBar => (3, token::T_VERTLINE),
+        TokenKind::Chevron => (4, token::T_CHEVRON),
+        TokenKind::Ampersand => (5, token::T_AMPERSAND),
+        TokenKind::NotEqual => (6, token::T_NOTEQUAL),
+        TokenKind::EqualEqual => (6, token::T_EQUALEQUAL),
+        TokenKind::DiscriminantNotEqual => (6, token::T_DISCNOTEQUAL),
+        TokenKind::DiscriminantEqual => (6, token::T_DISCEQUAL),
+        TokenKind::LessThan => (7, token::T_LT),
+        TokenKind::GreaterThan => (7, token::T_GT),
+        TokenKind::LessOrEqual => (7, token::T_LTOREQUAL),
+        TokenKind::GreaterOrEqual => (7, token::T_GTOREQUAL),
+        TokenKind::RightArithmeticShift => (8, token::T_RARITHSHIFT),
+        TokenKind::LeftBitShift => (8, token::T_LARITHSHIFT),
+        TokenKind::RightBitShift => (8, token::T_RBITSHIFT),
+        TokenKind::Plus => (9, token::T_PLUS),
+        TokenKind::Minus => (9, token::T_MINUS),
+        TokenKind::Percent => (10, token::T_PERCENT),
+        TokenKind::Slash => (10, token::T_SLASH),
+        TokenKind::Backslash => (10, token::T_BACKSLASH),
+        TokenKind::Asterisk => (10, token::T_ASTERISK),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

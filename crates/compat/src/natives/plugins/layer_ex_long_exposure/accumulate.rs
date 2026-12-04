@@ -5,16 +5,16 @@
 //! image size, it grows with every snap, and it is released when the layer
 //! goes away or when the script asks for it.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::CompatCtx;
-use crate::native_util::{report_error, set_void};
 
 use super::{
-    Accumulation, NOT_A_LAYER, bound, exposure_state, image_size, receiver_id, release_gone,
-    scene_mut, scene_ref,
+    Accumulation, bound, engine_error, exposure_state, image_size, release_gone, scene_mut,
+    scene_ref,
 };
 
 /// The message the initialisation raises when the layer has no image.
@@ -113,95 +113,38 @@ fn term_exposure(ctx: &CompatCtx, id: u32) -> Result<(), String> {
 // The `Layer` members
 // ---------------------------------------------------------------------------
 
-extern "C" fn layer_init_exposure(
+/// `Layer.initExposure()`.
+pub(super) fn init_exposure_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(binding) => binding,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let id = match receiver_id(resolved.engine(), objthis, NOT_A_LAYER) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match init_exposure(&ctx, id) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let _ = arguments;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    init_exposure(&ctx, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn layer_snap_exposure(
+/// `Layer.snapExposure()`.
+pub(super) fn snap_exposure_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(binding) => binding,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let id = match receiver_id(resolved.engine(), objthis, NOT_A_LAYER) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match snap_exposure(&ctx, id) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let _ = arguments;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    snap_exposure(&ctx, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
-extern "C" fn layer_term_exposure(
+/// `Layer.termExposure()`.
+pub(super) fn term_exposure_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let (resolved, ctx) = match bound(engine) {
-        Ok(binding) => binding,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let id = match receiver_id(resolved.engine(), objthis, NOT_A_LAYER) {
-        Ok(id) => id,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match term_exposure(&ctx, id) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
-/// The `Layer`-instance method definitions.
-pub(super) fn method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "initExposure",
-            f: layer_init_exposure,
-        },
-        NativeObjThisMethodDef {
-            name: "snapExposure",
-            f: layer_snap_exposure,
-        },
-        NativeObjThisMethodDef {
-            name: "termExposure",
-            f: layer_term_exposure,
-        },
-    ]
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let _ = arguments;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    term_exposure(&ctx, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }

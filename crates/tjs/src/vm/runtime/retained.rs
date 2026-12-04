@@ -35,10 +35,10 @@
 //! # The three shapes a retention takes
 //!
 //! [`RetainedTable::retain`] keeps a value, [`RetainedTable::retain_object`]
-//! keeps an object as the value a call names, and
-//! [`RetainedTable::duplicate`] makes a second id for a value that is already
-//! held, so a call that consumes a retention does not consume the caller's.
-//! Each answers the same id type, and the value is released once per id.
+//! keeps an object as the value a call names, [`RetainedTable::duplicate`]
+//! makes a second id for a copy of a held value, and
+//! [`RetainedTable::add_ref`] hands out another id for the same value. Each
+//! id is released once, and the value is removed when its last id is released.
 
 use std::fmt;
 use std::rc::Rc;
@@ -80,6 +80,14 @@ pub enum RetainError {
     /// The id names the null object.
     #[error("the retained value {0} is the null object")]
     NullObject(RetainedId),
+
+    /// The value has as many holders as the table can count.
+    #[error("the retained value {0} has too many holders")]
+    ReferenceOverflow(RetainedId),
+
+    /// The host's opaque name is not one this table handed out.
+    #[error("the retained handle {0} is no longer held")]
+    StaleHandle(u64),
 }
 
 /// One slot of the table.
@@ -92,6 +100,8 @@ struct Slot {
     generation: u32,
     /// The value the slot holds, or `None` while the slot is free.
     value: Option<Variant>,
+    /// How many ids name this value.
+    refs: usize,
 }
 
 /// The values one engine keeps alive, with the ids that name them.
@@ -121,6 +131,7 @@ impl RetainedTable {
             // in range
             let entry = &mut self.slots[slot];
             entry.value = Some(value);
+            entry.refs = 1;
             self.held += 1;
             return RetainedId {
                 slot,
@@ -131,6 +142,7 @@ impl RetainedTable {
         self.slots.push(Slot {
             generation: 0,
             value: Some(value),
+            refs: 1,
         });
         self.held += 1;
         RetainedId {
@@ -161,6 +173,29 @@ impl RetainedTable {
         Ok(self.retain(value))
     }
 
+    /// Hands out the same id again, adding one holder to the value it names.
+    ///
+    /// Two holders of one id keep one table entry, so a value read from a
+    /// script answer and retained by a caller stays one held value. Each
+    /// holder releases its own hold; the entry is removed by the last
+    /// release.
+    ///
+    /// # Errors
+    ///
+    /// [`RetainError::Stale`] when the id names no held value, and
+    /// [`RetainError::ReferenceOverflow`] when the holder count cannot grow.
+    pub fn add_ref(&mut self, id: RetainedId) -> Result<RetainedId, RetainError> {
+        let slot = self.slots.get_mut(id.slot).ok_or(RetainError::Stale(id))?;
+        if slot.generation != id.generation || slot.value.is_none() {
+            return Err(RetainError::Stale(id));
+        }
+        slot.refs = slot
+            .refs
+            .checked_add(1)
+            .ok_or(RetainError::ReferenceOverflow(id))?;
+        Ok(id)
+    }
+
     /// The value `id` names.
     ///
     /// # Errors
@@ -174,31 +209,35 @@ impl RetainedTable {
         slot.value.as_ref().ok_or(RetainError::Stale(id))
     }
 
-    /// Releases the holding `id` names and answers the value that was released.
+    /// Releases one holder of the value `id` names and answers the value when
+    /// the last holder goes.
     ///
-    /// A second release of the same id is [`RetainError::Stale`]: the caller's
-    /// own handle is what makes a release happen once, and the table reports a
-    /// release it did not perform rather than accepting it.
+    /// A release of an id that is no longer held is [`RetainError::Stale`]: the
+    /// caller's own handle is what makes a release happen once, and the table
+    /// reports a release it did not perform rather than accepting it.
     ///
     /// # Errors
     ///
     /// [`RetainError::Stale`] when the id names no held value.
-    pub fn release(&mut self, id: RetainedId) -> Result<Variant, RetainError> {
+    pub fn release(&mut self, id: RetainedId) -> Result<Option<Variant>, RetainError> {
         let slot = self.slots.get_mut(id.slot).ok_or(RetainError::Stale(id))?;
-        if slot.generation != id.generation {
+        if slot.generation != id.generation || slot.value.is_none() {
             return Err(RetainError::Stale(id));
         }
-        let Some(value) = slot.value.take() else {
-            return Err(RetainError::Stale(id));
-        };
-        // the generation counts out: the slot is never handed out again, so no
-        // id can be told apart from an older one that named it
+        let refs = slot.refs.checked_sub(1).ok_or(RetainError::Stale(id))?;
+        slot.refs = refs;
+        if refs != 0 {
+            return Ok(None);
+        }
+        let value = slot.value.take().ok_or(RetainError::Stale(id))?;
+        // the generation counts out: the slot is handed out again only at a
+        // generation the old id cannot name
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             self.free.push(id.slot);
         }
         self.held -= 1;
-        Ok(value)
+        Ok(Some(value))
     }
 
     /// How many values the table holds right now.
@@ -228,7 +267,7 @@ mod tests {
         let id = table.retain(Variant::from(1i64));
         assert_eq!(table.count(), 1);
         assert!(matches!(table.value(id), Ok(Variant::Integer(1))));
-        assert!(matches!(table.release(id), Ok(Variant::Integer(1))));
+        assert!(matches!(table.release(id), Ok(Some(Variant::Integer(1)))));
         assert_eq!(table.count(), 0);
         assert_eq!(table.value(id).err(), Some(RetainError::Stale(id)));
     }
@@ -253,5 +292,18 @@ mod tests {
         table.release(id).expect("the value is held");
         assert!(matches!(table.value(copy), Ok(Variant::Integer(41))));
         assert_eq!(table.count(), 1);
+    }
+
+    #[test]
+    fn two_holders_of_one_id_release_the_entry_once() {
+        let mut table = RetainedTable::new();
+        let id = table.retain(Variant::from(7i64));
+        assert_eq!(table.add_ref(id).expect("the value is held"), id);
+        assert_eq!(table.count(), 1);
+        assert!(table.release(id).expect("the value is held").is_none());
+        assert_eq!(table.count(), 1);
+        assert!(matches!(table.release(id), Ok(Some(Variant::Integer(7)))));
+        assert_eq!(table.count(), 0);
+        assert_eq!(table.value(id).err(), Some(RetainError::Stale(id)));
     }
 }

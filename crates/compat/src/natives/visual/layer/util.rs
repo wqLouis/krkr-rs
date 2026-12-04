@@ -9,9 +9,11 @@ use crate::engine_api::InputState;
 use crate::engine_api::layer_ops::RectI;
 use crate::engine_api::{BitmapState, Scene};
 use api::blend::BlendMode;
-use tjs::{RetainedValue, Tjs2Engine, TjsValue, VAL_OBJECT, VAL_REAL, VAL_STRING, VAL_VOID, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{RetainedValue, Tjs2Engine, TjsValue, VAL_REAL, VAL_STRING, VAL_VOID, Value};
 
-use super::super::common::{VisualState, resolve_object_id, scene_ref};
+use super::super::common::{VisualState, native_instance_id, scene_ref};
 use crate::CompatCtx;
 use crate::natives::system::{value_as_bool, value_as_i64};
 use crate::script::{ScriptOptions, ScriptScope};
@@ -44,10 +46,71 @@ pub(super) fn device_subtree_content(scene: &mut Scene, root: u32) -> Option<u32
     Some(content)
 }
 
+/// A script argument read as a number or a flag.
+///
+/// A member body is written once and reaches it in either marshalling: the
+/// callback ABI's [`Value`] or the class table's [`Variant`].
+pub(super) trait Argument {
+    /// TJS `AsInteger`.
+    fn as_integer(&self) -> i64;
+
+    /// TJS `AsReal`.
+    fn as_real(&self) -> f64;
+
+    /// TJS `operator bool`.
+    fn as_flag(&self) -> bool;
+
+    /// Whether the argument is TJS `void`.
+    fn is_void(&self) -> bool;
+}
+
+impl Argument for Value {
+    fn as_integer(&self) -> i64 {
+        value_as_i64(self)
+    }
+
+    fn as_real(&self) -> f64 {
+        match self.ty {
+            tjs::VAL_INTEGER => self.integer as f64,
+            VAL_REAL => self.real,
+            VAL_STRING => crate::natives::system::tjs_string_to_real(
+                &crate::native_util::value_as_string(self),
+            ),
+            _ => 0.0,
+        }
+    }
+
+    fn as_flag(&self) -> bool {
+        value_as_bool(self)
+    }
+
+    fn is_void(&self) -> bool {
+        self.ty == VAL_VOID
+    }
+}
+
+impl Argument for Variant {
+    fn as_integer(&self) -> i64 {
+        super::variant_integer(self)
+    }
+
+    fn as_real(&self) -> f64 {
+        super::variant_real(self)
+    }
+
+    fn as_flag(&self) -> bool {
+        super::variant_truthy(self)
+    }
+
+    fn is_void(&self) -> bool {
+        matches!(self, Variant::Void)
+    }
+}
+
 /// TJS `AsInteger` coercion with the reference's `tvtVoid` default.
-pub(super) fn opt_i64(a: &[Value], index: usize, default: i64) -> i64 {
+pub(super) fn opt_i64<A: Argument>(a: &[A], index: usize, default: i64) -> i64 {
     match a.get(index) {
-        Some(v) if v.ty != VAL_VOID => value_as_i64(v),
+        Some(v) if !v.is_void() => v.as_integer(),
         _ => default,
     }
 }
@@ -62,29 +125,22 @@ pub(super) fn opt_i64(a: &[Value], index: usize, default: i64) -> i64 {
 /// and trailing garbage is ignored). Objects would raise
 /// `TJSThrowVariantConvertError` in the reference; this loose form keeps
 /// returning `0.0`, mirroring [`crate::natives::system::value_as_i64`].
-pub(super) fn value_as_f64(v: &Value) -> f64 {
-    match v.ty {
-        tjs::VAL_INTEGER => v.integer as f64,
-        VAL_REAL => v.real,
-        VAL_STRING => {
-            crate::natives::system::tjs_string_to_real(&crate::native_util::value_as_string(v))
-        }
-        _ => 0.0,
-    }
+pub(super) fn value_as_f64<A: Argument>(v: &A) -> f64 {
+    v.as_real()
 }
 
 /// TJS numeric coercion for a real-valued default.
-pub(super) fn opt_f64(a: &[Value], index: usize, default: f64) -> f64 {
+pub(super) fn opt_f64<A: Argument>(a: &[A], index: usize, default: f64) -> f64 {
     match a.get(index) {
-        Some(v) if v.ty != VAL_VOID => value_as_f64(v),
+        Some(v) if !v.is_void() => v.as_real(),
         _ => default,
     }
 }
 
 /// TJS `operator bool` coercion with the reference's `tvtVoid` default.
-pub(super) fn opt_bool(a: &[Value], index: usize, default: bool) -> bool {
+pub(super) fn opt_bool<A: Argument>(a: &[A], index: usize, default: bool) -> bool {
     match a.get(index) {
-        Some(v) if v.ty != VAL_VOID => value_as_bool(v),
+        Some(v) if !v.is_void() => v.as_flag(),
         _ => default,
     }
 }
@@ -211,20 +267,15 @@ pub(super) fn main_bitmap(scene: &mut Scene, layer_id: u32, method: &str) -> Res
 /// `TJS_NIS_GETINSTANCE` before any legacy member fallback
 /// (`reference/cpp/core/visual/LayerIntf.cpp:8745-8752`). `None` for a
 /// non-object, a plain script object or an instance of another class.
-fn native_class_id(host: &Tjs2Engine, value: &Value, class: &str) -> Result<Option<u32>, String> {
-    if value.ty != VAL_OBJECT {
-        return Ok(None);
-    }
-    let object = host.retain_object_arg(value)?;
-    let Some(payload) = host.native_instance_payload(object.raw_id(), class)? else {
+fn native_class_id(host: &Tjs2Engine, value: &Variant, class: &str) -> Result<Option<u32>, String> {
+    let Some(object) = super::object_of(value) else {
         return Ok(None);
     };
-    let id = match class {
-        "Layer" => super::layer_payload_id(payload.as_ptr()),
-        "Bitmap" => super::super::bitmap::bitmap_payload_id(payload.as_ptr()),
-        _ => None,
+    let retained = host.retain_rust_object(std::rc::Rc::clone(object))?;
+    let RetainedValue::Object(retained) = retained else {
+        return Ok(None);
     };
-    Ok(id)
+    native_instance_id(host, retained.raw_id(), &[class])
 }
 
 /// Resolve a `Layer` or `Bitmap` script argument to a scene bitmap id, plus
@@ -232,23 +283,22 @@ fn native_class_id(host: &Tjs2Engine, value: &Value, class: &str) -> Result<Opti
 /// for the `omAuto` operation-mode default).
 ///
 /// `layer_only` reproduces the reference split between
-/// `TVPSpecifyLayer` (`LayerIntf.cpp:8740-8756`: `pileRect`, `blendRect`,
-/// `piledCopy`, `stretchPile`, `stretchBlend`, `affinePile`, `affineBlend`
-/// accept **only** a Layer object) and `TVPSpecifyLayerOrBitmap`
-/// (`LayerIntf.cpp:8796-8831`: `copyRect`, `operateRect`, … also accept a
-/// `Bitmap`): a `Bitmap` argument for a Layer-only member is an error, not
-/// a silent success.
+/// `TVPSpecifyLayer` (`pileRect`, `blendRect`, `piledCopy`, `stretchPile`,
+/// `stretchBlend`, `affinePile`, `affineBlend` accept **only** a Layer
+/// object) and `TVPSpecifyLayerOrBitmap` (`copyRect`, `operateRect`, … also
+/// accept a `Bitmap`): a `Bitmap` argument for a Layer-only member is an
+/// error, not a silent success.
 pub(super) fn resolve_source_bitmap(
     ctx: &CompatCtx,
     host: &Tjs2Engine,
-    value: &Value,
+    value: &Variant,
     method: &str,
     layer_only: bool,
 ) -> Result<(u32, Option<BlendMode>), String> {
     // The reference resolves an object argument by native class, Layer first
-    // and then Bitmap (`LayerIntf.cpp:8796-8831`). The native-instance check
-    // runs before the legacy id path so a Bitmap whose scene id collides with
-    // a Layer is never mistaken for one.
+    // and then Bitmap. The native-instance check runs before the legacy id
+    // path so a Bitmap whose scene id collides with a Layer is never mistaken
+    // for one.
     if let Some(layer_id) = native_class_id(host, value, "Layer")? {
         let scene = scene_ref(ctx)?;
         let layer = scene
@@ -271,15 +321,30 @@ pub(super) fn resolve_source_bitmap(
         }
         return Ok((bitmap_id, None));
     }
-    // Legacy form: a numeric scene id or a plain script object carrying its
-    // own `nativeId`/`id` member.
-    let id = resolve_object_id(host, value, &["Layer", "Bitmap"])?;
+    // Legacy form: a numeric scene id.
+    let id = match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::Object(_) => {
+            return Err("expected a native Layer/Bitmap object".to_string());
+        }
+        Variant::Void | Variant::String(_) | Variant::Octet(_) => -1,
+    };
     if id < 0 {
         return Err(format!(
             "Layer.{method}: the source is not a Layer or Bitmap object"
         ));
     }
-    let id = id as u32;
+    resolve_numeric_source(ctx, id as u32, method, layer_only)
+}
+
+/// The source a numeric scene id names: a layer's main image or a bitmap.
+fn resolve_numeric_source(
+    ctx: &CompatCtx,
+    id: u32,
+    method: &str,
+    layer_only: bool,
+) -> Result<(u32, Option<BlendMode>), String> {
     let is_layer = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
         let services = unsafe { ctx.services() };
@@ -313,7 +378,7 @@ pub(super) fn resolve_source_bitmap(
 pub(super) fn resolve_source_layer(
     ctx: &CompatCtx,
     host: &Tjs2Engine,
-    value: &Value,
+    value: &Variant,
     method: &str,
 ) -> Result<u32, String> {
     if let Some(layer_id) = native_class_id(host, value, "Layer")? {
@@ -325,7 +390,14 @@ pub(super) fn resolve_source_layer(
     if native_class_id(host, value, "Bitmap")?.is_some() {
         return Err(format!("Layer.{method}: the source must be a Layer object"));
     }
-    let id = resolve_object_id(host, value, &["Layer", "Bitmap"])?;
+    let id = match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::Object(_) => {
+            return Err("expected a native Layer/Bitmap object".to_string());
+        }
+        Variant::Void | Variant::String(_) | Variant::Octet(_) => -1,
+    };
     if id < 0 {
         return Err(format!(
             "Layer.{method}: the source is not a Layer or Bitmap object"
@@ -338,7 +410,11 @@ pub(super) fn resolve_source_layer(
         let state = services.state::<VisualState>();
         state.objects.layers.contains_key(&id)
     };
-    if is_layer || scene_ref(ctx)?.layer(id).is_some() {
+    let scene = scene_ref(ctx)?;
+    if is_layer || scene.layer(id).is_some() {
+        if scene.layer(id).is_none() {
+            return Err(format!("Layer.{method}: the source layer no longer exists"));
+        }
         return Ok(id);
     }
     Err(format!("Layer.{method}: the source must be a Layer object"))
@@ -409,42 +485,15 @@ pub(super) const fn operation_mode_from_layer_type(blend: BlendMode) -> i64 {
     super::blend::to_native(blend)
 }
 
-/// Write a retained object id into `out` (the C++ conversion consumes the
-/// retention).
-fn set_retained_out(out: *mut Value, id: tjs::Tjs2ValueId) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id.as_ptr() as usize;
-    }
-}
-
-/// Marshal a rectangle with explicit `left`/`top`/`right`/`bottom` edges into
-/// a fresh `Rect` object (or TJS `void` when absent).
-pub(super) fn set_rect_ltrb_out(
+/// A `Rect` object carrying explicit `left`/`top`/`right`/`bottom` edges, or
+/// TJS `void` when the operation produced no rectangle.
+pub(super) fn rect_ltrb_variant(
     ctx: &CompatCtx,
-    out: *mut Value,
     rect: Option<(i32, i32, i32, i32)>,
-) {
+) -> Result<Variant, ObjectError> {
     let Some((left, top, right, bottom)) = rect else {
-        crate::native_util::set_void(out);
-        return;
+        return Ok(Variant::Void);
     };
-    set_rect_fields(ctx, out, left, top, right, bottom);
-}
-
-fn set_rect_fields(ctx: &CompatCtx, out: *mut Value, left: i32, top: i32, right: i32, bottom: i32) {
-    if out.is_null() {
-        return;
-    }
     // SAFETY: `ctx` is only created for a bound, live engine.
     let host = unsafe { ctx.engine() };
     let object = match ScriptScope::new(host, ctx).evaluate(
@@ -454,14 +503,14 @@ fn set_rect_fields(ctx: &CompatCtx, out: *mut Value, left: i32, top: i32, right:
     ) {
         Ok(RetainedValue::Object(object)) => object,
         Ok(RetainedValue::Value(_)) => {
-            log::warn!("Layer: `new Rect()` did not return an object");
-            crate::native_util::set_void(out);
-            return;
+            return Err(super::engine_error(
+                "Layer: `new Rect()` did not return an object",
+            ));
         }
         Err(error) => {
-            log::warn!("Layer: cannot create the result Rect: {error}");
-            crate::native_util::set_void(out);
-            return;
+            return Err(super::engine_error(format!(
+                "Layer: cannot create the result Rect: {error}"
+            )));
         }
     };
     for (name, value) in [
@@ -470,14 +519,13 @@ fn set_rect_fields(ctx: &CompatCtx, out: *mut Value, left: i32, top: i32, right:
         ("right", right),
         ("bottom", bottom),
     ] {
-        if let Err(error) =
-            host.set_member(object.raw_id(), name, &TjsValue::Integer(i64::from(value)))
-        {
-            log::warn!("Layer: cannot set the result Rect.{name}: {error}");
-            crate::native_util::set_void(out);
-            return;
-        }
+        host.set_member(object.raw_id(), name, &TjsValue::Integer(i64::from(value)))
+            .map_err(|error| {
+                super::engine_error(format!("Layer: cannot set the result Rect.{name}: {error}"))
+            })?;
     }
-    set_retained_out(out, object.raw_id());
-    std::mem::forget(object);
+    let duplicate = host.duplicate_retained(object.raw_id());
+    duplicate
+        .map_err(super::engine_error)
+        .and_then(|value| super::detached_variant(host, value))
 }

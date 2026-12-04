@@ -26,62 +26,41 @@
 
 mod area;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeInstanceMembers, NativeObjThisMethodDef, Tjs2Engine, VAL_OBJECT, Value};
+use tjs::Tjs2Engine;
+use tjs::native_seam::{self, MemberFn};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
-use crate::natives::system::{resolve, try_value_as_i64};
+use super::layer_ex::{argument_id, bound, engine_error, object_of, scene_mut};
+use crate::native_util::services;
+use crate::natives::visual::LayerInst;
 use crate::{CompatCtx, CompatError};
 
 /// Register the `Layer` members.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Layer",
-        methods: vec![NativeObjThisMethodDef {
-            name: "stretchCopyAA",
-            f: layer_stretch_copy_aa,
-        }],
-        properties: Vec::new(),
-    })?;
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let globals = services(ctx).script_globals();
+    let add_member = |name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, "Layer", name, function).map_err(|error| {
+            CompatError::Register(format!("layerEx: could not add Layer.{name}: {error}"))
+        })
+    };
+    add_member(
+        "stretchCopyAA",
+        native_seam::refused_instance::<LayerInst>(
+            move |payload: &mut LayerInst, arguments, _objthis| {
+                let layer_id = payload
+                    .scene_id()
+                    .ok_or_else(|| engine_error("this layer is not constructed"))?;
+                stretch_copy_aa_member(engine, arguments, layer_id)
+            },
+        ),
+    )?;
     Ok(())
-}
-
-/// The installed engine → context binding for a native callback.
-fn bound(engine: *mut c_void) -> Option<(crate::natives::system::EngineBinding, CompatCtx)> {
-    let resolved = resolve(engine)?;
-    let ctx = resolved.ctx();
-    Some((resolved, ctx))
-}
-
-/// The attached scene, mutably.
-fn scene_mut<'a>(ctx: &CompatCtx) -> Result<&'a mut crate::engine_api::Scene, String> {
-    // SAFETY: the host keeps the attached scene alive for the binding's
-    // lifetime and the VM is single-threaded.
-    let ptr = unsafe { ctx.services() }
-        .scene()
-        .ok_or_else(|| "Layer.stretchCopyAA: no scene attached".to_string())?;
-    // SAFETY: see above.
-    Ok(unsafe { &mut *ptr })
-}
-
-/// The scene id of the layer the member was called on.
-///
-/// `Ok(None)` means the object is not a `Layer`.
-fn layer_from_objthis(host: &Tjs2Engine, objthis: *mut c_void) -> Result<Option<u32>, String> {
-    if objthis.is_null() {
-        return Ok(None);
-    }
-    let object = host.retain_object_detached(objthis)?;
-    crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"])
-}
-
-/// The scene id of the layer the member was called on.
-fn receiver_id(host: &Tjs2Engine, objthis: *mut c_void) -> Result<u32, String> {
-    match layer_from_objthis(host, objthis) {
-        Ok(Some(id)) => Ok(id),
-        Ok(None) => Err("Layer.stretchCopyAA: the receiver is not a Layer".to_string()),
-        Err(error) => Err(format!("Layer.stretchCopyAA: {error}")),
-    }
 }
 
 /// The scene id of the layer the source argument names.
@@ -89,17 +68,13 @@ fn receiver_id(host: &Tjs2Engine, objthis: *mut c_void) -> Result<u32, String> {
 /// The plugin reads the source's image through the layer the argument names;
 /// an argument that is not an object, or an object that is not a layer, has
 /// no image to read.
-fn source_id(host: &Tjs2Engine, value: &Value) -> Result<u32, String> {
-    if value.ty != VAL_OBJECT {
-        return Err("Layer.stretchCopyAA: the source cannot be converted to an object".to_string());
-    }
-    let object = host
-        .retain_object_arg(value)
-        .map_err(|error| format!("Layer.stretchCopyAA: {error}"))?;
-    match crate::CompatCtx::native_instance_id(host, object.raw_id(), &["Layer"])? {
-        Some(id) => Ok(id),
-        None => Err("Layer.stretchCopyAA: the source is not a Layer".to_string()),
-    }
+fn source_id(host: &Tjs2Engine, value: &Variant) -> Result<u32, ObjectError> {
+    let what = "Layer.stretchCopyAA";
+    let object = object_of(value, "Layer.stretchCopyAA: the source").map_err(|_| {
+        engine_error("Layer.stretchCopyAA: the source cannot be converted to an object")
+    })?;
+    argument_id(host, object, &["Layer"], what)?
+        .ok_or_else(|| engine_error("Layer.stretchCopyAA: the source is not a Layer"))
 }
 
 /// The integer value of an argument.
@@ -107,9 +82,21 @@ fn source_id(host: &Tjs2Engine, value: &Value) -> Result<u32, String> {
 /// The numbers are read with the VM's integer conversion: a real is
 /// truncated toward zero, a string is parsed, a void is zero, and an
 /// object, a null or an octet raise the conversion error.
-fn number(value: &Value, name: &str) -> Result<i64, String> {
-    try_value_as_i64(value)
-        .map_err(|error| format!("Layer.stretchCopyAA: the {name} argument {error}"))
+fn number(value: &Variant, name: &str) -> Result<i64, ObjectError> {
+    match value {
+        Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Void => {
+            Ok(super::layer_ex::loose_integer(value))
+        }
+        Variant::Object(closure) if closure.is_null() => Err(engine_error(format!(
+            "Layer.stretchCopyAA: the {name} argument value is null, not an integer"
+        ))),
+        Variant::Object(_) => Err(engine_error(format!(
+            "Layer.stretchCopyAA: the {name} argument value is an object, not an integer"
+        ))),
+        Variant::Octet(_) => Err(engine_error(format!(
+            "Layer.stretchCopyAA: the {name} argument value is an octet, not an integer"
+        ))),
+    }
 }
 
 /// The bitmap of a layer's main image.
@@ -136,74 +123,58 @@ fn bitmap_size(scene: &crate::engine_api::Scene, bitmap: u32) -> Result<(i64, i6
 
 /// `Layer.stretchCopyAA(dleft, dtop, dwidth, dheight, src, sleft, stop,
 /// swidth, sheight)`.
-extern "C" fn layer_stretch_copy_aa(
+fn stretch_copy_aa_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return crate::native_util::report_error(
-            out_error,
-            "Layer.stretchCopyAA: compat context is not bound",
-        );
-    };
-    // SAFETY: the trampoline passes `argc` valid entries for this call.
-    let a = unsafe { crate::native_util::args(argv, argc) };
-    if a.len() < 9 {
-        return crate::native_util::report_error(
-            out_error,
-            "Layer.stretchCopyAA requires 9 arguments",
-        );
+    arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    if arguments.len() < 9 {
+        return Err(engine_error("Layer.stretchCopyAA requires 9 arguments"));
     }
-    match stretch_copy_aa(&ctx, resolved.engine(), objthis, a) {
-        Ok(()) => {
-            crate::native_util::set_void(out);
-            0
-        }
-        Err(error) => crate::native_util::report_error(out_error, &error),
-    }
+    stretch_copy_aa(&ctx, _resolved.engine(), arguments, layer_id)?;
+    Ok(Variant::Void)
 }
 
 /// The copy itself.
 fn stretch_copy_aa(
     ctx: &CompatCtx,
     host: &Tjs2Engine,
-    objthis: *mut c_void,
-    a: &[Value],
-) -> Result<(), String> {
-    let dest_id = receiver_id(host, objthis)?;
-    let dest_left = number(&a[0], "dleft")?;
-    let dest_top = number(&a[1], "dtop")?;
-    let dest_width = number(&a[2], "dwidth")?;
-    let dest_height = number(&a[3], "dheight")?;
-    let src_id = source_id(host, &a[4])?;
-    let src_left = number(&a[5], "sleft")?;
-    let src_top = number(&a[6], "stop")?;
-    let src_width = number(&a[7], "swidth")?;
-    let src_height = number(&a[8], "sheight")?;
+    arguments: &[Variant],
+    dest_id: u32,
+) -> Result<(), ObjectError> {
+    let dest_left = number(&arguments[0], "dleft")?;
+    let dest_top = number(&arguments[1], "dtop")?;
+    let dest_width = number(&arguments[2], "dwidth")?;
+    let dest_height = number(&arguments[3], "dheight")?;
+    let src_id = source_id(host, &arguments[4])?;
+    let src_left = number(&arguments[5], "sleft")?;
+    let src_top = number(&arguments[6], "stop")?;
+    let src_width = number(&arguments[7], "swidth")?;
+    let src_height = number(&arguments[8], "sheight")?;
 
     // The copy only shrinks: a destination rectangle wider or taller than
     // the source rectangle is refused, and the check runs before the
     // clipping, so a destination that the clipping alone would shrink to
     // the source's size is refused as well.
     if dest_width > src_width || dest_height > src_height {
-        return Err(
+        return Err(engine_error(
             "Layer.stretchCopyAA: cannot magnify; the destination rectangle must not be wider \
-             or taller than the source rectangle"
-                .to_string(),
-        );
+             or taller than the source rectangle",
+        ));
     }
     // A negative origin addresses memory outside the image, which the
     // plugin's own arithmetic leaves undefined. The copy refuses it instead
     // of writing outside the buffer.
     if dest_left < 0 || dest_top < 0 {
-        return Err("Layer.stretchCopyAA: the destination origin is negative".to_string());
+        return Err(engine_error(
+            "Layer.stretchCopyAA: the destination origin is negative",
+        ));
     }
     if src_left < 0 || src_top < 0 {
-        return Err("Layer.stretchCopyAA: the source origin is negative".to_string());
+        return Err(engine_error(
+            "Layer.stretchCopyAA: the source origin is negative",
+        ));
     }
 
     let request = area::Request {
@@ -217,15 +188,15 @@ fn stretch_copy_aa(
         src_height,
     };
 
-    let scene = scene_mut(ctx)?;
-    let dest_bitmap = layer_bitmap(scene, dest_id, "destination")?;
-    let src_bitmap = layer_bitmap(scene, src_id, "source")?;
+    let scene = scene_mut(ctx).map_err(engine_error)?;
+    let dest_bitmap = layer_bitmap(scene, dest_id, "destination").map_err(engine_error)?;
+    let src_bitmap = layer_bitmap(scene, src_id, "source").map_err(engine_error)?;
     // The images may still be decoding: the copy reads and writes their
     // pixels.
     scene.resolve_bitmap(dest_bitmap);
     scene.resolve_bitmap(src_bitmap);
-    let dest_size = bitmap_size(scene, dest_bitmap)?;
-    let src_size = bitmap_size(scene, src_bitmap)?;
+    let dest_size = bitmap_size(scene, dest_bitmap).map_err(engine_error)?;
+    let src_size = bitmap_size(scene, src_bitmap).map_err(engine_error)?;
 
     let clipped = area::clip(&request, dest_size, src_size);
     let copied = scene.with_two_bitmaps(dest_bitmap, src_bitmap, |dest, source| {
@@ -233,9 +204,11 @@ fn stretch_copy_aa(
     });
     match copied {
         Some(Ok(())) => {}
-        Some(Err(error)) => return Err(error),
+        Some(Err(error)) => return Err(engine_error(error)),
         None => {
-            return Err("Layer.stretchCopyAA: the destination image does not exist".to_string());
+            return Err(engine_error(
+                "Layer.stretchCopyAA: the destination image does not exist",
+            ));
         }
     }
     // The write goes through the destination's write address, which marks

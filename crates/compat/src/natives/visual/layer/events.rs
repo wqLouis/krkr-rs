@@ -28,7 +28,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-use tjs::{NativeInstanceMethodDef, Value};
+use tjs::Value;
 
 use super::super::common::scene_mut;
 use super::{LayerInst, bound};
@@ -39,7 +39,7 @@ use crate::natives::system::value_as_bool;
 /// argument count.
 macro_rules! event_method {
     ($name:ident, $method:literal, 0) => {
-        extern "C" fn $name(
+        pub(super) extern "C" fn $name(
             _engine: *mut c_void,
             _instance: *mut c_void,
             _argc: c_int,
@@ -53,7 +53,7 @@ macro_rules! event_method {
         }
     };
     ($name:ident, $method:literal, $argnum:expr) => {
-        extern "C" fn $name(
+        pub(super) extern "C" fn $name(
             _engine: *mut c_void,
             _instance: *mut c_void,
             argc: c_int,
@@ -115,7 +115,7 @@ event_method!(on_transition_completed, "onTransitionCompleted", 2);
 /// The member requires three arguments and stores the third one's truthiness
 /// as the layer's hit flag. The action owner is not called, so the member is
 /// a plain setter.
-extern "C" fn on_hit_test(
+pub(super) extern "C" fn on_hit_test(
     engine: *mut c_void,
     instance: *mut c_void,
     argc: c_int,
@@ -146,41 +146,4 @@ extern "C" fn on_hit_test(
     scene.set_hit_test_accepted(id, hit);
     set_void(out);
     0
-}
-
-fn d(name: &'static str, f: tjs::NativeInstanceMethodFn) -> NativeInstanceMethodDef {
-    NativeInstanceMethodDef { name, f }
-}
-
-/// Every event-handler member as a `NativeInstanceMethodDef`.
-pub(super) fn method_defs() -> Vec<NativeInstanceMethodDef> {
-    vec![
-        d("onBeforeFocus", on_before_focus),
-        d("onBlur", on_blur),
-        d("onClick", on_click),
-        d("onDoubleClick", on_double_click),
-        d("onFocus", on_focus),
-        d("onHitTest", on_hit_test),
-        d("onKeyDown", on_key_down),
-        d("onKeyPress", on_key_press),
-        d("onKeyUp", on_key_up),
-        d("onMouseDown", on_mouse_down),
-        d("onMouseEnter", on_mouse_enter),
-        d("onMouseLeave", on_mouse_leave),
-        d("onMouseMove", on_mouse_move),
-        d("onMouseUp", on_mouse_up),
-        d("onMouseWheel", on_mouse_wheel),
-        d("onMultiTouch", on_multi_touch),
-        d("onNodeDisabled", on_node_disabled),
-        d("onNodeEnabled", on_node_enabled),
-        d("onPaint", on_paint),
-        d("onSearchNextFocusable", on_search_next_focusable),
-        d("onSearchPrevFocusable", on_search_prev_focusable),
-        d("onTouchDown", on_touch_down),
-        d("onTouchMove", on_touch_move),
-        d("onTouchRotate", on_touch_rotate),
-        d("onTouchScaling", on_touch_scaling),
-        d("onTouchUp", on_touch_up),
-        d("onTransitionCompleted", on_transition_completed),
-    ]
 }

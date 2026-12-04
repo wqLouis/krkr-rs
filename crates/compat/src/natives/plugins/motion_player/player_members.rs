@@ -8,11 +8,7 @@
 ///
 /// The dictionary is the VM's own dictionary class, so no script is compiled
 /// to build it.
-fn find_motion_dict(
-    ctx: &CompatCtx,
-    chara: &str,
-    motion: &str,
-) -> Result<DetachedValue, String> {
+fn find_motion_dict(ctx: &CompatCtx, chara: &str, motion: &str) -> Result<DetachedValue, String> {
     let dict = new_dictionary(ctx)?;
     // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `find_motion_dict`.
     let engine = unsafe { ctx.engine() };
@@ -82,19 +78,6 @@ mp_set_int!(
     player_set_completion,
     PlayerInst,
     |p: &mut PlayerInst, v: i64| p.completion_type = v as i32
-);
-
-mp_get_variant!(
-    player_get_metadata,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| { p.metadata.to_retained(ctx) }
-);
-mp_set_variant!(
-    player_set_metadata,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.metadata = value;
-    }
 );
 
 mp_get_string!(player_get_chara, PlayerInst, |p: &PlayerInst| p
@@ -222,54 +205,6 @@ mp_set_bool!(
         p.selector_enabled = v;
     }
 );
-extern "C" fn player_get_variable_keys(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    let ctx = res.ctx();
-    if let Err(error) = inst.ensure_motion_loaded(&ctx) {
-        return report_error(out_error, &error);
-    }
-    if matches!(&inst.variable_keys, StoredValue::Void) {
-        // A void `variableKeys` reads back as a fresh empty array; the stored
-        // value is left as it is.
-        return match new_array(&ctx) {
-            Ok(array) => {
-                super::helpers::set_retained(out, array);
-                0
-            }
-            Err(error) => report_error(out_error, &error),
-        };
-    }
-    match inst.variable_keys.to_retained(&ctx) {
-        Ok(RetainedValue::Object(value)) => {
-            super::helpers::set_retained(out, value);
-            0
-        }
-        Ok(RetainedValue::Value(value)) => match super::helpers::set_scalar(&ctx, out, value) {
-            Ok(()) => 0,
-            Err(error) => report_error(out_error, &error),
-        },
-        Err(error) => report_error(out_error, &error),
-    }
-}
-mp_set_variant!(
-    player_set_variable_keys,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.variable_keys = value;
-    }
-);
 mp_get_bool!(player_get_allplaying, PlayerInst, |p: &PlayerInst| p
     .allplaying);
 mp_get_bool!(player_get_sync_waiting, PlayerInst, |p: &PlayerInst| p
@@ -374,30 +309,6 @@ mp_get_real!(player_get_z, PlayerInst, |p: &PlayerInst| p.z_factor);
 mp_set_real!(player_set_z, PlayerInst, |p: &mut PlayerInst, v: f64| p
     .z_factor =
     v);
-mp_get_variant!(
-    player_get_camera_target,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| p.camera_target.to_retained(ctx)
-);
-mp_set_variant!(
-    player_set_camera_target,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.camera_target = value;
-    }
-);
-mp_get_variant!(
-    player_get_camera_position,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| p.camera_position.to_retained(ctx)
-);
-mp_set_variant!(
-    player_set_camera_position,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.camera_position = value;
-    }
-);
 mp_get_real!(player_get_fov, PlayerInst, |p: &PlayerInst| p.camera_fov);
 mp_set_real!(player_set_fov, PlayerInst, |p: &mut PlayerInst, v: f64| p
     .camera_fov =
@@ -457,18 +368,6 @@ mp_set_real!(
         p.outside_factor = v;
     }
 );
-mp_get_variant!(
-    player_get_resource_manager,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| p.resource_manager.to_retained(ctx)
-);
-mp_set_variant!(
-    player_set_resource_manager,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.resource_manager = value;
-    }
-);
 mp_get_string!(player_get_stealth_chara, PlayerInst, |p: &PlayerInst| p
     .stealth_chara
     .clone());
@@ -487,30 +386,6 @@ mp_set_string!(
     PlayerInst,
     |p: &mut PlayerInst, v: String| {
         p.stealth_motion = v;
-    }
-);
-mp_get_variant!(
-    player_get_tags,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| p.tags.to_retained(ctx)
-);
-mp_set_variant!(
-    player_set_tags,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.tags = value;
-    }
-);
-mp_get_variant!(
-    player_get_project,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| p.project.to_retained(ctx)
-);
-mp_set_variant!(
-    player_set_project,
-    PlayerInst,
-    |p: &mut PlayerInst, value: StoredValue| {
-        p.project = value;
     }
 );
 mp_get_bool!(player_get_use_d3d, PlayerInst, |p: &PlayerInst| p.use_d3d);
@@ -535,118 +410,7 @@ mp_get_bool!(player_get_busy, PlayerInst, |p: &PlayerInst| p.busy);
 
 // -- custom property callbacks ---------------------------------------------
 
-extern "C" fn player_get_motion(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { super::helpers::inst_ref::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    set_string(&res.ctx(), out, &inst.motion_key);
-    0
-}
-
-extern "C" fn player_set_motion(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    value: *const Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the VM passes a valid value for the duration of the call.
-    let motion = if value.is_null() {
-        String::new()
-    } else {
-        value_as_string(unsafe { &*value })
-    };
-    let ctx = res.ctx();
-    // A same-key assignment is a no-op *before* `onFindMotion` runs
-    // (`reference/cpp/plugins/motionplayer/PlayerCore.cpp:441-443`).
-    if inst.motion_key == motion {
-        return 0;
-    }
-    // `EmotePlayer::setMotion` only stores the clip label: no callback, no
-    // state reset (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:167-171`).
-    if super::helpers::is_emote_instance(&ctx, objthis) {
-        inst.motion_key = motion;
-        inst.modified = true;
-        return 0;
-    }
-    // Build `{chara, motion}`, call `objthis.onFindMotion(dict)` — through
-    // the object, so a script override wins — and read the *returned*
-    // object back: the override may rewrite both fields
-    // (`reference/cpp/plugins/motionplayer/PlayerCore.cpp:445-474`).
-    let mut motion_value = motion;
-    // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_set_motion`.
-    if let Ok(target) = unsafe { ctx.engine() }.retain_object_detached(objthis) {
-        let dict = find_motion_dict(&ctx, &inst.chara, &motion_value);
-        if let Ok(dict) = dict {
-            let id = dict.raw_id().as_ptr() as usize as u64;
-            // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_set_motion`.
-            let called = unsafe { ctx.engine() }.call_member(
-                target.raw_id(),
-                "onFindMotion",
-                &[TjsValue::Retained(id)],
-            );
-            // The call result resolves the engine's most-recent-object slot,
-            // so the retain must happen before any other object work.
-            if let Ok(result) = called
-                && matches!(result, TjsValue::Object)
-                // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_set_motion`.
-                && let Ok(returned) = unsafe { ctx.engine() }.retain_value_detached(&result)
-            {
-                // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_set_motion`.
-                if let Ok(chara) = unsafe { ctx.engine() }.member(returned.raw_id(), "chara")
-                    && let Some(chara) = readback_string(chara)
-                {
-                    inst.chara = chara;
-                }
-                // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_set_motion`.
-                if let Ok(motion) = unsafe { ctx.engine() }.member(returned.raw_id(), "motion")
-                    && let Some(motion) = readback_string(motion)
-                {
-                    motion_value = motion;
-                }
-            }
-            drop(dict);
-        }
-    }
-    // Reset the playback state and reload. A same-key assignment after the
-    // callback rewrites the key is a no-op.
-    match inst.bind_motion_key(&motion_value, &ctx) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
-}
-
 // -- methods ---------------------------------------------------------------
-
-/// Convert an `onFindMotion` read-back member to the reference `ttstr`
-/// coercion (strings pass through, numbers use their decimal form, and
-/// anything else — including `void` — is not applied
-/// (`reference/cpp/plugins/motionplayer/PlayerCore.cpp:458-472`).
-fn readback_string(value: TjsValue) -> Option<String> {
-    match value {
-        TjsValue::String(text) => Some(text),
-        TjsValue::Integer(number) => Some(number.to_string()),
-        TjsValue::Real(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
 
 /// TJS `AsReal` coercion for a read-back member value.
 fn tjs_value_as_f64(value: &TjsValue) -> f64 {
@@ -672,86 +436,6 @@ mp_method_real!(
         Ok(store.next_random())
     }
 );
-
-mp_method_void!(
-    player_init_physics,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void initPhysics(tTJSVariant metadata)` / `initPhysics(rule)`
-        // — ncbind arity 1 on both classes
-        // (`reference/cpp/plugins/motionplayer/Player.h:256`,
-        // `EmotePlayer.h:141`, `reference/cpp/core/plugin/ncbind.hpp:1178`).
-        super::helpers::require_args(args, 1, "initPhysics")?;
-        p.metadata = StoredValue::from_value(&args[0], ctx);
-        Ok(())
-    }
-);
-
-mp_method_variant!(
-    player_serialize,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| { p.serialize(ctx) }
-);
-
-mp_method_void!(
-    player_unserialize,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void unserialize(tTJSVariant data)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:258`).
-        super::helpers::require_args(args, 1, "unserialize")?;
-        let stored = StoredValue::from_value(&args[0], ctx);
-        p.unserialize(ctx, &stored)?;
-        Ok(())
-    }
-);
-
-extern "C" fn player_set_rotate(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    let ctx = res.ctx();
-    // The two classes register different entry points: `Player.setRotate`
-    // is an `NCB_METHOD` over `setRotate(double, double, double)` and
-    // requires all three arguments (`reference/cpp/plugins/
-    // motionplayer/Player.h:197,263` + `ncbind.hpp:1178`), while
-    // `EmotePlayer.setRot`/`setRotate` is a raw compat that only requires
-    // the rotation itself (`reference/cpp/plugins/motionplayer/
-    // EmotePlayer.cpp:305-324`).
-    let emote = super::helpers::is_emote_instance(&ctx, objthis);
-    let required = if emote { 1 } else { 3 };
-    if let Err(error) = super::helpers::require_args(arguments, required, "setRotate") {
-        return report_error(out_error, &error);
-    }
-    let rotate = value_as_f64(&arguments[0]);
-    let transition = arguments.get(1).map(value_as_f64).unwrap_or(0.0);
-    let ease = arguments.get(2).map(value_as_f64).unwrap_or(0.0);
-    inst.rotate
-        .transition_to(rotate as f32, transition as f32, ease_weight(ease));
-    // The rotation is part of the evaluated pose, so the layer tree is stale.
-    inst.layers_dirty = true;
-    if emote {
-        // `EmotePlayer::setRot` marks the shell dirty
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:295-299`).
-        inst.modified = true;
-    }
-    set_void(out);
-    0
-}
 
 mp_method_void!(
     player_set_mirror,
@@ -792,53 +476,6 @@ scale_setter!(player_set_parts_scale, parts_scale);
 scale_setter!(player_set_bust_scale, bust_scale);
 
 mp_method_void!(
-    player_set_affine,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // Six scalar arguments (none of them void), or a single matrix
-        // object; anything else fails —
-        // `Player::setDrawAffineTranslateMatrixCompat`
-        // (`reference/cpp/plugins/motionplayer/PlayerDrawDispatch.cpp:11-60`).
-        if args.len() >= 6 {
-            for (index, slot) in p.affine.iter_mut().enumerate() {
-                if args[index].ty == tjs::VAL_VOID {
-                    return Err("setDrawAffineTranslateMatrix: invalid parameter".into());
-                }
-                *slot = value_as_f64(&args[index]);
-            }
-            return Ok(());
-        }
-        if args.len() == 1 && args[0].ty == tjs::VAL_OBJECT {
-            // SAFETY: the argument is a live object for the call.
-            let Ok(object) = (unsafe { ctx.engine() }).retain_object_arg(&args[0]) else {
-                return Ok(());
-            };
-            let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-            for (slot, name) in matrix
-                .iter_mut()
-                .zip(["m11", "m21", "m12", "m22", "m14", "m24"])
-            {
-                // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_set_rotate`.
-                if let Ok(value) = unsafe { ctx.engine() }.member(object.raw_id(), name)
-                    && !matches!(value, TjsValue::Void)
-                {
-                    *slot = tjs_value_as_f64(&value);
-                }
-            }
-            p.affine = matrix;
-            return Ok(());
-        }
-        Err("setDrawAffineTranslateMatrix: bad parameter count".into())
-    }
-);
-
-mp_method_variant!(
-    player_get_camera_offset,
-    PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| { number_pair(ctx, 0.0, 0.0) }
-);
-
-mp_method_void!(
     player_set_camera_offset,
     PlayerInst,
     |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
@@ -846,19 +483,6 @@ mp_method_void!(
         // (`reference/cpp/plugins/motionplayer/Player.h:279`).
         super::helpers::require_args(args, 1, "setCameraOffset")?;
         p.camera_target = StoredValue::Real(value_as_f64(&args[0]));
-        Ok(())
-    }
-);
-
-mp_method_void!(
-    player_modify_root,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void modifyRoot(tTJSVariant data)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:280`).
-        super::helpers::require_args(args, 1, "modifyRoot")?;
-        p.metadata = StoredValue::from_value(&args[0], ctx);
-        p.ensure_root_offsets();
         Ok(())
     }
 );
@@ -905,27 +529,6 @@ mp_method_bool!(
         super::helpers::require_args(args, 1, "isExistMotion")?;
         let name = value_as_string(&args[0]);
         Ok(p.resolve_motion(&name, ctx).is_some())
-    }
-);
-
-mp_method_variant!(
-    player_find_motion,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `tTJSVariant findMotion(ttstr name)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:301`).
-        // A resolved motion is activated, its key bound, and its module object
-        // returned, while a miss returns void.
-        super::helpers::require_args(args, 1, "findMotion")?;
-        let name = value_as_string(&args[0]);
-        match p.resolve_motion(&name, ctx) {
-            Some(resolved) => {
-                p.motion_key = name;
-                p.activate_motion(&resolved, ctx)?;
-                p.motion_module(&resolved, ctx)
-            }
-            None => Ok(RetainedValue::Value(TjsValue::Void)),
-        }
     }
 );
 
@@ -1005,30 +608,6 @@ mp_method_void!(
 );
 
 mp_method_void!(
-    player_register_bg,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void registerBg(tTJSVariant bg)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:311`).
-        super::helpers::require_args(args, 1, "registerBg")?;
-        p.backgrounds.push(StoredValue::from_value(&args[0], ctx));
-        Ok(())
-    }
-);
-
-mp_method_void!(
-    player_register_caption,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void registerCaption(tTJSVariant caption)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:312`).
-        super::helpers::require_args(args, 1, "registerCaption")?;
-        p.captions.push(StoredValue::from_value(&args[0], ctx));
-        Ok(())
-    }
-);
-
-mp_method_void!(
     player_unload_unused_textures,
     PlayerInst,
     |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
@@ -1041,14 +620,6 @@ mp_method_int!(
         p.next_layer_id += 1;
         Ok(i64::from(p.next_layer_id))
     }
-);
-
-mp_method_variant!(
-    player_capture_canvas,
-    PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(RetainedValue::Value(
-        TjsValue::Void
-    ))
 );
 
 mp_method_string!(
@@ -1121,22 +692,6 @@ mp_method_void!(
         // `void adjustGamma(tTJSVariant args)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:321`).
         super::helpers::require_args(args, 1, "adjustGamma")?;
-        Ok(())
-    }
-);
-
-mp_method_void!(
-    player_draw,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // The class registers `draw(tTJSVariant)` — one required argument. A
-        // scalar argument is a no-op, and an object that names no layer (a
-        // `SeparateLayerAdaptor` with no valid `targetLayer`, or any other
-        // object) also does nothing rather than raising.
-        super::helpers::require_args(args, 1, "draw")?;
-        let target = StoredValue::from_value(&args[0], ctx);
-        p.modified = true;
-        p.draw(ctx, &target)?;
         Ok(())
     }
 );
@@ -1219,15 +774,6 @@ mp_method_void!(
     }
 );
 
-mp_method_variant!(
-    player_get_layer_names,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        let names = p.layer_labels();
-        string_list(ctx, &names)
-    }
-);
-
 mp_method_void!(
     player_release_sync_wait,
     PlayerInst,
@@ -1237,92 +783,6 @@ mp_method_void!(
         p.sync_waiting = false;
         p.sync_active = false;
         Ok(())
-    }
-);
-
-mp_method_variant!(
-    player_calc_view_param,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        let object = new_dictionary(ctx)?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for this callback.
-        let engine = unsafe { ctx.engine() };
-        engine
-            .set_member(object.raw_id(), "x", &TjsValue::Real(p.root_x))
-            .map_err(|error| error.to_string())?;
-        engine
-            .set_member(object.raw_id(), "y", &TjsValue::Real(p.root_y))
-            .map_err(|error| error.to_string())?;
-        engine
-            .set_member(object.raw_id(), "zoom", &TjsValue::Real(p.zoom))
-            .map_err(|error| error.to_string())?;
-        // The view carries the flip the setter stores.
-        engine
-            .set_member(
-                object.raw_id(),
-                "flip",
-                &TjsValue::Integer(i64::from(p.flip)),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(RetainedValue::Object(object))
-    }
-);
-
-mp_method_variant!(
-    player_get_layer_motion,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
-        // `tTJSVariant getLayerMotion(ttstr name)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:335`).
-        super::helpers::require_args(args, 1, "getLayerMotion")?;
-        let name = value_as_string(&args[0]);
-        let node = p.nodes.iter().find(|node| node.own && node.label == name);
-        Ok(match node {
-            Some(node) => RetainedValue::Value(TjsValue::Integer(i64::from(node.node_type))),
-            None => RetainedValue::Value(TjsValue::Void),
-        })
-    }
-);
-
-mp_method_variant!(
-    player_get_layer_getter,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `tTJSVariant getLayerGetter(ttstr name)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:336`).
-        super::helpers::require_args(args, 1, "getLayerGetter")?;
-        let name = value_as_string(&args[0]);
-        let Some(node) = p.layer_node(&name) else {
-            return Ok(RetainedValue::Value(TjsValue::Void));
-        };
-        let node = node.clone();
-        Ok(RetainedValue::Object(p.layer_getter_object(ctx, &node)?))
-    }
-);
-
-mp_method_variant!(
-    player_get_layer_getter_list,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        let array = new_array(ctx)?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for this callback.
-        let engine = unsafe { ctx.engine() };
-        // The list holds a getter per node but the root, which has no layer
-        // of its own.
-        for (index, node) in p
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(index, node)| *index != 0 && node.own)
-        {
-            let getter = p.layer_getter_object(ctx, node)?;
-            let id = getter.raw_id().as_ptr() as usize as u64;
-            engine
-                .set_member(array.raw_id(), &index.to_string(), &TjsValue::Retained(id))
-                .map_err(|error| error.to_string())?;
-            drop(getter);
-        }
-        Ok(RetainedValue::Object(array))
     }
 );
 
@@ -1490,71 +950,6 @@ mp_method_bool!(
     }
 );
 
-mp_method_variant!(
-    player_variable_range,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `tTJSVariant getVariableRange(ttstr label)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:351`); the reference
-        // lazily resolves the active motion first
-        // (`reference/cpp/plugins/motionplayer/PlayerVariable.cpp:632-633`).
-        super::helpers::require_args(args, 1, "getVariableRange")?;
-        p.ensure_motion_loaded(ctx)?;
-        let label = value_as_string(&args[0]);
-        match p
-            .snapshot()
-            .and_then(|snapshot| snapshot.variable_ranges.get(&label))
-        {
-            Some((min, max)) => number_pair(ctx, *min, *max),
-            None => Ok(RetainedValue::Value(TjsValue::Void)),
-        }
-    }
-);
-
-mp_method_variant!(
-    player_variable_frame_list,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `tTJSVariant getVariableFrameList(ttstr label)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:352`); the reference
-        // lazily resolves the active motion first
-        // (`reference/cpp/plugins/motionplayer/PlayerVariable.cpp:647-648`).
-        super::helpers::require_args(args, 1, "getVariableFrameList")?;
-        p.ensure_motion_loaded(ctx)?;
-        let label = value_as_string(&args[0]);
-        let frames = p
-            .snapshot()
-            .and_then(|snapshot| snapshot.variable_frames.get(&label))
-            .cloned()
-            .unwrap_or_default();
-        let array = new_array(ctx)?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `skip_to_sync`.
-        let engine = unsafe { ctx.engine() };
-        for (index, frame) in frames.iter().enumerate() {
-            let entry = new_dictionary(ctx)?;
-            engine
-                .set_member(
-                    entry.raw_id(),
-                    "label",
-                    &TjsValue::String(frame.label.clone()),
-                )
-                .map_err(|error| error.to_string())?;
-            engine
-                .set_member(entry.raw_id(), "frame", &TjsValue::Real(frame.value))
-                .map_err(|error| error.to_string())?;
-            engine
-                .set_member(entry.raw_id(), "value", &TjsValue::Real(frame.value))
-                .map_err(|error| error.to_string())?;
-            let id = entry.raw_id().as_ptr() as usize as u64;
-            engine
-                .set_member(array.raw_id(), &index.to_string(), &TjsValue::Retained(id))
-                .map_err(|error| error.to_string())?;
-            drop(entry);
-        }
-        Ok(RetainedValue::Object(array))
-    }
-);
-
 mp_method_int!(
     player_count_main_timelines,
     PlayerInst,
@@ -1585,21 +980,6 @@ mp_method_string!(
     }
 );
 
-mp_method_variant!(
-    player_main_timeline_list,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        // The reference lazily resolves the active motion first
-        // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:94-95`).
-        p.ensure_motion_loaded(ctx)?;
-        let labels = p
-            .snapshot()
-            .map(|snapshot| snapshot.main_timelines.clone())
-            .unwrap_or_default();
-        string_list(ctx, &labels)
-    }
-);
-
 mp_method_int!(
     player_count_diff_timelines,
     PlayerInst,
@@ -1627,21 +1007,6 @@ mp_method_string!(
         Ok(p.snapshot()
             .and_then(|snapshot| snapshot.diff_timelines.get(index).cloned())
             .unwrap_or_default())
-    }
-);
-
-mp_method_variant!(
-    player_diff_timeline_list,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        // The reference lazily resolves the active motion first
-        // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:121-122`).
-        p.ensure_motion_loaded(ctx)?;
-        let labels = p
-            .snapshot()
-            .map(|snapshot| snapshot.diff_timelines.clone())
-            .unwrap_or_default();
-        string_list(ctx, &labels)
     }
 );
 
@@ -1805,134 +1170,6 @@ mp_method_real!(
     }
 );
 
-extern "C" fn player_fade_in_timeline(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `void fadeInTimeline(ttstr label, double duration, tjs_int flags)` —
-    // ncbind arity 3 on both classes
-    // (`reference/cpp/plugins/motionplayer/Player.h:368`,
-    // `EmotePlayer.h:213`, `ncbind.hpp:1178`).
-    if let Err(error) = super::helpers::require_args(arguments, 3, "fadeInTimeline") {
-        return report_error(out_error, &error);
-    }
-    let label = value_as_string(&arguments[0]);
-    let duration = value_as_f64(&arguments[1]);
-    let flags = value_as_i64(&arguments[2]) as i32;
-    let ctx = res.ctx();
-    let emote = super::helpers::is_emote_instance(&ctx, objthis);
-    if emote && duration <= 0.0 {
-        // The EmotePlayer shell folds a zero-duration fade-in into
-        // `playTimeline(label, flags)`
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:601-612`).
-        inst.modified = true;
-        if inst.snapshot.is_some() {
-            inst.play_timeline(&label, flags);
-        }
-        set_void(out);
-        return 0;
-    }
-    // `Player::fadeInTimeline` starts the timeline with flags 3 when it is
-    // not yet playing and blends the blend ratio to 1 over `duration`
-    // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:318-329`).
-    let already_playing = inst.playing_timelines.iter().any(|item| item == &label);
-    if !already_playing {
-        if inst.snapshot.is_some() {
-            inst.play_timeline(&label, 3);
-        }
-        if let Some(state) = inst.timelines.get_mut(&label) {
-            state.blend.set(0.0);
-        }
-    }
-    if let Some(state) = inst.timelines.get_mut(&label) {
-        state
-            .blend
-            .transition_to(1.0, duration.max(0.0) as f32, 1.0);
-        state.blend_auto_stop = false;
-    }
-    if emote {
-        inst.modified = true;
-    }
-    set_void(out);
-    0
-}
-
-extern "C" fn player_fade_out_timeline(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // ncbind arity 3 (`reference/cpp/plugins/motionplayer/Player.h:369`,
-    // `EmotePlayer.h:214`, `ncbind.hpp:1178`).
-    if let Err(error) = super::helpers::require_args(arguments, 3, "fadeOutTimeline") {
-        return report_error(out_error, &error);
-    }
-    let label = value_as_string(&arguments[0]);
-    let duration = value_as_f64(&arguments[1]);
-    let ctx = res.ctx();
-    let emote = super::helpers::is_emote_instance(&ctx, objthis);
-    if emote && duration <= 0.0 {
-        // The EmotePlayer shell folds a zero-duration fade-out into
-        // `stopTimeline(label)`
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:615-627`).
-        inst.modified = true;
-        inst.stop_timeline(&label);
-        set_void(out);
-        return 0;
-    }
-    // `Player::fadeOutTimeline` blends to 0 over `duration` and auto-stops
-    // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:331-335`).
-    if let Some(state) = inst.timelines.get_mut(&label) {
-        state
-            .blend
-            .transition_to(0.0, duration.max(0.0) as f32, 1.0);
-        state.blend_auto_stop = true;
-    }
-    if emote {
-        inst.modified = true;
-    }
-    set_void(out);
-    0
-}
-
-mp_method_variant!(
-    player_timeline_info_list,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        // The reference lazily resolves the active motion first
-        // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:337-338`).
-        p.ensure_motion_loaded(ctx)?;
-        p.build_info_list(ctx)
-    }
-);
-
 mp_method_bool!(
     player_is_selector_target,
     PlayerInst,
@@ -1956,12 +1193,6 @@ mp_method_void!(
         p.layer_ids.remove(&name);
         Ok(())
     }
-);
-
-mp_method_variant!(
-    player_command_list,
-    PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| { string_list(ctx, &[]) }
 );
 
 mp_method_bool!(
@@ -2046,37 +1277,6 @@ mp_method_void!(
     }
 );
 
-mp_method_variant!(
-    player_motion_list,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        p.ensure_motion_loaded(ctx)?;
-        let labels = p
-            .snapshot()
-            .map(|snapshot| {
-                snapshot
-                    .clips
-                    .iter()
-                    .map(|clip| clip.label.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        string_list(ctx, &labels)
-    }
-);
-
-mp_method_void!(
-    player_emote_edit,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void emoteEdit(tTJSVariant args)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/Player.h:424`).
-        super::helpers::require_args(args, 1, "emoteEdit")?;
-        p.metadata = StoredValue::from_value(&args[0], ctx);
-        Ok(())
-    }
-);
-
 // -- EmotePlayer shell members ---------------------------------------------
 
 mp_method_void!(
@@ -2090,90 +1290,6 @@ mp_method_void!(
         p.reset_motion_state();
         p.modified = true;
         Ok(())
-    }
-);
-
-mp_method_void!(
-    player_emote_load,
-    PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
-        // `void load(tTJSVariant data)` — ncbind arity 1
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.h:134`); the
-        // module is stored and its registered snapshot is activated
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:189-196`).
-        super::helpers::require_args(args, 1, "load")?;
-        p.module = StoredValue::from_value(&args[0], ctx);
-        if let Some(id) = module_snapshot_id(ctx, &p.module)
-            && let Some(resolved) = p.resolved_from_store(ctx, id)
-        {
-            p.load_from_snapshot(&resolved, ctx)?;
-        }
-        p.modified = true;
-        Ok(())
-    }
-);
-
-mp_method_variant!(
-    player_emote_clone,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        // `clone()` builds a fresh `EmotePlayer` adaptor and copies the
-        // shell state into it
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:198-253`;
-        // `reference/cpp/core/plugin/ncbind.hpp:203` creates it on the
-        // `EmotePlayer` class).
-        let cloned = eval_object(ctx, "new EmotePlayer(null)")?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `player_fade_out_timeline`.
-        let engine = unsafe { ctx.engine() };
-        let source = cloned.raw_id();
-        // Identity/transform state travels through the serialize pair.
-        if let RetainedValue::Object(state) = p.serialize(ctx)? {
-            let id = state.raw_id().as_ptr() as usize as u64;
-            // Ownership of the retained id moves into the call argument.
-            std::mem::forget(state);
-            engine.call_member(source, "unserialize", &[TjsValue::Retained(id)])?;
-        }
-        // The shell members the reference copies field-by-field
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:204-235`).
-        let scalars: [(&str, TjsValue); 16] = [
-            ("motionKey", TjsValue::String(p.motion_key.clone())),
-            ("motion", TjsValue::String(p.motion_key.clone())),
-            ("useD3D", TjsValue::Integer(i64::from(p.use_d3d))),
-            ("smoothing", TjsValue::Integer(i64::from(p.smoothing))),
-            ("meshDivisionRatio", TjsValue::Real(p.mesh_division_ratio)),
-            ("queing", TjsValue::Integer(i64::from(p.queing))),
-            ("hairScale", TjsValue::Real(p.hair_scale)),
-            ("partsScale", TjsValue::Real(p.parts_scale)),
-            ("bustScale", TjsValue::Real(p.bust_scale)),
-            ("bodyScale", TjsValue::Real(p.body_scale)),
-            ("visible", TjsValue::Integer(i64::from(p.visible))),
-            ("drawvisible", TjsValue::Integer(i64::from(p.draw_visible))),
-            ("drawOpacity", TjsValue::Real(p.draw_opacity)),
-            ("opengl", TjsValue::Integer(i64::from(p.opengl))),
-            (
-                "playCallback",
-                TjsValue::Integer(i64::from(p.play_callback)),
-            ),
-            ("modified", TjsValue::Integer(i64::from(p.modified))),
-        ];
-        for (name, value) in scalars {
-            engine
-                .set_member(source, name, &value)
-                .map_err(|error| error.to_string())?;
-        }
-        // The module object is copied through `load`
-        // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:204`, `:245-249`).
-        match p.module.to_retained(ctx)? {
-            RetainedValue::Object(module) => {
-                let id = module.raw_id().as_ptr() as usize as u64;
-                std::mem::forget(module);
-                engine.call_member(source, "load", &[TjsValue::Retained(id)])?;
-            }
-            RetainedValue::Value(value) => {
-                engine.call_member(source, "load", &[value])?;
-            }
-        }
-        Ok(RetainedValue::Object(cloned))
     }
 );
 
@@ -2351,26 +1467,6 @@ mp_method_void!(
     }
 );
 
-mp_method_variant!(
-    player_emote_get_outer_force,
-    PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
-        // `getOuterForce()` returns the `bust` entry as a *dictionary*
-        // (`reference/cpp/plugins/motionplayer/PlayerCore.cpp:1666-1681`,
-        // `EmotePlayer.cpp:881-883`).
-        let object = new_dictionary(ctx)?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for this callback.
-        let engine = unsafe { ctx.engine() };
-        engine
-            .set_member(object.raw_id(), "x", &TjsValue::Real(p.outer_force.x))
-            .map_err(|error| error.to_string())?;
-        engine
-            .set_member(object.raw_id(), "y", &TjsValue::Real(p.outer_force.y))
-            .map_err(|error| error.to_string())?;
-        Ok(RetainedValue::Object(object))
-    }
-);
-
 mp_method_void!(
     player_emote_skip,
     PlayerInst,
@@ -2473,11 +1569,6 @@ mp_method_void!(
     }
 );
 
-mp_get_variant!(
-    player_emote_get_module,
-    PlayerInst,
-    |p: &PlayerInst, ctx: &CompatCtx| p.module.to_retained(ctx)
-);
 mp_get_bool!(player_emote_get_smoothing, PlayerInst, |p: &PlayerInst| p
     .smoothing);
 mp_set_bool!(

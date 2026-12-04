@@ -15,16 +15,22 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use tjs::{DetachedValue, RetainedValue, TjsValue, VAL_OBJECT, Value};
+use tjs::native_seam::{self, MemberFn, NativeClass, NativeObject};
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, RetainedValue, TjsValue, Value};
 
 use super::StoredValue;
-use super::adaptors::{D3DInst, LayerGetterInst, SeparateInst, populate_layer_getter};
-use super::animator::{Animator, ColorAnimator, ease_weight};
-use super::helpers::{
-    eval_object, inst_mut, inst_ref, new_array, new_dictionary, set_real, set_string, value_as_f64,
+use super::adaptors::{
+    D3DInst, LayerGetterInst, SeparateInst, engine_error, populate_layer_getter,
 };
+use super::animator::{Animator, ColorAnimator, ease_weight};
+use super::helpers::{eval_object, inst_mut, new_array, new_dictionary, value_as_f64};
 use super::model::{
     DEFAULT_NODE_COLORS, FrameState, IconInfo, MotionClip, MotionEvent, MotionNode, MotionSnapshot,
     TimelineState, VariableFrame, build_node_tree, build_node_tree_at, child_clip_time, child_slot,
@@ -100,6 +106,21 @@ pub(crate) struct TintKey {
 pub(crate) type TintedSources = Map<TintKey, u32>;
 
 /// `Player` instance payload.
+/// Where a player dispatches the callbacks a step produced.
+#[derive(Clone, Copy)]
+pub(crate) enum EventTarget<'a> {
+    /// An engine object, named by its retained id.
+    #[cfg(test)]
+    Retained {
+        /// The bound context.
+        ctx: &'a CompatCtx,
+        /// The object's retained id.
+        id: tjs::Tjs2ValueId,
+    },
+    /// The object the call was made on.
+    Receiver(Option<&'a dyn Dispatch>),
+}
+
 pub(crate) struct PlayerInst {
     // Core properties.
     pub(crate) completion_type: i32,
@@ -689,22 +710,18 @@ impl PlayerInst {
 
     fn resource_manager_snapshot_id(&self, ctx: &CompatCtx) -> Option<u64> {
         let manager = self.resource_manager.object_id()?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `resource_manager_snapshot_id`.
-        let engine = unsafe { ctx.engine() };
-        let payload = match engine.native_instance_payload(
-            tjs::Tjs2ValueId::from_raw(manager as *mut std::ffi::c_void),
+        super::adaptors::with_instance_payload(
+            ctx,
             "ResourceManager",
-        ) {
-            Ok(payload) => payload,
-            Err(error) => {
-                log::warn!("motion_player: resource manager lookup failed: {error}");
-                return None;
-            }
-        };
-        let payload = payload?;
-        // SAFETY: the manager object is alive for this call, so its native payload is too.
-        let instance = unsafe { inst_ref::<ResourceInst>(payload.as_ptr()) }?;
-        module_snapshot_id(ctx, instance.last_module()?)
+            manager,
+            |instance: &mut ResourceInst| {
+                instance
+                    .last_module()
+                    .and_then(|module| module_snapshot_id(ctx, module))
+            },
+        )
+        .map_err(|error| log::warn!("motion_player: resource manager lookup failed: {error}"))
+        .ok()?
     }
 
     pub(crate) fn project_snapshot_id(&self, ctx: &CompatCtx) -> Option<u64> {
@@ -726,7 +743,17 @@ impl PlayerInst {
     ///
     /// `target` is the retained id of the script object that receives the
     /// `onAction` and `onSync` callbacks; a null id means there is none.
+    #[cfg(test)]
     pub(crate) fn progress(&mut self, dt_ms: f64, ctx: &CompatCtx, target: tjs::Tjs2ValueId) {
+        self.advance(dt_ms, EventTarget::Retained { ctx, id: target });
+    }
+
+    /// Advance the player by `dt_ms`, dispatching its callbacks on `receiver`.
+    pub(crate) fn progress_on(&mut self, dt_ms: f64, receiver: Option<&dyn Dispatch>) {
+        self.advance(dt_ms, EventTarget::Receiver(receiver));
+    }
+
+    fn advance(&mut self, dt_ms: f64, target: EventTarget<'_>) {
         self.pending_events.clear();
         if !self.speed {
             return;
@@ -745,7 +772,7 @@ impl PlayerInst {
             // A motion that was just activated records the delta but leaves
             // every clock alone; the layer update that follows clears the gate.
             self.present_pose();
-            self.dispatch_events(ctx, target);
+            self.dispatch_events(target);
             return;
         }
         self.frame_tick_count += frames;
@@ -759,7 +786,7 @@ impl PlayerInst {
         self.advance_timelines(frames);
         self.update_layers();
         self.step_animators(frames as f32);
-        self.dispatch_events(ctx, target);
+        self.dispatch_events(target);
     }
 
     /// Present the current pose without advancing any clock.
@@ -1077,33 +1104,67 @@ impl PlayerInst {
     /// `target` is the retained id of the receiver. A null id means there is
     /// no receiver, and an id that names no live object makes the member
     /// lookup fail instead of touching the object.
-    pub(crate) fn dispatch_events(&mut self, ctx: &CompatCtx, target: tjs::Tjs2ValueId) {
-        if self.pending_events.is_empty() || target.is_null() {
+    fn dispatch_events(&mut self, target: EventTarget<'_>) {
+        if self.pending_events.is_empty() {
             return;
         }
         let events = std::mem::take(&mut self.pending_events);
         for event in events {
-            let (name, arguments) = if event.kind == 0 {
-                (
-                    "onAction",
-                    vec![
-                        TjsValue::String(event.param1),
-                        TjsValue::String(event.param2),
-                    ],
-                )
+            let name = if event.kind == 0 {
+                "onAction"
             } else {
-                ("onSync", Vec::new())
+                "onSync"
             };
-            // A class without the callback stays a no-op; a present callback
-            // that raises is reported.
-            // SAFETY: the binding is live and `target` is a retained id.
-            if unsafe { ctx.engine() }.member(target, name).is_err() {
-                continue;
-            }
-            // SAFETY: the binding is live and `target` is a retained id.
-            let called = unsafe { ctx.engine() }.call_member(target, name, &arguments);
-            if let Err(error) = called {
-                log::warn!("Motion.Player: {name} callback failed: {error}");
+            match target {
+                #[cfg(test)]
+                EventTarget::Retained { ctx, id } => {
+                    if id.is_null() {
+                        return;
+                    }
+                    let arguments = if event.kind == 0 {
+                        vec![
+                            TjsValue::String(event.param1.clone()),
+                            TjsValue::String(event.param2.clone()),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    // A class without the callback stays a no-op; a present
+                    // callback that raises is reported.
+                    // SAFETY: the binding is live and `target` is a retained id.
+                    if unsafe { ctx.engine() }.member(id, name).is_err() {
+                        continue;
+                    }
+                    // SAFETY: the binding is live and `target` is a retained id.
+                    let called = unsafe { ctx.engine() }.call_member(id, name, &arguments);
+                    if let Err(error) = called {
+                        log::warn!("Motion.Player: {name} callback failed: {error}");
+                    }
+                }
+                EventTarget::Receiver(receiver) => {
+                    let Some(receiver) = receiver else {
+                        return;
+                    };
+                    let arguments = if event.kind == 0 {
+                        vec![
+                            Variant::String(TjsString::from(event.param1.clone())),
+                            Variant::String(TjsString::from(event.param2.clone())),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    let key = TjsString::from(name);
+                    let present = receiver
+                        .prop_get(&key, MemberFlags::NONE, Some(receiver))
+                        .is_ok();
+                    if !present {
+                        continue;
+                    }
+                    let call = receiver.func_call(&key, Some(&arguments), Some(receiver));
+                    if let Err(error) = call {
+                        log::warn!("Motion.Player: {name} callback failed: {error}");
+                    }
+                }
             }
         }
     }
@@ -1314,21 +1375,19 @@ impl PlayerInst {
         ctx: &CompatCtx,
         node: &MotionNode,
     ) -> Result<DetachedValue, String> {
-        let getter = eval_object(ctx, "new Motion.LayerGetter()")?;
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `layer_getter_object`.
-        let engine = unsafe { ctx.engine() };
-        let Some(payload) = engine
-            .native_instance_payload(getter.raw_id(), "LayerGetter")
-            .map_err(|error| error.to_string())?
-        else {
-            return Err("motionplayer: the layer getter carries no payload".to_string());
-        };
-        // SAFETY: the payload is the `LayerGetterInst` the class constructor
-        // created, and the object stays alive for the rest of this function.
-        let payload = unsafe { &mut *(payload.as_ptr() as *mut LayerGetterInst) };
+        let class =
+            super::adaptors::seam_class(ctx, "LayerGetter").map_err(|error| error.to_string())?;
+        let mut payload = LayerGetterInst::default();
         let (mtx, vtx, color, origin) = self.layer_getter_state(node);
-        populate_layer_getter(payload, node, ctx, origin, mtx, vtx, color)?;
-        Ok(getter)
+        populate_layer_getter(&mut payload, node, ctx, origin, mtx, vtx, color)?;
+        let instance = tjs::NativeInstance::new(&class, "LayerGetter", payload);
+        let object: std::rc::Rc<dyn tjs::vm::runtime::object::Dispatch> = instance;
+        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid here.
+        let engine = unsafe { ctx.engine() };
+        // SAFETY: the caller resolved `ctx` from the installed binding.
+        let services = unsafe { ctx.services() };
+        tjs::vm::runtime::bridge::retain_host_object(engine, &object, &services.script_globals())
+            .map_err(|error| error.to_string())
     }
 
     /// The matrix, the vertex list, the colour and the origin the layer
@@ -1584,11 +1643,9 @@ impl PlayerInst {
         let Some(target_id) = target.object_id() else {
             return Ok(());
         };
-        // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `draw`.
-        let engine = unsafe { ctx.engine() };
         // The target is resolved to the surface the pose is painted into. The
         // resolution reads the VM only; the scene is borrowed afterwards.
-        let Some(surface) = resolve_draw_target(engine, target_id)? else {
+        let Some(surface) = resolve_draw_target(ctx, target_id)? else {
             // A target that names no layer leaves nothing to draw into. The
             // failure is reported once, so the hole is never silent.
             if !self.warned_draw_target {
@@ -1621,21 +1678,26 @@ impl PlayerInst {
                 // clears the target.
                 self.draw_into_scene(scene, layer_id, storage, pool, None);
             }
-            DrawSurface::D3DAdaptor(payload) => {
+            DrawSurface::D3DAdaptor(instance) => {
                 // The D3D route paints into the adaptor's own render target,
                 // which the capture copies into a layer.
-                // SAFETY: the payload is the adaptor's live native instance;
-                // the script's target argument keeps it alive for the call.
-                let Some(adaptor) = (unsafe { inst_mut::<D3DInst>(payload) }) else {
-                    return Err("Motion.Player.draw: the D3D adaptor has no instance".to_string());
-                };
+                let cell = instance
+                    .payload()
+                    .downcast_ref::<std::cell::RefCell<D3DInst>>()
+                    .ok_or_else(|| {
+                        "Motion.Player.draw: the D3D adaptor has no instance".to_string()
+                    })?;
+                let mut adaptor = cell
+                    .try_borrow_mut()
+                    .map_err(|_| "Motion.Player.draw: the D3D adaptor is in use".to_string())?;
                 // The canvas-capture gate: an adaptor that does not capture
                 // the canvas renders nothing.
                 if !adaptor.captures_canvas() {
                     return Ok(());
                 }
                 let clear = adaptor.clear_fill();
-                let layer = super::adaptors::d3d_render_target(adaptor, scene)?;
+                let layer = super::adaptors::d3d_render_target(&mut adaptor, scene)?;
+                drop(adaptor);
                 self.draw_into_scene(scene, layer, storage, pool, clear);
             }
         }
@@ -3523,10 +3585,9 @@ enum DrawSurface {
     /// A `Motion.D3DAdaptor`: the pose is composited into the adaptor's own
     /// render target, which the capture copies into a layer.
     ///
-    /// The payload is the adaptor's native instance. The script's target
-    /// argument keeps the adaptor alive for the whole call, so the payload
-    /// stays alive.
-    D3DAdaptor(*mut std::ffi::c_void),
+    /// The instance is the adaptor's Rust instance; the script's target
+    /// argument keeps it alive for the whole call.
+    D3DAdaptor(std::rc::Rc<dyn tjs::native_seam::NativeObject>),
 }
 
 /// The surface a `Player.draw` target paints into.
@@ -3538,38 +3599,40 @@ enum DrawSurface {
 ///
 /// The dispatch checks the D3D adaptor first, then the separate-layer
 /// adaptor, then the ordinary layer path.
-fn resolve_draw_target(
-    engine: &tjs::Tjs2Engine,
-    target_id: usize,
-) -> Result<Option<DrawSurface>, String> {
+fn resolve_draw_target(ctx: &CompatCtx, target_id: usize) -> Result<Option<DrawSurface>, String> {
+    // SAFETY: `ctx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
     let target = tjs::Tjs2ValueId::from_raw(target_id as *mut std::ffi::c_void);
-    match engine.native_instance_payload(target, "D3DAdaptor") {
-        Ok(Some(payload)) => return Ok(Some(DrawSurface::D3DAdaptor(payload.as_ptr()))),
-        Ok(None) => {}
-        Err(error) => return Err(error),
+    let object =
+        super::adaptors::object_dispatch(engine, target).map_err(|error| error.to_string())?;
+    if let Ok(class) = super::adaptors::seam_class(ctx, "D3DAdaptor")
+        && let Some(instance) = super::adaptors::class_instance(&class, &object)
+    {
+        return Ok(Some(DrawSurface::D3DAdaptor(instance)));
     }
-    let payload = match engine.native_instance_payload(target, "SeparateLayerAdaptor") {
-        Ok(Some(payload)) => payload,
-        Ok(None) => {
-            return crate::CompatCtx::native_instance_id(engine, target, &["Layer"])
-                .map(|id| id.map(DrawSurface::Layer));
-        }
-        Err(error) => return Err(error),
-    };
-    // SAFETY: `target_id` is a live object retained for the draw call, so the
-    // VM keeps the `SeparateLayerAdaptor` payload alive for this call.
-    let Some(adaptor) = (unsafe { inst_ref::<SeparateInst>(payload.as_ptr()) }) else {
-        return Ok(None);
-    };
-    let Some(target) = adaptor.target_object_id() else {
-        return Ok(None);
-    };
-    crate::CompatCtx::native_instance_id(
-        engine,
-        tjs::Tjs2ValueId::from_raw(target as *mut std::ffi::c_void),
-        &["Layer"],
-    )
-    .map(|id| id.map(DrawSurface::Layer))
+    let separate = super::adaptors::seam_class(ctx, "SeparateLayerAdaptor").ok();
+    if let Some(class) = separate
+        && let Some(instance) = super::adaptors::class_instance(&class, &object)
+    {
+        let cell = instance
+            .payload()
+            .downcast_ref::<std::cell::RefCell<SeparateInst>>()
+            .ok_or_else(|| "Motion.Player.draw: the adaptor has no instance".to_string())?;
+        let adaptor = cell
+            .try_borrow()
+            .map_err(|_| "Motion.Player.draw: the adaptor is in use".to_string())?;
+        let Some(target) = adaptor.target_object_id() else {
+            return Ok(None);
+        };
+        return crate::CompatCtx::native_instance_id(
+            engine,
+            tjs::Tjs2ValueId::from_raw(target as *mut std::ffi::c_void),
+            &["Layer"],
+        )
+        .map(|id| id.map(DrawSurface::Layer));
+    }
+    crate::CompatCtx::native_instance_id(engine, target, &["Layer"])
+        .map(|id| id.map(DrawSurface::Layer))
 }
 
 /// Install an object member by retaining it.
@@ -3661,109 +3724,71 @@ fn load_manager_module(
     manager: usize,
     path: &str,
 ) -> Result<Option<(u64, Arc<MotionSnapshot>)>, String> {
-    // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `load_manager_module`.
-    let engine = unsafe { ctx.engine() };
-    let payload = engine.native_instance_payload(
-        tjs::Tjs2ValueId::from_raw(manager as *mut std::ffi::c_void),
+    match super::adaptors::with_instance_payload(
+        ctx,
         "ResourceManager",
-    )?;
-    let Some(payload) = payload else {
-        return Ok(None);
-    };
-    // SAFETY: the manager object is alive for this call, so its native payload is too.
-    let Some(instance) = (unsafe { inst_mut::<ResourceInst>(payload.as_ptr()) }) else {
-        return Ok(None);
-    };
-    instance.load_module(ctx, path)
+        manager,
+        |instance: &mut ResourceInst| instance.load_module(ctx, path),
+    ) {
+        Ok(result) => result,
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Drop a bound manager's cache and its engine snapshot registry entries.
 fn clear_manager_cache(ctx: &CompatCtx, manager: usize) {
-    // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `clear_manager_cache`.
-    let engine = unsafe { ctx.engine() };
-    let payload = match engine.native_instance_payload(
-        tjs::Tjs2ValueId::from_raw(manager as *mut std::ffi::c_void),
+    match super::adaptors::with_instance_payload(
+        ctx,
         "ResourceManager",
+        manager,
+        |instance: &mut ResourceInst| {
+            instance.clear_cache(ctx);
+        },
     ) {
-        Ok(payload) => payload,
-        Err(error) => {
-            log::warn!("motion_player: resource manager lookup failed: {error}");
-            return;
-        }
-    };
-    let Some(payload) = payload else {
-        return;
-    };
-    // SAFETY: the manager object is alive for this call, so its native payload is too.
-    let Some(instance) = (unsafe { inst_mut::<ResourceInst>(payload.as_ptr()) }) else {
-        return;
-    };
-    instance.clear_cache(ctx);
+        Ok(()) => {}
+        Err(error) => log::warn!("motion_player: resource manager lookup failed: {error}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-extern "C" fn player_create(_engine: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
-    Box::into_raw(Box::new(PlayerInst::default())) as *mut std::ffi::c_void
-}
-
-extern "C" fn player_destroy(_engine: *mut std::ffi::c_void, instance: *mut std::ffi::c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `player_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut PlayerInst) });
-}
-
-extern "C" fn player_ctor(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    let ctx = res.ctx();
-    let passed = arguments.first().filter(|value| value.ty == VAL_OBJECT);
-    let mut manager = None;
-    if let Some(value) = passed {
-        // SAFETY: the argument is a live object for the duration of the call.
-        match unsafe { ctx.engine() }.retain_object_arg(value) {
-            Ok(retained) => manager = Some(StoredValue::Object(retained)),
-            Err(error) => return report_error(out_error, &format!("Player: {error}")),
+/// The construction of a `Player`.
+///
+/// An object argument is the resource manager the player uses; without one the
+/// class makes a default manager.
+fn player_ctor(
+    engine: *mut c_void,
+    payload: &mut PlayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+    let ctx = binding.ctx();
+    let manager = match arguments.first() {
+        Some(value @ Variant::Object(_)) => {
+            let host = binding.engine();
+            // SAFETY: the caller resolved the context from the installed binding.
+            let services = unsafe { ctx.services() };
+            Some(StoredValue::Object(super::adaptors::retained_argument(
+                host, services, value, "Player",
+            )?))
         }
-    }
-    inst.resource_manager = match manager {
+        _ => None,
+    };
+    payload.resource_manager = match manager {
         Some(manager) => manager,
         None => match eval_object(&ctx, "new Motion.ResourceManager(null, 1024)") {
             Ok(manager) => StoredValue::Object(manager),
             Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!("Player: cannot create the default resource manager: {error}"),
-                );
+                return Err(engine_error(format!(
+                    "Player: cannot create the default resource manager: {error}"
+                )));
             }
         },
     };
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
-
-// ---------------------------------------------------------------------------
-// Raw callbacks (need objthis)
-// ---------------------------------------------------------------------------
 
 extern "C" fn player_set_variable_raw(
     engine: *mut std::ffi::c_void,
@@ -3822,92 +3847,14 @@ extern "C" fn player_play_raw(
     }
 }
 
-/// Advance the player by `progress`'s optional `dt` argument and return the
-/// playback ratio.
-fn step_progress(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> Result<f64, std::os::raw::c_int> {
-    let Some(res) = resolve(engine) else {
-        return Err(report_error(out_error, super::helpers::NO_BINDING));
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return Err(report_error(out_error, "Player: null instance"));
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    let dt = arguments
-        .first()
-        .map(|value| match value.ty {
-            tjs::VAL_REAL => value.real,
-            tjs::VAL_INTEGER => value.integer as f64,
-            _ => value_as_i64(value) as f64,
-        })
-        .unwrap_or(0.0);
-    // The receiver of the action and sync callbacks is the script object the
-    // call was made on. The VM hands it over as a raw object pointer, which
-    // is retained for the duration of the call so the dispatch can address
-    // it by its retained id.
-    let receiver = res.engine().retain_object_detached(objthis).ok();
-    let target = receiver
-        .as_ref()
-        .map(DetachedValue::raw_id)
-        .unwrap_or(tjs::Tjs2ValueId::null());
-    inst.progress(dt, &res.ctx(), target);
-    Ok(inst.progress_ratio())
-}
-
-extern "C" fn player_progress_raw(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    // `Player.progress` reports the playback position after the step.
-    match step_progress(engine, instance, argc, argv, out_error, objthis) {
-        Ok(ratio) => {
-            set_real(out, ratio);
-            0
-        }
-        Err(code) => code,
-    }
-}
-
-extern "C" fn player_emote_progress_raw(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    // The emote player discards the result of `progress(dt)`.
-    match step_progress(engine, instance, argc, argv, out_error, objthis) {
-        Ok(_) => {
-            set_void(out);
-            0
-        }
-        Err(code) => code,
-    }
-}
-
 extern "C" fn player_is_playing_raw(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
+    engine: *mut c_void,
+    instance: *mut c_void,
     _argc: std::os::raw::c_int,
     _argv: *const Value,
     out: *mut Value,
     out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
+    _objthis: *mut c_void,
 ) -> std::os::raw::c_int {
     let Some(_res) = resolve(engine) else {
         return report_error(out_error, super::helpers::NO_BINDING);
@@ -3921,13 +3868,13 @@ extern "C" fn player_is_playing_raw(
 }
 
 extern "C" fn player_stop_raw(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
+    engine: *mut c_void,
+    instance: *mut c_void,
     _argc: std::os::raw::c_int,
     _argv: *const Value,
     out: *mut Value,
     out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
+    _objthis: *mut c_void,
 ) -> std::os::raw::c_int {
     let Some(_res) = resolve(engine) else {
         return report_error(out_error, super::helpers::NO_BINDING);
@@ -3958,56 +3905,57 @@ pub(crate) fn register_named(
     class_name: &'static str,
     emote: bool,
 ) -> Result<(), CompatError> {
-    use tjs::{NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef};
-
-    let mut methods = Vec::new();
-    let mut properties = Vec::new();
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
 
     macro_rules! method {
         ($name:literal, $f:ident) => {
-            methods.push(NativeInstanceMethodDef { name: $name, f: $f })
+            table.push(($name, member_carrier(engine, $f)))
         };
     }
     macro_rules! prop {
-        ($name:literal, $get:expr, $set:expr) => {
-            properties.push(NativeInstancePropertyDef {
-                name: $name,
-                get: $get,
-                set: $set,
-            })
+        ($name:literal, Some($get:ident), Some($set:ident)) => {
+            table.push(($name, property_carrier(engine, $get, Some($set))))
+        };
+        ($name:literal, Some($get:ident), None) => {
+            table.push(($name, property_carrier(engine, $get, None)))
         };
     }
 
-    method!("Player", player_ctor);
+    table.push((
+        "Player",
+        native_seam::instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            player_ctor(engine, payload, arguments)
+        }),
+    ));
     // `EmotePlayer` and `D3DEmotePlayer` declare their own `NCB_CONSTRUCTOR`
     // (`reference/cpp/plugins/motionplayer/main.cpp:299,588`), which ncbind
     // registers under the class name (`ncbind.hpp:1745`). A derived class
     // keeps the inherited `Player` member and gains its own class-name one,
     // so register both.
     if class_name != "Player" {
-        methods.push(NativeInstanceMethodDef {
-            name: class_name,
-            f: player_ctor,
-        });
+        table.push((
+            class_name,
+            native_seam::instance::<PlayerInst>(move |payload, arguments, _objthis| {
+                player_ctor(engine, payload, arguments)
+            }),
+        ));
     }
     method!("random", player_random);
-    method!("initPhysics", player_init_physics);
-    method!("serialize", player_serialize);
-    method!("unserialize", player_unserialize);
-    method!("setRotate", player_set_rotate);
+
     method!("setMirror", player_set_mirror);
     method!("setHairScale", player_set_hair_scale);
     method!("setPartsScale", player_set_parts_scale);
     method!("setBustScale", player_set_bust_scale);
-    method!("setDrawAffineTranslateMatrix", player_set_affine);
-    method!("getCameraOffset", player_get_camera_offset);
+
     method!("setCameraOffset", player_set_camera_offset);
-    method!("modifyRoot", player_modify_root);
+
     method!("debugPrint", player_debug_print);
     method!("unload", player_unload);
     method!("unloadAll", player_unload_all);
     method!("isExistMotion", player_is_exist_motion);
-    method!("findMotion", player_find_motion);
+
     method!("requireLayerId", player_require_layer_id);
     method!("releaseLayerId", player_release_layer_id);
     method!("setClearColor", player_set_clear_color);
@@ -4015,30 +3963,26 @@ pub(crate) fn register_named(
     method!("removeAllTextures", player_remove_all_textures);
     method!("removeAllBg", player_remove_all_bg);
     method!("removeAllCaption", player_remove_all_caption);
-    method!("registerBg", player_register_bg);
-    method!("registerCaption", player_register_caption);
+
     method!("unloadUnusedTextures", player_unload_unused_textures);
     method!("alphaOpAdd", player_alpha_op_add);
-    method!("captureCanvas", player_capture_canvas);
+
     method!("findSource", player_find_source);
     method!("loadSource", player_load_source);
     method!("clearCache", player_clear_cache);
     method!("setSize", player_set_size);
     method!("copyRect", player_copy_rect);
     method!("adjustGamma", player_adjust_gamma);
-    method!("draw", player_draw);
+
     method!("frameProgress", player_frame_progress);
     method!("setFlip", player_set_flip);
     method!("setOpacity", player_set_opacity);
     method!("setVisible", player_set_visible);
     method!("setSlant", player_set_slant);
     method!("setZoom", player_set_zoom);
-    method!("getLayerNames", player_get_layer_names);
+
     method!("releaseSyncWait", player_release_sync_wait);
-    method!("calcViewParam", player_calc_view_param);
-    method!("getLayerMotion", player_get_layer_motion);
-    method!("getLayerGetter", player_get_layer_getter);
-    method!("getLayerGetterList", player_get_layer_getter_list);
+
     method!("skipToSync", player_skip_to_sync);
     method!("setStereovisionCameraPosition", player_set_stereo_camera);
     method!("getVariable", player_get_variable);
@@ -4048,14 +3992,13 @@ pub(crate) fn register_named(
     method!("getVariableFrameLabelAt", player_variable_frame_label_at);
     method!("getVariableFrameValueAt", player_variable_frame_value_at);
     method!("getTimelinePlaying", player_timeline_playing);
-    method!("getVariableRange", player_variable_range);
-    method!("getVariableFrameList", player_variable_frame_list);
+
     method!("countMainTimelines", player_count_main_timelines);
     method!("getMainTimelineLabelAt", player_main_timeline_at);
-    method!("getMainTimelineLabelList", player_main_timeline_list);
+
     method!("countDiffTimelines", player_count_diff_timelines);
     method!("getDiffTimelineLabelAt", player_diff_timeline_at);
-    method!("getDiffTimelineLabelList", player_diff_timeline_list);
+
     method!("getLoopTimeline", player_loop_timeline);
     method!("countPlayingTimelines", player_count_playing);
     method!("getPlayingTimelineLabelAt", player_playing_label_at);
@@ -4065,39 +4008,28 @@ pub(crate) fn register_named(
     method!("stopTimeline", player_stop_timeline);
     method!("setTimelineBlendRatio", player_set_timeline_blend);
     method!("getTimelineBlendRatio", player_get_timeline_blend);
-    method!("fadeInTimeline", player_fade_in_timeline);
-    method!("fadeOutTimeline", player_fade_out_timeline);
-    method!("getPlayingTimelineInfoList", player_timeline_info_list);
+
     method!("isSelectorTarget", player_is_selector_target);
     method!(
         "deactivateSelectorTarget",
         player_deactivate_selector_target
     );
-    method!("getCommandList", player_command_list);
+
     method!("getD3DAvailable", player_get_d3d);
     method!("doAlphaMaskOperation", player_do_alpha_mask);
     method!("onFindMotion", player_on_find_motion);
-    method!("motionList", player_motion_list);
-    method!("emoteEdit", player_emote_edit);
+
     method!("setVariable", player_set_variable_raw);
     method!("play", player_play_raw);
-    // Every class registers `progress(dt)`; only `Player` returns the playback
-    // ratio, the emote classes discard it.
-    if emote {
-        method!("progress", player_emote_progress_raw);
-    } else {
-        method!("progress", player_progress_raw);
-    }
     method!("isPlaying", player_is_playing_raw);
     method!("stop", player_stop_raw);
     if emote {
         method!("create", player_emote_create);
-        method!("load", player_emote_load);
-        method!("clone", player_emote_clone);
+
         method!("show", player_emote_show);
         method!("hide", player_emote_hide);
         method!("assignState", player_emote_assign_state);
-        method!("setRot", player_set_rotate);
+
         method!("getRot", player_emote_get_rot);
         method!("setCoord", player_emote_set_coord);
         method!("setScale", player_emote_set_scale);
@@ -4107,7 +4039,7 @@ pub(crate) fn register_named(
         method!("startWind", player_emote_start_wind);
         method!("stopWind", player_emote_stop_wind);
         method!("setOuterForce", player_emote_set_outer_force);
-        method!("getOuterForce", player_emote_get_outer_force);
+
         method!("skip", player_emote_skip);
         method!("pass", player_emote_pass);
         method!("addPlayCallback", player_emote_add_play_callback);
@@ -4126,13 +4058,9 @@ pub(crate) fn register_named(
         Some(player_get_completion),
         Some(player_set_completion)
     );
-    prop!(
-        "metadata",
-        Some(player_get_metadata),
-        Some(player_set_metadata)
-    );
+
     prop!("chara", Some(player_get_chara), Some(player_set_chara));
-    prop!("motion", Some(player_get_motion), Some(player_set_motion));
+
     prop!(
         "motionKey",
         Some(player_get_motion_key),
@@ -4184,11 +4112,7 @@ pub(crate) fn register_named(
         Some(player_get_selector_enabled),
         Some(player_set_selector_enabled)
     );
-    prop!(
-        "variableKeys",
-        Some(player_get_variable_keys),
-        Some(player_set_variable_keys)
-    );
+
     prop!("allplaying", Some(player_get_allplaying), None);
     prop!(
         "syncWaiting",
@@ -4234,16 +4158,7 @@ pub(crate) fn register_named(
         Some(player_set_independent)
     );
     prop!("zFactor", Some(player_get_z), Some(player_set_z));
-    prop!(
-        "cameraTarget",
-        Some(player_get_camera_target),
-        Some(player_set_camera_target)
-    );
-    prop!(
-        "cameraPosition",
-        Some(player_get_camera_position),
-        Some(player_set_camera_position)
-    );
+
     prop!("cameraFOV", Some(player_get_fov), Some(player_set_fov));
     prop!(
         "cameraAlive",
@@ -4275,11 +4190,7 @@ pub(crate) fn register_named(
         Some(player_get_outside),
         Some(player_set_outside)
     );
-    prop!(
-        "resourceManager",
-        Some(player_get_resource_manager),
-        Some(player_set_resource_manager)
-    );
+
     prop!(
         "stealthChara",
         Some(player_get_stealth_chara),
@@ -4290,12 +4201,7 @@ pub(crate) fn register_named(
         Some(player_get_stealth_motion),
         Some(player_set_stealth_motion)
     );
-    prop!("tags", Some(player_get_tags), Some(player_set_tags));
-    prop!(
-        "project",
-        Some(player_get_project),
-        Some(player_set_project)
-    );
+
     prop!("useD3D", Some(player_get_use_d3d), Some(player_set_use_d3d));
     prop!(
         "meshline",
@@ -4304,7 +4210,6 @@ pub(crate) fn register_named(
     );
     prop!("busy", Some(player_get_busy), None);
     if emote {
-        prop!("module", Some(player_emote_get_module), None);
         prop!(
             "smoothing",
             Some(player_emote_get_smoothing),
@@ -4372,15 +4277,991 @@ pub(crate) fn register_named(
         prop!("playCallback", Some(player_emote_get_play_callback), None);
     }
 
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: class_name,
-        create: player_create,
-        destroy: player_destroy,
-        invalidate: None,
-        methods,
-        properties,
-    })?;
+    // The members that cross the object boundary — an object argument, an
+    // object result, or the receiver of the call — are not served by the
+    // callback carrier; their implementations replace the carrier entry.
+    for (name, function) in special_members(engine, emote) {
+        match table.iter_mut().find(|(existing, _)| *existing == name) {
+            Some(entry) => entry.1 = function,
+            None => table.push((name, function)),
+        }
+    }
+    table.push(("finalize", native_seam::finalizer()));
+    let class = player_class(engine, class_name, table);
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    unsafe { ctx.services() }
+        .state::<MotionStore>()
+        .publish_class(&class);
+    ctx.register_rust_class(class)
+}
+
+// ---------------------------------------------------------------------------
+// The Rust member-table seam
+// ---------------------------------------------------------------------------
+
+/// The carrier for a member body written against the callback ABI.
+///
+/// A callback that takes or answers a script object, or that reads the
+/// receiver of the call, is not served by this carrier; `special_members`
+/// supplies its implementation instead.
+fn member_carrier(engine: *mut c_void, body: tjs::NativeInstanceMethodFn) -> MemberFn {
+    crate::native_util::method::<PlayerInst>(engine, body)
+}
+
+/// The carrier for a property body written against the callback ABI.
+fn property_carrier(
+    engine: *mut c_void,
+    get: tjs::NativeInstancePropertyGetFn,
+    set: Option<tjs::NativeInstancePropertySetFn>,
+) -> MemberFn {
+    let getter = move |payload: &PlayerInst| {
+        // The getter reads the payload only.
+        crate::native_util::get_body(engine, get, payload as *const PlayerInst as *mut c_void)
+    };
+    match set {
+        Some(set) => native_seam::property::<PlayerInst>(
+            getter,
+            Some(move |payload: &mut PlayerInst, value: &Variant| {
+                crate::native_util::set_body(
+                    engine,
+                    set,
+                    payload as *mut PlayerInst as *mut c_void,
+                    value,
+                )
+            }),
+            class_only,
+        ),
+        None => native_seam::property::<PlayerInst>(
+            getter,
+            None::<fn(&mut PlayerInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
+    }
+}
+
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// The script value a member hands back.
+fn returned(host: &tjs::Tjs2Engine, value: RetainedValue) -> Result<Variant, ObjectError> {
+    match value {
+        RetainedValue::Value(TjsValue::Void) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Integer(number)) => Ok(Variant::Integer(number)),
+        RetainedValue::Value(TjsValue::Real(number)) => Ok(Variant::Real(number)),
+        RetainedValue::Value(TjsValue::String(text)) => Ok(Variant::String(TjsString::from(text))),
+        RetainedValue::Value(TjsValue::Octet(bytes)) => Ok(Variant::Octet(
+            tjs::vm::runtime::octet::Octet::from_vec(bytes),
+        )),
+        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => Err(engine_error(
+            "Motion.Player: the member answered an object without a handle",
+        )),
+        RetainedValue::Object(value) => super::adaptors::retained_variant(host, &value),
+    }
+}
+
+/// The text of a script value, with the language's conversion rules.
+fn text_argument(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => String::from_utf16_lossy(text.as_utf16()),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
+    }
+}
+
+/// A script value as a real, with the language's conversion rules.
+fn real_argument(value: &Variant) -> f64 {
+    match value {
+        Variant::Integer(number) => *number as f64,
+        Variant::Real(number) => *number,
+        Variant::String(text) => {
+            crate::natives::system::tjs_string_to_real(&String::from_utf16_lossy(text.as_utf16()))
+        }
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0.0,
+    }
+}
+
+/// A script value as an integer, with the language's conversion rules.
+fn integer_argument(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => crate::natives::system::tjs_string_to_integer(
+            &String::from_utf16_lossy(text.as_utf16()),
+        ),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// Require the named number of arguments.
+fn require(arguments: &[Variant], count: usize, method: &str) -> Result<(), ObjectError> {
+    if arguments.len() < count {
+        return Err(engine_error(format!("{method}: bad parameter count")));
+    }
     Ok(())
+}
+
+/// The method body of `setRotate` (and the emote shell's `setRot`).
+///
+/// The two classes register different arities: the plain player requires all
+/// three arguments, the emote shell only the rotation itself.
+fn set_rotate(
+    engine: *mut c_void,
+    payload: &mut PlayerInst,
+    arguments: &[Variant],
+    emote: bool,
+) -> Result<Variant, ObjectError> {
+    require(arguments, if emote { 1 } else { 3 }, "setRotate")?;
+    let rotate = real_argument(&arguments[0]);
+    let transition = arguments.get(1).map(real_argument).unwrap_or(0.0);
+    let ease = arguments.get(2).map(real_argument).unwrap_or(0.0);
+    payload
+        .rotate
+        .transition_to(rotate as f32, transition as f32, ease_weight(ease));
+    // The rotation is part of the evaluated pose, so the layer tree is stale.
+    payload.layers_dirty = true;
+    if emote {
+        payload.modified = true;
+    }
+    let _ = engine;
+    Ok(Variant::Void)
+}
+
+/// The method body of `fadeInTimeline` and `fadeOutTimeline`.
+///
+/// A zero-duration fade in the emote shell folds into `playTimeline` /
+/// `stopTimeline`.
+fn fade_timeline(
+    payload: &mut PlayerInst,
+    arguments: &[Variant],
+    emote: bool,
+    fade_in: bool,
+) -> Result<Variant, ObjectError> {
+    let method = if fade_in {
+        "fadeInTimeline"
+    } else {
+        "fadeOutTimeline"
+    };
+    require(arguments, 3, method)?;
+    let label = text_argument(&arguments[0]);
+    let duration = real_argument(&arguments[1]);
+    let flags = integer_argument(&arguments[2]) as i32;
+    if emote && duration <= 0.0 {
+        payload.modified = true;
+        if fade_in {
+            if payload.snapshot.is_some() {
+                payload.play_timeline(&label, flags);
+            }
+        } else {
+            payload.stop_timeline(&label);
+        }
+        return Ok(Variant::Void);
+    }
+    if fade_in {
+        let already_playing = payload.playing_timelines.iter().any(|item| item == &label);
+        if !already_playing {
+            if payload.snapshot.is_some() {
+                payload.play_timeline(&label, 3);
+            }
+            if let Some(state) = payload.timelines.get_mut(&label) {
+                state.blend.set(0.0);
+            }
+        }
+        if let Some(state) = payload.timelines.get_mut(&label) {
+            state
+                .blend
+                .transition_to(1.0, duration.max(0.0) as f32, 1.0);
+            state.blend_auto_stop = false;
+        }
+    } else if let Some(state) = payload.timelines.get_mut(&label) {
+        state
+            .blend
+            .transition_to(0.0, duration.max(0.0) as f32, 1.0);
+        state.blend_auto_stop = true;
+    }
+    if emote {
+        payload.modified = true;
+    }
+    Ok(Variant::Void)
+}
+
+/// The property setter of `motion`.
+///
+/// A same-key assignment is a no-op. The emote shell only stores the label;
+/// the plain player builds `{chara, motion}`, calls the receiver's
+/// `onFindMotion` through the object (so a script override wins) and reads the
+/// returned object back before binding the key.
+fn set_motion(
+    ctx: &CompatCtx,
+    payload: &mut PlayerInst,
+    value: &Variant,
+    receiver: Option<&dyn Dispatch>,
+    emote: bool,
+) -> Result<Variant, ObjectError> {
+    let motion = text_argument(value);
+    if payload.motion_key == motion {
+        return Ok(Variant::Void);
+    }
+    if emote {
+        payload.motion_key = motion;
+        payload.modified = true;
+        return Ok(Variant::Void);
+    }
+    let mut motion_value = motion;
+    if let Some(receiver) = receiver {
+        // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+        let host = unsafe { ctx.engine() };
+        if let Ok(dictionary) = find_motion_dict(ctx, &payload.chara, &motion_value)
+            && let Ok(argument) = super::adaptors::retained_variant(host, &dictionary)
+        {
+            let name = TjsString::from("onFindMotion");
+            if let Ok(Variant::Object(closure)) =
+                receiver.func_call(&name, Some(&[argument]), Some(receiver))
+                && let Some(object) = closure.object()
+            {
+                for (member, is_chara) in [("chara", true), ("motion", false)] {
+                    let key = TjsString::from(member);
+                    let Ok(read) = object.prop_get(&key, MemberFlags::NONE, Some(object.as_ref()))
+                    else {
+                        continue;
+                    };
+                    let text = match read {
+                        Variant::String(text) => Some(String::from_utf16_lossy(text.as_utf16())),
+                        Variant::Integer(number) => Some(number.to_string()),
+                        Variant::Real(number) => Some(number.to_string()),
+                        Variant::Void | Variant::Octet(_) | Variant::Object(_) => None,
+                    };
+                    if let Some(text) = text {
+                        if is_chara {
+                            payload.chara = text;
+                        } else {
+                            motion_value = text;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    payload
+        .bind_motion_key(&motion_value, ctx)
+        .map_err(engine_error)?;
+    Ok(Variant::Void)
+}
+
+/// One `Player` property that holds any script value.
+fn stored_property(
+    engine: *mut c_void,
+    get: fn(&PlayerInst) -> &StoredValue,
+    set: fn(&mut PlayerInst) -> &mut StoredValue,
+) -> MemberFn {
+    native_seam::property::<PlayerInst>(
+        move |payload| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            get(payload)
+                .to_variant(&binding.ctx())
+                .map_err(engine_error)
+        },
+        Some(move |payload: &mut PlayerInst, value: &Variant| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            *set(payload) =
+                StoredValue::from_variant(value, &binding.ctx()).map_err(engine_error)?;
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
+}
+
+/// The members the callback carrier cannot serve.
+fn special_members(engine: *mut c_void, emote: bool) -> Vec<(&'static str, MemberFn)> {
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+
+    table.push((
+        "metadata",
+        stored_property(
+            engine,
+            |payload| &payload.metadata,
+            |payload| &mut payload.metadata,
+        ),
+    ));
+    table.push((
+        "variableKeys",
+        stored_property(
+            engine,
+            |payload| &payload.variable_keys,
+            |payload| &mut payload.variable_keys,
+        ),
+    ));
+    table.push((
+        "cameraTarget",
+        stored_property(
+            engine,
+            |payload| &payload.camera_target,
+            |payload| &mut payload.camera_target,
+        ),
+    ));
+    table.push((
+        "cameraPosition",
+        stored_property(
+            engine,
+            |payload| &payload.camera_position,
+            |payload| &mut payload.camera_position,
+        ),
+    ));
+    table.push((
+        "resourceManager",
+        stored_property(
+            engine,
+            |payload| &payload.resource_manager,
+            |payload| &mut payload.resource_manager,
+        ),
+    ));
+    table.push((
+        "tags",
+        stored_property(engine, |payload| &payload.tags, |payload| &mut payload.tags),
+    ));
+    table.push((
+        "project",
+        stored_property(
+            engine,
+            |payload| &payload.project,
+            |payload| &mut payload.project,
+        ),
+    ));
+    table.push((
+        "motion",
+        native_seam::property_with_receiver::<PlayerInst>(
+            |payload, _receiver| Ok(Variant::String(TjsString::from(payload.motion_key.clone()))),
+            Some(
+                move |payload: &mut PlayerInst,
+                      value: &Variant,
+                      receiver: Option<&dyn Dispatch>| {
+                    let binding =
+                        resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                    set_motion(&binding.ctx(), payload, value, receiver, emote)
+                },
+            ),
+            class_only,
+        ),
+    ));
+    table.push((
+        "setRotate",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            set_rotate(engine, payload, arguments, emote)
+        }),
+    ));
+    table.push((
+        "initPhysics",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "initPhysics")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            payload.metadata =
+                StoredValue::from_variant(&arguments[0], &binding.ctx()).map_err(engine_error)?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "serialize",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let value = payload.serialize(&binding.ctx()).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "unserialize",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "unserialize")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let stored =
+                StoredValue::from_variant(&arguments[0], &binding.ctx()).map_err(engine_error)?;
+            payload
+                .unserialize(&binding.ctx(), &stored)
+                .map_err(engine_error)?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "setDrawAffineTranslateMatrix",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            if arguments.len() >= 6 {
+                for (index, slot) in payload.affine.iter_mut().enumerate() {
+                    if matches!(arguments[index], Variant::Void) {
+                        return Err(engine_error(
+                            "setDrawAffineTranslateMatrix: invalid parameter",
+                        ));
+                    }
+                    *slot = real_argument(&arguments[index]);
+                }
+                return Ok(Variant::Void);
+            }
+            if arguments.len() == 1
+                && let Variant::Object(_) = &arguments[0]
+            {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                let host = binding.engine();
+                // SAFETY: the caller resolved the context from the installed binding.
+                let services = unsafe { ctx.services() };
+                let object = super::adaptors::retained_argument(
+                    host,
+                    services,
+                    &arguments[0],
+                    "setDrawAffineTranslateMatrix",
+                )?;
+                let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                for (slot, name) in matrix
+                    .iter_mut()
+                    .zip(["m11", "m21", "m12", "m22", "m14", "m24"])
+                {
+                    if let Ok(value) = host.member(object.raw_id(), name)
+                        && !matches!(value, TjsValue::Void)
+                    {
+                        *slot = tjs_value_as_f64(&value);
+                    }
+                }
+                payload.affine = matrix;
+                return Ok(Variant::Void);
+            }
+            Err(engine_error(
+                "setDrawAffineTranslateMatrix: bad parameter count",
+            ))
+        }),
+    ));
+    table.push((
+        "getCameraOffset",
+        native_seam::refused_instance::<PlayerInst>(move |_payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let value = number_pair(&binding.ctx(), 0.0, 0.0).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "modifyRoot",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "modifyRoot")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            payload.metadata =
+                StoredValue::from_variant(&arguments[0], &binding.ctx()).map_err(engine_error)?;
+            payload.ensure_root_offsets();
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "registerBg",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "registerBg")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            payload.backgrounds.push(
+                StoredValue::from_variant(&arguments[0], &binding.ctx()).map_err(engine_error)?,
+            );
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "registerCaption",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "registerCaption")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            payload.captions.push(
+                StoredValue::from_variant(&arguments[0], &binding.ctx()).map_err(engine_error)?,
+            );
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "draw",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "draw")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            let target = StoredValue::from_variant(&arguments[0], &ctx).map_err(engine_error)?;
+            payload.modified = true;
+            payload.draw(&ctx, &target).map_err(engine_error)?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "findMotion",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "findMotion")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            let name = text_argument(&arguments[0]);
+            let Some(resolved) = payload.resolve_motion(&name, &ctx) else {
+                return Ok(Variant::Void);
+            };
+            payload.motion_key = name;
+            payload
+                .activate_motion(&resolved, &ctx)
+                .map_err(engine_error)?;
+            let value = payload
+                .motion_module(&resolved, &ctx)
+                .map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "captureCanvas",
+        native_seam::refused_instance::<PlayerInst>(|_payload, _arguments, _objthis| {
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "getLayerNames",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let names = payload.layer_labels();
+            let value = string_list(&binding.ctx(), &names).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "calcViewParam",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            let host = binding.engine();
+            let object = new_dictionary(&ctx).map_err(engine_error)?;
+            for (name, value) in [
+                ("x", TjsValue::Real(payload.root_x)),
+                ("y", TjsValue::Real(payload.root_y)),
+                ("zoom", TjsValue::Real(payload.zoom)),
+                ("flip", TjsValue::Integer(i64::from(payload.flip))),
+            ] {
+                host.set_member(object.raw_id(), name, &value)
+                    .map_err(|error| engine_error(format!("calcViewParam: {error}")))?;
+            }
+            returned(host, RetainedValue::Object(object))
+        }),
+    ));
+    table.push((
+        "getLayerMotion",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "getLayerMotion")?;
+            let name = text_argument(&arguments[0]);
+            Ok(
+                match payload
+                    .nodes
+                    .iter()
+                    .find(|node| node.own && node.label == name)
+                {
+                    Some(node) => Variant::Integer(i64::from(node.node_type)),
+                    None => Variant::Void,
+                },
+            )
+        }),
+    ));
+    table.push((
+        "getLayerGetter",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "getLayerGetter")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            let name = text_argument(&arguments[0]);
+            let Some(node) = payload.layer_node(&name).cloned() else {
+                return Ok(Variant::Void);
+            };
+            let getter = payload
+                .layer_getter_object(&ctx, &node)
+                .map_err(engine_error)?;
+            returned(binding.engine(), RetainedValue::Object(getter))
+        }),
+    ));
+    table.push((
+        "getLayerGetterList",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            let host = binding.engine();
+            let array = new_array(&ctx).map_err(engine_error)?;
+            let nodes: Vec<MotionNode> = payload
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(index, node)| *index != 0 && node.own)
+                .map(|(_, node)| node.clone())
+                .collect();
+            for (index, node) in nodes.iter().enumerate() {
+                let getter = payload
+                    .layer_getter_object(&ctx, node)
+                    .map_err(engine_error)?;
+                let id = getter.raw_id().as_ptr() as usize as u64;
+                host.set_member(array.raw_id(), &index.to_string(), &TjsValue::Retained(id))
+                    .map_err(|error| engine_error(format!("getLayerGetterList: {error}")))?;
+                drop(getter);
+            }
+            returned(host, RetainedValue::Object(array))
+        }),
+    ));
+    table.push((
+        "getVariableRange",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "getVariableRange")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+            let label = text_argument(&arguments[0]);
+            match payload
+                .snapshot()
+                .and_then(|snapshot| snapshot.variable_ranges.get(&label))
+            {
+                Some((min, max)) => {
+                    let value = number_pair(&ctx, *min, *max).map_err(engine_error)?;
+                    returned(binding.engine(), value)
+                }
+                None => Ok(Variant::Void),
+            }
+        }),
+    ));
+    table.push((
+        "getVariableFrameList",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "getVariableFrameList")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+            let label = text_argument(&arguments[0]);
+            let frames = payload
+                .snapshot()
+                .and_then(|snapshot| snapshot.variable_frames.get(&label))
+                .cloned()
+                .unwrap_or_default();
+            let array = new_array(&ctx).map_err(engine_error)?;
+            for (index, frame) in frames.iter().enumerate() {
+                let entry = new_dictionary(&ctx).map_err(engine_error)?;
+                for (name, value) in [
+                    ("label", TjsValue::String(frame.label.clone())),
+                    ("frame", TjsValue::Real(frame.value)),
+                    ("value", TjsValue::Real(frame.value)),
+                ] {
+                    binding
+                        .engine()
+                        .set_member(entry.raw_id(), name, &value)
+                        .map_err(|error| engine_error(format!("getVariableFrameList: {error}")))?;
+                }
+                let id = entry.raw_id().as_ptr() as usize as u64;
+                binding
+                    .engine()
+                    .set_member(array.raw_id(), &index.to_string(), &TjsValue::Retained(id))
+                    .map_err(|error| engine_error(format!("getVariableFrameList: {error}")))?;
+                drop(entry);
+            }
+            returned(binding.engine(), RetainedValue::Object(array))
+        }),
+    ));
+    table.push((
+        "getMainTimelineLabelList",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+            let labels = payload
+                .snapshot()
+                .map(|snapshot| snapshot.main_timelines.clone())
+                .unwrap_or_default();
+            let value = string_list(&ctx, &labels).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "getDiffTimelineLabelList",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+            let labels = payload
+                .snapshot()
+                .map(|snapshot| snapshot.diff_timelines.clone())
+                .unwrap_or_default();
+            let value = string_list(&ctx, &labels).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "getPlayingTimelineInfoList",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+            let value = payload.build_info_list(&ctx).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "getCommandList",
+        native_seam::refused_instance::<PlayerInst>(move |_payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let value = string_list(&binding.ctx(), &[]).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "motionList",
+        native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+            let labels = payload
+                .snapshot()
+                .map(|snapshot| {
+                    snapshot
+                        .clips
+                        .iter()
+                        .map(|clip| clip.label.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let value = string_list(&ctx, &labels).map_err(engine_error)?;
+            returned(binding.engine(), value)
+        }),
+    ));
+    table.push((
+        "emoteEdit",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            require(arguments, 1, "emoteEdit")?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            payload.metadata =
+                StoredValue::from_variant(&arguments[0], &binding.ctx()).map_err(engine_error)?;
+            Ok(Variant::Void)
+        }),
+    ));
+    table.push((
+        "progress",
+        native_seam::instance::<PlayerInst>(move |payload, arguments, objthis| {
+            let dt = match arguments.first() {
+                Some(Variant::Real(value)) => *value,
+                Some(Variant::Integer(value)) => *value as f64,
+                Some(Variant::String(text)) => crate::natives::system::tjs_string_to_integer(
+                    &String::from_utf16_lossy(text.as_utf16()),
+                ) as f64,
+                Some(Variant::Void | Variant::Octet(_) | Variant::Object(_)) | None => 0.0,
+            };
+            payload.progress_on(dt, objthis);
+            // The plain player reports the playback position after the step;
+            // the emote classes discard it.
+            Ok(if emote {
+                Variant::Void
+            } else {
+                Variant::Real(payload.progress_ratio())
+            })
+        }),
+    ));
+
+    table.push((
+        "fadeInTimeline",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            fade_timeline(payload, arguments, emote, true)
+        }),
+    ));
+    table.push((
+        "fadeOutTimeline",
+        native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+            fade_timeline(payload, arguments, emote, false)
+        }),
+    ));
+
+    if emote {
+        table.push((
+            "setRot",
+            native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+                set_rotate(engine, payload, arguments, true)
+            }),
+        ));
+        table.push((
+            "load",
+            native_seam::refused_instance::<PlayerInst>(move |payload, arguments, _objthis| {
+                require(arguments, 1, "load")?;
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                payload.module =
+                    StoredValue::from_variant(&arguments[0], &ctx).map_err(engine_error)?;
+                if let Some(id) = module_snapshot_id(&ctx, &payload.module)
+                    && let Some(resolved) = payload.resolved_from_store(&ctx, id)
+                {
+                    payload
+                        .load_from_snapshot(&resolved, &ctx)
+                        .map_err(engine_error)?;
+                }
+                payload.modified = true;
+                Ok(Variant::Void)
+            }),
+        ));
+        table.push((
+            "clone",
+            native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                let host = binding.engine();
+                let cloned = eval_object(&ctx, "new EmotePlayer(null)").map_err(engine_error)?;
+                let source = cloned.raw_id();
+                let state = payload.serialize(&ctx).map_err(engine_error)?;
+                if let RetainedValue::Object(state) = state {
+                    let id = state.raw_id().as_ptr() as usize as u64;
+                    // Ownership of the retained id moves into the call argument.
+                    std::mem::forget(state);
+                    host.call_member(source, "unserialize", &[TjsValue::Retained(id)])
+                        .map_err(|error| engine_error(format!("clone: {error}")))?;
+                }
+                let scalars: [(&str, TjsValue); 16] = [
+                    ("motionKey", TjsValue::String(payload.motion_key.clone())),
+                    ("motion", TjsValue::String(payload.motion_key.clone())),
+                    ("useD3D", TjsValue::Integer(i64::from(payload.use_d3d))),
+                    ("smoothing", TjsValue::Integer(i64::from(payload.smoothing))),
+                    (
+                        "meshDivisionRatio",
+                        TjsValue::Real(payload.mesh_division_ratio),
+                    ),
+                    ("queing", TjsValue::Integer(i64::from(payload.queing))),
+                    ("hairScale", TjsValue::Real(payload.hair_scale)),
+                    ("partsScale", TjsValue::Real(payload.parts_scale)),
+                    ("bustScale", TjsValue::Real(payload.bust_scale)),
+                    ("bodyScale", TjsValue::Real(payload.body_scale)),
+                    ("visible", TjsValue::Integer(i64::from(payload.visible))),
+                    (
+                        "drawvisible",
+                        TjsValue::Integer(i64::from(payload.draw_visible)),
+                    ),
+                    ("drawOpacity", TjsValue::Real(payload.draw_opacity)),
+                    ("opengl", TjsValue::Integer(i64::from(payload.opengl))),
+                    (
+                        "playCallback",
+                        TjsValue::Integer(i64::from(payload.play_callback)),
+                    ),
+                    ("modified", TjsValue::Integer(i64::from(payload.modified))),
+                ];
+                for (name, value) in scalars {
+                    host.set_member(source, name, &value)
+                        .map_err(|error| engine_error(format!("clone: {error}")))?;
+                }
+                match payload.module.to_retained(&ctx).map_err(engine_error)? {
+                    RetainedValue::Object(module) => {
+                        let id = module.raw_id().as_ptr() as usize as u64;
+                        std::mem::forget(module);
+                        host.call_member(source, "load", &[TjsValue::Retained(id)])
+                            .map_err(|error| engine_error(format!("clone: {error}")))?;
+                    }
+                    RetainedValue::Value(value) => {
+                        host.call_member(source, "load", &[value])
+                            .map_err(|error| engine_error(format!("clone: {error}")))?;
+                    }
+                }
+                returned(host, RetainedValue::Object(cloned))
+            }),
+        ));
+        table.push((
+            "getOuterForce",
+            native_seam::refused_instance::<PlayerInst>(move |payload, _arguments, _objthis| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                let host = binding.engine();
+                let object = new_dictionary(&ctx).map_err(engine_error)?;
+                for (name, value) in [
+                    ("x", TjsValue::Real(payload.outer_force.x)),
+                    ("y", TjsValue::Real(payload.outer_force.y)),
+                ] {
+                    host.set_member(object.raw_id(), name, &value)
+                        .map_err(|error| engine_error(format!("getOuterForce: {error}")))?;
+                }
+                returned(host, RetainedValue::Object(object))
+            }),
+        ));
+        table.push((
+            "module",
+            native_seam::property::<PlayerInst>(
+                move |payload| {
+                    let binding =
+                        resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                    payload
+                        .module
+                        .to_variant(&binding.ctx())
+                        .map_err(engine_error)
+                },
+                None::<fn(&mut PlayerInst, &Variant) -> Result<Variant, ObjectError>>,
+                class_only,
+            ),
+        ));
+    }
+    table
+}
+
+/// The class this module publishes, with its one Rust member table.
+fn player_class(
+    engine: *mut c_void,
+    class_name: &'static str,
+    table: Vec<(&'static str, MemberFn)>,
+) -> Rc<NativeClass> {
+    let construct: Option<Rc<tjs::native_seam::ConstructorFn>> =
+        Some(Rc::new(move |class, arguments| {
+            let instance =
+                native_seam::NativeInstance::new(class, class_name, PlayerInst::default());
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            install_player_constructor(class, &receiver, engine)?;
+            let cell = instance
+                .payload()
+                .downcast_ref::<std::cell::RefCell<PlayerInst>>()
+                .ok_or(ObjectError::InvalidObject)?;
+            let mut payload = cell
+                .try_borrow_mut()
+                .map_err(|_| ObjectError::InvalidObject)?;
+            player_ctor(engine, &mut payload, arguments)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        }));
+    let class = NativeClass::new(class_name, Rc::new(()), table, construct);
+    class.set_base_constructor(move |class, receiver| {
+        let instance = native_seam::NativeInstance::new(class, class_name, PlayerInst::default());
+        let native: Rc<dyn tjs::native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        install_player_constructor(class, receiver, engine)?;
+        Ok(Some(instance))
+    });
+    class
+}
+
+/// Install the class-named constructor of a player class.
+fn install_player_constructor(
+    class: &Rc<NativeClass>,
+    receiver: &Rc<dyn Dispatch>,
+    engine: *mut c_void,
+) -> Result<(), ObjectError> {
+    class.install_named_constructor(receiver, move |arguments, instance| {
+        let cell = instance
+            .payload()
+            .downcast_ref::<std::cell::RefCell<PlayerInst>>()
+            .ok_or(ObjectError::InvalidObject)?;
+        let mut payload = cell
+            .try_borrow_mut()
+            .map_err(|_| ObjectError::InvalidObject)?;
+        player_ctor(engine, &mut payload, arguments)
+    })
 }
 
 include!("player_members.rs");

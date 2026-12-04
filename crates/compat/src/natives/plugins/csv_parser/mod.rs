@@ -1,72 +1,90 @@
-//! `CSVParser` native class — the `csvParser.dll` plugin surface.
+//! The `CSVParser` plugin class.
 //!
-//! Behavioral reference: `reference/cpp/plugins/csvParser.cpp`. The plugin
-//! parses CSV text (a string or a storage file) into rows of field strings and
-//! either returns them one at a time (`getNextLine`) or drives a caller-supplied
-//! `target.doLine(fields, lineNo)` callback (`parse` / `parseStorage`).
+//! The class parses CSV text — an in-memory string or a storage file — into
+//! rows of field strings. A row is handed back one at a time through
+//! `getNextLine`, or passed to a `target.doLine(fields, lineNo)` callback by
+//! `parse` and `parseStorage`.
 //!
-//! This is a faithful port of the reference state machine, not a simplified
-//! CSV splitter. The `csv` crate is deliberately *not* used: `split`
-//! deviates from RFC 4180 in observable ways — after a closing quote it
-//! copies the remainder up to the next separator into the field, an
-//! unterminated quote continues on the next physical line joined with the
-//! configured `newline` string, and the line buffer persists across calls —
-//! none of which its RFC-conforming reader models:
+//! The field split has a few observable rules that a conventional CSV reader
+//! does not follow. A closing quote is followed by the rest of the field up to
+//! the next separator. A quoted field that runs past the end of a physical
+//! line continues on the next one, joined with the configured `newline`. An
+//! empty physical line is still a row, and carries an empty field array.
 //!
-//! * [`IFileStr`] is the reference `IFileStr` character-source cursor
-//!   (`getc`/`ungetc`/`eof`/`endOfLine`/`addNextLine`). `addNextLine`
-//!   **appends** the next physical line to the caller's buffer, which is how
-//!   a quoted field may span lines.
-//! * [`CsvParserInst::split`] mirrors `NI_CSVParser::split` exactly, including
-//!   the `""` escape, the closing-quote remainder copy and the multi-line
-//!   continuation joined with the configured `newline`.
-//!
-//! Every piece of state (the parse cursor, separator, newline, line number and
-//! the constructor `target`) lives in the per-instance payload; there are no
-//! process globals. The class is registered on the VM global object, so a game
-//! `startup.tjs` doing `new CSVParser()` works.
+//! The parsing state — the character cursor, separator, newline, line number
+//! and constructor target — belongs to each object. The class and every
+//! instance read their members from one Rust member table.
+
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    Tjs2Engine, Tjs2ValueId, TjsValue, VAL_OBJECT, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, DropHook, MemberFn, NativeInstance};
+use tjs::vm::runtime::bridge::CHandle;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Closure;
+use tjs::{DetachedValue, NativeClass, Tjs2Engine, Tjs2ValueId, TjsValue, Variant};
 
-use super::super::system::{resolve, try_value_as_i64, value_as_i64};
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
+use super::super::system::{resolve, tjs_string_to_integer};
+use crate::native_util::services;
 use crate::natives::construct;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
 // ---------------------------------------------------------------------------
-// Reference-strict variant conversions
+// Conversions
 // ---------------------------------------------------------------------------
 
-/// Reference `tTJSVariant::AsStringNoAddRef` (`core/tjs2/tjsVariant.h:777-789`):
-/// a string passes through, `void` converts to no string (`nullptr`, which
-/// the reference callers treat as an empty source), and every other type
-/// raises `TJSThrowVariantConvertError`.
-fn strict_string(value: &Value) -> Result<String, String> {
-    match value.ty {
-        VAL_STRING | VAL_VOID => Ok(value_as_string(value)),
-        _ => Err(format!(
-            "cannot convert a type-{ty} value to a string",
-            ty = value.ty
-        )),
+/// A native failure with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+/// Read a text argument: only a text and the empty value are texts here.
+fn strict_string(value: &Variant, member: &str) -> Result<String, ObjectError> {
+    match value {
+        Variant::String(text) => Ok(text.to_string()),
+        Variant::Void => Ok(String::new()),
+        other => Err(engine_error(format!(
+            "CSVParser.{member}: cannot convert a {} value to a string",
+            other.type_name()
+        ))),
+    }
+}
+
+/// The loose text form used for the constructor's `newline` argument.
+fn loose_string(value: Option<&Variant>) -> String {
+    match value {
+        Some(Variant::String(text)) => text.to_string(),
+        Some(Variant::Integer(number)) => number.to_string(),
+        Some(Variant::Real(number)) => number.to_string(),
+        Some(Variant::Void | Variant::Octet(_) | Variant::Object(_)) | None => String::new(),
+    }
+}
+
+/// Read an argument as an integer, refusing the kinds the conversion has no
+/// integer form for.
+fn strict_integer(value: &Variant) -> Result<i64, String> {
+    match value {
+        Variant::Integer(number) => Ok(*number),
+        Variant::Real(_) => value.to_integer().map_err(|error| error.to_string()),
+        Variant::String(text) => Ok(tjs_string_to_integer(&text.to_string())),
+        Variant::Void => Ok(0),
+        Variant::Octet(_) => Err("value is an octet, not an integer".to_string()),
+        Variant::Object(closure) if closure.is_null() => {
+            Err("value is null, not an integer".to_string())
+        }
+        Variant::Object(_) => Err("value is an object, not an integer".to_string()),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Character source (reference `IFileStr`)
+// Character source
 // ---------------------------------------------------------------------------
 
-/// The reference `IFileStr`: a character cursor over decoded text.
-///
-/// The reference operates on UTF-16 code units (`ttstr`); this port keeps
-/// Unicode scalar values, which is equivalent for every BMP character and for
-/// the separators/newlines CSV data uses.
+/// A character cursor over decoded text.
 struct IFileStr {
     chars: Vec<char>,
     pos: usize,
@@ -80,7 +98,7 @@ impl IFileStr {
         }
     }
 
-    /// Reference `getc`: the next character, or `None` at end of input.
+    /// The next character, or none at the end of the input.
     fn getc(&mut self) -> Option<char> {
         let c = self.chars.get(self.pos).copied();
         if c.is_some() {
@@ -89,20 +107,19 @@ impl IFileStr {
         c
     }
 
-    /// Reference `ungetc`: step back one character (never before the start).
+    /// Step back one character, never before the start.
     fn ungetc(&mut self) {
         if self.pos > 0 {
             self.pos -= 1;
         }
     }
 
-    /// Reference `eof`.
     fn eof(&self) -> bool {
         self.pos >= self.chars.len()
     }
 
-    /// Reference `endOfLine`: consume one line terminator, treating `\r\n` as
-    /// a unit. A lone `\r` that is not followed by `\n` is pushed back.
+    /// Consume one line terminator, treating `\r\n` as one unit. A lone `\r`
+    /// that is not followed by `\n` is pushed back.
     fn end_of_line(&mut self, c: char) -> bool {
         let eol = c == '\r' || c == '\n';
         if c == '\r' {
@@ -114,14 +131,11 @@ impl IFileStr {
         eol
     }
 
-    /// Reference `addNextLine`: append the next physical line (without its
-    /// terminator) to `out`; returns whether any input (even an empty line)
-    /// was available.
+    /// Append the next physical line, without its terminator, to `out`.
     fn add_next_line(&mut self, out: &mut Vec<char>) -> bool {
         let mut length = 0usize;
         loop {
             match self.getc() {
-                // EOF: true only when at least one character was appended.
                 None => return length > 0,
                 Some(c) => {
                     if self.end_of_line(c) {
@@ -136,17 +150,16 @@ impl IFileStr {
 }
 
 // ---------------------------------------------------------------------------
-// Per-instance payload
+// Per-instance state
 // ---------------------------------------------------------------------------
 
-/// Per-object `CSVParser` payload.
+/// The state one `CSVParser` object owns.
 ///
-/// `target` is the retained constructor argument (or `None`, in which case
-/// `parse` falls back to the native object itself). `file` is the current
-/// character source; `line` is the reference's scratch line buffer, which
-/// `split` may extend across physical lines.
+/// `target` is the object passed to the constructor, or none when `parse`
+/// should call back into the object the method was invoked on. `line` is the
+/// scratch buffer a quoted field may extend across physical lines.
 struct CsvParserInst {
-    target: Option<DetachedValue>,
+    target: Option<Variant>,
     file: Option<IFileStr>,
     line_no: i64,
     separator: char,
@@ -168,12 +181,10 @@ impl Default for CsvParserInst {
 }
 
 impl CsvParserInst {
-    /// Reference `NI_CSVParser::clear`: drop the character source.
     fn clear(&mut self) {
         self.file = None;
     }
 
-    /// Reference `NI_CSVParser::addline`.
     fn add_line(&mut self) -> bool {
         match self.file.as_mut() {
             Some(file) => file.add_next_line(&mut self.line),
@@ -181,8 +192,7 @@ impl CsvParserInst {
         }
     }
 
-    /// Reference `NI_CSVParser::find`: the first index `>= start` holding
-    /// `ch`, or the line length when it is absent.
+    /// The first index at or after `start` holding `ch`.
     fn find(line: &[char], ch: char, start: usize) -> usize {
         let start = start.min(line.len());
         match line[start..].iter().position(|&c| c == ch) {
@@ -191,19 +201,18 @@ impl CsvParserInst {
         }
     }
 
-    /// Reference `NI_CSVParser::init`.
     fn init(&mut self, text: &str) {
         self.clear();
         self.file = Some(IFileStr::new(text));
         self.line_no = 0;
     }
 
-    /// Reference `NI_CSVParser::getNextLine` (the returned fields).
-    fn next_line(&mut self, host: &Tjs2Engine) -> Result<Option<DetachedValue>, String> {
+    /// The next row, or none once the character source is exhausted.
+    fn next_line(&mut self, host: &Tjs2Engine) -> Result<Option<DetachedValue>, ObjectError> {
         self.line.clear();
         if self.add_line() {
             self.line_no += 1;
-            let fields = construct::array(host)?;
+            let fields = construct::array(host).map_err(engine_error)?;
             self.split(host, fields.raw_id())?;
             Ok(Some(fields))
         } else {
@@ -212,11 +221,8 @@ impl CsvParserInst {
         }
     }
 
-    /// Reference `NI_CSVParser::split`: split `self.line` into fields and
-    /// append them to the TJS array `fields`.
-    fn split(&mut self, host: &Tjs2Engine, fields: Tjs2ValueId) -> Result<(), String> {
-        // An empty line yields an empty array (the reference returns before
-        // registering anything).
+    /// Append the fields of `self.line` to the array `fields`.
+    fn split(&mut self, host: &Tjs2Engine, fields: Tjs2ValueId) -> Result<(), ObjectError> {
         if self.line.is_empty() {
             return Ok(());
         }
@@ -225,9 +231,6 @@ impl CsvParserInst {
         let mut i: usize = 0;
         loop {
             let (field, j): (String, usize) = if i < self.line.len() && self.line[i] == '"' {
-                // Quoted field: scan to the closing quote, folding `""`
-                // into a literal quote and continuation lines into
-                // `newline`.
                 i += 1;
                 let mut value = String::new();
                 let mut jj = i;
@@ -236,45 +239,31 @@ impl CsvParserInst {
                         if self.line[jj] == '"' {
                             jj += 1;
                             if self.line.get(jj).copied() != Some('"') {
-                                // Closing quote: copy the remaining
-                                // characters up to the next separator
-                                // (reference behavior) and finish.
-                                let mut k = Self::find(&self.line, self.separator, jj);
-                                if k > self.line.len() {
-                                    k = self.line.len();
-                                }
-                                while jj < k {
+                                let end = Self::find(&self.line, self.separator, jj);
+                                while jj < end {
                                     value.push(self.line[jj]);
                                     jj += 1;
                                 }
                                 break 'inner (value, jj);
                             }
-                            // `""` escape: fall through and append the
-                            // second quote.
                         }
                         value.push(self.line[jj]);
                         jj += 1;
                     }
-                    // The quoted field is unterminated: join the next
-                    // physical line (appended to `self.line`) with
-                    // `newline` and keep scanning from where we stopped.
                     value.push_str(&self.newline);
                     if !self.add_line() {
                         break 'inner (value, jj);
                     }
                 }
             } else {
-                // Unquoted field: up to the next separator (or the line
-                // end).
-                let mut jj = Self::find(&self.line, self.separator, i);
-                if jj > self.line.len() {
-                    jj = self.line.len();
-                }
-                (self.line[i..jj].iter().collect(), jj)
+                let end = Self::find(&self.line, self.separator, i);
+                (self.line[i..end].iter().collect(), end)
             };
 
             host.set_member(fields, &count.to_string(), &TjsValue::String(field))
-                .map_err(|error| format!("could not set field {count}: {error}"))?;
+                .map_err(|error| {
+                    engine_error(format!("CSVParser: could not set field {count}: {error}"))
+                })?;
             count += 1;
 
             i = j + 1;
@@ -285,46 +274,47 @@ impl CsvParserInst {
         Ok(())
     }
 
-    /// Reference `NI_CSVParser::parse`: while lines remain, invoke
-    /// `target.doLine(fields, lineNo)` on the constructor target (or the
-    /// native object when no target was given).
-    fn parse(&mut self, host: &Tjs2Engine, objthis: *mut c_void) -> Result<(), String> {
+    /// Drive `doLine(fields, lineNo)` for every remaining row.
+    fn parse(
+        &mut self,
+        host: &Tjs2Engine,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
         if self.file.is_none() {
             return Ok(());
         }
-        // Resolve the dispatch target. The `objthis` fallback is retained for
-        // the duration of the loop so it stays valid across re-entrant calls.
-        let fallback = if self.target.is_none() && !objthis.is_null() {
-            host.retain_object_detached(objthis).ok()
-        } else {
-            None
+        let stored = match &self.target {
+            Some(Variant::Object(closure)) if !closure.is_null() => {
+                Some(Variant::Object(closure.clone()))
+            }
+            Some(_) => None,
+            None => None,
         };
-        let target = self
-            .target
-            .as_ref()
-            .map(DetachedValue::raw_id)
-            .or_else(|| fallback.as_ref().map(DetachedValue::raw_id));
+        let target: Option<&dyn Dispatch> = match &stored {
+            Some(Variant::Object(closure)) => closure.object().map(|object| object.as_ref()),
+            Some(_) => None,
+            None => objthis,
+        };
         let Some(target) = target else {
             return Ok(());
         };
-        // The reference only runs when the target actually has a valid
-        // `doLine` member (`reference/cpp/plugins/csvParser.cpp:98-101`,
-        // guard at `:323`). A Dictionary resolves an absent member to
-        // `TJS_S_OK` plus a cleared (void) result
-        // (`crates/tjs/cpp/tjs2/tjsDictionary.cpp:732-745`), so a void or a
-        // failed lookup both mean there is no callback to drive.
-        match host.member(target, "doLine") {
-            Ok(TjsValue::Void) | Err(_) => return Ok(()),
+        let do_line = TjsString::from("doLine");
+        match target.prop_get(&do_line, MemberFlags::NONE, Some(target)) {
+            Ok(Variant::Void) => return Ok(()),
             Ok(_) => {}
+            Err(
+                ObjectError::MemberNotFound
+                | ObjectError::MemberMustExist
+                | ObjectError::CallNotServed,
+            ) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
         while let Some(fields) = self.next_line(host)? {
-            let fields_id = fields.raw_id();
-            std::mem::forget(fields);
-            let arguments = [
-                TjsValue::Retained(fields_id.as_ptr() as usize as u64),
-                TjsValue::Integer(self.line_no),
-            ];
-            host.call_member(target, "doLine", &arguments)?;
+            let fields = array_value(host, fields)?;
+            let arguments = [fields, Variant::Integer(self.line_no)];
+            target.func_call(&do_line, Some(&arguments), Some(target))?;
         }
         self.clear();
         Ok(())
@@ -332,384 +322,243 @@ impl CsvParserInst {
 }
 
 // ---------------------------------------------------------------------------
-// Storage access
+// Storage and value bridges
 // ---------------------------------------------------------------------------
 
-/// Read `filename` through the attached L2 storage and decode it.
-///
-/// With `utf8` set the raw bytes are interpreted strictly as UTF-8 (the
-/// reference's `char *buff` path); otherwise the normal text decoder
-/// ([`crate::text::decode_text`]) detects the encoding.
-fn read_storage_text(engine: *mut c_void, filename: &str, utf8: bool) -> Result<String, String> {
+/// Read `filename` through the attached storage and decode it.
+fn read_storage_text(
+    engine: *mut c_void,
+    filename: &str,
+    utf8: bool,
+) -> Result<String, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return Err("compat context is not bound".to_string());
+        return Err(engine_error("CSVParser: compat context is not bound"));
     };
     let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding and the
-    // host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { ctx.services() }.storage();
-    let Some(storage) = storage else {
-        return Err("no storage attached".to_string());
+    let services = services(&ctx);
+    let Some(storage) = services.storage() else {
+        return Err(engine_error("CSVParser: no storage attached"));
     };
-    // SAFETY: see above.
+    // SAFETY: the host owns the attached storage and keeps it alive for the
+    // binding's lifetime, which covers this call.
     let bytes = unsafe { &*storage }
         .read(strip_file_media(filename))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| engine_error(format!("CSVParser: {error}")))?;
     if utf8 {
-        String::from_utf8(bytes).map_err(|error| format!("UTF-8: {error}"))
+        String::from_utf8(bytes).map_err(|error| engine_error(format!("CSVParser: UTF-8: {error}")))
     } else {
-        crate::text::decode_text(&bytes, crate::text::TextEncoding::Detect)
+        crate::text::decode_text(&bytes, crate::text::TextEncoding::Detect).map_err(engine_error)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Result marshalling
-// ---------------------------------------------------------------------------
+/// The callable value a script row array becomes.
+fn array_value(host: &Tjs2Engine, value: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), value)
+        .map_err(|error| engine_error(format!("CSVParser: could not publish a row: {error}")))?;
+    let object: Rc<dyn Dispatch> = Rc::new(handle);
+    Ok(Variant::Object(Closure::bound(object)))
+}
 
-/// Write a retained object into `out` as `VAL_RETAINED`; the C++ trampoline
-/// consumes the retention when it copies the result.
-fn set_retained_out(out: *mut Value, object: DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = tjs::VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = std::ptr::null();
-            (*out).array = std::ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = object.raw_id().as_ptr() as usize;
-        }
-    }
-    // The C++ conversion consumes the id; forgetting the wrapper avoids a
-    // redundant (but safe) release.
-    std::mem::forget(object);
+/// The engine a bound member runs on.
+fn bound_engine(engine: *mut c_void, member: &str) -> Result<&'static Tjs2Engine, ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error(format!("CSVParser.{member}: compat context is not bound")))?;
+    Ok(resolved.engine())
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle
+// Construction
 // ---------------------------------------------------------------------------
 
-extern "C" fn csv_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(CsvParserInst::default())) as *mut c_void
-}
-
-extern "C" fn csv_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` came from `csv_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut CsvParserInst) });
-}
-
-/// Reference `NI_CSVParser::Invalidate`: release the character source and the
-/// constructor target. The payload itself is freed later by `csv_destroy`.
-extern "C" fn csv_invalidate(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let inst = unsafe { &mut *(instance as *mut CsvParserInst) };
-    inst.clear();
-    inst.target = None;
-}
-
-/// `new CSVParser(target?, separator?, newline?)` — reference `Construct`.
-extern "C" fn csv_ctor(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "CSVParser: compat context is not bound");
-    };
-    let host = resolved.engine();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries, and
-    // `instance` is the live payload for the call.
-    let argv = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut CsvParserInst) };
-
-    if let Some(target) = argv.first() {
-        // Reference `Construct` (`csvParser.cpp:224-231`) runs
-        // `param[0]->AsObject()`: a non-object, non-null argument raises the
-        // variant-convert error (`core/tjs2/tjsVariant.h:682-692`), `null`
-        // yields a null dispatch (no target), and an object is retained.
-        match target.ty {
-            VAL_OBJECT if target.object_handle().is_null() => {}
-            VAL_OBJECT => match host.retain_object_arg(target) {
-                Ok(object) => inst.target = Some(object),
-                Err(error) => {
-                    return report_error(out_error, &format!("CSVParser: target: {error}"));
-                }
-            },
-            tjs::VAL_NULL => {}
-            _ => {
-                return report_error(
-                    out_error,
+/// The payload installed by `new CSVParser(target?, separator?, newline?)`.
+fn make_payload(arguments: &[Variant]) -> Result<CsvParserInst, ObjectError> {
+    let mut payload = CsvParserInst::default();
+    if let Some(target) = arguments.first() {
+        match target {
+            Variant::Object(closure) if closure.is_null() => {}
+            Variant::Object(_) => payload.target = Some(target.clone()),
+            Variant::Void
+            | Variant::Integer(_)
+            | Variant::Real(_)
+            | Variant::String(_)
+            | Variant::Octet(_) => {
+                return Err(engine_error(
                     "CSVParser: the target argument cannot be converted to an object",
-                );
+                ));
             }
         }
     }
-    if let Some(separator) = argv.get(1) {
-        // Reference `separator = (tjs_int)*param[1]` (`csvParser.cpp:227`):
-        // `AsInteger` parses strings, truncates reals and rejects
-        // objects/octets (`core/tjs2/tjsVariant.h:862-879`).
-        let code = match try_value_as_i64(separator) {
-            Ok(value) => (value as u16) as u32,
-            Err(error) => {
-                return report_error(out_error, &format!("CSVParser: separator: {error}"));
-            }
-        };
-        inst.separator = char::from_u32(code).unwrap_or(',');
+    if let Some(separator) = arguments.get(1) {
+        let code = strict_integer(separator)
+            .map_err(|error| engine_error(format!("CSVParser: separator: {error}")))?;
+        let unit = code.rem_euclid(i64::from(u16::MAX) + 1);
+        payload.separator = char::from_u32(unit as u32)
+            .ok_or_else(|| engine_error("CSVParser: separator is not a character"))?;
     }
-    if let Some(newline) = argv.get(2) {
-        inst.newline = value_as_string(newline);
+    if let Some(newline) = arguments.get(2) {
+        payload.newline = loose_string(Some(newline));
     }
-    set_void(out);
-    0
+    Ok(payload)
+}
+
+/// The cleanup an instance attaches to its payload.
+fn cleanup() -> DropHook<CsvParserInst> {
+    Rc::new(|payload| {
+        payload.clear();
+        payload.target = None;
+    })
 }
 
 // ---------------------------------------------------------------------------
-// Methods
+// Member table
 // ---------------------------------------------------------------------------
 
-/// `init(text)` — reset the parser over an in-memory string.
-extern "C" fn csv_init(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "CSVParser.init: compat context is not bound");
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(text) = argv.first() else {
-        return report_error(out_error, "CSVParser.init requires 1 argument");
-    };
-    let text = match strict_string(text) {
-        Ok(text) => text,
-        Err(error) => return report_error(out_error, &format!("CSVParser.init: {error}")),
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    unsafe { &mut *(instance as *mut CsvParserInst) }.init(&text);
-    set_void(out);
-    0
-}
-
-/// `initStorage(filename, utf8?)` — reset the parser over a storage file.
-extern "C" fn csv_init_storage(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(
-            out_error,
-            "CSVParser.initStorage: compat context is not bound",
+/// The one class object and member table this class publishes.
+fn csv_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "CSVParser",
+            native_seam::instance(move |payload: &mut CsvParserInst, arguments, _objthis| {
+                bound_engine(engine, "CSVParser")?;
+                *payload = make_payload(arguments)?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "init",
+            native_seam::instance(move |payload: &mut CsvParserInst, arguments, _objthis| {
+                bound_engine(engine, "init")?;
+                let text = arguments
+                    .first()
+                    .ok_or_else(|| engine_error("CSVParser.init requires 1 argument"))?;
+                payload.init(&strict_string(text, "init")?);
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "initStorage",
+            native_seam::instance(move |payload: &mut CsvParserInst, arguments, _objthis| {
+                bound_engine(engine, "initStorage")?;
+                let filename = arguments
+                    .first()
+                    .ok_or_else(|| engine_error("CSVParser.initStorage requires 1 argument"))?;
+                let filename = strict_string(filename, "initStorage")?;
+                let utf8 = match arguments.get(1) {
+                    Some(value) => loose_integer(value) != 0,
+                    None => false,
+                };
+                payload.init(&read_storage_text(engine, &filename, utf8)?);
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "getNextLine",
+            native_seam::instance(move |payload: &mut CsvParserInst, _arguments, _objthis| {
+                let host = bound_engine(engine, "getNextLine")?;
+                match payload.next_line(host)? {
+                    Some(fields) => array_value(host, fields),
+                    None => Ok(Variant::Void),
+                }
+            }),
+        ),
+        (
+            "parse",
+            native_seam::instance(move |payload: &mut CsvParserInst, arguments, objthis| {
+                let host = bound_engine(engine, "parse")?;
+                if let Some(text) = arguments.first() {
+                    payload.init(&strict_string(text, "parse")?);
+                }
+                payload.parse(host, objthis)?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "parseStorage",
+            native_seam::instance(move |payload: &mut CsvParserInst, arguments, objthis| {
+                let host = bound_engine(engine, "parseStorage")?;
+                if let Some(filename) = arguments.first() {
+                    let filename = strict_string(filename, "parseStorage")?;
+                    let utf8 = match arguments.get(1) {
+                        Some(value) => loose_integer(value) != 0,
+                        None => false,
+                    };
+                    payload.init(&read_storage_text(engine, &filename, utf8)?);
+                }
+                payload.parse(host, objthis)?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "currentLineNumber",
+            native_seam::property::<CsvParserInst>(
+                |payload| Ok(Variant::Integer(payload.line_no)),
+                Some(|_payload: &mut CsvParserInst, _value: &Variant| {
+                    Err(engine_error(
+                        "CSVParser.currentLineNumber cannot be written",
+                    ))
+                }),
+                class_only,
+            ),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "CSVParser",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            bound_engine(engine, "CSVParser")?;
+            let instance = NativeInstance::with_drop(
+                class,
+                "CSVParser",
+                make_payload(arguments)?,
+                Some(cleanup()),
+            );
+            let receiver: Rc<dyn Dispatch> = instance;
+            native_seam::class_named_constructor(class, &receiver, make_payload)?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        bound_engine(engine, "CSVParser")?;
+        let instance = NativeInstance::with_drop(
+            class,
+            "CSVParser",
+            CsvParserInst::default(),
+            Some(cleanup()),
         );
-    }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(filename) = argv.first() else {
-        return report_error(out_error, "CSVParser.initStorage requires 1 argument");
-    };
-    let filename = match strict_string(filename) {
-        Ok(filename) => filename,
-        Err(error) => return report_error(out_error, &format!("CSVParser.initStorage: {error}")),
-    };
-    let utf8 = argv.get(1).is_some_and(|value| value_as_i64(value) != 0);
-    let text = match read_storage_text(engine, &filename, utf8) {
-        Ok(text) => text,
-        Err(error) => {
-            return report_error(out_error, &format!("CSVParser.initStorage: {error}"));
-        }
-    };
-    // SAFETY: `instance` is the live payload for the call.
-    unsafe { &mut *(instance as *mut CsvParserInst) }.init(&text);
-    set_void(out);
-    0
+        let native: Rc<dyn native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        native_seam::class_named_constructor(class, receiver, make_payload)?;
+        Ok(Some(instance))
+    });
+    class
 }
 
-/// `getNextLine()` — the next row as a TJS Array, or `void` when exhausted.
-extern "C" fn csv_get_next_line(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "CSVParser.getNextLine: compat context is not bound",
-        );
-    };
-    let host = resolved.engine();
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut CsvParserInst) };
-    match inst.next_line(host) {
-        Ok(Some(fields)) => set_retained_out(out, fields),
-        Ok(None) => set_void(out),
-        Err(error) => {
-            return report_error(out_error, &format!("CSVParser.getNextLine: {error}"));
-        }
-    }
-    0
+/// The failure a class-level write to an instance member answers with.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
 }
 
-/// `parse([text])` — optionally re-init, then drive `target.doLine`.
-extern "C" fn csv_parse(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "CSVParser.parse: compat context is not bound");
-    };
-    let host = resolved.engine();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut CsvParserInst) };
-    if let Some(text) = argv.first() {
-        let text = match strict_string(text) {
-            Ok(text) => text,
-            Err(error) => return report_error(out_error, &format!("CSVParser.parse: {error}")),
-        };
-        inst.init(&text);
+/// The loose integer form of the optional encoding flag.
+fn loose_integer(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
     }
-    if let Err(error) = inst.parse(host, objthis) {
-        return report_error(out_error, &format!("CSVParser.parse: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-/// `parseStorage(filename, utf8?)` — optionally re-init from storage, then
-/// drive `target.doLine`.
-extern "C" fn csv_parse_storage(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "CSVParser.parseStorage: compat context is not bound",
-        );
-    };
-    let host = resolved.engine();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live payload for the call.
-    let inst = unsafe { &mut *(instance as *mut CsvParserInst) };
-    if let Some(filename) = argv.first() {
-        let filename = match strict_string(filename) {
-            Ok(filename) => filename,
-            Err(error) => {
-                return report_error(out_error, &format!("CSVParser.parseStorage: {error}"));
-            }
-        };
-        let utf8 = argv.get(1).is_some_and(|value| value_as_i64(value) != 0);
-        let text = match read_storage_text(engine, &filename, utf8) {
-            Ok(text) => text,
-            Err(error) => {
-                return report_error(out_error, &format!("CSVParser.parseStorage: {error}"));
-            }
-        };
-        inst.init(&text);
-    }
-    if let Err(error) = inst.parse(host, objthis) {
-        return report_error(out_error, &format!("CSVParser.parseStorage: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// Properties
-// ---------------------------------------------------------------------------
-
-/// `currentLineNumber` (getter only) — the number of the last line read.
-extern "C" fn csv_current_line_number_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live payload the VM passed to the callback.
-    let inst = unsafe { &*(instance as *const CsvParserInst) };
-    set_int(out, inst.line_no);
-    0
 }
 
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
 
-/// Register the `CSVParser` native class on the VM.
+/// Publish the `CSVParser` class on the VM global.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "CSVParser",
-        create: csv_create,
-        destroy: csv_destroy,
-        invalidate: Some(csv_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "CSVParser",
-                f: csv_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "init",
-                f: csv_init,
-            },
-            NativeInstanceMethodDef {
-                name: "initStorage",
-                f: csv_init_storage,
-            },
-            NativeInstanceMethodDef {
-                name: "getNextLine",
-                f: csv_get_next_line,
-            },
-            NativeInstanceMethodDef {
-                name: "parse",
-                f: csv_parse,
-            },
-            NativeInstanceMethodDef {
-                name: "parseStorage",
-                f: csv_parse_storage,
-            },
-        ],
-        properties: vec![NativeInstancePropertyDef {
-            name: "currentLineNumber",
-            get: Some(csv_current_line_number_get),
-            set: None,
-        }],
-    })
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    engine
+        .register_rust_class(csv_parser_class(engine.raw() as *mut c_void))
+        .map_err(CompatError::Register)
 }

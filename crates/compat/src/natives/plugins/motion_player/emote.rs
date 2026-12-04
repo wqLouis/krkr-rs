@@ -1,23 +1,21 @@
 //! `EmotePlayer` / `D3DEmotePlayer` / `D3DEmoteModule` registration.
 //!
-//! Behavioural reference: `reference/cpp/plugins/motionplayer/EmotePlayer.h`
-//! and the `emoteplayer.dll` registration block in `main.cpp`. The reference
-//! `EmotePlayer` is a thin shell over `Player`; this port reuses the
-//! [`super::player`] surface (the class is registered with the same callbacks
-//! plus the EmotePlayer shell members), which is exactly the inherited shape.
-//! `D3DEmoteModule` is a standalone settings object.
+//! The `EmotePlayer` shell is the [`super::player`] surface plus its own
+//! members, so its registration is the shared one under its own class name.
+//! `D3DEmoteModule` is a standalone settings object: every setting is a
+//! class-level static, so all instances share one value.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef, NativePropertyDef,
-    Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
 
 use super::resource::MotionStore;
-use crate::native_util::{args, report_error, set_bool, set_int, set_void};
-use crate::natives::system::{resolve, value_as_bool, value_as_i64};
+use crate::natives::system::resolve;
 use crate::{CompatCtx, CompatError};
 
 /// `Motion.EmotePlayer` — the `Player` surface plus the EmotePlayer shell.
@@ -32,19 +30,15 @@ pub(crate) fn register_d3d_emote_player(ctx: &mut CompatCtx) -> Result<(), Compa
 
 /// The `D3DEmoteModule` settings.
 ///
-/// The reference declares every backing field `inline static`
-/// (`reference/cpp/plugins/motionplayer/D3DEmoteModule.h:43-48`), so all
-/// instances of the class share one value and the initial values are the
-/// class-wide defaults (`maskMode` starts at 1 = `MaskModeAlpha`). The port
-/// keeps the shared state per engine in [`super::resource::MotionStore`].
+/// Every backing field is a class-level static, so all instances of the class
+/// share one value; `maskMode` starts at `MaskModeAlpha` (1).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModuleSettings {
-    /// `MaskModeAlpha` in the reference (`D3DEmoteModule.h:43`).
+    /// `MaskModeAlpha`.
     pub(crate) mask_mode: i64,
     pub(crate) mask_region_clipping: bool,
     pub(crate) mip_map_enabled: bool,
-    /// `getAlphaOp`/`setAlphaOp` are `int` accessors
-    /// (`reference/cpp/plugins/motionplayer/D3DEmoteModule.h:24-25`).
+    /// `getAlphaOp`/`setAlphaOp` are `int` accessors.
     pub(crate) alpha_op: i64,
     pub(crate) protect_translucent: bool,
     pub(crate) pixelate_division: i64,
@@ -65,250 +59,202 @@ impl Default for ModuleSettings {
 
 /// The per-instance payload of `D3DEmoteModule`.
 ///
-/// The reference class stores nothing per instance (all state is static,
-/// `D3DEmoteModule.h:43-48`); the payload exists only because the native
-/// instance machinery requires a `create`/`destroy` pair.
+/// The class stores nothing per instance — every setting is class-wide — so
+/// the payload only marks the instance.
+#[derive(Default)]
 pub(crate) struct ModuleInst;
 
-extern "C" fn module_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(ModuleInst)) as *mut c_void
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-extern "C" fn module_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
+/// The write a class object answers for an instance property.
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+/// Require the named number of arguments.
+fn require(arguments: &[Variant], count: usize, method: &str) -> Result<(), ObjectError> {
+    if arguments.len() < count {
+        return Err(engine_error(format!("{method}: bad parameter count")));
     }
-    // SAFETY: `instance` came from `module_create` and is released once.
-    drop(unsafe { Box::from_raw(instance as *mut ModuleInst) });
+    Ok(())
 }
 
-extern "C" fn module_ctor(
+/// One class-wide integer setting.
+fn int_setting(
     engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    }
-    set_void(out);
-    0
+    get: fn(&ModuleSettings) -> i64,
+    set: fn(&mut ModuleSettings, i64),
+) -> MemberFn {
+    native_seam::property::<ModuleInst>(
+        move |_payload| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            // SAFETY: the caller resolved the context from the installed binding.
+            let services = unsafe { ctx.services() };
+            let settings = services.state::<MotionStore>().module;
+            Ok(Variant::Integer(get(&settings)))
+        },
+        Some(move |_payload: &mut ModuleInst, value: &Variant| {
+            let number = value
+                .to_integer()
+                .map_err(|error| engine_error(format!("D3DEmoteModule: {error}")))?;
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            // SAFETY: the caller resolved the context from the installed binding.
+            let services = unsafe { ctx.services() };
+            set(&mut services.state::<MotionStore>().module, number);
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-/// Integer-backed class-level setting (`maskMode`, `pixelateDivision`,
-/// `alphaOp`).
-macro_rules! module_int_member {
-    ($get:ident, $set:ident, $field:ident) => {
-        extern "C" fn $get(
-            engine: *mut c_void,
-            _instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut std::ffi::c_char,
-            _objthis: *mut c_void,
-        ) -> std::os::raw::c_int {
-            let Some(res) = resolve(engine) else {
-                return report_error(out_error, super::helpers::NO_BINDING);
-            };
-            let ctx = res.ctx();
-            // SAFETY: the caller resolved `ctx` from the installed binding.
-            let settings = unsafe { ctx.services() }.state::<MotionStore>().module;
-            set_int(out, settings.$field);
-            0
-        }
-
-        extern "C" fn $set(
-            engine: *mut c_void,
-            _instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut std::ffi::c_char,
-            _objthis: *mut c_void,
-        ) -> std::os::raw::c_int {
-            let Some(res) = resolve(engine) else {
-                return report_error(out_error, super::helpers::NO_BINDING);
-            };
-            // SAFETY: the VM passes a valid value for the duration of the call.
-            let parsed = if value.is_null() {
-                0
-            } else {
-                value_as_i64(unsafe { &*value })
-            };
-            let ctx = res.ctx();
-            // SAFETY: the caller resolved `ctx` from the installed binding.
-            let mut store = unsafe { ctx.services() }.state::<MotionStore>();
-            store.module.$field = parsed;
-            0
-        }
-    };
-}
-
-/// Boolean-backed class-level setting (`maskRegionClipping`,
-/// `mipMapEnabled`, `protectTranslucentTextureColor`).
-macro_rules! module_bool_member {
-    ($get:ident, $set:ident, $field:ident) => {
-        extern "C" fn $get(
-            engine: *mut c_void,
-            _instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut std::ffi::c_char,
-            _objthis: *mut c_void,
-        ) -> std::os::raw::c_int {
-            let Some(res) = resolve(engine) else {
-                return report_error(out_error, super::helpers::NO_BINDING);
-            };
-            let ctx = res.ctx();
-            // SAFETY: the caller resolved `ctx` from the installed binding.
-            let settings = unsafe { ctx.services() }.state::<MotionStore>().module;
-            set_bool(out, settings.$field);
-            0
-        }
-
-        extern "C" fn $set(
-            engine: *mut c_void,
-            _instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut std::ffi::c_char,
-            _objthis: *mut c_void,
-        ) -> std::os::raw::c_int {
-            let Some(res) = resolve(engine) else {
-                return report_error(out_error, super::helpers::NO_BINDING);
-            };
-            // SAFETY: the VM passes a valid value for the duration of the call.
-            let parsed = if value.is_null() {
-                false
-            } else {
-                value_as_bool(unsafe { &*value })
-            };
-            let ctx = res.ctx();
-            // SAFETY: the caller resolved `ctx` from the installed binding.
-            let mut store = unsafe { ctx.services() }.state::<MotionStore>();
-            store.module.$field = parsed;
-            0
-        }
-    };
-}
-
-module_int_member!(module_get_mask, module_set_mask, mask_mode);
-module_bool_member!(
-    module_get_clipping,
-    module_set_clipping,
-    mask_region_clipping
-);
-module_bool_member!(module_get_mipmap, module_set_mipmap, mip_map_enabled);
-module_int_member!(module_get_alpha, module_set_alpha, alpha_op);
-module_bool_member!(module_get_protect, module_set_protect, protect_translucent);
-module_int_member!(module_get_pixelate, module_set_pixelate, pixelate_division);
-
-/// `setMaxTextureSize(w, h)` — a static two-argument stub in the reference
-/// (`reference/cpp/plugins/motionplayer/D3DEmoteModule.h:37-40`, registered
-/// with `NCB_METHOD` at `main.cpp:585`), so calls with fewer than two
-/// arguments fail the ncbind arity gate (`ncbind.hpp:1178`).
-extern "C" fn module_set_max_texture(
+/// One class-wide boolean setting.
+fn bool_setting(
     engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    }
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments.len() < 2 {
-        return report_error(out_error, "setMaxTextureSize: bad parameter count");
-    }
-    // The reference stub stores nothing
-    // (`reference/cpp/plugins/motionplayer/D3DEmoteModule.h:37-40`).
-    set_void(out);
-    0
+    get: fn(&ModuleSettings) -> bool,
+    set: fn(&mut ModuleSettings, bool),
+) -> MemberFn {
+    native_seam::property::<ModuleInst>(
+        move |_payload| {
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            // SAFETY: the caller resolved the context from the installed binding.
+            let services = unsafe { ctx.services() };
+            let settings = services.state::<MotionStore>().module;
+            Ok(Variant::Integer(i64::from(get(&settings))))
+        },
+        Some(move |_payload: &mut ModuleInst, value: &Variant| {
+            let flag = match value {
+                Variant::Void => false,
+                Variant::Integer(number) => *number != 0,
+                Variant::Real(number) => *number != 0.0,
+                Variant::String(text) => {
+                    crate::natives::system::tjs_string_to_integer(&String::from_utf16_lossy(
+                        text.as_utf16(),
+                    )) != 0
+                }
+                Variant::Octet(_) => true,
+                Variant::Object(closure) => !closure.is_null(),
+            };
+            let binding =
+                resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+            let ctx = binding.ctx();
+            // SAFETY: the caller resolved the context from the installed binding.
+            let services = unsafe { ctx.services() };
+            set(&mut services.state::<MotionStore>().module, flag);
+            Ok(Variant::Void)
+        }),
+        class_only,
+    )
 }
 
-macro_rules! module_const_getter {
-    ($name:ident, $value:expr) => {
-        extern "C" fn $name(
-            _engine: *mut c_void,
-            out: *mut Value,
-            _out_error: *mut *mut std::ffi::c_char,
-        ) -> std::os::raw::c_int {
-            set_int(out, $value);
-            0
-        }
-    };
+/// The `D3DEmoteModule` class.
+fn module_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "D3DEmoteModule",
+            native_seam::instance::<ModuleInst>(|_payload, _arguments, _objthis| Ok(Variant::Void)),
+        ),
+        (
+            "setMaxTextureSize",
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                // The stub stores nothing.
+                require(arguments, 2, "setMaxTextureSize")?;
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "maskMode",
+            int_setting(
+                engine,
+                |settings| settings.mask_mode,
+                |settings, value| settings.mask_mode = value,
+            ),
+        ),
+        (
+            "maskRegionClipping",
+            bool_setting(
+                engine,
+                |settings| settings.mask_region_clipping,
+                |settings, value| settings.mask_region_clipping = value,
+            ),
+        ),
+        (
+            "mipMapEnabled",
+            bool_setting(
+                engine,
+                |settings| settings.mip_map_enabled,
+                |settings, value| settings.mip_map_enabled = value,
+            ),
+        ),
+        (
+            "alphaOp",
+            int_setting(
+                engine,
+                |settings| settings.alpha_op,
+                |settings, value| settings.alpha_op = value,
+            ),
+        ),
+        (
+            "protectTranslucentTextureColor",
+            bool_setting(
+                engine,
+                |settings| settings.protect_translucent,
+                |settings, value| settings.protect_translucent = value,
+            ),
+        ),
+        (
+            "pixelateDivision",
+            int_setting(
+                engine,
+                |settings| settings.pixelate_division,
+                |settings, value| settings.pixelate_division = value,
+            ),
+        ),
+        (
+            "TimelinePlayFlagParallel",
+            native_seam::value(|_class| Variant::Integer(1)),
+        ),
+        (
+            "TimelinePlayFlagSequential",
+            native_seam::value(|_class| Variant::Integer(2)),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "D3DEmoteModule",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, _arguments| {
+            let instance = tjs::NativeInstance::new(class, "D3DEmoteModule", ModuleInst);
+            let receiver: Rc<dyn Dispatch> = instance;
+            Ok(Variant::Object(tjs::vm::runtime::variant::Closure::bound(
+                receiver,
+            )))
+        })),
+    );
+    // The class is subclassable: `super.D3DEmoteModule()` constructs the base
+    // on a script subclass's receiver.
+    class.set_base_constructor(|class, receiver| {
+        let instance = tjs::NativeInstance::new(class, "D3DEmoteModule", ModuleInst);
+        let native: Rc<dyn tjs::native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
 }
-
-module_const_getter!(module_timeline_parallel, 1);
-module_const_getter!(module_timeline_sequential, 2);
 
 /// Register the top-level `D3DEmoteModule` class.
 pub(crate) fn register_d3d_emote_module(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "D3DEmoteModule",
-        create: module_create,
-        destroy: module_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "D3DEmoteModule",
-                f: module_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "setMaxTextureSize",
-                f: module_set_max_texture,
-            },
-        ],
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "maskMode",
-                get: Some(module_get_mask),
-                set: Some(module_set_mask),
-            },
-            NativeInstancePropertyDef {
-                name: "maskRegionClipping",
-                get: Some(module_get_clipping),
-                set: Some(module_set_clipping),
-            },
-            NativeInstancePropertyDef {
-                name: "mipMapEnabled",
-                get: Some(module_get_mipmap),
-                set: Some(module_set_mipmap),
-            },
-            NativeInstancePropertyDef {
-                name: "alphaOp",
-                get: Some(module_get_alpha),
-                set: Some(module_set_alpha),
-            },
-            NativeInstancePropertyDef {
-                name: "protectTranslucentTextureColor",
-                get: Some(module_get_protect),
-                set: Some(module_set_protect),
-            },
-            NativeInstancePropertyDef {
-                name: "pixelateDivision",
-                get: Some(module_get_pixelate),
-                set: Some(module_set_pixelate),
-            },
-        ],
-    })?;
-    ctx.register_static_members(&tjs::NativeStaticMembers {
-        class_name: "D3DEmoteModule",
-        methods: vec![],
-        properties: vec![
-            NativePropertyDef {
-                name: "TimelinePlayFlagParallel",
-                get: Some(module_timeline_parallel),
-                set: None,
-            },
-            NativePropertyDef {
-                name: "TimelinePlayFlagSequential",
-                get: Some(module_timeline_sequential),
-                set: None,
-            },
-        ],
-    })?;
-    Ok(())
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(module_class(engine))
 }

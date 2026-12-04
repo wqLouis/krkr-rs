@@ -1,6 +1,6 @@
 # Native surface parity
 
-> **Generated** by `krkr-gate native-parity` on 2026-11-22 — do not edit by hand.
+> **Generated** by `krkr-gate native-parity` on 2026-12-04 — do not edit by hand.
 
 Machine-diff of the reference C++ native class surface (`reference/cpp/core/**/*.cpp`) against the native classes the Rust engine registers. A *missing* member exists in the reference but is not registered by Rust; an *extra* member is registered by Rust but has no reference counterpart (engine-internal helpers such as `id` and `nativeId` are expected here).
 
@@ -13,6 +13,7 @@ uv run --project scripts krkr-gate native-parity --update-allow  # accept curren
 uv run --project scripts krkr-gate native-parity --update-props-allow  # accept accessor mismatches
 uv run --project scripts krkr-gate native-parity --update-static-allow  # accept static/instance kind mismatches
 uv run --project scripts krkr-gate native-parity --self-test     # extractor fixture self-test
+uv run --project scripts krkr-gate native-parity --seam-proof    # compare seam classes to the runtime dump
 ```
 
 The checker exits non-zero when a missing member is **not** listed in `scripts/allowlists/native_parity_allow.txt` (a regression). When an allowlisted member is implemented it prints a stale-entry warning so the allowlist can shrink. Coverage can therefore only move in one direction.
@@ -23,10 +24,10 @@ The checker exits non-zero when a missing member is **not** listed in `scripts/a
 | --- | ---: |
 | tracked classes | 25 |
 | reference members | 660 |
-| matched | 660 |
-| **missing** | **0** |
-| extra (Rust only) | 5 |
-| coverage | **100.0%** |
+| matched | 655 |
+| **missing** | **5** |
+| extra (Rust only) | 189 |
+| coverage | **99.2%** |
 
 ## Reference registration mechanisms
 
@@ -57,50 +58,137 @@ _None._
 
 | class | ref | rust | matched | missing | extra | coverage |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Layer` | 149 | 151 | 149 | 0 | 2 | 100.0% |
-| `Bitmap` | 19 | 19 | 19 | 0 | 0 | 100.0% |
-| `Window` | 91 | 91 | 91 | 0 | 0 | 100.0% |
-| `Font` | 21 | 21 | 21 | 0 | 0 | 100.0% |
-| `Timer` | 5 | 5 | 5 | 0 | 0 | 100.0% |
-| `System` | 49 | 49 | 49 | 0 | 0 | 100.0% |
+| `Layer` | 149 | 220 | 149 | 0 | 71 | 100.0% |
+| `Bitmap` | 19 | 20 | 19 | 0 | 1 | 100.0% |
+| `Window` | 91 | 137 | 89 | 2 | 48 | 97.8% |
+| `Font` | 21 | 22 | 21 | 0 | 1 | 100.0% |
+| `Timer` | 5 | 6 | 5 | 0 | 1 | 100.0% |
+| `System` | 49 | 53 | 49 | 0 | 4 | 100.0% |
 | `Debug` | 12 | 12 | 12 | 0 | 0 | 100.0% |
 | `Plugins` | 3 | 3 | 3 | 0 | 0 | 100.0% |
-| `VideoOverlay` | 69 | 69 | 69 | 0 | 0 | 100.0% |
-| `AsyncTrigger` | 5 | 5 | 5 | 0 | 0 | 100.0% |
-| `MenuItem` | 21 | 21 | 21 | 0 | 0 | 100.0% |
-| `Storages` | 13 | 13 | 13 | 0 | 0 | 100.0% |
-| `Scripts` | 10 | 10 | 10 | 0 | 0 | 100.0% |
-| `KAGParser` | 24 | 26 | 24 | 0 | 2 | 100.0% |
-| `WaveSoundBuffer` | 33 | 33 | 33 | 0 | 0 | 100.0% |
-| `Pad` | 24 | 24 | 24 | 0 | 0 | 100.0% |
-| `Rect` | 19 | 19 | 19 | 0 | 0 | 100.0% |
+| `VideoOverlay` | 69 | 70 | 69 | 0 | 1 | 100.0% |
+| `AsyncTrigger` | 5 | 6 | 5 | 0 | 1 | 100.0% |
+| `MenuItem` | 21 | 37 | 21 | 0 | 16 | 100.0% |
+| `Storages` | 13 | 14 | 13 | 0 | 1 | 100.0% |
+| `Scripts` | 10 | 22 | 10 | 0 | 12 | 100.0% |
+| `KAGParser` | 24 | 27 | 24 | 0 | 3 | 100.0% |
+| `WaveSoundBuffer` | 33 | 40 | 33 | 0 | 7 | 100.0% |
+| `Pad` | 24 | 26 | 24 | 0 | 2 | 100.0% |
+| `Rect` | 19 | 20 | 19 | 0 | 1 | 100.0% |
 | `Clipboard` | 2 | 2 | 2 | 0 | 0 | 100.0% |
-| `ImageFunction` | 12 | 12 | 12 | 0 | 0 | 100.0% |
-| `BitmapLayerTreeOwner` | 36 | 36 | 36 | 0 | 0 | 100.0% |
-| `CDDASoundBuffer` | 14 | 14 | 14 | 0 | 0 | 100.0% |
-| `MIDISoundBuffer` | 15 | 15 | 15 | 0 | 0 | 100.0% |
-| `BasicDrawDevice` | 4 | 4 | 4 | 0 | 0 | 100.0% |
-| `PassThroughDrawDevice` | 5 | 5 | 5 | 0 | 0 | 100.0% |
-| `PhaseVocoder` | 5 | 6 | 5 | 0 | 1 | 100.0% |
+| `ImageFunction` | 12 | 13 | 12 | 0 | 1 | 100.0% |
+| `BitmapLayerTreeOwner` | 36 | 37 | 36 | 0 | 1 | 100.0% |
+| `CDDASoundBuffer` | 14 | 16 | 14 | 0 | 2 | 100.0% |
+| `MIDISoundBuffer` | 15 | 16 | 15 | 0 | 1 | 100.0% |
+| `BasicDrawDevice` | 4 | 9 | 3 | 1 | 6 | 75.0% |
+| `PassThroughDrawDevice` | 5 | 9 | 3 | 2 | 6 | 60.0% |
+| `PhaseVocoder` | 5 | 7 | 5 | 0 | 2 | 100.0% |
 
 ## Missing members by class
 
-_None for tracked classes._
+### `Window` — 2 missing
+
+`BasicDrawDevice`, `PassThroughDrawDevice`
+
+### `BasicDrawDevice` — 1 missing
+
+`recreate`
+
+### `PassThroughDrawDevice` — 2 missing
+
+`lockTouchSize`, `recreate`
+
 ## Extra members by class
 
 Rust registrations with no reference counterpart; usually intentional engine internals.
 
-### `Layer` — 2 extra
+### `Layer` — 71 extra
 
-`getTextHeight`, `getTextWidth`
+`clear`, `clipAlphaRect`, `colorize`, `copyAlphaToProvince`, `copyBottomBlueToTopAlpha`, `copyExposure`, `copyRightBlueToLeftAlpha`, `drawArc`, `drawBezier`, `drawBeziers`, `drawClosedCurve`, `drawClosedCurve2`, `drawCurve`, `drawCurve2`, `drawCurve3`, `drawEllipse`, `drawImage`, `drawImageAffine`, `drawImageRect`, `drawImageStretch`, `drawLine`, `drawLines`, `drawPath`, `drawPathString`, `drawPie`, `drawPolygon`, `drawRectangle`, `drawRectangles`, `drawString`, `fillAlpha`, `fillByProvince`, `fillToProvince`, `finalize`, `generateWhiteNoise`, `getRecordImage`, `getTextHeight`, `getTextWidth`, `initExposure`, `isPlayingMovie`, `loadRecord`, `measureString`, `measureStringInternal`, `modulate`, `noise`, `openMovie`, `overwrapRect`, `perspectiveCopy`, `record`, `redrawRecord`, `resetTransform`, `resetViewTransform`, `rotateTransform`, `rotateViewTransform`, `saveRecord`, `scaleTransform`, `scaleViewTransform`, `setTransform`, `setViewTransform`, `shrinkCopy`, `shrinkCopyFast`, `smoothingMode`, `snapExposure`, `startMovie`, `statExposure`, `stopMovie`, `stretchCopyAA`, `termExposure`, `textRenderingHint`, `translateTransform`, `translateViewTransform`, `updateWhenDraw`
 
-### `KAGParser` — 2 extra
+### `Bitmap` — 1 extra
 
-`multiLineTagEnabled`, `paramMacros`
+`finalize`
 
-### `PhaseVocoder` — 1 extra
+### `Window` — 48 extra
 
-`__TvpPhaseVocoder`
+`_Notifications`, `bringTo`, `disableResize`, `enableNCMouseEvent`, `exSystemMenu`, `finalize`, `focusMenuByKey`, `getClientRect`, `getNormalRect`, `getNotificationName`, `getNotificationNum`, `getWindowRect`, `maximize`, `maximized`, `minimize`, `minimized`, `ncHitTest`, `nchtBorder`, `nchtBottom`, `nchtBottomLeft`, `nchtBottomRight`, `nchtCaption`, `nchtClient`, `nchtError`, `nchtGrowBox`, `nchtHScroll`, `nchtLeft`, `nchtMaxButton`, `nchtMenu`, `nchtMinButton`, `nchtNoWhere`, `nchtReduce`, `nchtRight`, `nchtSize`, `nchtSysMenu`, `nchtTop`, `nchtTopLeft`, `nchtTopRight`, `nchtTransparent`, `nchtVScroll`, `nchtZoom`, `registerExEvent`, `resetWindowIcon`, `sendToBack`, `setMessageHook`, `setOverlayBitmap`, `setWindowIcon`, `showRestore`
+
+### `Font` — 1 extra
+
+`finalize`
+
+### `Timer` — 1 extra
+
+`finalize`
+
+### `System` — 4 extra
+
+`addFont`, `exceptionHandler`, `onActivate`, `onDeactivate`
+
+### `VideoOverlay` — 1 extra
+
+`finalize`
+
+### `AsyncTrigger` — 1 extra
+
+`finalize`
+
+### `MenuItem` — 16 extra
+
+`biClose`, `biCloseDisabled`, `biMinimize`, `biMinimizeDisabled`, `biPopupClose`, `biPopupMaximize`, `biPopupMinimize`, `biPopupRestore`, `biRestore`, `biSystem`, `bmpChecked`, `bmpItem`, `bmpUnchecked`, `finalize`, `popupEx`, `rightJustify`
+
+### `Storages` — 1 extra
+
+`currentPath`
+
+### `Scripts` — 12 extra
+
+`evalJSON`, `evalJSONStorage`, `foreach`, `pfHiddenMember`, `pfIgnoreProp`, `pfMemberEnsure`, `pfMemberMustExist`, `pfStaticMember`, `saveJSON`, `setEvalErrorLog`, `toJSONString`, `toStructString`
+
+### `KAGParser` — 3 extra
+
+`finalize`, `multiLineTagEnabled`, `paramMacros`
+
+### `WaveSoundBuffer` — 7 extra
+
+`finalize`, `getSample`, `sampleAhead`, `sampleCount`, `sampleValue`, `setDefaultAheads`, `setDefaultCounts`
+
+### `Pad` — 2 extra
+
+`finalize`, `registerExEvent`
+
+### `Rect` — 1 extra
+
+`finalize`
+
+### `ImageFunction` — 1 extra
+
+`finalize`
+
+### `BitmapLayerTreeOwner` — 1 extra
+
+`finalize`
+
+### `CDDASoundBuffer` — 2 extra
+
+`finalize`, `midiOut`
+
+### `MIDISoundBuffer` — 1 extra
+
+`finalize`
+
+### `BasicDrawDevice` — 6 extra
+
+`dtDBD3D`, `dtDBDD`, `dtDBGDI`, `dtDrawDib`, `dtNone`, `finalize`
+
+### `PassThroughDrawDevice` — 6 extra
+
+`dtDBD3D`, `dtDBDD`, `dtDBGDI`, `dtDrawDib`, `dtNone`, `finalize`
+
+### `PhaseVocoder` — 2 extra
+
+`__TvpPhaseVocoder`, `finalize`
 
 ## Reference classes not registered in Rust
 
@@ -121,7 +209,7 @@ These builders have no native C++ counterpart in `reference/cpp/core` (TJS-level
 
 - Reference members come from `TJS_BEGIN_NATIVE_(STATIC_)METHOD/PROP_DECL` blocks, `TJS_END_NATIVE_CONSTRUCTOR_DECL`, and class-object members installed with `PropSet`/`PropSetByNum` on a variable bound by `TVPCreateNativeClass_*`/`registerObject`.
 - The class-object (`TJS_STATICMEMBER`) kind comes from the `TJS_END_NATIVE_STATIC_*` closing macro or a trailing `/* static */` comment; a `PropSet` kind comes from the `TJS_STATICMEMBER` flag in the mode argument.
-- The Rust side is read from the builders in `RUST_CLASS_MAP`, plus `attach_class(ctx, "Target", "Member")` and a class member assigned inside an `exec_script` string, so a class attached after construction is not a false missing.
+- The Rust side is read from the builders in `RUST_CLASS_MAP` and from `NativeClass::new` member tables in the same files, plus `attach_class(ctx, "Target", "Member")`, a class member assigned inside an `exec_script` string and a `NativeStaticMembers` literal registered with a `class_name`, so a class attached after construction is not a false missing.
 - A `PropSet` name that is not a string literal is not counted (see the runtime-built-name section): a name built at runtime cannot be recovered from source, and a coverage figure that silently dropped it would read as evidence it does not exist.
 - A `PropSet` on an *instance* object (`this`, a dictionary, a method parameter) is not a class member and is deliberately not counted; only class-object receivers are members of the class surface.
 - `global->PropSet(...)` registers a global (a class object or a free function such as `getDirList`), not a class member; the plugin reader covers that surface, this report does not.

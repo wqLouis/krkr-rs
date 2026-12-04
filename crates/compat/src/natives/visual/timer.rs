@@ -16,21 +16,18 @@
 //! L2 timer while the binding keeps reporting the script's `enabled`.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::{Rc, Weak};
 
 use crate::engine_api::{TimerCallback, TimerId, TimerState};
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, NativeInstancePropertyDef,
-    Tjs2Engine, TjsValue, VAL_INTEGER, VAL_REAL, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 
-use super::common::{DEFAULT_TIMER_CAPACITY, TimerBinding, VisualState, bound, set_real};
+use super::common::{DEFAULT_TIMER_CAPACITY, TimerBinding, VisualState, bound};
 use crate::collections::Map;
-use crate::native_util::{
-    args, object_is_valid, report_error, set_bool, set_int, set_void, value_as_string,
-};
-use crate::natives::event::event_object;
-use crate::natives::system::{value_as_bool, value_as_i64};
+use crate::natives::system::{tjs_string_to_integer, tjs_string_to_real};
 use crate::{CompatCtx, CompatError, CompatServices};
 
 /// The reference `TVPActionName` — the default action member
@@ -59,10 +56,57 @@ const DEFAULT_INTERVAL_UNITS: u64 = 1000 << SUBMILLI_FRAC_BITS;
 /// interval the constructor registers its callback with.
 const DEFAULT_INTERVAL_MS: u64 = 1000;
 
-/// `Timer` payload: the L2 timer registry id.
+/// `Timer` payload: the L2 timer registry id and weak self-handle.
 #[derive(Default)]
 struct TimerInst {
     id: Option<TimerId>,
+    self_dispatch: Option<Weak<dyn Dispatch>>,
+}
+
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
+
+fn class_only() -> ObjectError {
+    ObjectError::CallNotServed
+}
+
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
+    }
+}
+
+fn variant_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
+        Variant::Void => false,
+        Variant::Object(closure) if closure.is_null() => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
+    }
+}
+
+fn variant_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
+}
+
+fn variant_f64(value: &Variant) -> f64 {
+    match value {
+        Variant::Real(number) => *number,
+        Variant::Integer(number) => *number as f64,
+        Variant::String(text) => tjs_string_to_real(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0.0,
+    }
 }
 
 /// Deferred `onTimer` deliveries for the current poll.
@@ -239,32 +283,11 @@ pub(crate) fn binding_count(services: &CompatServices) -> usize {
     services.state::<VisualState>().timers.len()
 }
 
-extern "C" fn timer_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(TimerInst::default())) as *mut c_void
-}
-
-extern "C" fn timer_destroy(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_destroy`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
-    log::trace!("Timer destroyed: {:?}", inst.id);
-    if let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) {
-        // SAFETY: the caller resolved `ctx` from the installed binding.
-        let services = unsafe { ctx.services() };
-        if let Some(timer) = services.timer() {
-            // SAFETY: `attach_timer` guarantees the pointer stays valid.
-            let _ = unsafe { &mut *timer }.remove(id);
-        }
-        // The dropped `TimerBinding` releases the action owner and the
-        // retained timer object.
-        services.state::<VisualState>().timers.remove(&id);
-        forget_posts(services, id);
-    }
-    // SAFETY: instance came from `timer_create`'s `Box::into_raw` and is
-    // freed exactly once by the VM.
-    drop(unsafe { Box::from_raw(instance as *mut TimerInst) });
+fn timer_cleanup(engine: *mut c_void) -> DropHook<TimerInst> {
+    Rc::new(move |inst: &mut TimerInst| {
+        log::trace!("Timer destroyed: {:?}", inst.id);
+        timer_invalidate(engine, inst);
+    })
 }
 
 /// `Timer(actionOwner[, actionName])` — retain the action owner and register
@@ -287,53 +310,37 @@ extern "C" fn timer_destroy(engine: *mut c_void, instance: *mut c_void) {
 /// arms it for real. `Capacity` is kept in the binding only: it bounds
 /// *queued* `onTimer` events (`TimerIntf.cpp:69-92`), never fires, so it
 /// never narrows the schedule.
-extern "C" fn timer_ctor(
+fn timer_ctor(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Timer: constructor requires an action owner");
-    }
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer: compat context is not bound");
+    inst: &mut TimerInst,
+    arguments: &[Variant],
+    owner: Weak<dyn Dispatch>,
+) -> Result<(), ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Timer: constructor requires an action owner"));
     };
-    let host = resolved.engine();
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let argv = unsafe { args(argv, argc) };
-    let Some(first) = argv.first() else {
-        return report_error(out_error, "Timer: constructor requires an action owner");
+    let Ok((_resolved, ctx)) = bound(engine) else {
+        return Err(engine_error("Timer: compat context is not bound"));
     };
-    // Reference `ActionOwner = param[0]->AsObjectClosure()`
-    // (`TimerIntf.cpp:51`): any value is accepted; a value that is not an
-    // object becomes an empty closure the native `onTimer` never invokes
-    // (`if(obj.Object)`, `TimerIntf.cpp:161`), so a failed retain stores
-    // `None` instead of raising `retain_object_arg: value is not an object`.
-    let action_owner = host.retain_object_arg(first).ok();
+    // Any first argument is accepted; a non-object becomes an empty closure
+    // that the native `onTimer` never invokes.
+    let action_owner = match first {
+        Variant::Object(closure) if !closure.is_null() => Some(first.clone()),
+        _ => None,
+    };
     // Reference `if(numparams >= 2 && param[1]->Type() != tvtVoid)
     // ActionName = *param[1]` (`TimerIntf.cpp:48-49`).
-    let action_name = match argv.get(1) {
-        Some(value) if value.ty != VAL_VOID => value_as_string(value),
+    let action_name = match arguments.get(1) {
+        Some(value) if !matches!(value, Variant::Void) => variant_string(value),
         _ => DEFAULT_ACTION_NAME.to_string(),
     };
-    // `Owner = tjs_obj` (`TimerIntf.cpp:52`): the timer object itself, used
-    // to dispatch `onTimer` through the class chain. The reference stores a
-    // raw pointer with no reference (`tTJSNI_BaseTimer::Owner`), so the
-    // handle is not retained here.
-    let owner = objthis as usize;
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; `timer_ctor` is its only live accessor.
-    let inst = unsafe { &mut *(instance as *mut TimerInst) };
     if inst.id.is_some() {
-        return report_error(out_error, "Timer: already constructed");
+        return Err(engine_error("Timer: already constructed"));
     }
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     let Some(timer_ptr) = services.timer() else {
-        return report_error(out_error, "Timer: timer registry is not attached");
+        return Err(engine_error("Timer: timer registry is not attached"));
     };
     // The reference constructs the timer disabled with a 1000 ms interval
     // (`TimerImpl.cpp:361-366`). `create_interval` arms by contract, so the
@@ -343,13 +350,12 @@ extern "C" fn timer_ctor(
     let id = {
         // SAFETY: `attach_timer` guarantees the pointer stays valid.
         let timer = unsafe { &mut *timer_ptr };
-        let id = match timer.create_interval(DEFAULT_INTERVAL_MS, timer_callback(engine)) {
-            Ok(id) => id,
-            Err(error) => return report_error(out_error, &format!("Timer: {error}")),
-        };
-        if let Err(error) = timer.set_enabled(id, false) {
-            return report_error(out_error, &format!("Timer: {error}"));
-        }
+        let id = timer
+            .create_interval(DEFAULT_INTERVAL_MS, timer_callback(engine))
+            .map_err(|error| engine_error(format!("Timer: {error}")))?;
+        timer
+            .set_enabled(id, false)
+            .map_err(|error| engine_error(format!("Timer: {error}")))?;
         id
     };
     services.state::<VisualState>().timers.insert(
@@ -366,35 +372,17 @@ extern "C" fn timer_ctor(
         },
     );
     inst.id = Some(id);
-    set_void(out);
-    0
+    Ok(())
 }
 
 /// Reference `tTJSNI_Timer::Invalidate` (`TimerImpl.cpp:378-382`) plus
 /// `tTJSNI_BaseTimer::Invalidate` (`TimerIntf.cpp:53-60`): remove the timer
 /// from the thread, cancel the queued events and drop `Owner` /
 /// `ActionOwner`.
-///
-/// Our dispatch holds the subclass instance (`owner`) and the action owner
-/// as strong retentions, so removing the registry entry does all three at
-/// once: the entry's drop releases both retentions, the L2 timer is
-/// unregistered so it never ticks again, and an action still running on the
-/// stack finds no entry to be restored into after `invalidate` returns (no
-/// resurrection). The native payload itself stays allocated and is freed
-/// exactly once by `timer_destroy` when the object dies (the ABI runs
-/// `Invalidate` before the destructor).
-extern "C" fn timer_invalidate(engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_invalidate`.
-    let inst = unsafe { &mut *(instance as *mut TimerInst) };
-    let (Some(id), Ok((_resolved, ctx))) = (inst.id, bound(engine)) else {
+fn timer_invalidate(engine: *mut c_void, inst: &mut TimerInst) {
+    let (Some(id), Ok((_resolved, ctx))) = (inst.id.take(), bound(engine)) else {
         return;
     };
-    // An invalidated timer cannot fire again, even if a stale dispatch still
-    // names it.
-    inst.id = None;
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     // Reference `CancelEvents()` + `Owner`/`ActionOwner` release: the entry's
@@ -411,13 +399,6 @@ extern "C" fn timer_invalidate(engine: *mut c_void, instance: *mut c_void) {
 
 /// Build the L2 callback that performs the reference-faithful `onTimer`
 /// dispatch for a timer registered by [`timer_ctor`].
-///
-/// The closure captures only the engine pointer the ABI handed the
-/// constructor: the binding key is the [`TimerId`] it receives on every
-/// delivery, the replay count is how many `onTimer` postings that delivery
-/// stands for, and the retained owner / action live in the [`TimerBinding`],
-/// resolved through `bound(engine)` at fire time — so a timer invalidated
-/// or destroyed after collection finds no binding and dispatches nothing.
 fn timer_callback(engine: *mut c_void) -> TimerCallback {
     Box::new(move |id, fires| {
         // SAFETY: `engine` is the live pointer the native ABI passed to this
@@ -441,30 +422,21 @@ fn timer_callback(engine: *mut c_void) -> TimerCallback {
 ///
 /// Delivery failures are logged and never disable the timer — the reference
 /// has no disable-on-error path in `TimerIntf.cpp`/`TimerImpl.cpp`.
-fn dispatch_on_timer(host: &Tjs2Engine, services: &CompatServices, id: TimerId) {
-    let handle = {
+fn dispatch_on_timer(services: &CompatServices, id: TimerId) {
+    let owner = {
         let state = services.state::<VisualState>();
-        state.timers.get(&id).map(|timer| timer.owner).unwrap_or(0)
+        state
+            .timers
+            .get(&id)
+            .and_then(|timer| timer.owner.upgrade())
     };
-    // The reference `Owner` is a raw pointer (`TimerIntf.cpp:52`); retain it
-    // for the duration of the dispatch so the object cannot finalize under
-    // the call, then release it. A zero handle is the null pointer, which
-    // `retain_object_detached` rejects, yielding `None`.
-    let owner = host.retain_object_detached(handle as *mut c_void).ok();
     log::trace!("timer {id:?}: dispatching (owner {})", owner.is_some());
-    let result: Result<(), String> = match &owner {
-        Some(owner) => host.call_member(owner.raw_id(), "onTimer", &[]).map(|_| ()),
-        // The reference's `Owner` is always the timer object
-        // (`TimerIntf.cpp:52`); a missing handle is a port-only failure,
-        // and delivering without it would omit the event's `target`
-        // (`TVP_ACTION_INVOKE_BEGIN(0, "onTimer", objthis)`,
-        // `TimerIntf.cpp:164`). Skip rather than deliver a malformed event.
-        None => {
-            log::debug!("Timer {id:?}: no timer object handle; onTimer fire skipped");
-            return;
-        }
+    let Some(owner) = owner else {
+        log::debug!("Timer {id:?}: no timer object handle; onTimer fire skipped");
+        return;
     };
-    if let Err(error) = result {
+    let on_timer = TjsString::from("onTimer");
+    if let Err(error) = owner.func_call(&on_timer, Some(&[]), Some(owner.as_ref())) {
         // Reference: `onTimer` returns `TJS_S_OK` whatever happened
         // (`TimerIntf.cpp:169`) and no reference code path disables a timer
         // because its callback failed — keep delivering.
@@ -472,48 +444,11 @@ fn dispatch_on_timer(host: &Tjs2Engine, services: &CompatServices, id: TimerId) 
     }
 }
 
-/// Build the reference action event dictionary `{type: "onTimer", target:
-/// <objthis>}` for a native `onTimer` invocation (`TVPCreateEventObject`,
-/// `EventIntf.cpp:709-739`, built by `TVP_ACTION_INVOKE_BEGIN`,
-/// `EventIntf.h:208-215`).
-///
-/// `objthis` may be null when the timer object itself could not be
-/// retained (a port-only situation; the reference always has it), in which
-/// case `target` is omitted.
-fn action_event(host: &Tjs2Engine, objthis: *mut c_void) -> Result<DetachedValue, String> {
-    event_object(host, "onTimer", objthis)
-}
-
-/// Invoke the retained action for `id` exactly like the reference native
-/// `Timer.onTimer` (`TimerIntf.cpp:156-171` with `TVP_ACTION_INVOKE_*`,
-/// `EventIntf.h:208-237`):
-///
-/// * a non-empty action name is a **member call on the action owner** —
-///   `owner.<name>(event)` — defaulting to `"action"`
-///   (`TVPActionName`, `EventIntf.cpp:740`);
-/// * the empty name calls the owner itself — `owner(event)`
-///   (`TimerIntf.cpp:165` passes a null member name);
-/// * both receive the `{type: "onTimer", target: <timer>}` event dictionary
-///   as their single argument.
-///
-/// The action is taken out of the registry across the VM call (releasing
-/// the state borrow so a re-entrant poll/construct sees consistent state)
-/// and restored afterwards unless the object was invalidated or destroyed
-/// meanwhile (the entry's drop then releases it). A missing entry and a
-/// non-object constructor argument (`None` action owner — the reference's
-/// `if(obj.Object)` guard at `TimerIntf.cpp:161`) are silent no-ops.
-///
-/// Dispatch failures are returned to the caller *for logging only*: the
-/// reference never inspects the `FuncCall` result (`EventIntf.h:231-234`),
-/// so a failed member lookup — a plain function has no `action` member, and
-/// the VM's `MEMBERNOTFOUND` is discarded — or a throwing callback must
-/// neither raise out of the delivery seam nor disable the timer. Nothing in
-/// `TimerIntf.cpp`/`TimerImpl.cpp` links a delivery error to `SetEnabled`.
+/// Invoke the retained action for `id` (`Timer.onTimer`).
 fn invoke_action(
-    host: &Tjs2Engine,
     services: &CompatServices,
     id: TimerId,
-    objthis: *mut c_void,
+    target: Option<Rc<dyn Dispatch>>,
 ) -> Result<(), String> {
     let (action, action_name) = {
         let mut state = services.state::<VisualState>();
@@ -523,89 +458,83 @@ fn invoke_action(
         }
     };
     let Some(action) = action else {
-        // Reference `if(obj.Object)` (`TimerIntf.cpp:161`): an empty
-        // `AsObjectClosure()` (a non-object ctor argument) never invokes.
         return Ok(());
     };
-    let restore = |action: DetachedValue| {
+    let restore = |action: Variant| {
         if let Some(binding) = services.state::<VisualState>().timers.get_mut(&id) {
             binding.action_owner = Some(action);
         } else {
             drop(action);
         }
     };
-    // An action invalidated before its timer is an object no longer there;
-    // the dispatch is the same silent no-op as an absent action.
-    if !object_is_valid(host, &action) {
+    let Variant::Object(ref closure) = action else {
+        restore(action);
+        return Ok(());
+    };
+    let Some(object) = closure.object() else {
+        restore(action);
+        return Ok(());
+    };
+    if !object.is_valid() {
         restore(action);
         return Ok(());
     }
-    let event = match action_event(host, objthis) {
-        Ok(event) => event,
-        Err(error) => {
-            restore(action);
-            return Err(error);
-        }
-    };
-    // The event dictionary crosses the call as `TjsValue::Retained`; the
-    // C++ side consumes that retention while copying the argument, so
-    // dropping `event` afterwards is an idempotent no-op.
-    let event_id = event.raw_id().as_ptr() as u64;
-    let result = if action_name.is_empty() {
-        // Empty action name: `FuncCall(0, nullptr, ...)` invokes the owner
-        // itself — `owner(event)` (`TimerIntf.cpp:165`).
-        host.call_detached(&action, &[TjsValue::Retained(event_id)])
-    } else {
-        // Non-empty name: a member call on the owner — `owner.<name>(event)`.
-        host.call_member(
-            action.raw_id(),
-            &action_name,
-            &[TjsValue::Retained(event_id)],
+    let event: Rc<dyn Dispatch> = Rc::new(CustomObject::new([TjsString::from("Dictionary")]));
+    if let Err(error) = event.prop_set(
+        &TjsString::from("type"),
+        MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+        &Variant::String(TjsString::from("onTimer")),
+        Some(event.as_ref()),
+    ) {
+        restore(action);
+        return Err(error.to_string());
+    }
+    if let Some(target) = target
+        && let Err(error) = event.prop_set(
+            &TjsString::from("target"),
+            MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+            &Variant::Object(Closure::bound(target)),
+            Some(event.as_ref()),
         )
+    {
+        restore(action);
+        return Err(error.to_string());
+    }
+    let event_arg = Variant::Object(Closure::bound(event));
+    let result = if action_name.is_empty() {
+        object.func_call(
+            &TjsString::new(),
+            Some(&[event_arg]),
+            closure.objthis().map(Rc::as_ref),
+        )
+    } else {
+        let member = TjsString::from(action_name.as_str());
+        object.func_call(&member, Some(&[event_arg]), Some(object.as_ref()))
     };
-    drop(event);
     restore(action);
-    result.map(|_| ())
+    result.map(|_| ()).map_err(|error| error.to_string())
 }
 
-/// The native `onTimer` method: dispatch the constructor's action owner the
-/// way `tTJSNC_Timer::onTimer` does (`TimerIntf.cpp:156-171`). A script
-/// subclass that overrides `onTimer` never reaches here (the override wins
-/// the class-chain lookup in [`dispatch_on_timer`]).
-///
-/// The reference returns `TJS_S_OK` unconditionally (`TimerIntf.cpp:169`) —
-/// the `FuncCall` result is discarded — so this never raises and never
-/// disables the timer; dispatch failures are logged.
-extern "C" fn timer_on_timer(
+/// The native `onTimer` method: dispatch the constructor's action owner.
+fn timer_on_timer(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.onTimer: compat context is not bound");
+    inst: &mut TimerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let Ok((_resolved, ctx)) = bound(engine) else {
+        return Err(engine_error("Timer.onTimer: compat context is not bound"));
     };
-    let host = resolved.engine();
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_on_timer`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
     let Some(id) = inst.id else {
-        // `Construct` never completed (`TimerIntf.cpp:34-51`), so the
-        // reference's `ActionOwner` is null and `onTimer` is a no-op that
-        // still returns `TJS_S_OK`.
         log::trace!("Timer.onTimer: the timer is not constructed; nothing to dispatch");
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
-    if let Err(error) = invoke_action(host, services, id, objthis) {
+    let target = inst.self_dispatch.as_ref().and_then(Weak::upgrade);
+    if let Err(error) = invoke_action(services, id, target) {
         log::warn!("Timer {id:?}: action dispatch failed ({error}); the timer stays enabled");
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
@@ -735,18 +664,10 @@ fn sync_schedule(
 
 /// `timer.interval` — the reference fixed-point readback converted to a
 /// double (`TimerIntf.cpp:186-188`): always a TJS `Real`.
-extern "C" fn timer_interval_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+fn timer_interval_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.interval: compat context is not bound");
+        return Err(engine_error("Timer.interval: compat context is not bound"));
     };
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_interval_get`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
     let units = match inst.id {
         Some(id) => {
             // SAFETY: the caller resolved `ctx` from the installed binding.
@@ -758,64 +679,31 @@ extern "C" fn timer_interval_get(
         }
         None => DEFAULT_INTERVAL_UNITS,
     };
-    // Reference getter: `GetInterval() * (1.0 / (1 << 16))`
-    // (`TimerIntf.cpp:186-188`). The u64 → f64 conversion rounds to the
-    // nearest representable double exactly like the C++ one: for the wrapped
-    // `interval = -1` storage `2^64 - 65535` it lands on `2^64 - 65536`, so
-    // the readback is `(2^64 - 65536) / 65536 = 2^48 - 1 =
-    // 281474976710655.0`, not a hardcoded magic number.
-    set_real(out, units as f64 * (1.0 / SUBMILLI_SCALE));
-    0
+    Ok(Variant::Real(units as f64 * (1.0 / SUBMILLI_SCALE)))
 }
 
 /// `timer.interval = v` — the reference fixed-point setter
 /// (`TimerIntf.cpp:196-197`) plus the L2 schedule update.
-///
-/// The script value is stored **verbatim** in the binding (scaled by
-/// `1 << 16` through `(tjs_int64)(v * 65536 + 0.5)` and reinterpreted as
-/// the reference's `tjs_uint64`, so negatives wrap just like in C++) and
-/// read back through the reference getter conversion. The schedule sync then
-/// derives L2's state from it:
-///
-/// * `> 0` on an armed timer → `ceil(units / 65536)` ms applied through
-///   `set_interval`, which re-arms from *this write's* timestamp like
-///   `tTVPTimerThread::SetInterval` (`TimerImpl.cpp:294-301`);
-/// * `<= 0` → the timer is **disarmed** instead: the reference thread skips
-///   a zero interval entirely (`TimerImpl.cpp:125`) and a negative value
-///   wraps to a ~8775-year interval, so in both cases the timer is "armed
-///   and enabled yet never fires" — expressed here by not arming the engine while
-///   the binding keeps reporting the script's `enabled`.
-extern "C" fn timer_interval_set(
+fn timer_interval_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+    inst: &mut TimerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.interval: compat context is not bound");
+        return Err(engine_error("Timer.interval: compat context is not bound"));
     };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let requested = value_as_f64(unsafe { &*value });
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_interval_set`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
+    let requested = variant_f64(value);
     let Some(id) = inst.id else {
-        return 0;
+        return Ok(Variant::Void);
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
-    // Reference setter (`TimerIntf.cpp:196-197`):
-    //   double interval = (double)*param * (1 << TVP_SUBMILLI_FRAC_BITS);
-    //   SetInterval((tjs_int64)(interval + 0.5));
-    // with `SetInterval` taking a `tjs_uint64` (`TimerImpl.h:30`), i.e. the
-    // signed result is reinterpreted modulo 2^64. Rust's `f64 as i64` cast
-    // saturates where the C++ cast is undefined for out-of-range operands
-    // (x86 yields `i64::MIN`); every in-range value — including `-1`,
-    // which stores `2^64 - 65535` — converts identically.
     let units = ((requested * SUBMILLI_SCALE) + 0.5) as i64 as u64;
     let now = {
         let Some(timer_ptr) = services.timer() else {
-            return report_error(out_error, "Timer.interval: timer registry is not attached");
+            return Err(engine_error(
+                "Timer.interval: timer registry is not attached",
+            ));
         };
         // SAFETY: `attach_timer` guarantees the pointer stays valid; the read
         // ends before the schedule sync borrows the registry mutably.
@@ -824,46 +712,20 @@ extern "C" fn timer_interval_set(
     {
         let mut state = services.state::<VisualState>();
         let Some(binding) = state.timers.get_mut(&id) else {
-            return 0;
+            return Ok(Variant::Void);
         };
-        // Verbatim: no clamping, no normalisation — the getter's reference
-        // conversion reproduces exactly this storage.
         binding.interval_units = units;
     }
     sync_schedule(services, id, now, true, true);
-    0
-}
-
-/// TJS `(double)*param` coercion for the interval setter
-/// (`TimerIntf.cpp:196`): reals pass through, integers widen, numeric
-/// strings parse (`0.0` for anything else, like `AsReal` on a non-numeric
-/// variant).
-fn value_as_f64(v: &Value) -> f64 {
-    match v.ty {
-        VAL_REAL => v.real,
-        VAL_INTEGER => v.integer as f64,
-        VAL_STRING => crate::natives::system::tjs_string_to_real(&value_as_string(v)),
-        _ => 0.0,
-    }
+    Ok(Variant::Void)
 }
 
 /// `timer.enabled` — what the script set (`TimerIntf.cpp:204-208`), read
-/// back **verbatim** from the binding: a timer the script enabled reports
-/// `true` even while the never-post conditions keep L2 un-armed, because
-/// the reference's `Enabled` is independent of what the timer thread does
-/// with it.
-extern "C" fn timer_enabled_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+/// back **verbatim** from the binding.
+fn timer_enabled_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.enabled: compat context is not bound");
+        return Err(engine_error("Timer.enabled: compat context is not bound"));
     };
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_enabled_get`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
     let enabled = match inst.id {
         Some(id) => {
             // SAFETY: the caller resolved `ctx` from the installed binding.
@@ -875,37 +737,31 @@ extern "C" fn timer_enabled_get(
         }
         None => false,
     };
-    set_bool(out, enabled);
-    0
+    Ok(Variant::Integer(i64::from(enabled)))
 }
 
 /// `timer.enabled = v` — store the script value verbatim and re-derive the
-/// L2 arming (the schedule sync disarms unless `capacity >= 0` and the
-/// interval is positive, so `enabled = true` on a never-post timer changes
-/// the binding only).
-extern "C" fn timer_enabled_set(
+/// L2 arming.
+fn timer_enabled_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+    inst: &mut TimerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.enabled: compat context is not bound");
+        return Err(engine_error("Timer.enabled: compat context is not bound"));
     };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let enabled = value_as_bool(unsafe { &*value });
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_enabled_set`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
+    let enabled = variant_bool(value);
     let Some(id) = inst.id else {
         log::trace!("Timer.enabled -> {enabled} but the instance has no id");
-        return 0;
+        return Ok(Variant::Void);
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     let now = {
         let Some(timer_ptr) = services.timer() else {
-            return report_error(out_error, "Timer.enabled: timer registry is not attached");
+            return Err(engine_error(
+                "Timer.enabled: timer registry is not attached",
+            ));
         };
         // SAFETY: `attach_timer` guarantees the pointer stays valid; the read
         // ends before the schedule sync borrows the registry mutably.
@@ -914,7 +770,7 @@ extern "C" fn timer_enabled_set(
     {
         let mut state = services.state::<VisualState>();
         let Some(binding) = state.timers.get_mut(&id) else {
-            return 0;
+            return Ok(Variant::Void);
         };
         binding.enabled = enabled;
     }
@@ -925,27 +781,17 @@ extern "C" fn timer_enabled_set(
         .get(&id)
         .map(|binding| binding.armed);
     log::trace!("Timer {id:?}: enabled -> {enabled} (engine armed: {armed:?})");
-    0
+    Ok(Variant::Void)
 }
 
 /// `timer.capacity` — the script-visible reference `Capacity` (default 6),
-/// read back **verbatim** including `0` and negatives
-/// (`TimerIntf.cpp:222-236`, `TimerIntf.h:63`).
-extern "C" fn timer_capacity_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+/// read back **verbatim** including `0` and negatives.
+fn timer_capacity_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.capacity: compat context is not bound");
+        return Err(engine_error("Timer.capacity: compat context is not bound"));
     };
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_capacity_get`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
     let Some(id) = inst.id else {
-        set_int(out, DEFAULT_TIMER_CAPACITY);
-        return 0;
+        return Ok(Variant::Integer(DEFAULT_TIMER_CAPACITY));
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let capacity = unsafe { ctx.services() }
@@ -953,46 +799,30 @@ extern "C" fn timer_capacity_get(
         .timers
         .get(&id)
         .map_or(DEFAULT_TIMER_CAPACITY, |timer| timer.capacity);
-    set_int(out, capacity);
-    0
+    Ok(Variant::Integer(capacity))
 }
 
 /// `timer.capacity = n` — store the script value verbatim and re-derive the
 /// L2 arming.
-///
-/// Reference `SetCapacity` only stores the value (`TimerIntf.cpp:234-236`);
-/// it is interpreted at fire time (`TimerIntf.cpp:69-92`), where a
-/// **negative** capacity makes `more = cap - queued <= 0`, so no `onTimer`
-/// is ever posted while the timer itself keeps running — expressed here by
-/// *disarming* L2 while the binding keeps reporting `enabled = true`. `0`
-/// is the reference "no limit" sentinel (`TimerIntf.cpp:77`) and every
-/// positive value merely bounds the *queued* events (empty under
-/// synchronous dispatch), so neither stops delivery: writing one arms the
-/// timer for real if the script enabled it.
-extern "C" fn timer_capacity_set(
+fn timer_capacity_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+    inst: &mut TimerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.capacity: compat context is not bound");
+        return Err(engine_error("Timer.capacity: compat context is not bound"));
     };
-    // Verbatim: no `clamp` — a negative script value must survive for the
-    // getter (`TimerIntf.cpp:233` stores `*param` as written).
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let requested = value_as_i64(unsafe { &*value });
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_capacity_set`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
+    let requested = variant_i64(value);
     let Some(id) = inst.id else {
-        return 0;
+        return Ok(Variant::Void);
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     let now = {
         let Some(timer_ptr) = services.timer() else {
-            return report_error(out_error, "Timer.capacity: timer registry is not attached");
+            return Err(engine_error(
+                "Timer.capacity: timer registry is not attached",
+            ));
         };
         // SAFETY: `attach_timer` guarantees the pointer stays valid; the read
         // ends before the schedule sync borrows the registry mutably.
@@ -1001,30 +831,21 @@ extern "C" fn timer_capacity_set(
     {
         let mut state = services.state::<VisualState>();
         let Some(binding) = state.timers.get_mut(&id) else {
-            return 0;
+            return Ok(Variant::Void);
         };
         binding.capacity = requested;
     }
     sync_schedule(services, id, now, false, false);
-    0
+    Ok(Variant::Void)
 }
 
 /// `timer.mode` (the TVP `tTVPAsyncTriggerMode`, kept in L3).
-extern "C" fn timer_mode_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+fn timer_mode_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.mode: compat context is not bound");
+        return Err(engine_error("Timer.mode: compat context is not bound"));
     };
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_mode_get`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let mode = unsafe { ctx.services() }
@@ -1032,26 +853,20 @@ extern "C" fn timer_mode_get(
         .timers
         .get(&id)
         .map_or(0, |timer| timer.mode);
-    set_int(out, mode);
-    0
+    Ok(Variant::Integer(mode))
 }
 
-extern "C" fn timer_mode_set(
+fn timer_mode_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
+    inst: &mut TimerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
     let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Timer.mode: compat context is not bound");
+        return Err(engine_error("Timer.mode: compat context is not bound"));
     };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let mode = value_as_i64(unsafe { &*value });
-    // SAFETY: `instance` is the live `TimerInst` payload the VM allocated for this script object; no `&mut` to it is live in `timer_mode_set`.
-    let inst = unsafe { &*(instance as *const TimerInst) };
+    let mode = variant_i64(value);
     let Some(id) = inst.id else {
-        return 0;
+        return Ok(Variant::Void);
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     if let Some(timer) = unsafe { ctx.services() }
@@ -1061,7 +876,7 @@ extern "C" fn timer_mode_set(
     {
         timer.mode = mode;
     }
-    0
+    Ok(Variant::Void)
 }
 
 /// Deliver the `onTimer` events the timer registry queued and return
@@ -1121,8 +936,6 @@ pub fn timer_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
 /// disables the timer.
 pub(crate) fn timer_posts_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let host = unsafe { ctx.engine() };
-    // SAFETY: see above.
     let services = unsafe { ctx.services() };
     let mut posts = {
         let mut queue = services.state::<TimerPosts>();
@@ -1136,52 +949,130 @@ pub(crate) fn timer_posts_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
         if !timer_post_is_live(services, post.id, post.generation) {
             continue;
         }
-        dispatch_on_timer(host, services, post.id);
+        dispatch_on_timer(services, post.id);
     }
     Ok(true)
 }
 
+fn payload_cell(
+    instance: &dyn NativeObject,
+) -> Result<&std::cell::RefCell<TimerInst>, ObjectError> {
+    instance
+        .payload()
+        .downcast_ref::<std::cell::RefCell<TimerInst>>()
+        .ok_or_else(|| engine_error("Timer: invalid native instance"))
+}
+
+fn timer_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "Timer",
+            native_seam::instance::<TimerInst>(|_inst, _arguments, _objthis| Ok(Variant::Void)),
+        ),
+        (
+            "onTimer",
+            native_seam::instance::<TimerInst>(move |inst, arguments, _objthis| {
+                timer_on_timer(engine, inst, arguments)
+            }),
+        ),
+        (
+            "interval",
+            native_seam::property::<TimerInst>(
+                move |inst| timer_interval_get(engine, inst),
+                Some(move |inst: &mut TimerInst, value: &Variant| {
+                    timer_interval_set(engine, inst, value)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "enabled",
+            native_seam::property::<TimerInst>(
+                move |inst| timer_enabled_get(engine, inst),
+                Some(move |inst: &mut TimerInst, value: &Variant| {
+                    timer_enabled_set(engine, inst, value)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "capacity",
+            native_seam::property::<TimerInst>(
+                move |inst| timer_capacity_get(engine, inst),
+                Some(move |inst: &mut TimerInst, value: &Variant| {
+                    timer_capacity_set(engine, inst, value)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "mode",
+            native_seam::property::<TimerInst>(
+                move |inst| timer_mode_get(engine, inst),
+                Some(move |inst: &mut TimerInst, value: &Variant| {
+                    timer_mode_set(engine, inst, value)
+                }),
+                class_only,
+            ),
+        ),
+        (
+            "finalize",
+            native_seam::instance::<TimerInst>(move |inst, _arguments, _objthis| {
+                timer_invalidate(engine, inst);
+                Ok(Variant::Void)
+            }),
+        ),
+    ];
+    let class = NativeClass::new(
+        "Timer",
+        Rc::new(()),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let instance = NativeInstance::with_drop(
+                class,
+                "Timer",
+                TimerInst::default(),
+                Some(timer_cleanup(engine)),
+            );
+            let receiver: Rc<dyn Dispatch> = instance.clone();
+            {
+                let cell = payload_cell(instance.as_ref())?;
+                let mut payload = cell.borrow_mut();
+                let owner = Rc::downgrade(&receiver);
+                payload.self_dispatch = Some(Weak::clone(&owner));
+                timer_ctor(engine, &mut payload, arguments, owner)?;
+            }
+            native_seam::class_named_constructor(class, &receiver, |_arguments| Ok(()))?;
+            Ok(Variant::Object(Closure::bound(receiver)))
+        })),
+    );
+    class.set_base_constructor(move |class, receiver| {
+        let instance = NativeInstance::with_drop(
+            class,
+            "Timer",
+            TimerInst::default(),
+            Some(timer_cleanup(engine)),
+        );
+        let native: Rc<dyn NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        {
+            let cell = payload_cell(instance.as_ref())?;
+            cell.borrow_mut().self_dispatch = Some(Rc::downgrade(receiver));
+        }
+        let owner = Rc::downgrade(receiver);
+        class.install_named_constructor(receiver, move |arguments, instance| {
+            let cell = payload_cell(instance.as_ref())?;
+            let mut payload = cell.borrow_mut();
+            timer_ctor(engine, &mut payload, arguments, Weak::clone(&owner))?;
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(instance))
+    });
+    class
+}
+
 pub(super) fn register_timer_class(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "Timer",
-        create: timer_create,
-        destroy: timer_destroy,
-        invalidate: Some(timer_invalidate),
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "Timer",
-                f: timer_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "onTimer",
-                f: timer_on_timer,
-            },
-        ],
-        // Exactly the reference member set: constructor, `onTimer` and the
-        // four properties (`TimerIntf.cpp:137-259`). No `id`, no `count`,
-        // no `action`, no `cancel` — a compatible emulator exposes nothing
-        // beyond the reference surface.
-        properties: vec![
-            NativeInstancePropertyDef {
-                name: "interval",
-                get: Some(timer_interval_get),
-                set: Some(timer_interval_set),
-            },
-            NativeInstancePropertyDef {
-                name: "enabled",
-                get: Some(timer_enabled_get),
-                set: Some(timer_enabled_set),
-            },
-            NativeInstancePropertyDef {
-                name: "capacity",
-                get: Some(timer_capacity_get),
-                set: Some(timer_capacity_set),
-            },
-            NativeInstancePropertyDef {
-                name: "mode",
-                get: Some(timer_mode_get),
-                set: Some(timer_mode_set),
-            },
-        ],
-    })
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let engine = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(timer_class(engine))
 }

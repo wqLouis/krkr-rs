@@ -78,16 +78,17 @@
 //! `ret == 1` would have forced).
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
 use crate::engine_api::StorageReadError;
-use tjs::{
-    DetachedValue, Engine, NativeMethodDef, NativeStaticMembers, RetainedValue, Tjs2Engine,
-    TjsValue, VAL_OBJECT, Value,
-};
+use tjs::native_seam;
+use tjs::vm::runtime::bridge::retain_host_object;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
+use tjs::{DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue};
 
 use crate::binding;
-use crate::native_util::{args, report_error, set_void};
 use crate::natives::construct;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -166,25 +167,30 @@ struct EntryContext {
 
 /// Register the plugin's native surface on the VM.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_static_members(&NativeStaticMembers {
-        class_name: "Storages",
-        methods: vec![
-            NativeMethodDef {
-                name: "setXP3ArchiveExtractionFilter",
-                f: set_extraction_filter,
-            },
-            NativeMethodDef {
-                name: "setXP3ArchiveContentFilter",
-                f: set_content_filter,
-            },
-        ],
-        properties: vec![],
-    })?;
-
     // SAFETY: registration runs on the bound, live engine.
     let engine = unsafe { ctx.engine() };
     // SAFETY: the caller holds the live services.
     let services = unsafe { ctx.services() };
+    let raw = engine.raw() as *mut c_void;
+
+    // The class object owns its members on its own; publishing needs no
+    // script scope.
+    let globals = services.script_globals();
+    let methods: [(&'static str, bool); 2] = [
+        ("setXP3ArchiveExtractionFilter", true),
+        ("setXP3ArchiveContentFilter", false),
+    ];
+    for (name, extraction) in methods {
+        tjs::vm::runtime::natives::registry::add_member(
+            &globals,
+            "Storages",
+            name,
+            native_seam::static_member(move |_class, arguments, _objthis| {
+                set_filter(raw, arguments, name, extraction)
+            }),
+        )
+        .map_err(|error| CompatError::Register(format!("xp3_filter: {name}: {error}")))?;
+    }
 
     // The buffer carries the `xor` helper; it is retained once and attached
     // to each marshalled buffer as an own member.
@@ -368,7 +374,7 @@ fn execute_filter_script(engine: &Tjs2Engine, text: &str) -> Result<(), String> 
          delete __krkr_rs_xp3_filter_script__;"
     );
     engine
-        .exec_script_rust(&wrapped, FILTER_SCRIPT)
+        .exec_script(&wrapped, FILTER_SCRIPT)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
@@ -660,88 +666,52 @@ fn apply_extraction_filter(
 // `Storages` static members
 // ---------------------------------------------------------------------------
 
-extern "C" fn set_extraction_filter(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    set_filter(
-        engine,
-        argc,
-        argv,
-        out,
-        out_error,
-        "setXP3ArchiveExtractionFilter",
-        true,
-    )
-}
-
-extern "C" fn set_content_filter(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    set_filter(
-        engine,
-        argc,
-        argv,
-        out,
-        out_error,
-        "setXP3ArchiveContentFilter",
-        false,
-    )
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
 /// Shared body of the two setters: retain the argument (or clear on
 /// `null`) and store it in the per-family dispatch state.
 fn set_filter(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    arguments: &[Variant],
     method: &str,
     extraction: bool,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = binding::resolve(engine as *mut Engine) else {
-        return report_error(
-            out_error,
-            &format!("Storages.{method}: compat context is not bound"),
-        );
+        return Err(engine_error(format!(
+            "Storages.{method}: compat context is not bound"
+        )));
     };
-    if argc < 1 {
-        return report_error(out_error, &format!("Storages.{method} requires 1 argument"));
-    }
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(format!(
+            "Storages.{method} requires 1 argument"
+        )));
+    };
     let ctx = resolved.ctx();
     // SAFETY: the caller resolved the live binding; `ctx` outlives `services`.
     let services = unsafe { ctx.services() };
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let value = unsafe { args(argv, argc) }.first();
-    // Reference `XP3FilterRegister::FuncCall` (`xp3filter.cpp:353-361`):
-    // `param[0]->AsObjectClosure()` keeps objects (including `null`, which
-    // clears the installed closure) and raises the variant-convert error for
-    // every other type (`reference/cpp/core/tjs2/tjsVariant.h:719-726`).
-    let retained = match value {
-        Some(value) if value.ty == VAL_OBJECT => match resolved.engine().retain_object_arg(value) {
-            Ok(object) => Some(object),
-            Err(error) => {
-                return report_error(out_error, &format!("Storages.{method}: {error}"));
+    let host = resolved.engine();
+    let retained = match first {
+        Variant::Object(closure) => match closure.object() {
+            Some(object) => {
+                let retained = match object.engine_id() {
+                    Some(id) => host
+                        .duplicate_retained(id)
+                        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?,
+                    None => retain_host_object(host, object, &services.script_globals())
+                        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?,
+                };
+                Some(retained)
             }
+            // `null` clears the installed filter.
+            None => None,
         },
-        // `null` clears the installed filter, matching the reference's
-        // `TVPSetXP3ArchiveExtractionFilter(nullptr)` path (`xp3filter.cpp:538-545`).
-        Some(value) if value.ty == tjs::VAL_NULL => None,
-        Some(_) => {
-            return report_error(
-                out_error,
-                &format!("Storages.{method}: the filter cannot be converted to an object"),
-            );
+        _ => {
+            return Err(engine_error(format!(
+                "Storages.{method}: the filter cannot be converted to an object"
+            )));
         }
-        None => None,
     };
     {
         let mut state = services.state::<Xp3FilterState>();
@@ -754,8 +724,7 @@ fn set_filter(
         // deferred `xp3filter.tjs` load.
         state.script_loaded = true;
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 #[cfg(test)]

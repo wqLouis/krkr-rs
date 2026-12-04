@@ -53,7 +53,8 @@ use std::rc::Rc;
 
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::cache::MemberSite;
-use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use crate::vm::runtime::number::Number;
+use crate::vm::runtime::object::{Dispatch, MemberFlags, ObjectError, property_context};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
 
@@ -275,12 +276,86 @@ impl std::fmt::Debug for Machine {
     }
 }
 
-/// What the run loop does after one instruction.
-enum Step {
-    /// The loop runs the next instruction.
-    Continue,
-    /// The code returns the result the loop has kept.
-    Return,
+/// Formats a surface error from an integer-indexed indirect member access.
+#[cold]
+#[inline(never)]
+fn index_surface_fault(error: ObjectError, number: i64) -> throw::Unwind {
+    let text = TjsString::from(&Number::Integer(number));
+    member::surface_fault(MemberFault::Surface(error), &text)
+}
+
+/// Delivers an instruction's failure to the innermost open protected region,
+/// returning the catch target pc or propagating the unwind out of the frame.
+#[cold]
+#[inline(never)]
+fn deliver_unwind(
+    code: &Code,
+    frame: &mut Frame,
+    context: Option<&ContextObject>,
+    protected: &mut Vec<Protected>,
+    at: usize,
+    mut unwind: throw::Unwind,
+) -> Result<usize, throw::Unwind> {
+    if let Some(position) = code.stream.word_at(at) {
+        unwind.raise_at(context, position);
+    }
+    loop {
+        if unwind.is_silent() {
+            return Err(unwind);
+        }
+        let Some(entry) = protected.pop() else {
+            return Err(unwind);
+        };
+        match throw::deliver(&unwind, frame, entry.register) {
+            Ok(()) => return Ok(entry.target),
+            Err(next) => unwind = next,
+        }
+    }
+}
+
+/// Copies `src` into `dst`, updating scalar payloads in place without calling
+/// drop glue when `dst` already holds the same scalar kind.
+#[inline(always)]
+fn copy_into(dst: &mut Variant, src: &Variant) {
+    match src {
+        Variant::Integer(value) => dst.store_integer(*value),
+        Variant::Real(value) => dst.store_real(*value),
+        Variant::Void => dst.replace(Variant::Void),
+        _ => dst.replace(src.clone()),
+    }
+}
+
+/// Reads a constant-area value whose index was proved in bounds at decode time.
+#[inline(always)]
+fn code_value(constants: &[Variant], index: u32) -> &Variant {
+    debug_assert!(
+        (index as usize) < constants.len(),
+        "a decoded constant index lies inside the constant area"
+    );
+    // SAFETY: `Stream::decode` validated every constant index against
+    // `code.data.len()` before producing the stream, and `code.data` is
+    // immutable while the frame runs.
+    unsafe { constants.get_unchecked(index as usize) }
+}
+
+/// Evaluates a packed comparison mode (`kind: 0=Lt, 1=Gt, 2=Eq`, `bit 2 = invert`)
+/// and returns the resulting condition flag.
+#[inline(always)]
+fn eval_cmp(mode: u8, left: &Variant, right: &Variant) -> Result<bool, throw::Unwind> {
+    let raw = match mode & 3 {
+        0 => match (left, right) {
+            (Variant::Integer(l), Variant::Integer(r)) => *l < *r,
+            (Variant::Real(l), Variant::Real(r)) => *l < *r,
+            _ => op::less(left, right)?,
+        },
+        1 => match (left, right) {
+            (Variant::Integer(l), Variant::Integer(r)) => *l > *r,
+            (Variant::Real(l), Variant::Real(r)) => *l > *r,
+            _ => op::greater(left, right)?,
+        },
+        _ => left.equals(right),
+    };
+    Ok(if mode & 4 != 0 { !raw } else { raw })
 }
 
 /// The object an operand reads when the instruction asks about validity.
@@ -296,16 +371,6 @@ fn object_of(value: &Variant) -> Result<Option<&Rc<dyn Dispatch>>, throw::Unwind
         },
         _ => Ok(None),
     }
-}
-
-/// Leaves the dispatch block with an instruction's failure.
-macro_rules! attempt {
-    ($target:lifetime, $result:expr) => {
-        match $result {
-            Ok(value) => value,
-            Err(unwind) => break $target Err(unwind),
-        }
-    };
 }
 
 /// The slot an instruction's operand names.
@@ -582,15 +647,29 @@ impl Machine {
         argv: Argv<'_>,
         place: usize,
     ) -> Result<Variant, throw::Unwind> {
+        self.run_frame_borrowed(code, context, receiver.as_ref(), argv, place)
+    }
+
+    /// Runs one call of `code` in a frame of its own from a borrowed receiver,
+    /// avoiding handle-count updates when the pooled block already holds it.
+    #[inline]
+    pub(super) fn run_frame_borrowed(
+        &self,
+        code: &Code,
+        context: Option<&ContextObject>,
+        receiver: Option<&Rc<dyn Dispatch>>,
+        argv: Argv<'_>,
+        place: usize,
+    ) -> Result<Variant, throw::Unwind> {
         // the scope a context's own code runs in: the receiver the call hands it,
         // and the global object when a top-level context is handed none
         let top_level = context.is_some_and(|context| context.kind() == ContextType::TopLevel);
         let receiver = match receiver {
-            None if top_level => self.global.clone(),
+            None if top_level => self.global.as_ref(),
             receiver => receiver,
         };
         let block = self.blocks.borrow_mut().allocate(code.block_len()?);
-        let mut frame = Frame::new(block, code, receiver, self.global.clone(), argv)?;
+        let mut frame = Frame::new_borrowed(block, code, receiver, self.global.as_ref(), argv)?;
         let answer = self.execute(code, &mut frame, argv, context, place);
         self.blocks.borrow_mut().release(frame.into_block());
         answer
@@ -613,325 +692,364 @@ impl Machine {
         context: Option<&ContextObject>,
         start: usize,
     ) -> Result<Variant, throw::Unwind> {
-        let bytes = code.stream.bytes();
+        let bytes = code.stream.raw_bytes();
         // A block with no code has nothing to truncate: it answers the empty
         // value, as an evaluation of empty text does.
         if bytes.is_empty() {
             return Ok(Variant::Void);
         }
+        let constants = code.data.as_slice();
         let registers = frame.registers();
         let mut pc = start;
         let mut flag = false;
         let mut result = Variant::Void;
         let mut protected = Vec::new();
+        macro_rules! raise {
+            ($at:expr, $unwind:expr) => {{
+                pc = deliver_unwind(code, frame, context, &mut protected, $at, $unwind)?;
+                continue;
+            }};
+        }
+        macro_rules! try_op {
+            ($at:expr, $expr:expr) => {
+                match $expr {
+                    Ok(value) => value,
+                    Err(unwind) => raise!($at, unwind),
+                }
+            };
+        }
         loop {
             // the instruction's own offset, kept outside the body so a fault
             // can name the instruction that raised
             let at = pc;
-            let outcome: Result<Step, throw::Unwind> = 'instruction: {
-                let Some(&tag_byte) = bytes.get(pc) else {
-                    break 'instruction Err(Fault::Truncated.into());
-                };
-                // the operands start after the tag
-                let base = at + 1;
-                #[cfg(feature = "op-count")]
-                counters::bump(tag_byte);
-                match tag_byte {
-                    // the instructions with nothing to do
-                    tag::NOP => pc = at + tag::SIZE_NOP,
-                    tag::DEBUGGER => pc = at + tag::SIZE_DEBUGGER,
-                    // the constant area
-                    tag::CONST => {
-                        let dst = slot(bytes, base);
-                        let value = word(bytes, base + 2);
-                        pc = at + tag::SIZE_CONST;
-                        registers.store(dst, code.value(value).clone());
+            debug_assert!(
+                at < bytes.len(),
+                "a stream position lies inside the sentinel-terminated stream"
+            );
+            // SAFETY: `Stream::write` appends `tag::END_STREAM` after the last
+            // encoded instruction and validates every jump target against
+            // instruction starts, so `at` always indexes inside `bytes`.
+            let tag_byte = unsafe { *bytes.get_unchecked(at) };
+            // the operands start after the tag
+            let base = at + 1;
+            #[cfg(feature = "op-count")]
+            counters::bump(tag_byte);
+            match tag_byte {
+                // the instructions with nothing to do
+                tag::NOP => pc = at + tag::SIZE_NOP,
+                tag::DEBUGGER => pc = at + tag::SIZE_DEBUGGER,
+                // the constant area
+                tag::CONST => {
+                    let dst = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    pc = at + tag::SIZE_CONST;
+                    if dst != Slot::DISCARD {
+                        copy_into(registers.slot_mut(dst), code_value(constants, value));
                     }
-                    tag::COPY => {
-                        let dst = slot(bytes, base);
-                        let source = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_COPY;
-                        registers.store(dst, registers.slot(source).clone());
+                }
+                tag::COPY => {
+                    let dst = slot(bytes, base);
+                    let source = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_COPY;
+                    if dst != Slot::DISCARD && dst != source {
+                        copy_into(registers.slot_mut(dst), registers.slot(source));
                     }
-                    tag::CLEAR => {
-                        let dst = slot(bytes, base);
-                        pc = at + tag::SIZE_CLEAR;
-                        registers.store(dst, Variant::Void);
+                }
+                tag::CLEAR => {
+                    let dst = slot(bytes, base);
+                    pc = at + tag::SIZE_CLEAR;
+                    registers.store(dst, Variant::Void);
+                }
+                tag::CLEAR_RUN => {
+                    let start = slot(bytes, base);
+                    let count = word(bytes, base + 2);
+                    pc = at + tag::SIZE_CLEAR_RUN;
+                    try_op!(
+                        at,
+                        frame.clear_run(start, count).map_err(throw::Unwind::from)
+                    );
+                }
+                // the condition flag
+                tag::TRUTH => {
+                    let source = slot(bytes, base);
+                    pc = at + tag::SIZE_TRUTH;
+                    flag = try_op!(at, op::truth(registers.slot(source)));
+                }
+                tag::FALSITY => {
+                    let source = slot(bytes, base);
+                    pc = at + tag::SIZE_FALSITY;
+                    flag = !try_op!(at, op::truth(registers.slot(source)));
+                }
+                tag::EQUAL => {
+                    let left = slot(bytes, base);
+                    let right = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_EQUAL;
+                    flag = registers.slot(left).equals(registers.slot(right));
+                }
+                tag::DISCRETEQUAL => {
+                    let left = slot(bytes, base);
+                    let right = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_DISCRETEQUAL;
+                    flag = op::discern_equals(registers.slot(left), registers.slot(right));
+                }
+                tag::LESS => {
+                    let left = slot(bytes, base);
+                    let right = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_LESS;
+                    flag = try_op!(at, op::less(registers.slot(left), registers.slot(right)));
+                }
+                tag::GREATER => {
+                    let left = slot(bytes, base);
+                    let right = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_GREATER;
+                    flag = try_op!(at, op::greater(registers.slot(left), registers.slot(right)));
+                }
+                tag::STORE_FLAG => {
+                    let dst = slot(bytes, base);
+                    pc = at + tag::SIZE_STORE_FLAG;
+                    if dst != Slot::DISCARD {
+                        registers.slot_mut(dst).store_integer(i64::from(flag));
                     }
-                    tag::CLEAR_RUN => {
-                        let start = slot(bytes, base);
-                        let count = word(bytes, base + 2);
-                        pc = at + tag::SIZE_CLEAR_RUN;
-                        attempt!(
-                            'instruction,
-                            frame.clear_run(start, count).map_err(throw::Unwind::from)
+                }
+                tag::STORE_NOT_FLAG => {
+                    let dst = slot(bytes, base);
+                    pc = at + tag::SIZE_STORE_NOT_FLAG;
+                    if dst != Slot::DISCARD {
+                        registers.slot_mut(dst).store_integer(i64::from(!flag));
+                    }
+                }
+                tag::NOT_FLAG => {
+                    pc = at + tag::SIZE_NOT_FLAG;
+                    flag = !flag;
+                }
+                // the single-operand operators
+                tag::LOGICAL_NOT => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_LOGICAL_NOT;
+                    let answer = try_op!(at, op::logical_not(registers.slot(target)));
+                    registers.store(target, answer);
+                }
+                tag::COMPLEMENT => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_COMPLEMENT;
+                    let answer = try_op!(at, op::complement(registers.slot(target)));
+                    registers.store(target, answer);
+                }
+                tag::NEGATE => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_NEGATE;
+                    let answer = try_op!(at, op::negate(registers.slot(target)));
+                    registers.store(target, answer);
+                }
+                tag::TO_NUMBER => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_TO_NUMBER;
+                    let answer = try_op!(at, op::to_number(registers.slot(target)));
+                    registers.store(target, answer);
+                }
+                tag::CHARACTER_CODE => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_CHARACTER_CODE;
+                    let answer = try_op!(at, op::character_code(registers.slot(target)));
+                    registers.store(target, answer);
+                }
+                tag::CHARACTER => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_CHARACTER;
+                    let answer = try_op!(at, op::character_from(registers.slot(target)));
+                    registers.store(target, answer);
+                }
+                tag::TO_INTEGER => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_TO_INTEGER;
+                    let value = registers.slot(target);
+                    let integer = try_op!(at, value.to_integer().map_err(op::refused_conversion));
+                    if target != Slot::DISCARD {
+                        registers.slot_mut(target).store_integer(integer);
+                    }
+                }
+                tag::TO_REAL => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_TO_REAL;
+                    let value = registers.slot(target);
+                    let real = try_op!(at, value.to_real().map_err(op::refused_conversion));
+                    if target != Slot::DISCARD {
+                        registers.slot_mut(target).store_real(real);
+                    }
+                }
+                tag::TO_STRING => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_TO_STRING;
+                    let value = registers.slot(target);
+                    let text = try_op!(at, value.to_string().map_err(op::refused_conversion));
+                    registers.store(target, Variant::String(text));
+                }
+                tag::TO_OCTET => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_TO_OCTET;
+                    let value = registers.slot(target);
+                    let octet = try_op!(at, value.to_octet().map_err(op::refused_conversion));
+                    registers.store(target, Variant::Octet(octet));
+                }
+                tag::TYPE_OF => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_TYPE_OF;
+                    let name = TjsString::from(registers.slot(target).type_name());
+                    registers.store(target, Variant::String(name));
+                }
+                tag::INSTANCE_OF => {
+                    let target = slot(bytes, base);
+                    let class = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_INSTANCE_OF;
+                    let class = try_op!(at, op::class_name(registers.slot(class)));
+                    let belongs = try_op!(
+                        at,
+                        instance_of(registers.slot(target), &class).map_err(throw::Unwind::from)
+                    );
+                    if target != Slot::DISCARD {
+                        registers.slot_mut(target).store_integer(i64::from(belongs));
+                    }
+                }
+                tag::INVALIDATE => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_INVALIDATE;
+                    let object = try_op!(at, object_of(registers.slot(target)));
+                    let invalidated = match object {
+                        Some(object) => object.invalidate(),
+                        None => false,
+                    };
+                    if target != Slot::DISCARD {
+                        registers
+                            .slot_mut(target)
+                            .store_integer(i64::from(invalidated));
+                    }
+                }
+                tag::IS_VALID => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_IS_VALID;
+                    let object = try_op!(at, object_of(registers.slot(target)));
+                    let valid = match object {
+                        Some(object) => object.is_valid(),
+                        None => true,
+                    };
+                    if target != Slot::DISCARD {
+                        registers.slot_mut(target).store_integer(i64::from(valid));
+                    }
+                }
+                // the jumps: a distance is resolved against the end of the
+                // jump instruction
+                tag::JMP => {
+                    let dist = distance(bytes, base);
+                    pc = landed(at + tag::SIZE_JMP, dist);
+                }
+                tag::JMP_WIDE => {
+                    let dist = far_distance(bytes, base);
+                    pc = landed(at + tag::SIZE_JMP_WIDE, dist);
+                }
+                tag::JF => {
+                    let dist = distance(bytes, base);
+                    pc = at + tag::SIZE_JF;
+                    if flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::JF_WIDE => {
+                    let dist = far_distance(bytes, base);
+                    pc = at + tag::SIZE_JF_WIDE;
+                    if flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::JNF => {
+                    let dist = distance(bytes, base);
+                    pc = at + tag::SIZE_JNF;
+                    if !flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::JNF_WIDE => {
+                    let dist = far_distance(bytes, base);
+                    pc = at + tag::SIZE_JNF_WIDE;
+                    if !flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                // the result and the return
+                tag::RESULT => {
+                    let source = slot(bytes, base);
+                    pc = at + tag::SIZE_RESULT;
+                    copy_into(&mut result, registers.slot(source));
+                }
+                tag::RETURN => return Ok(result),
+                tag::EXIT_PROTECTED => {
+                    pc = at + tag::SIZE_EXIT_PROTECTED;
+                    if protected.pop().is_none() {
+                        raise!(
+                            at,
+                            Fault::Broken("a protected region ends without an open entry").into()
                         );
                     }
-                    // the condition flag
-                    tag::TRUTH => {
-                        let source = slot(bytes, base);
-                        pc = at + tag::SIZE_TRUTH;
-                        flag = attempt!('instruction, op::truth(registers.slot(source)));
-                    }
-                    tag::FALSITY => {
-                        let source = slot(bytes, base);
-                        pc = at + tag::SIZE_FALSITY;
-                        flag = !attempt!('instruction, op::truth(registers.slot(source)));
-                    }
-                    tag::EQUAL => {
-                        let left = slot(bytes, base);
-                        let right = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_EQUAL;
-                        flag = registers.slot(left).equals(registers.slot(right));
-                    }
-                    tag::DISCRETEQUAL => {
-                        let left = slot(bytes, base);
-                        let right = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_DISCRETEQUAL;
-                        flag = op::discern_equals(registers.slot(left), registers.slot(right));
-                    }
-                    tag::LESS => {
-                        let left = slot(bytes, base);
-                        let right = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_LESS;
-                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
-                    }
-                    tag::GREATER => {
-                        let left = slot(bytes, base);
-                        let right = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_GREATER;
-                        flag = attempt!('instruction, op::greater(registers.slot(left), registers.slot(right)));
-                    }
-                    tag::STORE_FLAG => {
-                        let dst = slot(bytes, base);
-                        pc = at + tag::SIZE_STORE_FLAG;
-                        registers.store(dst, Variant::Integer(i64::from(flag)));
-                    }
-                    tag::STORE_NOT_FLAG => {
-                        let dst = slot(bytes, base);
-                        pc = at + tag::SIZE_STORE_NOT_FLAG;
-                        registers.store(dst, Variant::Integer(i64::from(!flag)));
-                    }
-                    tag::NOT_FLAG => {
-                        pc = at + tag::SIZE_NOT_FLAG;
-                        flag = !flag;
-                    }
-                    // the single-operand operators
-                    tag::LOGICAL_NOT => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_LOGICAL_NOT;
-                        let answer =
-                            attempt!('instruction, op::logical_not(registers.slot(target)));
-                        registers.store(target, answer);
-                    }
-                    tag::COMPLEMENT => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_COMPLEMENT;
-                        let answer = attempt!('instruction, op::complement(registers.slot(target)));
-                        registers.store(target, answer);
-                    }
-                    tag::NEGATE => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_NEGATE;
-                        let answer = attempt!('instruction, op::negate(registers.slot(target)));
-                        registers.store(target, answer);
-                    }
-                    tag::TO_NUMBER => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_TO_NUMBER;
-                        let answer = attempt!('instruction, op::to_number(registers.slot(target)));
-                        registers.store(target, answer);
-                    }
-                    tag::CHARACTER_CODE => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_CHARACTER_CODE;
-                        let answer =
-                            attempt!('instruction, op::character_code(registers.slot(target)));
-                        registers.store(target, answer);
-                    }
-                    tag::CHARACTER => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_CHARACTER;
-                        let answer =
-                            attempt!('instruction, op::character_from(registers.slot(target)));
-                        registers.store(target, answer);
-                    }
-                    tag::TO_INTEGER => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_TO_INTEGER;
-                        let value = registers.slot(target);
-                        let integer = attempt!('instruction, value
-                            .to_integer()
-                            .map_err(op::refused_conversion));
-                        registers.store(target, Variant::Integer(integer));
-                    }
-                    tag::TO_REAL => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_TO_REAL;
-                        let value = registers.slot(target);
-                        let real = attempt!('instruction, value
-                            .to_real()
-                            .map_err(op::refused_conversion));
-                        registers.store(target, Variant::Real(real));
-                    }
-                    tag::TO_STRING => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_TO_STRING;
-                        let value = registers.slot(target);
-                        let text = attempt!('instruction, value
-                            .to_string()
-                            .map_err(op::refused_conversion));
-                        registers.store(target, Variant::String(text));
-                    }
-                    tag::TO_OCTET => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_TO_OCTET;
-                        let value = registers.slot(target);
-                        let octet = attempt!('instruction, value
-                            .to_octet()
-                            .map_err(op::refused_conversion));
-                        registers.store(target, Variant::Octet(octet));
-                    }
-                    tag::TYPE_OF => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_TYPE_OF;
-                        let name = TjsString::from(registers.slot(target).type_name());
-                        registers.store(target, Variant::String(name));
-                    }
-                    tag::INSTANCE_OF => {
-                        let target = slot(bytes, base);
-                        let class = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_INSTANCE_OF;
-                        let class = attempt!('instruction, op::class_name(registers.slot(class)));
-                        let belongs = attempt!(
-                            'instruction,
-                            instance_of(registers.slot(target), &class).map_err(throw::Unwind::from)
-                        );
-                        registers.store(target, Variant::Integer(i64::from(belongs)));
-                    }
-                    tag::INVALIDATE => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_INVALIDATE;
-                        let object = attempt!('instruction, object_of(registers.slot(target)));
-                        let invalidated = match object {
-                            Some(object) => object.invalidate(),
-                            None => false,
-                        };
-                        registers.store(target, Variant::Integer(i64::from(invalidated)));
-                    }
-                    tag::IS_VALID => {
-                        let target = slot(bytes, base);
-                        pc = at + tag::SIZE_IS_VALID;
-                        let object = attempt!('instruction, object_of(registers.slot(target)));
-                        let valid = match object {
-                            Some(object) => object.is_valid(),
-                            None => true,
-                        };
-                        registers.store(target, Variant::Integer(i64::from(valid)));
-                    }
-                    // the jumps: a distance is resolved against the end of the
-                    // jump instruction
-                    tag::JMP => {
-                        let distance = distance(bytes, base);
-                        pc = landed(at + tag::SIZE_JMP, distance);
-                    }
-                    tag::JMP_WIDE => {
-                        let distance = far_distance(bytes, base);
-                        pc = landed(at + tag::SIZE_JMP_WIDE, distance);
-                    }
-                    tag::JF => {
-                        let distance = distance(bytes, base);
-                        pc = at + tag::SIZE_JF;
-                        if flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    tag::JF_WIDE => {
-                        let distance = far_distance(bytes, base);
-                        pc = at + tag::SIZE_JF_WIDE;
-                        if flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    tag::JNF => {
-                        let distance = distance(bytes, base);
-                        pc = at + tag::SIZE_JNF;
-                        if !flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    tag::JNF_WIDE => {
-                        let distance = far_distance(bytes, base);
-                        pc = at + tag::SIZE_JNF_WIDE;
-                        if !flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    // the result and the return
-                    tag::RESULT => {
-                        let source = slot(bytes, base);
-                        pc = at + tag::SIZE_RESULT;
-                        result = registers.slot(source).clone();
-                    }
-                    tag::RETURN => break 'instruction Ok(Step::Return),
-                    tag::EXIT_PROTECTED => {
-                        pc = at + tag::SIZE_EXIT_PROTECTED;
-                        if protected.pop().is_none() {
-                            break 'instruction Err(Fault::Broken(
-                                "a protected region ends without an open entry",
-                            )
-                            .into());
-                        }
-                    }
-                    // the compile instructions: the text a register holds, compiled
-                    // and run as an expression of its own
-                    tag::EVALUATE | tag::EVALUATE_DISCARD => {
-                        let text = slot(bytes, base);
-                        let at_word = word(bytes, base + 2);
-                        let keep = tag_byte == tag::EVALUATE;
-                        pc = at
-                            + if keep {
-                                tag::SIZE_EVALUATE
-                            } else {
-                                tag::SIZE_EVALUATE_DISCARD
-                            };
-                        let answer = match self.evaluate(frame, frame.slot(text), keep) {
-                            Ok(answer) => answer,
-                            Err(mut unwind) => {
-                                unwind.add_frame(context, at_word as usize);
-                                break 'instruction Err(unwind);
-                            }
-                        };
-                        if let Some(answer) = answer {
-                            registers.store(text, answer);
-                        }
-                    }
-                    // the step instructions
-                    tag::STEPREG_UP | tag::STEPREG_DOWN => {
-                        let target = slot(bytes, base);
-                        let up = tag_byte == tag::STEPREG_UP;
-                        pc = at
-                            + if up {
-                                tag::SIZE_STEPREG_UP
-                            } else {
-                                tag::SIZE_STEPREG_DOWN
-                            };
-                        let value = registers.slot(target);
-                        let answer = if up {
-                            attempt!('instruction, op::step_up(value))
+                }
+                // the compile instructions: the text a register holds, compiled
+                // and run as an expression of its own
+                tag::EVALUATE | tag::EVALUATE_DISCARD => {
+                    let text = slot(bytes, base);
+                    let at_word = word(bytes, base + 2);
+                    let keep = tag_byte == tag::EVALUATE;
+                    pc = at
+                        + if keep {
+                            tag::SIZE_EVALUATE
                         } else {
-                            attempt!('instruction, op::step_down(value))
+                            tag::SIZE_EVALUATE_DISCARD
                         };
-                        registers.store(target, answer);
+                    let answer = match self.evaluate(frame, frame.slot(text), keep) {
+                        Ok(answer) => answer,
+                        Err(mut unwind) => {
+                            unwind.add_frame(context, at_word as usize);
+                            raise!(at, unwind);
+                        }
+                    };
+                    if let Some(answer) = answer {
+                        registers.store(text, answer);
                     }
-                    tag @ (tag::STEPMEMBER_DU..=tag::STEPMEMBER_CD) => {
-                        let target = slot(bytes, base);
-                        let object = slot(bytes, base + 2);
-                        let form = tag::form_of((tag - tag::STEPMEMBER_DU) >> 1);
-                        let up = (tag - tag::STEPMEMBER_DU) & 1 != 0;
-                        let name = member_name(bytes, base + 4, form);
-                        pc = at + tag::SIZE_STEPMEMBER_DU;
-                        attempt!('instruction, member::operate(
+                }
+                // the step instructions
+                tag::STEPREG_UP => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_STEPREG_UP;
+                    let cell = registers.slot_mut(target);
+                    match cell {
+                        Variant::Integer(value) => *value = value.wrapping_add(1),
+                        Variant::Real(value) => *value += 1.0,
+                        _ => {
+                            let answer = try_op!(at, op::step_up(cell));
+                            cell.replace(answer);
+                        }
+                    }
+                }
+                tag::STEPREG_DOWN => {
+                    let target = slot(bytes, base);
+                    pc = at + tag::SIZE_STEPREG_DOWN;
+                    let cell = registers.slot_mut(target);
+                    match cell {
+                        Variant::Integer(value) => *value = value.wrapping_sub(1),
+                        Variant::Real(value) => *value -= 1.0,
+                        _ => {
+                            let answer = try_op!(at, op::step_down(cell));
+                            cell.replace(answer);
+                        }
+                    }
+                }
+                tag @ (tag::STEPMEMBER_DU..=tag::STEPMEMBER_CD) => {
+                    let target = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    let form = tag::form_of((tag - tag::STEPMEMBER_DU) >> 1);
+                    let up = (tag - tag::STEPMEMBER_DU) & 1 != 0;
+                    let name = member_name(bytes, base + 4, form);
+                    pc = at + tag::SIZE_STEPMEMBER_DU;
+                    try_op!(
+                        at,
+                        member::operate(
                             self,
                             code,
                             frame,
@@ -943,41 +1061,70 @@ impl Machine {
                                 name: &name,
                                 parameter: None,
                             },
-                        ));
+                        )
+                    );
+                }
+                // the two-operand operators
+                tag::OPERATEREG => {
+                    let operator = try_op!(at, operator_of(operand_byte(bytes, base)));
+                    let target = slot(bytes, base + 1);
+                    let source = slot(bytes, base + 3);
+                    pc = at + tag::SIZE_OPERATEREG;
+                    match (operator, registers.slot(target), registers.slot(source)) {
+                        (Operator::Add, Variant::Integer(l), Variant::Integer(r)) => {
+                            let sum = l.wrapping_add(*r);
+                            registers.slot_mut(target).store_integer(sum);
+                            continue;
+                        }
+                        (Operator::Sub, Variant::Integer(l), Variant::Integer(r)) => {
+                            let diff = l.wrapping_sub(*r);
+                            registers.slot_mut(target).store_integer(diff);
+                            continue;
+                        }
+                        (Operator::Mul, Variant::Integer(l), Variant::Integer(r)) => {
+                            let prod = l.wrapping_mul(*r);
+                            registers.slot_mut(target).store_integer(prod);
+                            continue;
+                        }
+                        (Operator::Add, Variant::Real(l), Variant::Real(r)) => {
+                            let sum = *l + *r;
+                            registers.slot_mut(target).store_real(sum);
+                            continue;
+                        }
+                        (Operator::Sub, Variant::Real(l), Variant::Real(r)) => {
+                            let diff = *l - *r;
+                            registers.slot_mut(target).store_real(diff);
+                            continue;
+                        }
+                        (Operator::Mul, Variant::Real(l), Variant::Real(r)) => {
+                            let prod = *l * *r;
+                            registers.slot_mut(target).store_real(prod);
+                            continue;
+                        }
+                        _ => {}
                     }
-                    // the two-operand operators
-                    tag::OPERATEREG => {
-                        let operator =
-                            attempt!('instruction, operator_of(operand_byte(bytes, base)));
-                        let target = slot(bytes, base + 1);
-                        let source = slot(bytes, base + 3);
-                        pc = at + tag::SIZE_OPERATEREG;
-                        // the destination is the left operand, so the value it
-                        // holds is read into a place of its own before the rule
-                        // writes the destination
-                        let left = registers.slot(target).clone();
-                        let right = if target == source {
-                            &left
-                        } else {
-                            registers.slot(source)
-                        };
-                        attempt!('instruction, op::apply_into(
-                            operator,
-                            &left,
-                            right,
-                            registers.slot_mut(target)
-                        ));
-                    }
-                    tag @ (tag::OPERATEMEMBER_D..=tag::OPERATEMEMBER_C) => {
-                        let operator =
-                            attempt!('instruction, operator_of(operand_byte(bytes, base)));
-                        let target = slot(bytes, base + 1);
-                        let object = slot(bytes, base + 3);
-                        let form = tag::form_of(tag - tag::OPERATEMEMBER_D);
-                        let name = member_name(bytes, base + 5, form);
-                        let parameter = slot(bytes, base + 9);
-                        pc = at + tag::SIZE_OPERATEMEMBER_D;
-                        attempt!('instruction, member::operate(
+                    let left = registers.slot(target).clone();
+                    let right = if target == source {
+                        &left
+                    } else {
+                        registers.slot(source)
+                    };
+                    try_op!(
+                        at,
+                        op::apply_into(operator, &left, right, registers.slot_mut(target))
+                    );
+                }
+                tag @ (tag::OPERATEMEMBER_D..=tag::OPERATEMEMBER_C) => {
+                    let operator = try_op!(at, operator_of(operand_byte(bytes, base)));
+                    let target = slot(bytes, base + 1);
+                    let object = slot(bytes, base + 3);
+                    let form = tag::form_of(tag - tag::OPERATEMEMBER_D);
+                    let name = member_name(bytes, base + 5, form);
+                    let parameter = slot(bytes, base + 9);
+                    pc = at + tag::SIZE_OPERATEMEMBER_D;
+                    try_op!(
+                        at,
+                        member::operate(
                             self,
                             code,
                             frame,
@@ -989,19 +1136,224 @@ impl Machine {
                                 name: &name,
                                 parameter: Some(parameter),
                             },
-                        ));
+                        )
+                    );
+                }
+                // the member instructions
+                tag::READMEMBER_D => {
+                    let dst = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    let name_idx = word(bytes, base + 4);
+                    let site = code.stream.site(index(bytes, base + 8));
+                    pc = at + tag::SIZE_READMEMBER_D;
+                    if let (Variant::Object(closure), Variant::String(text)) =
+                        (registers.slot(object), code_value(constants, name_idx))
+                        && !text.is_empty()
+                        && let Some(holder) = closure.object()
+                    {
+                        let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+                        let objthis = receiver.map(|handle| &**handle);
+                        let value = match holder.prop_get_with(
+                            Some(site),
+                            text,
+                            MemberFlags::NONE,
+                            objthis,
+                        ) {
+                            Ok(Variant::Integer(n)) => {
+                                if dst != Slot::DISCARD {
+                                    registers.slot_mut(dst).store_integer(n);
+                                }
+                                continue;
+                            }
+                            Ok(Variant::Real(n)) => {
+                                if dst != Slot::DISCARD {
+                                    registers.slot_mut(dst).store_real(n);
+                                }
+                                continue;
+                            }
+                            Ok(value) => {
+                                if let Variant::Object(ref prop_closure) = value
+                                    && let Some(property) = prop_closure
+                                        .object()
+                                        .and_then(|held| property_context(held.as_ref()))
+                                {
+                                    let reached = prop_closure
+                                        .objthis()
+                                        .cloned()
+                                        .or_else(|| receiver.cloned());
+                                    try_op!(
+                                        at,
+                                        self.property_read(property, reached.as_ref())
+                                            .map(|answer| answer.value)
+                                            .map_err(|fault| member::surface_fault(fault, text))
+                                    )
+                                } else {
+                                    value
+                                }
+                            }
+                            Err(error) => try_op!(
+                                at,
+                                self.member_get_miss(
+                                    holder.as_ref(),
+                                    text,
+                                    MemberFlags::NONE,
+                                    receiver,
+                                    Some(site),
+                                    error,
+                                )
+                                .map(|answer| answer.value)
+                                .map_err(|fault| member::surface_fault(fault, text))
+                            ),
+                        };
+                        registers.store(dst, value);
+                        continue;
                     }
-                    // the member instructions
-                    tag @ (tag::READMEMBER_D..=tag::READMEMBER_II) => {
-                        let code_of = tag - tag::READMEMBER_D;
-                        let form = tag::read_member_form_of(code_of);
-                        let flags = tag::read_member_flags_of(code_of);
-                        let dst = slot(bytes, base);
-                        let object = slot(bytes, base + 2);
-                        let name = form_name(bytes, base + 4, form);
-                        let site = member_site(code, bytes, base + 8, form);
-                        pc = at + tag::SIZE_READMEMBER_D;
-                        attempt!('instruction, member::read(
+                    let name = Name::Constant(name_idx);
+                    try_op!(
+                        at,
+                        member::read(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form: Form::Direct,
+                                flags: MemberFlags::NONE,
+                            },
+                            dst,
+                            Some(site),
+                        )
+                    );
+                }
+                tag::READMEMBER_I => {
+                    let dst = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    let name_slot = slot(bytes, base + 4);
+                    pc = at + tag::SIZE_READMEMBER_I;
+                    if let Variant::Object(closure) = registers.slot(object)
+                        && let Some(holder) = closure.object()
+                    {
+                        match registers.slot(name_slot) {
+                            Variant::Integer(number) => {
+                                let idx = i64::from(*number as i32);
+                                let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+                                let objthis = receiver.map(|handle| &**handle);
+                                match holder.prop_get_by_num(idx, MemberFlags::NONE, objthis) {
+                                    Ok(Variant::Integer(n)) => {
+                                        if dst != Slot::DISCARD {
+                                            registers.slot_mut(dst).store_integer(n);
+                                        }
+                                        continue;
+                                    }
+                                    Ok(Variant::Real(n)) => {
+                                        if dst != Slot::DISCARD {
+                                            registers.slot_mut(dst).store_real(n);
+                                        }
+                                        continue;
+                                    }
+                                    Ok(value) => {
+                                        registers.store(dst, value);
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        raise!(at, index_surface_fault(error, *number));
+                                    }
+                                }
+                            }
+                            Variant::String(text) if !text.is_empty() => {
+                                let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+                                let objthis = receiver.map(|handle| &**handle);
+                                let value = match holder.prop_get_with(
+                                    None,
+                                    text,
+                                    MemberFlags::NONE,
+                                    objthis,
+                                ) {
+                                    Ok(Variant::Integer(n)) => {
+                                        if dst != Slot::DISCARD {
+                                            registers.slot_mut(dst).store_integer(n);
+                                        }
+                                        continue;
+                                    }
+                                    Ok(Variant::Real(n)) => {
+                                        if dst != Slot::DISCARD {
+                                            registers.slot_mut(dst).store_real(n);
+                                        }
+                                        continue;
+                                    }
+                                    Ok(value) => {
+                                        if let Variant::Object(ref prop_closure) = value
+                                            && let Some(property) = prop_closure
+                                                .object()
+                                                .and_then(|held| property_context(held.as_ref()))
+                                        {
+                                            let reached = prop_closure
+                                                .objthis()
+                                                .cloned()
+                                                .or_else(|| receiver.cloned());
+                                            try_op!(
+                                                at,
+                                                self.property_read(property, reached.as_ref())
+                                                    .map(|answer| answer.value)
+                                                    .map_err(|fault| {
+                                                        member::surface_fault(fault, text)
+                                                    })
+                                            )
+                                        } else {
+                                            value
+                                        }
+                                    }
+                                    Err(error) => try_op!(
+                                        at,
+                                        self.member_get_miss(
+                                            holder.as_ref(),
+                                            text,
+                                            MemberFlags::NONE,
+                                            receiver,
+                                            None,
+                                            error,
+                                        )
+                                        .map(|answer| answer.value)
+                                        .map_err(|fault| member::surface_fault(fault, text))
+                                    ),
+                                };
+                                registers.store(dst, value);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let name = Name::Register(name_slot);
+                    try_op!(
+                        at,
+                        member::read(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form: Form::Indirect,
+                                flags: MemberFlags::NONE,
+                            },
+                            dst,
+                            None,
+                        )
+                    );
+                }
+                tag @ (tag::READMEMBER_DI | tag::READMEMBER_II) => {
+                    let code_of = tag - tag::READMEMBER_D;
+                    let form = tag::read_member_form_of(code_of);
+                    let flags = tag::read_member_flags_of(code_of);
+                    let dst = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    let name = form_name(bytes, base + 4, form);
+                    let site = member_site(code, bytes, base + 8, form);
+                    pc = at + tag::SIZE_READMEMBER_D;
+                    try_op!(
+                        at,
+                        member::read(
                             self,
                             code,
                             frame,
@@ -1013,18 +1365,184 @@ impl Machine {
                             },
                             dst,
                             site,
-                        ))
+                        )
+                    );
+                }
+                tag @ (tag::WRITEMEMBER_D | tag::WRITEMEMBER_DE) => {
+                    let flags = if tag == tag::WRITEMEMBER_DE {
+                        MemberFlags::ENSURE
+                    } else {
+                        MemberFlags::NONE
+                    };
+                    let object = slot(bytes, base);
+                    let name_idx = word(bytes, base + 2);
+                    let value = slot(bytes, base + 6);
+                    let site = code.stream.site(index(bytes, base + 8));
+                    pc = at + tag::SIZE_WRITEMEMBER_D;
+                    if let (Variant::Object(closure), Variant::String(text)) =
+                        (registers.slot(object), code_value(constants, name_idx))
+                        && !text.is_empty()
+                        && let Some(holder) = closure.object()
+                    {
+                        let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+                        let objthis = receiver.map(|handle| &**handle);
+                        let written = registers.slot(value);
+                        match holder.prop_set_through_with(
+                            Some(site),
+                            text,
+                            MemberFlags::NONE,
+                            written,
+                            objthis,
+                        ) {
+                            Ok(None) => continue,
+                            Ok(Some(held)) => {
+                                try_op!(
+                                    at,
+                                    self.write_held_property(held, receiver, written)
+                                        .map_err(|fault| member::surface_fault(fault, text))
+                                );
+                                continue;
+                            }
+                            Err(error) => {
+                                try_op!(
+                                    at,
+                                    self.member_set_miss(
+                                        holder.as_ref(),
+                                        text,
+                                        flags,
+                                        written,
+                                        receiver,
+                                        MemberFault::Surface(error),
+                                    )
+                                    .map_err(|fault| member::surface_fault(fault, text))
+                                );
+                                continue;
+                            }
+                        }
                     }
-                    tag @ (tag::WRITEMEMBER_D..=tag::WRITEMEMBER_IEI) => {
-                        let code_of = tag - tag::WRITEMEMBER_D;
-                        let form = tag::write_member_form_of(code_of);
-                        let flags = tag::write_member_flags_of(code_of);
-                        let object = slot(bytes, base);
-                        let value = slot(bytes, base + 6);
-                        let name = form_name(bytes, base + 2, form);
-                        let site = member_site(code, bytes, base + 8, form);
-                        pc = at + tag::SIZE_WRITEMEMBER_D;
-                        attempt!('instruction, member::write(
+                    let name = Name::Constant(name_idx);
+                    try_op!(
+                        at,
+                        member::write(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form: Form::Direct,
+                                flags,
+                            },
+                            value,
+                            Some(site),
+                        )
+                    );
+                }
+                tag @ (tag::WRITEMEMBER_I | tag::WRITEMEMBER_IE) => {
+                    let flags = if tag == tag::WRITEMEMBER_IE {
+                        MemberFlags::ENSURE
+                    } else {
+                        MemberFlags::NONE
+                    };
+                    let object = slot(bytes, base);
+                    let name_slot = slot(bytes, base + 2);
+                    let value = slot(bytes, base + 6);
+                    pc = at + tag::SIZE_WRITEMEMBER_I;
+                    if let Variant::Object(closure) = registers.slot(object)
+                        && let Some(holder) = closure.object()
+                    {
+                        match registers.slot(name_slot) {
+                            Variant::Integer(number) => {
+                                let idx = i64::from(*number as i32);
+                                let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+                                let objthis = receiver.map(|handle| &**handle);
+                                match holder.prop_set_by_num(
+                                    idx,
+                                    flags,
+                                    registers.slot(value),
+                                    objthis,
+                                ) {
+                                    Ok(()) => continue,
+                                    Err(error) => {
+                                        raise!(at, index_surface_fault(error, *number));
+                                    }
+                                }
+                            }
+                            Variant::String(text) if !text.is_empty() => {
+                                let receiver = closure.objthis().or_else(|| frame.receiver_ref());
+                                let objthis = receiver.map(|handle| &**handle);
+                                let written = registers.slot(value);
+                                match holder.prop_set_through_with(
+                                    None,
+                                    text,
+                                    MemberFlags::NONE,
+                                    written,
+                                    objthis,
+                                ) {
+                                    Ok(None) => continue,
+                                    Ok(Some(held)) => {
+                                        try_op!(
+                                            at,
+                                            self.write_held_property(held, receiver, written)
+                                                .map_err(|fault| member::surface_fault(
+                                                    fault, text
+                                                ))
+                                        );
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        try_op!(
+                                            at,
+                                            self.member_set_miss(
+                                                holder.as_ref(),
+                                                text,
+                                                flags,
+                                                written,
+                                                receiver,
+                                                MemberFault::Surface(error),
+                                            )
+                                            .map_err(|fault| member::surface_fault(fault, text))
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let name = Name::Register(name_slot);
+                    try_op!(
+                        at,
+                        member::write(
+                            self,
+                            code,
+                            frame,
+                            member::Operands {
+                                holder: object,
+                                name: &name,
+                                form: Form::Indirect,
+                                flags,
+                            },
+                            value,
+                            None,
+                        )
+                    );
+                }
+                tag @ (tag::WRITEMEMBER_DEH
+                | tag::WRITEMEMBER_DEI
+                | tag::WRITEMEMBER_IEH
+                | tag::WRITEMEMBER_IEI) => {
+                    let code_of = tag - tag::WRITEMEMBER_D;
+                    let form = tag::write_member_form_of(code_of);
+                    let flags = tag::write_member_flags_of(code_of);
+                    let object = slot(bytes, base);
+                    let value = slot(bytes, base + 6);
+                    let name = form_name(bytes, base + 2, form);
+                    let site = member_site(code, bytes, base + 8, form);
+                    pc = at + tag::SIZE_WRITEMEMBER_D;
+                    try_op!(
+                        at,
+                        member::write(
                             self,
                             code,
                             frame,
@@ -1036,19 +1554,22 @@ impl Machine {
                             },
                             value,
                             site,
-                        ))
-                    }
-                    (tag::DELETEMEMBER_D..=tag::DELETEMEMBER_I) => {
-                        let form = if tag_byte == tag::DELETEMEMBER_D {
-                            Form::Direct
-                        } else {
-                            Form::Indirect
-                        };
-                        let dst = slot(bytes, base);
-                        let object = slot(bytes, base + 2);
-                        let name = form_name(bytes, base + 4, form);
-                        pc = at + tag::SIZE_DELETEMEMBER_D;
-                        attempt!('instruction, member::delete(
+                        )
+                    );
+                }
+                tag::DELETEMEMBER_D..=tag::DELETEMEMBER_I => {
+                    let form = if tag_byte == tag::DELETEMEMBER_D {
+                        Form::Direct
+                    } else {
+                        Form::Indirect
+                    };
+                    let dst = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    let name = form_name(bytes, base + 4, form);
+                    pc = at + tag::SIZE_DELETEMEMBER_D;
+                    try_op!(
+                        at,
+                        member::delete(
                             self,
                             code,
                             frame,
@@ -1059,19 +1580,22 @@ impl Machine {
                                 flags: MemberFlags::NONE,
                             },
                             dst,
-                        ))
-                    }
-                    (tag::TYPEOFMEMBER_D..=tag::TYPEOFMEMBER_I) => {
-                        let form = if tag_byte == tag::TYPEOFMEMBER_D {
-                            Form::Direct
-                        } else {
-                            Form::Indirect
-                        };
-                        let dst = slot(bytes, base);
-                        let object = slot(bytes, base + 2);
-                        let name = form_name(bytes, base + 4, form);
-                        pc = at + tag::SIZE_TYPEOFMEMBER_D;
-                        attempt!('instruction, member::type_of(
+                        )
+                    );
+                }
+                tag::TYPEOFMEMBER_D..=tag::TYPEOFMEMBER_I => {
+                    let form = if tag_byte == tag::TYPEOFMEMBER_D {
+                        Form::Direct
+                    } else {
+                        Form::Indirect
+                    };
+                    let dst = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    let name = form_name(bytes, base + 4, form);
+                    pc = at + tag::SIZE_TYPEOFMEMBER_D;
+                    try_op!(
+                        at,
+                        member::type_of(
                             self,
                             code,
                             frame,
@@ -1082,288 +1606,671 @@ impl Machine {
                                 flags: MemberFlags::MUST_EXIST,
                             },
                             dst,
-                        ))
-                    }
-                    tag::READPROPERTY => {
-                        let dst = slot(bytes, base);
-                        let object = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_READPROPERTY;
-                        attempt!('instruction, member::read_property(self, frame, dst, object))
-                    }
-                    tag::WRITEPROPERTY => {
-                        let object = slot(bytes, base);
-                        let value = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_WRITEPROPERTY;
-                        attempt!('instruction, member::write_property(self, frame, object, value));
-                    }
-                    // the calls
-                    tag::CALL => {
-                        let index = index(bytes, base);
-                        pc = at + tag::SIZE_CALL;
-                        let call = attempt!('instruction, code
-                            .stream
-                            .call(index)
-                            .map_err(throw::Unwind::from));
-                        match call::execute(self, code, frame, argv, call) {
-                            Ok(()) => {}
-                            Err(mut unwind) => {
-                                unwind.add_frame(context, call.at as usize);
-                                break 'instruction Err(unwind);
-                            }
-                        }
-                    }
-                    // the context instructions
-                    tag::GLOBAL => {
-                        let dst = slot(bytes, base);
-                        pc = at + tag::SIZE_GLOBAL;
-                        attempt!('instruction, context::global(frame, self.global.as_ref(), dst))
-                    }
-                    tag::CHANGE_THIS => {
-                        let target = slot(bytes, base);
-                        let receiver = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_CHANGE_THIS;
-                        attempt!('instruction, context::change_this(frame, target, receiver));
-                    }
-                    tag::PUBLISH_MEMBERS => {
-                        pc = at + tag::SIZE_PUBLISH_MEMBERS;
-                        attempt!('instruction, context::publish_members(context, frame))
-                    }
-                    tag::ADD_CLASS_NAME => {
-                        let target = slot(bytes, base);
-                        let name = slot(bytes, base + 2);
-                        pc = at + tag::SIZE_ADD_CLASS_NAME;
-                        attempt!('instruction, context::add_class_name(frame, target, name));
-                    }
-                    // the exception instructions
-                    tag::ENTER | tag::ENTER_WIDE => {
-                        let wide = tag_byte == tag::ENTER_WIDE;
-                        let distance = if wide {
-                            far_distance(bytes, base)
-                        } else {
-                            distance(bytes, base)
-                        };
-                        let width = if wide { 4 } else { 2 };
-                        let register = slot(bytes, base + width);
-                        pc = at
-                            + if wide {
-                                tag::SIZE_ENTER_WIDE
-                            } else {
-                                tag::SIZE_ENTER
-                            };
-                        protected.push(Protected {
-                            target: landed(pc, distance),
-                            register,
-                        });
-                    }
-                    tag::THROW => {
-                        let value = slot(bytes, base);
-                        let at_word = word(bytes, base + 2);
-                        pc = at + tag::SIZE_THROW;
-                        let mut unwind = throw::raise(frame, context, value, at_word as usize);
-                        // A script exception takes the host position of the
-                        // instruction after the throw.
-                        if let Some(position) = code.stream.word_at(pc) {
-                            unwind.thrown_at(context, position);
-                        }
-                        break 'instruction Err(unwind);
-                    }
-                    // the fused pairs
-                    tag::COPY_OPERATEREG => {
-                        let dst = slot(bytes, base);
-                        let source = slot(bytes, base + 2);
-                        let operator =
-                            attempt!('instruction, operator_of(operand_byte(bytes, base + 4)));
-                        let operand = slot(bytes, base + 5);
-                        pc = at + tag::SIZE_COPY_OPERATEREG;
-                        // the copy runs before the operator, so the operator's
-                        // right operand is the copied value when the two halves
-                        // name one register
-                        if dst == source {
-                            // the destination is the value the copy reads, so the
-                            // copy is read into a place of its own before the
-                            // rule writes the destination
-                            let value = registers.slot(source).clone();
-                            let right = if dst == operand {
-                                &value
-                            } else {
-                                registers.slot(operand)
-                            };
-                            match op::apply_into(operator, &value, right, registers.slot_mut(dst)) {
-                                Ok(()) => {}
-                                // the register keeps the value the copy made
-                                Err(unwind) => {
-                                    registers.store(dst, value);
-                                    break 'instruction Err(unwind);
-                                }
-                            }
-                        } else {
-                            let left = registers.slot(source);
-                            let right = if dst == operand {
-                                left
-                            } else {
-                                registers.slot(operand)
-                            };
-                            match op::apply_into(operator, left, right, registers.slot_mut(dst)) {
-                                Ok(()) => {}
-                                // the register keeps the value the copy made
-                                Err(unwind) => {
-                                    registers.store(dst, left);
-                                    break 'instruction Err(unwind);
-                                }
-                            }
-                        }
-                    }
-                    tag::LESS_JNF | tag::LESS_JNF_WIDE => {
-                        let left = slot(bytes, base);
-                        let right = slot(bytes, base + 2);
-                        let wide = tag_byte == tag::LESS_JNF_WIDE;
-                        let distance = if wide {
-                            far_distance(bytes, base + 4)
-                        } else {
-                            distance(bytes, base + 4)
-                        };
-                        pc = at
-                            + if wide {
-                                tag::SIZE_LESS_JNF_WIDE
-                            } else {
-                                tag::SIZE_LESS_JNF
-                            };
-                        flag = attempt!('instruction, op::less(registers.slot(left), registers.slot(right)));
-                        if !flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    tag::CONST_LESS => {
-                        let dst = slot(bytes, base);
-                        let value = word(bytes, base + 2);
-                        let left = slot(bytes, base + 6);
-                        let right = slot(bytes, base + 8);
-                        pc = at + tag::SIZE_CONST_LESS;
-                        let constant = code.value(value).clone();
-                        let left = compared(registers, left, dst, &constant);
-                        let right = compared(registers, right, dst, &constant);
-                        let answer = op::less(left, right);
-                        // the register keeps the constant whether the
-                        // comparison answered or raised
-                        registers.store(dst, constant);
-                        flag = attempt!('instruction, answer);
-                    }
-                    tag::CONST_LESS_JNF | tag::CONST_LESS_JNF_WIDE => {
-                        let dst = slot(bytes, base);
-                        let value = word(bytes, base + 2);
-                        let left = slot(bytes, base + 6);
-                        let right = slot(bytes, base + 8);
-                        let wide = tag_byte == tag::CONST_LESS_JNF_WIDE;
-                        let distance = if wide {
-                            far_distance(bytes, base + 10)
-                        } else {
-                            distance(bytes, base + 10)
-                        };
-                        pc = at
-                            + if wide {
-                                tag::SIZE_CONST_LESS_JNF_WIDE
-                            } else {
-                                tag::SIZE_CONST_LESS_JNF
-                            };
-                        let constant = code.value(value).clone();
-                        let left = compared(registers, left, dst, &constant);
-                        let right = compared(registers, right, dst, &constant);
-                        let answer = op::less(left, right);
-                        // the register keeps the constant whether the
-                        // comparison answered or raised
-                        registers.store(dst, constant);
-                        flag = attempt!('instruction, answer);
-                        if !flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    tag @ (tag::STEPREG_UP_JMP
-                    | tag::STEPREG_DOWN_JMP
-                    | tag::STEPREG_UP_JMP_WIDE
-                    | tag::STEPREG_DOWN_JMP_WIDE) => {
-                        let packed = tag - tag::STEPREG_UP_JMP;
-                        let up = packed & 1 == 0;
-                        let wide = packed & 2 != 0;
-                        let target = slot(bytes, base);
-                        let distance = if wide {
-                            far_distance(bytes, base + 2)
-                        } else {
-                            distance(bytes, base + 2)
-                        };
-                        pc = at
-                            + if wide {
-                                tag::SIZE_STEPREG_UP_JMP_WIDE
-                            } else {
-                                tag::SIZE_STEPREG_UP_JMP
-                            };
-                        let value = registers.slot(target);
-                        let answer = if up {
-                            attempt!('instruction, op::step_up(value))
-                        } else {
-                            attempt!('instruction, op::step_down(value))
-                        };
-                        registers.store(target, answer);
-                        pc = landed(pc, distance);
-                    }
-                    tag @ (tag::TRUTH_JNF
-                    | tag::FALSITY_JNF
-                    | tag::TRUTH_JNF_WIDE
-                    | tag::FALSITY_JNF_WIDE) => {
-                        let packed = tag - tag::TRUTH_JNF;
-                        let truth = packed & 1 == 0;
-                        let wide = packed & 2 != 0;
-                        let source = slot(bytes, base);
-                        let distance = if wide {
-                            far_distance(bytes, base + 2)
-                        } else {
-                            distance(bytes, base + 2)
-                        };
-                        pc = at
-                            + if wide {
-                                tag::SIZE_TRUTH_JNF_WIDE
-                            } else {
-                                tag::SIZE_TRUTH_JNF
-                            };
-                        let value = attempt!('instruction, op::truth(registers.slot(source)));
-                        flag = if truth { value } else { !value };
-                        if !flag {
-                            pc = landed(pc, distance);
-                        }
-                    }
-                    _ => {
-                        break 'instruction Err(Fault::Broken(
-                            "the decoded stream holds no such instruction",
                         )
-                        .into());
+                    );
+                }
+                tag::READPROPERTY => {
+                    let dst = slot(bytes, base);
+                    let object = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_READPROPERTY;
+                    try_op!(at, member::read_property(self, frame, dst, object));
+                }
+                tag::WRITEPROPERTY => {
+                    let object = slot(bytes, base);
+                    let value = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_WRITEPROPERTY;
+                    try_op!(at, member::write_property(self, frame, object, value));
+                }
+                // the calls
+                tag::CALL => {
+                    let idx = index(bytes, base);
+                    pc = at + tag::SIZE_CALL;
+                    let call = try_op!(at, code.stream.call(idx).map_err(throw::Unwind::from));
+                    let site = code.stream.call_site(idx);
+                    match call::execute_at(self, code, frame, argv, call, site) {
+                        Ok(()) => {}
+                        Err(mut unwind) => {
+                            unwind.add_frame(context, call.at as usize);
+                            raise!(at, unwind);
+                        }
                     }
                 }
-                Ok(Step::Continue)
-            };
-            match outcome {
-                Ok(Step::Continue) => {}
-                Ok(Step::Return) => return Ok(result),
-                Err(mut unwind) => {
-                    if let Some(position) = code.stream.word_at(at) {
-                        unwind.raise_at(context, position);
-                    }
-                    loop {
-                        // a cancellation is not a value a handler may inspect
-                        if unwind.is_silent() {
-                            return Err(unwind);
-                        }
-                        let Some(entry) = protected.pop() else {
-                            return Err(unwind);
+                // the context instructions
+                tag::GLOBAL => {
+                    let dst = slot(bytes, base);
+                    pc = at + tag::SIZE_GLOBAL;
+                    try_op!(at, context::global(frame, self.global.as_ref(), dst));
+                }
+                tag::CHANGE_THIS => {
+                    let target = slot(bytes, base);
+                    let receiver = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_CHANGE_THIS;
+                    try_op!(at, context::change_this(frame, target, receiver));
+                }
+                tag::PUBLISH_MEMBERS => {
+                    pc = at + tag::SIZE_PUBLISH_MEMBERS;
+                    try_op!(at, context::publish_members(context, frame));
+                }
+                tag::ADD_CLASS_NAME => {
+                    let target = slot(bytes, base);
+                    let name = slot(bytes, base + 2);
+                    pc = at + tag::SIZE_ADD_CLASS_NAME;
+                    try_op!(at, context::add_class_name(frame, target, name));
+                }
+                // the exception instructions
+                tag::ENTER | tag::ENTER_WIDE => {
+                    let wide = tag_byte == tag::ENTER_WIDE;
+                    let dist = if wide {
+                        far_distance(bytes, base)
+                    } else {
+                        distance(bytes, base)
+                    };
+                    let width = if wide { 4 } else { 2 };
+                    let register = slot(bytes, base + width);
+                    pc = at
+                        + if wide {
+                            tag::SIZE_ENTER_WIDE
+                        } else {
+                            tag::SIZE_ENTER
                         };
-                        match throw::deliver(&unwind, frame, entry.register) {
-                            Ok(()) => {
-                                pc = entry.target;
-                                break;
+                    protected.push(Protected {
+                        target: landed(pc, dist),
+                        register,
+                    });
+                }
+                tag::THROW => {
+                    let value = slot(bytes, base);
+                    let at_word = word(bytes, base + 2);
+                    pc = at + tag::SIZE_THROW;
+                    let mut unwind = throw::raise(frame, context, value, at_word as usize);
+                    if let Some(position) = code.stream.word_at(pc) {
+                        unwind.thrown_at(context, position);
+                    }
+                    raise!(at, unwind);
+                }
+                // the fused pairs
+                tag::COPY_OPERATEREG => {
+                    let dst = slot(bytes, base);
+                    let source = slot(bytes, base + 2);
+                    let operator = try_op!(at, operator_of(operand_byte(bytes, base + 4)));
+                    let operand = slot(bytes, base + 5);
+                    pc = at + tag::SIZE_COPY_OPERATEREG;
+                    if dst == source {
+                        let value = registers.slot(source).clone();
+                        let right = if dst == operand {
+                            &value
+                        } else {
+                            registers.slot(operand)
+                        };
+                        match op::apply_into(operator, &value, right, registers.slot_mut(dst)) {
+                            Ok(()) => {}
+                            Err(unwind) => {
+                                registers.store(dst, value);
+                                raise!(at, unwind);
                             }
-                            // the failure that took the delivery's place seeks
-                            // the next entry out
-                            Err(next) => unwind = next,
+                        }
+                    } else {
+                        let left = registers.slot(source);
+                        let right = if dst == operand {
+                            left
+                        } else {
+                            registers.slot(operand)
+                        };
+                        match op::apply_into(operator, left, right, registers.slot_mut(dst)) {
+                            Ok(()) => {}
+                            Err(unwind) => {
+                                registers.store(dst, left);
+                                raise!(at, unwind);
+                            }
                         }
                     }
+                }
+                tag::LESS_JNF | tag::LESS_JNF_WIDE => {
+                    let left = slot(bytes, base);
+                    let right = slot(bytes, base + 2);
+                    let wide = tag_byte == tag::LESS_JNF_WIDE;
+                    let dist = if wide {
+                        far_distance(bytes, base + 4)
+                    } else {
+                        distance(bytes, base + 4)
+                    };
+                    pc = at
+                        + if wide {
+                            tag::SIZE_LESS_JNF_WIDE
+                        } else {
+                            tag::SIZE_LESS_JNF
+                        };
+                    let l = registers.slot(left);
+                    let r = registers.slot(right);
+                    flag = match (l, r) {
+                        (Variant::Integer(lv), Variant::Integer(rv)) => *lv < *rv,
+                        (Variant::Real(lv), Variant::Real(rv)) => *lv < *rv,
+                        _ => try_op!(at, op::less(l, r)),
+                    };
+                    if !flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::CONST_LESS => {
+                    let dst = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let left = slot(bytes, base + 6);
+                    let right = slot(bytes, base + 8);
+                    pc = at + tag::SIZE_CONST_LESS;
+                    let c = code_value(constants, value);
+                    let l = compared(registers, left, dst, c);
+                    let r = compared(registers, right, dst, c);
+                    let answer = op::less(l, r);
+                    if dst != Slot::DISCARD {
+                        copy_into(registers.slot_mut(dst), c);
+                    }
+                    flag = try_op!(at, answer);
+                }
+                tag::CONST_LESS_JNF => {
+                    let dst = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let left = slot(bytes, base + 6);
+                    let right = slot(bytes, base + 8);
+                    let dist = distance(bytes, base + 10);
+                    pc = at + tag::SIZE_CONST_LESS_JNF;
+                    let c = code_value(constants, value);
+                    if right == dst
+                        && left != dst
+                        && let (Variant::Integer(lv), Variant::Integer(rv)) =
+                            (registers.slot(left), c)
+                    {
+                        registers.slot_mut(dst).store_integer(*rv);
+                        flag = *lv < *rv;
+                        if !flag {
+                            pc = landed(pc, dist);
+                        }
+                        continue;
+                    }
+                    let l = compared(registers, left, dst, c);
+                    let r = compared(registers, right, dst, c);
+                    let answer = op::less(l, r);
+                    if dst != Slot::DISCARD {
+                        copy_into(registers.slot_mut(dst), c);
+                    }
+                    flag = try_op!(at, answer);
+                    if !flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::CONST_LESS_JNF_WIDE => {
+                    let dst = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let left = slot(bytes, base + 6);
+                    let right = slot(bytes, base + 8);
+                    let dist = far_distance(bytes, base + 10);
+                    pc = at + tag::SIZE_CONST_LESS_JNF_WIDE;
+                    let c = code_value(constants, value);
+                    let l = compared(registers, left, dst, c);
+                    let r = compared(registers, right, dst, c);
+                    let answer = op::less(l, r);
+                    if dst != Slot::DISCARD {
+                        copy_into(registers.slot_mut(dst), c);
+                    }
+                    flag = try_op!(at, answer);
+                    if !flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::STEPREG_UP_JMP => {
+                    let target = slot(bytes, base);
+                    let dist = distance(bytes, base + 2);
+                    let cell = registers.slot_mut(target);
+                    match cell {
+                        Variant::Integer(value) => *value = value.wrapping_add(1),
+                        Variant::Real(value) => *value += 1.0,
+                        _ => {
+                            let answer = try_op!(at, op::step_up(cell));
+                            cell.replace(answer);
+                        }
+                    }
+                    pc = landed(at + tag::SIZE_STEPREG_UP_JMP, dist);
+                }
+                tag @ (tag::STEPREG_DOWN_JMP
+                | tag::STEPREG_UP_JMP_WIDE
+                | tag::STEPREG_DOWN_JMP_WIDE) => {
+                    let packed = tag - tag::STEPREG_UP_JMP;
+                    let up = packed & 1 == 0;
+                    let wide = packed & 2 != 0;
+                    let target = slot(bytes, base);
+                    let dist = if wide {
+                        far_distance(bytes, base + 2)
+                    } else {
+                        distance(bytes, base + 2)
+                    };
+                    pc = at
+                        + if wide {
+                            tag::SIZE_STEPREG_UP_JMP_WIDE
+                        } else {
+                            tag::SIZE_STEPREG_UP_JMP
+                        };
+                    let cell = registers.slot_mut(target);
+                    let answer = if up {
+                        try_op!(at, op::step_up(cell))
+                    } else {
+                        try_op!(at, op::step_down(cell))
+                    };
+                    cell.replace(answer);
+                    pc = landed(pc, dist);
+                }
+                tag @ (tag::TRUTH_JNF
+                | tag::FALSITY_JNF
+                | tag::TRUTH_JNF_WIDE
+                | tag::FALSITY_JNF_WIDE) => {
+                    let packed = tag - tag::TRUTH_JNF;
+                    let truth = packed & 1 == 0;
+                    let wide = packed & 2 != 0;
+                    let source = slot(bytes, base);
+                    let dist = if wide {
+                        far_distance(bytes, base + 2)
+                    } else {
+                        distance(bytes, base + 2)
+                    };
+                    pc = at
+                        + if wide {
+                            tag::SIZE_TRUTH_JNF_WIDE
+                        } else {
+                            tag::SIZE_TRUTH_JNF
+                        };
+                    let value = try_op!(at, op::truth(registers.slot(source)));
+                    flag = if truth { value } else { !value };
+                    if !flag {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::COPY_ADD_COPY => {
+                    let tmp = slot(bytes, base);
+                    let out = slot(bytes, base + 2);
+                    let src = slot(bytes, base + 4);
+                    let rhs = slot(bytes, base + 6);
+                    pc = at + tag::SIZE_COPY_ADD_COPY;
+                    let left = registers.slot(src);
+                    let right = registers.slot(rhs);
+                    match (left, right) {
+                        (Variant::Integer(l), Variant::Integer(r)) => {
+                            let sum = l.wrapping_add(*r);
+                            registers.slot_mut(tmp).store_integer(sum);
+                            registers.slot_mut(out).store_integer(sum);
+                        }
+                        (Variant::Real(l), Variant::Real(r)) => {
+                            let sum = *l + *r;
+                            registers.slot_mut(tmp).store_real(sum);
+                            registers.slot_mut(out).store_real(sum);
+                        }
+                        (Variant::Integer(l), Variant::Real(r)) => {
+                            let sum = *l as f64 + *r;
+                            registers.slot_mut(tmp).store_real(sum);
+                            registers.slot_mut(out).store_real(sum);
+                        }
+                        (Variant::Real(l), Variant::Integer(r)) => {
+                            let sum = *l + *r as f64;
+                            registers.slot_mut(tmp).store_real(sum);
+                            registers.slot_mut(out).store_real(sum);
+                        }
+                        _ => {
+                            match left
+                                .add_into(right, registers.slot_mut(tmp))
+                                .map_err(op::refused_conversion)
+                            {
+                                Ok(()) => {
+                                    if out != tmp {
+                                        copy_into(registers.slot_mut(out), registers.slot(tmp));
+                                    }
+                                }
+                                Err(unwind) => {
+                                    copy_into(registers.slot_mut(tmp), left);
+                                    raise!(at, unwind);
+                                }
+                            }
+                        }
+                    }
+                }
+                tag::COPY_SUB_COPY => {
+                    let tmp = slot(bytes, base);
+                    let out = slot(bytes, base + 2);
+                    let src = slot(bytes, base + 4);
+                    let rhs = slot(bytes, base + 6);
+                    pc = at + tag::SIZE_COPY_SUB_COPY;
+                    let left = registers.slot(src);
+                    let right = registers.slot(rhs);
+                    match (left, right) {
+                        (Variant::Integer(l), Variant::Integer(r)) => {
+                            let diff = l.wrapping_sub(*r);
+                            registers.slot_mut(tmp).store_integer(diff);
+                            registers.slot_mut(out).store_integer(diff);
+                        }
+                        (Variant::Real(l), Variant::Real(r)) => {
+                            let diff = *l - *r;
+                            registers.slot_mut(tmp).store_real(diff);
+                            registers.slot_mut(out).store_real(diff);
+                        }
+                        _ => {
+                            match left
+                                .subtract_into(right, registers.slot_mut(tmp))
+                                .map_err(op::refused_conversion)
+                            {
+                                Ok(()) => {
+                                    if out != tmp {
+                                        copy_into(registers.slot_mut(out), registers.slot(tmp));
+                                    }
+                                }
+                                Err(unwind) => {
+                                    copy_into(registers.slot_mut(tmp), left);
+                                    raise!(at, unwind);
+                                }
+                            }
+                        }
+                    }
+                }
+                tag::COPY_MUL_COPY => {
+                    let tmp = slot(bytes, base);
+                    let out = slot(bytes, base + 2);
+                    let src = slot(bytes, base + 4);
+                    let rhs = slot(bytes, base + 6);
+                    pc = at + tag::SIZE_COPY_MUL_COPY;
+                    let left = registers.slot(src);
+                    let right = registers.slot(rhs);
+                    match (left, right) {
+                        (Variant::Integer(l), Variant::Integer(r)) => {
+                            let prod = l.wrapping_mul(*r);
+                            registers.slot_mut(tmp).store_integer(prod);
+                            registers.slot_mut(out).store_integer(prod);
+                        }
+                        (Variant::Real(l), Variant::Real(r)) => {
+                            let prod = *l * *r;
+                            registers.slot_mut(tmp).store_real(prod);
+                            registers.slot_mut(out).store_real(prod);
+                        }
+                        _ => {
+                            match left
+                                .multiply_into(right, registers.slot_mut(tmp))
+                                .map_err(op::refused_conversion)
+                            {
+                                Ok(()) => {
+                                    if out != tmp {
+                                        copy_into(registers.slot_mut(out), registers.slot(tmp));
+                                    }
+                                }
+                                Err(unwind) => {
+                                    copy_into(registers.slot_mut(tmp), left);
+                                    raise!(at, unwind);
+                                }
+                            }
+                        }
+                    }
+                }
+                tag::COPY_MOD_COPY => {
+                    let tmp = slot(bytes, base);
+                    let out = slot(bytes, base + 2);
+                    let src = slot(bytes, base + 4);
+                    let rhs = slot(bytes, base + 6);
+                    pc = at + tag::SIZE_COPY_MOD_COPY;
+                    let left = registers.slot(src);
+                    let right = registers.slot(rhs);
+                    match left
+                        .remainder_into(right, registers.slot_mut(tmp))
+                        .map_err(op::refused_conversion)
+                    {
+                        Ok(()) => {
+                            if out != tmp {
+                                copy_into(registers.slot_mut(out), registers.slot(tmp));
+                            }
+                        }
+                        Err(unwind) => {
+                            copy_into(registers.slot_mut(tmp), left);
+                            raise!(at, unwind);
+                        }
+                    }
+                }
+                tag::CONST_COPY_ADD => {
+                    let c_reg = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let dst = slot(bytes, base + 6);
+                    let src = slot(bytes, base + 8);
+                    pc = at + tag::SIZE_CONST_COPY_ADD;
+                    let c = code_value(constants, value);
+                    copy_into(registers.slot_mut(c_reg), c);
+                    let left = registers.slot(src);
+                    match left
+                        .add_into(c, registers.slot_mut(dst))
+                        .map_err(op::refused_conversion)
+                    {
+                        Ok(()) => {}
+                        Err(unwind) => {
+                            copy_into(registers.slot_mut(dst), left);
+                            raise!(at, unwind);
+                        }
+                    }
+                }
+                tag::CONST_COPY_SUB => {
+                    let c_reg = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let dst = slot(bytes, base + 6);
+                    let src = slot(bytes, base + 8);
+                    pc = at + tag::SIZE_CONST_COPY_SUB;
+                    let c = code_value(constants, value);
+                    copy_into(registers.slot_mut(c_reg), c);
+                    let left = registers.slot(src);
+                    match left
+                        .subtract_into(c, registers.slot_mut(dst))
+                        .map_err(op::refused_conversion)
+                    {
+                        Ok(()) => {}
+                        Err(unwind) => {
+                            copy_into(registers.slot_mut(dst), left);
+                            raise!(at, unwind);
+                        }
+                    }
+                }
+                tag::CONST_COPY_MUL => {
+                    let c_reg = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let dst = slot(bytes, base + 6);
+                    let src = slot(bytes, base + 8);
+                    pc = at + tag::SIZE_CONST_COPY_MUL;
+                    let c = code_value(constants, value);
+                    copy_into(registers.slot_mut(c_reg), c);
+                    let left = registers.slot(src);
+                    match left
+                        .multiply_into(c, registers.slot_mut(dst))
+                        .map_err(op::refused_conversion)
+                    {
+                        Ok(()) => {}
+                        Err(unwind) => {
+                            copy_into(registers.slot_mut(dst), left);
+                            raise!(at, unwind);
+                        }
+                    }
+                }
+                tag::CONST_COPY_MOD => {
+                    let c_reg = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let dst = slot(bytes, base + 6);
+                    let src = slot(bytes, base + 8);
+                    pc = at + tag::SIZE_CONST_COPY_MOD;
+                    let c = code_value(constants, value);
+                    copy_into(registers.slot_mut(c_reg), c);
+                    let left = registers.slot(src);
+                    match left
+                        .remainder_into(c, registers.slot_mut(dst))
+                        .map_err(op::refused_conversion)
+                    {
+                        Ok(()) => {}
+                        Err(unwind) => {
+                            copy_into(registers.slot_mut(dst), left);
+                            raise!(at, unwind);
+                        }
+                    }
+                }
+                tag::CONST_COPY_ADD_COPY => {
+                    let c_reg = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let tmp = slot(bytes, base + 6);
+                    let out = slot(bytes, base + 8);
+                    let src = slot(bytes, base + 10);
+                    pc = at + tag::SIZE_CONST_COPY_ADD_COPY;
+                    let c = code_value(constants, value);
+                    let left = registers.slot(src);
+                    if let (Variant::Integer(l), Variant::Integer(r)) = (left, c) {
+                        registers.slot_mut(c_reg).store_integer(*r);
+                        let sum = l.wrapping_add(*r);
+                        registers.slot_mut(tmp).store_integer(sum);
+                        registers.slot_mut(out).store_integer(sum);
+                    } else {
+                        copy_into(registers.slot_mut(c_reg), c);
+                        match left
+                            .add_into(c, registers.slot_mut(tmp))
+                            .map_err(op::refused_conversion)
+                        {
+                            Ok(()) => {
+                                if out != tmp {
+                                    copy_into(registers.slot_mut(out), registers.slot(tmp));
+                                }
+                            }
+                            Err(unwind) => {
+                                copy_into(registers.slot_mut(tmp), left);
+                                raise!(at, unwind);
+                            }
+                        }
+                    }
+                }
+                tag::CONST_COPY_SUB_COPY => {
+                    let c_reg = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let tmp = slot(bytes, base + 6);
+                    let out = slot(bytes, base + 8);
+                    let src = slot(bytes, base + 10);
+                    pc = at + tag::SIZE_CONST_COPY_SUB_COPY;
+                    let c = code_value(constants, value);
+                    let left = registers.slot(src);
+                    if let (Variant::Integer(l), Variant::Integer(r)) = (left, c) {
+                        registers.slot_mut(c_reg).store_integer(*r);
+                        let diff = l.wrapping_sub(*r);
+                        registers.slot_mut(tmp).store_integer(diff);
+                        registers.slot_mut(out).store_integer(diff);
+                    } else {
+                        copy_into(registers.slot_mut(c_reg), c);
+                        match left
+                            .subtract_into(c, registers.slot_mut(tmp))
+                            .map_err(op::refused_conversion)
+                        {
+                            Ok(()) => {
+                                if out != tmp {
+                                    copy_into(registers.slot_mut(out), registers.slot(tmp));
+                                }
+                            }
+                            Err(unwind) => {
+                                copy_into(registers.slot_mut(tmp), left);
+                                raise!(at, unwind);
+                            }
+                        }
+                    }
+                }
+                tag::CONST_ADD_COPY => {
+                    let dst = slot(bytes, base);
+                    let value = word(bytes, base + 2);
+                    let src = slot(bytes, base + 6);
+                    let out = slot(bytes, base + 8);
+                    pc = at + tag::SIZE_CONST_ADD_COPY;
+                    let c = code_value(constants, value);
+                    let right = registers.slot(src);
+                    match c
+                        .add_into(right, registers.slot_mut(dst))
+                        .map_err(op::refused_conversion)
+                    {
+                        Ok(()) => {
+                            if out != dst {
+                                copy_into(registers.slot_mut(out), registers.slot(dst));
+                            }
+                        }
+                        Err(unwind) => {
+                            copy_into(registers.slot_mut(dst), c);
+                            raise!(at, unwind);
+                        }
+                    }
+                }
+                tag::CONST_CMP_JMP => {
+                    let mode = operand_byte(bytes, base);
+                    let dst = slot(bytes, base + 1);
+                    let value = word(bytes, base + 3);
+                    let other = slot(bytes, base + 7);
+                    let dist = distance(bytes, base + 9);
+                    pc = at + tag::SIZE_CONST_CMP_JMP;
+                    let c = code_value(constants, value);
+                    let reg = registers.slot(other);
+                    let (left, right) = if mode & 16 != 0 { (c, reg) } else { (reg, c) };
+                    let answer = eval_cmp(mode, left, right);
+                    if dst != Slot::DISCARD {
+                        copy_into(registers.slot_mut(dst), c);
+                    }
+                    flag = try_op!(at, answer);
+                    let jump_on = mode & 8 != 0;
+                    if flag == jump_on {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::CONST_CMP_JMP_WIDE => {
+                    let mode = operand_byte(bytes, base);
+                    let dst = slot(bytes, base + 1);
+                    let value = word(bytes, base + 3);
+                    let other = slot(bytes, base + 7);
+                    let dist = far_distance(bytes, base + 9);
+                    pc = at + tag::SIZE_CONST_CMP_JMP_WIDE;
+                    let c = code_value(constants, value);
+                    let reg = registers.slot(other);
+                    let (left, right) = if mode & 16 != 0 { (c, reg) } else { (reg, c) };
+                    let answer = eval_cmp(mode, left, right);
+                    if dst != Slot::DISCARD {
+                        copy_into(registers.slot_mut(dst), c);
+                    }
+                    flag = try_op!(at, answer);
+                    let jump_on = mode & 8 != 0;
+                    if flag == jump_on {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::CMP_JMP => {
+                    let mode = operand_byte(bytes, base);
+                    let left = slot(bytes, base + 1);
+                    let right = slot(bytes, base + 3);
+                    let dist = distance(bytes, base + 5);
+                    pc = at + tag::SIZE_CMP_JMP;
+                    flag = try_op!(
+                        at,
+                        eval_cmp(mode, registers.slot(left), registers.slot(right))
+                    );
+                    let jump_on = mode & 8 != 0;
+                    if flag == jump_on {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::CMP_JMP_WIDE => {
+                    let mode = operand_byte(bytes, base);
+                    let left = slot(bytes, base + 1);
+                    let right = slot(bytes, base + 3);
+                    let dist = far_distance(bytes, base + 5);
+                    pc = at + tag::SIZE_CMP_JMP_WIDE;
+                    flag = try_op!(
+                        at,
+                        eval_cmp(mode, registers.slot(left), registers.slot(right))
+                    );
+                    let jump_on = mode & 8 != 0;
+                    if flag == jump_on {
+                        pc = landed(pc, dist);
+                    }
+                }
+                tag::END_STREAM => {
+                    raise!(at, Fault::Truncated.into());
+                }
+                _ => {
+                    raise!(
+                        at,
+                        Fault::Broken("the decoded stream holds no such instruction").into()
+                    );
                 }
             }
         }

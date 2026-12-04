@@ -32,10 +32,11 @@
 //!
 //! # The invalid instant
 //!
-//! A field set that lands on exactly -1 seconds is refused, and so is one that
-//! does not fit the epoch's 64 bits. The class raises its invalid-timestamp
-//! error for both; a date that was already stored may still be -1, because
-//! only the field-to-epoch direction has the refusal.
+//! A field set that lands on exactly -1 seconds stores that instant and then
+//! raises its invalid-timestamp error, so a script that catches the raise reads
+//! the stored -1. A field set that does not fit the epoch's 64 bits raises
+//! without storing an instant. A construction refuses the -1 instant without
+//! storing it.
 //!
 //! # The class table
 //!
@@ -46,8 +47,13 @@
 //! own rule: no argument is the clock, one text is the grammar, and the rest
 //! are the fields, where a void argument is absent.
 
-use crate::vm::runtime::local_time::{self, LocalFields};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::registry::object_value;
+use super::seam::{self, MemberFn, NativeClass, NativeInstance, class_named_constructor};
+use crate::vm::runtime::local_time::{self, LocalFields};
+use crate::vm::runtime::object::Dispatch;
 
 use super::date_parse;
 use crate::vm::runtime::natives::string::Arity;
@@ -134,13 +140,17 @@ fn fields_at(seconds: i64) -> Result<Fields, DateError> {
     utc_fields(shifted)
 }
 
-/// The instant a local field set names at the zone's standard offset.
+/// The instant a local field set names, before the invalid-instant check.
+///
+/// The platform reports a -1 field result as a refusal, but -1 is also the
+/// instant those fields name. A field set keeps that value so the caller can
+/// store it before it raises.
 ///
 /// # Errors
 ///
-/// [`DateError::InvalidTimestamp`] when the platform refuses the fields or
-/// when they name exactly -1 seconds.
-fn seconds_at(fields: &Fields) -> Result<i64, DateError> {
+/// [`DateError::InvalidTimestamp`] when the platform cannot read the zone or
+/// the instant does not fit the epoch's 64 bits.
+fn field_seconds(fields: &Fields) -> Result<i64, DateError> {
     let local = LocalFields {
         year: field32(fields.year),
         month: field32(fields.month),
@@ -149,7 +159,25 @@ fn seconds_at(fields: &Fields) -> Result<i64, DateError> {
         minute: field32(fields.minute),
         second: field32(fields.second),
     };
-    let seconds = local_time::standard_epoch(&local).map_err(|_| DateError::InvalidTimestamp)?;
+    match local_time::standard_epoch(&local) {
+        Ok(seconds) => Ok(seconds),
+        Err(local_time::LocalTimeError::Fields) => Ok(-1),
+        Err(
+            local_time::LocalTimeError::Instant
+            | local_time::LocalTimeError::Zone
+            | local_time::LocalTimeError::Offset,
+        ) => Err(DateError::InvalidTimestamp),
+    }
+}
+
+/// The instant a local field set names at the zone's standard offset.
+///
+/// # Errors
+///
+/// [`DateError::InvalidTimestamp`] when the platform refuses the fields or
+/// when they name exactly -1 seconds.
+fn seconds_at(fields: &Fields) -> Result<i64, DateError> {
+    let seconds = field_seconds(fields)?;
     if seconds == -1 {
         Err(DateError::InvalidTimestamp)
     } else {
@@ -587,7 +615,11 @@ fn set_field(
         .map_err(|error| DateMemberError::Convert { error })?;
     let mut fields = fields_at(date.seconds)?;
     *select(&mut fields) = value;
-    date.seconds = seconds_at(&fields)?;
+    let seconds = field_seconds(&fields)?;
+    date.seconds = seconds;
+    if seconds == -1 {
+        return Err(DateMemberError::Date(DateError::InvalidTimestamp));
+    }
     Ok(Variant::Void)
 }
 
@@ -633,6 +665,71 @@ pub(crate) fn object_error(error: DateMemberError) -> ObjectError {
         }
         DateMemberError::Convert { error } => super::conversion_error(error),
     }
+}
+
+/// The class this module publishes, with its member table in Rust.
+pub(crate) fn class(zone: Result<i64, ObjectError>) -> Rc<NativeClass> {
+    let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
+    for &member in DateMember::ALL {
+        let function = match member {
+            DateMember::Finalize => seam::finalizer(),
+            DateMember::GetTimezoneOffset => seam::both(
+                move |class, arguments, _objthis| {
+                    let offset = class
+                        .state::<Result<i64, ObjectError>>()
+                        .clone()
+                        .map_err(|_| ObjectError::CallNotServed)?;
+                    let mut date = Date { seconds: 0, offset };
+                    member.call(&mut date, arguments).map_err(object_error)
+                },
+                move |date: &mut Date, arguments, _objthis| {
+                    member.call(date, arguments).map_err(object_error)
+                },
+            ),
+            _ => seam::refused_instance(move |date: &mut Date, arguments, _objthis| {
+                member.call(date, arguments).map_err(object_error)
+            }),
+        };
+        table.push((member.name(), function));
+    }
+    let class = NativeClass::new(
+        CLASS_NAME,
+        Rc::new(zone),
+        table,
+        Some(Rc::new(move |class, arguments| {
+            let zone = class
+                .state::<Result<i64, ObjectError>>()
+                .clone()
+                .map_err(|_| ObjectError::CallNotServed)?;
+            let date = Date::new(arguments, zone).map_err(object_error)?;
+            let instance: Rc<dyn Dispatch> = NativeInstance::new(class, CLASS_NAME, date);
+            class_named_constructor(class, &instance, move |arguments| {
+                Date::new(arguments, zone).map_err(object_error)
+            })?;
+            Ok(object_value(instance))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let zone = class
+            .state::<Result<i64, ObjectError>>()
+            .clone()
+            .map_err(|_| ObjectError::CallNotServed)?;
+        let date = Date::new(&[], zone).map_err(object_error)?;
+        let instance = NativeInstance::new(class, CLASS_NAME, date);
+        let native: Rc<dyn crate::vm::runtime::natives::seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        let named_zone = zone;
+        class.install_named_constructor(receiver, move |arguments, instance| {
+            let payload = instance
+                .payload()
+                .downcast_ref::<std::cell::RefCell<Date>>()
+                .ok_or(ObjectError::InvalidObject)?;
+            *payload.borrow_mut() = Date::new(arguments, named_zone).map_err(object_error)?;
+            Ok(Variant::Void)
+        })?;
+        Ok(Some(instance))
+    });
+    class
 }
 
 #[cfg(test)]

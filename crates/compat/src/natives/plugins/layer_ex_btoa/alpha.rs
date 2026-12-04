@@ -7,37 +7,20 @@
 //! the whole image takes part. `fillAlpha` works inside the clip rectangle
 //! and only touches the alpha byte.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::{NativeObjThisMethodDef, Value};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::engine_api::Scene;
 
 use super::{
-    bound, done, fail, layer_clip, layer_image, mark_modified, mark_region, pixel_offset,
-    receiver_id, region, request_refresh, scene_mut,
+    bound, engine_error, layer_clip, layer_image, mark_modified, mark_region, pixel_offset, region,
+    request_refresh, scene_mut,
 };
 
 /// The message a member raises when the layer has no usable image.
 const MUST_BE_LAYER: &str = "dest must be Layer.";
-
-/// The `Layer` method definitions of this group.
-pub(super) fn method_defs() -> Vec<NativeObjThisMethodDef> {
-    vec![
-        NativeObjThisMethodDef {
-            name: "copyRightBlueToLeftAlpha",
-            f: layer_copy_right_blue_to_left_alpha,
-        },
-        NativeObjThisMethodDef {
-            name: "copyBottomBlueToTopAlpha",
-            f: layer_copy_bottom_blue_to_top_alpha,
-        },
-        NativeObjThisMethodDef {
-            name: "fillAlpha",
-            f: layer_fill_alpha,
-        },
-    ]
-}
 
 /// Move the blue byte of the image's right half into the alpha byte of its
 /// left half.
@@ -153,70 +136,37 @@ fn fill_alpha(scene: &mut Scene, id: u32) -> Result<(), String> {
 }
 
 /// `Layer.copyRightBlueToLeftAlpha()`.
-extern "C" fn layer_copy_right_blue_to_left_alpha(
+pub(super) fn copy_right_blue_to_left_alpha_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_LAYER) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let result = scene_mut(&ctx).and_then(|scene| copy_right_blue_to_left_alpha(scene, id));
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    copy_right_blue_to_left_alpha(scene, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.copyBottomBlueToTopAlpha()`.
-extern "C" fn layer_copy_bottom_blue_to_top_alpha(
+pub(super) fn copy_bottom_blue_to_top_alpha_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_LAYER) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let result = scene_mut(&ctx).and_then(|scene| copy_bottom_blue_to_top_alpha(scene, id));
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    copy_bottom_blue_to_top_alpha(scene, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.fillAlpha()`.
-extern "C" fn layer_fill_alpha(
+pub(super) fn fill_alpha_member(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some((resolved, ctx)) = bound(engine) else {
-        return fail(out_error, "layerExBTOA: compat context is not bound");
-    };
-    let id = match receiver_id(resolved.engine(), objthis, MUST_BE_LAYER) {
-        Ok(id) => id,
-        Err(error) => return fail(out_error, &error),
-    };
-    let result = scene_mut(&ctx).and_then(|scene| fill_alpha(scene, id));
-    match result {
-        Ok(()) => done(out),
-        Err(error) => fail(out_error, &error),
-    }
+    _arguments: &[Variant],
+    layer_id: u32,
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    fill_alpha(scene, layer_id).map_err(engine_error)?;
+    Ok(Variant::Void)
 }

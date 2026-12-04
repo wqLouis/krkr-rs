@@ -17,10 +17,13 @@
 //! members use no static flag (`reference/cpp/plugins/saveStruct.cpp:310-313`),
 //! so the port registers them as objthis-only instance members
 //! ([`CompatCtx::register_instance_members`](crate::CompatCtx::register_instance_members))
+//! and adds the same names to the Rust class registry, which the classes
+//! reached through the Rust global read
 //! and the callbacks receive the array they were invoked on. Its `DictAdd`
 //! members carry `TJS_STATICMEMBER` (`reference/cpp/plugins/saveStruct.cpp:364-366`),
 //! so the port attaches them with
-//! `native_util::register_builtin_static_members`;
+//! `native_util::register_builtin_static_members`, and the same two names are
+//! added to the Rust class registry as static members
 //! they live on the `Dictionary` class object and are not copied onto
 //! instances.
 //!
@@ -77,11 +80,20 @@ mod scripts_member;
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
 
 use api::fs::FsPath;
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::bridge::scope_global;
+use tjs::vm::runtime::engine as runtime_engine;
+use tjs::vm::runtime::exec::Machine;
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError, invalid_object_context};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{NativeInstanceMembers, NativeObjThisMethodDef, RetainedValue, TjsValue, Value};
 
-use super::super::system::{resolve, set_string_out, value_as_i64};
+use super::super::system::{resolve, set_string_out, tjs_string_to_integer, value_as_i64};
 use crate::native_util::{args, report_error, set_void, value_as_string};
 use crate::natives::scripts::{run_text, script_options};
 use crate::storage::strip_file_media;
@@ -94,15 +106,14 @@ const SERIALIZER_NAME: &str = "__krkr_save_struct_serialize";
 /// helpers.
 const NAMESPACE_NAME: &str = "__krkr_save_struct_ns";
 
-/// Retained id of the serializer namespace.
+/// The serializer namespace the Rust class members call.
 ///
-/// The namespace is built as the VM compiles the helpers, then retained and
-/// its global binding deleted. The engine's retained map dies with the VM, so
-/// the id is deliberately leaked on the Rust side — dropping the engine
-/// releases the C++ retention.
+/// The namespace is built as the helpers compile, then its global binding is
+/// removed. The state keeps the object itself alive for the member calls.
 #[derive(Default)]
 struct SaveStructState {
     namespace: Option<tjs::Tjs2ValueId>,
+    object: Option<Rc<dyn Dispatch>>,
 }
 
 /// The reference `getVariantString` / `getArrayString` / `getDictString`,
@@ -327,9 +338,242 @@ fn newline_for(flag: i64) -> &'static str {
     if flag != 0 { "\n" } else { "\r\n" }
 }
 
+/// The error a Rust member reports when a script call cannot be served.
+fn member_error(message: String) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message))
+}
+
+/// The string form a member argument gives the writer.
+fn variant_as_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
+    }
+}
+
+/// The integer form a member argument gives the newline selector.
+fn variant_as_i64(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Octet(_) | Variant::Object(_) => 0,
+    }
+}
+
+/// The namespace holding the serializer helpers.
+fn serializer_namespace(engine: *mut c_void) -> Result<Rc<dyn Dispatch>, String> {
+    let Some(resolved) = resolve(engine) else {
+        return Err("compat context is not bound".to_string());
+    };
+    let ctx = resolved.ctx();
+    // SAFETY: the resolved binding owns live services for this call.
+    let namespace = unsafe { ctx.services() }
+        .state::<SaveStructState>()
+        .object
+        .clone();
+    namespace.ok_or_else(|| "saveStruct: the serializer is not installed".to_string())
+}
+
+/// Run the installed serializer on an owned receiver.
+///
+/// The helper reads `this` members, so the call runs in a machine whose
+/// receiver is the namespace and whose first argument is the receiver value.
+fn serialize_receiver(
+    engine: *mut c_void,
+    receiver: Rc<dyn Dispatch>,
+    newline: i64,
+) -> Result<String, String> {
+    let namespace = serializer_namespace(engine)?;
+    let Some(resolved) = resolve(engine) else {
+        return Err("compat context is not bound".to_string());
+    };
+    let ctx = resolved.ctx();
+    // SAFETY: the resolved binding owns live services for this call.
+    let globals = unsafe { ctx.services() }.script_globals();
+    let global = scope_global(&globals)
+        .ok_or_else(|| "saveStruct: the script scope is not installed".to_string())?;
+    let callable = namespace
+        .prop_get(
+            &TjsString::from(SERIALIZER_NAME),
+            MemberFlags::NONE,
+            Some(namespace.as_ref()),
+        )
+        .map_err(|error| format!("saveStruct: {error}"))?;
+    let Variant::Object(closure) = callable else {
+        return Err(format!(
+            "saveStruct: the serializer is not callable ({callable:?})"
+        ));
+    };
+    let object = closure
+        .object()
+        .ok_or_else(|| "saveStruct: the serializer has no object".to_string())?;
+    let context = object
+        .context()
+        .ok_or_else(|| "saveStruct: the serializer has no script body".to_string())?;
+    let holder = match closure.objthis() {
+        Some(object) => Rc::clone(object),
+        None => Rc::clone(&namespace),
+    };
+    let mut machine = Machine::with_global(global);
+    let answer = machine
+        .run_context(
+            context,
+            Some(holder),
+            &[
+                Variant::Object(Closure::bound(receiver)),
+                Variant::Integer(newline),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    match answer {
+        Variant::String(text) => Ok(text.to_string()),
+        other => Err(format!("serializer returned {other:?}, expected a string")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Array members (`ArrayAdd`)
 // ---------------------------------------------------------------------------
+
+/// The Rust member that writes an array's string elements.
+fn array_save2_member(
+    engine: *mut c_void,
+    class: &NativeClass,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let receiver =
+        registry::array_receiver_for(class, objthis).ok_or_else(invalid_object_context)?;
+    let filename = arguments
+        .first()
+        .ok_or_else(|| member_error("Array.save2 requires 1 argument".to_string()))?;
+    let filename = variant_as_string(filename);
+    let newline = newline_for(arguments.get(2).map_or(0, variant_as_i64));
+    let count = receiver
+        .prop_get(
+            &TjsString::from("count"),
+            MemberFlags::NONE,
+            Some(receiver.as_ref()),
+        )
+        .map_err(|error| member_error(format!("Array.save2: {error}")))?;
+    let Variant::Integer(count) = count else {
+        return Err(member_error(format!(
+            "Array.save2: Array.count is not an integer ({count:?})"
+        )));
+    };
+    let mut content = String::new();
+    for index in 0..count {
+        let value = receiver
+            .prop_get(
+                &TjsString::from(index.to_string()),
+                MemberFlags::NONE,
+                Some(receiver.as_ref()),
+            )
+            .map_err(|error| member_error(format!("Array.save2: element {index}: {error}")))?;
+        match value {
+            Variant::String(text) => content.push_str(&text.to_string()),
+            other => {
+                return Err(member_error(format!(
+                    "Array.save2: element {index} is not a string ({other:?})"
+                )));
+            }
+        }
+        content.push_str(newline);
+    }
+    let Some(resolved) = resolve(engine) else {
+        return Err(member_error(
+            "Array.save2: compat context is not bound".to_string(),
+        ));
+    };
+    write_struct_file(&resolved.ctx(), &filename, &content)
+        .map_err(|error| member_error(format!("Array.save2: {error}")))?;
+    Ok(Variant::Void)
+}
+
+/// The Rust member that writes an array's structured form.
+fn array_save_struct2_member(
+    engine: *mut c_void,
+    class: &NativeClass,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let receiver =
+        registry::array_receiver_for(class, objthis).ok_or_else(invalid_object_context)?;
+    let filename = arguments
+        .first()
+        .ok_or_else(|| member_error("Array.saveStruct2 requires 1 argument".to_string()))?;
+    let filename = variant_as_string(filename);
+    let newline = arguments.get(2).map_or(0, variant_as_i64);
+    let content = serialize_receiver(engine, receiver, newline)
+        .map_err(|error| member_error(format!("Array.saveStruct2: {error}")))?;
+    let Some(resolved) = resolve(engine) else {
+        return Err(member_error(
+            "Array.saveStruct2: compat context is not bound".to_string(),
+        ));
+    };
+    write_struct_file(&resolved.ctx(), &filename, &content)
+        .map_err(|error| member_error(format!("Array.saveStruct2: {error}")))?;
+    Ok(Variant::Void)
+}
+
+/// The Rust member that answers an array's structured form as text.
+fn array_to_struct_string_member(
+    engine: *mut c_void,
+    class: &NativeClass,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let receiver =
+        registry::array_receiver_for(class, objthis).ok_or_else(invalid_object_context)?;
+    let newline = arguments.first().map_or(0, variant_as_i64);
+    let content = serialize_receiver(engine, receiver, newline)
+        .map_err(|error| member_error(format!("Array.toStructString: {error}")))?;
+    Ok(Variant::String(TjsString::from(content)))
+}
+
+/// The Rust member that writes a dictionary's structured form.
+fn dict_save_struct2_member(
+    engine: *mut c_void,
+    class: &NativeClass,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let receiver =
+        registry::dictionary_receiver_for(class, objthis).ok_or_else(invalid_object_context)?;
+    let filename = arguments
+        .first()
+        .ok_or_else(|| member_error("Dictionary.saveStruct2 requires 1 argument".to_string()))?;
+    let filename = variant_as_string(filename);
+    let newline = arguments.get(2).map_or(0, variant_as_i64);
+    let content = serialize_receiver(engine, receiver, newline)
+        .map_err(|error| member_error(format!("Dictionary.saveStruct2: {error}")))?;
+    let Some(resolved) = resolve(engine) else {
+        return Err(member_error(
+            "Dictionary.saveStruct2: compat context is not bound".to_string(),
+        ));
+    };
+    write_struct_file(&resolved.ctx(), &filename, &content)
+        .map_err(|error| member_error(format!("Dictionary.saveStruct2: {error}")))?;
+    Ok(Variant::Void)
+}
+
+/// The Rust member that answers a dictionary's structured form as text.
+fn dict_to_struct_string_member(
+    engine: *mut c_void,
+    class: &NativeClass,
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let receiver =
+        registry::dictionary_receiver_for(class, objthis).ok_or_else(invalid_object_context)?;
+    let newline = arguments.first().map_or(0, variant_as_i64);
+    let content = serialize_receiver(engine, receiver, newline)
+        .map_err(|error| member_error(format!("Dictionary.toStructString: {error}")))?;
+    Ok(Variant::String(TjsString::from(content)))
+}
 
 /// `Array.save2(filename [, utf [, newline]])` — reference `ArrayAdd::save2`.
 ///
@@ -540,36 +784,51 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
     engine
-        .exec_script_rust(SERIALIZER_SCRIPT, "saveStruct")
+        .exec_script(SERIALIZER_SCRIPT, "saveStruct")
         .map_err(|error| {
             CompatError::Register(format!("saveStruct: could not install serializer: {error}"))
         })?;
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let globals = unsafe { ctx.services() }.script_globals();
-    let namespace = match run_text(
-        engine,
+    let answer = runtime_engine::eval_with_members_options(
+        Rc::new(engine.share()),
         NAMESPACE_NAME,
         "saveStruct",
-        true,
+        Rc::clone(&globals),
         script_options(ptr::null_mut(), 0, true),
-        &globals,
-    ) {
-        Ok(RetainedValue::Object(object)) => {
+    )
+    .map_err(|error| {
+        CompatError::Register(format!(
+            "saveStruct: could not resolve the serializer namespace: {error:?}"
+        ))
+    })?;
+    let retained = runtime_engine::retained_value_with_members(engine, answer.clone(), &globals)
+        .map_err(|error| {
+            CompatError::Register(format!(
+                "saveStruct: could not retain the serializer namespace: {error:?}"
+            ))
+        })?;
+    let namespace_id = match retained {
+        RetainedValue::Object(object) => {
             let id = object.raw_id();
             // The engine owns the C++ retention and frees it at destruction.
             std::mem::forget(object);
             id
         }
-        Ok(RetainedValue::Value(value)) => {
+        RetainedValue::Value(value) => {
             return Err(CompatError::Register(format!(
                 "saveStruct: the serializer namespace is not an object ({value:?})"
             )));
         }
-        Err(error) => {
-            return Err(CompatError::Register(format!(
-                "saveStruct: could not resolve the serializer namespace: {error}"
-            )));
-        }
     };
+    let Variant::Object(closure) = answer else {
+        return Err(CompatError::Register(format!(
+            "saveStruct: the serializer namespace is not an object ({answer:?})"
+        )));
+    };
+    let namespace = closure.object().ok_or_else(|| {
+        CompatError::Register("saveStruct: the serializer namespace has no object".to_string())
+    })?;
     // Remove the namespace global the serializer script created. Its
     // functions are namespace members, so retaining the namespace keeps them
     // alive.
@@ -587,9 +846,57 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ))
     })?;
     // SAFETY: `ctx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SaveStructState>()
-        .namespace = Some(namespace);
+    let mut state = unsafe { ctx.services() }.state::<SaveStructState>();
+    state.namespace = Some(namespace_id);
+    state.object = Some(Rc::clone(namespace));
+    drop(state);
+
+    // The classes reached through the Rust global hold their members in the
+    // registry's tables. Adding there keeps one implementation per member for
+    // reads, calls and member walks on the class object and its instances.
+    let raw_engine = engine.raw() as *mut c_void;
+    let add_member = |class_name: &str, name: &'static str, function: MemberFn| {
+        registry::add_member(&globals, class_name, name, function).map_err(|error| {
+            CompatError::Register(format!(
+                "saveStruct: could not add {name} to {class_name}: {error}"
+            ))
+        })
+    };
+    add_member(
+        "Array",
+        "save2",
+        native_seam::hidden_member(move |class, arguments, objthis| {
+            array_save2_member(raw_engine, class, arguments, objthis)
+        }),
+    )?;
+    add_member(
+        "Array",
+        "saveStruct2",
+        native_seam::hidden_member(move |class, arguments, objthis| {
+            array_save_struct2_member(raw_engine, class, arguments, objthis)
+        }),
+    )?;
+    add_member(
+        "Array",
+        "toStructString",
+        native_seam::hidden_member(move |class, arguments, objthis| {
+            array_to_struct_string_member(raw_engine, class, arguments, objthis)
+        }),
+    )?;
+    add_member(
+        "Dictionary",
+        "saveStruct2",
+        native_seam::static_member(move |class, arguments, objthis| {
+            dict_save_struct2_member(raw_engine, class, arguments, objthis)
+        }),
+    )?;
+    add_member(
+        "Dictionary",
+        "toStructString",
+        native_seam::static_member(move |class, arguments, objthis| {
+            dict_to_struct_string_member(raw_engine, class, arguments, objthis)
+        }),
+    )?;
 
     ctx.register_instance_members(&NativeInstanceMembers {
         class_name: "Array",

@@ -36,15 +36,18 @@
 //! not exist" error rather than a silent fallback.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
-use std::ptr;
+use std::ffi::c_void;
+use std::rc::Rc;
 
 use crate::engine_api::{Location, Storage, StorageReadError, normalize_in_archive_name};
-use tjs::{Engine, NativeClassBuilder, NativeMethodDef, VAL_OBJECT, VAL_STRING, Value};
+use tjs::Engine;
+use tjs::native_seam::{self, MemberFn, NativeClass};
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::Variant;
 
 use crate::binding;
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
 use crate::resource::{await_pending_write, is_font_file_name, resource_state};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -133,29 +136,21 @@ fn chop_storage_ext(name: &str) -> String {
 #[derive(Default)]
 struct PlacedCache(Map<String, String>);
 
-/// Scratch buffer for a string result; the C++ trampoline copies it before the
-/// next native call.
-#[derive(Default)]
-struct StringScratch(Vec<u8>);
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
+}
 
-/// Write a string result into `out` using the shared scratch buffer.
-fn set_string_out(out: *mut Value, services: &CompatServices, s: &str) {
-    let mut scratch = services.state::<StringScratch>();
-    scratch.0.clear();
-    scratch.0.extend_from_slice(s.as_bytes());
-    scratch.0.push(0);
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = VAL_STRING;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = scratch.0.as_ptr() as *const c_char;
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = 0;
-        }
+fn variant_string(value: &Variant) -> String {
+    match value {
+        Variant::String(text) => text.to_string(),
+        Variant::Integer(number) => number.to_string(),
+        Variant::Real(number) => number.to_string(),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
+}
+
+fn string_variant(text: impl Into<String>) -> Variant {
+    Variant::String(TjsString::from(text.into()))
 }
 
 /// The attached storage pointer, if the host attached one.
@@ -213,193 +208,121 @@ fn compute_placed_path(storage: &Storage, name: &str) -> Result<String, String> 
     }
 }
 
-/// Resolve the process-wide binding for a callback's raw engine pointer.
-///
-/// Returns the resolved binding; callers derive the context and services from
-/// it. The macro writes a `not bound` error and returns from the callback when
-/// resolution fails.
-macro_rules! resolve_or_return {
-    ($engine:expr, $out_error:expr, $method:literal) => {
-        match binding::resolve($engine as *mut Engine) {
-            Some(resolved) => resolved,
-            None => {
-                return report_error(
-                    $out_error,
-                    concat!("Storages.", $method, ": compat context is not bound"),
-                );
-            }
-        }
-    };
+fn bound(engine: *mut c_void, method: &str) -> Result<binding::Resolved, ObjectError> {
+    binding::resolve(engine as *mut Engine)
+        .ok_or_else(|| engine_error(format!("Storages.{method}: compat context is not bound")))
 }
 
 // ---------------------------------------------------------------------------
-// FFI glue
+// Member implementations
 // ---------------------------------------------------------------------------
 
-extern "C" fn native_add_auto_path(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "addAutoPath");
+fn add_auto_path(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "addAutoPath")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(path) = args.first() else {
-        return report_error(out_error, "Storages.addAutoPath requires 1 argument");
+    let Some(path) = arguments.first() else {
+        return Err(engine_error("Storages.addAutoPath requires 1 argument"));
     };
-    let path = value_as_string(path);
-    let entry = match validate_auto_path("addAutoPath", &path) {
-        Ok(entry) => entry,
-        Err(message) => return report_error(out_error, &message),
-    };
+    let path = variant_string(path);
+    let entry = validate_auto_path("addAutoPath", &path).map_err(engine_error)?;
     // L2 stores the bare VFS auto path, never the `file://` media syntax.
     let entry = strip_file_media(&entry);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Storages.addAutoPath: no storage attached");
+        return Err(engine_error("Storages.addAutoPath: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime,
     // and the VM is single-threaded, so no other reference is live here.
     unsafe { &mut *storage }.add_auto_path(entry);
     // A new search path invalidates the positive placed-path cache.
     services.state::<PlacedCache>().0.clear();
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn native_remove_auto_path(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "removeAutoPath");
+fn remove_auto_path(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "removeAutoPath")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(path) = args.first() else {
-        return report_error(out_error, "Storages.removeAutoPath requires 1 argument");
+    let Some(path) = arguments.first() else {
+        return Err(engine_error("Storages.removeAutoPath requires 1 argument"));
     };
-    let path = value_as_string(path);
-    let entry = match validate_auto_path("removeAutoPath", &path) {
-        Ok(entry) => entry,
-        Err(message) => return report_error(out_error, &message),
-    };
+    let path = variant_string(path);
+    let entry = validate_auto_path("removeAutoPath", &path).map_err(engine_error)?;
     // L2 stores the bare VFS auto path, never the `file://` media syntax.
     let entry = strip_file_media(&entry);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Storages.removeAutoPath: no storage attached");
+        return Err(engine_error("Storages.removeAutoPath: no storage attached"));
     };
-    // SAFETY: see `native_add_auto_path`.
+    // SAFETY: see `add_auto_path`.
     unsafe { &mut *storage }.remove_auto_path(entry);
     services.state::<PlacedCache>().0.clear();
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn native_get_full_path(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getFullPath");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.getFullPath requires 1 argument");
+fn get_full_path(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let _resolved = bound(engine, "getFullPath")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.getFullPath requires 1 argument"));
     };
-    set_string_out(
-        out,
-        services,
-        &normalize_storage_name(&value_as_string(name)),
-    );
-    0
+    Ok(string_variant(normalize_storage_name(&variant_string(
+        name,
+    ))))
 }
 
-extern "C" fn native_get_placed_path(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getPlacedPath");
+fn get_placed_path(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getPlacedPath")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.getPlacedPath requires 1 argument");
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.getPlacedPath requires 1 argument"));
     };
-    let name = value_as_string(name);
+    let name = variant_string(name);
     if name.is_empty() {
-        set_string_out(out, services, "");
-        return 0;
+        return Ok(string_variant(""));
     }
-    // The temporary cache borrow must end before the string scratch is
-    // borrowed (the state map is one `RefCell`), so copy the hit out first.
     let cached = services.state::<PlacedCache>().0.get(&name).cloned();
     if let Some(hit) = cached {
-        set_string_out(out, services, &hit);
-        return 0;
+        return Ok(string_variant(hit));
     }
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Storages.getPlacedPath: no storage attached");
+        return Err(engine_error("Storages.getPlacedPath: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let placed = match compute_placed_path(unsafe { &*storage }, &name) {
-        Ok(placed) => placed,
-        Err(message) => return report_error(out_error, &message),
-    };
+    let placed = compute_placed_path(unsafe { &*storage }, &name).map_err(engine_error)?;
     if !placed.is_empty() {
         services
             .state::<PlacedCache>()
             .0
             .insert(name, placed.clone());
     }
-    set_string_out(out, services, &placed);
-    0
+    Ok(string_variant(placed))
 }
 
-extern "C" fn native_is_existent_storage(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "isExistentStorage");
+fn is_existent_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "isExistentStorage")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.isExistentStorage requires 1 argument");
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
+            "Storages.isExistentStorage requires 1 argument",
+        ));
     };
-    let name = value_as_string(name);
+    let name = variant_string(name);
     // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
     let name = strip_file_media(&name);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Storages.isExistentStorage: no storage attached");
+        return Err(engine_error(
+            "Storages.isExistentStorage: no storage attached",
+        ));
     };
     // A write of this name may still be in flight: the file is written
     // before the save returns, so the check waits for it.
     if let Err(error) = await_pending_write(&ctx, name) {
-        return report_error(out_error, &format!("Storages.isExistentStorage: {error}"));
+        return Err(engine_error(format!("Storages.isExistentStorage: {error}")));
     }
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
     match unsafe { &*storage }.exists(name) {
@@ -412,111 +335,75 @@ extern "C" fn native_is_existent_storage(
                 // worker of its own, brings them back.
                 resource_state(&ctx).note_font_file(name);
             }
-            set_bool(out, exists);
-            0
+            Ok(Variant::Integer(i64::from(exists)))
         }
-        Err(error) => report_error(
-            out_error,
-            &storage_error_message("isExistentStorage", &error),
-        ),
+        Err(error) => Err(engine_error(storage_error_message(
+            "isExistentStorage",
+            &error,
+        ))),
     }
 }
 
-extern "C" fn native_extract_storage_ext(
+fn extract_storage_ext_member(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "extractStorageExt");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.extractStorageExt requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = bound(engine, "extractStorageExt")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
+            "Storages.extractStorageExt requires 1 argument",
+        ));
     };
-    let name = value_as_string(name);
-    set_string_out(
-        out,
-        services,
+    let name = variant_string(name);
+    Ok(string_variant(
         extract_storage_ext(&name).unwrap_or_default(),
-    );
-    0
+    ))
 }
 
-extern "C" fn native_extract_storage_name(
+fn extract_storage_name_member(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "extractStorageName");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.extractStorageName requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = bound(engine, "extractStorageName")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
+            "Storages.extractStorageName requires 1 argument",
+        ));
     };
-    set_string_out(out, services, &extract_storage_name(&value_as_string(name)));
-    0
+    Ok(string_variant(extract_storage_name(&variant_string(name))))
 }
 
-extern "C" fn native_extract_storage_path(
+fn extract_storage_path_member(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "extractStoragePath");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.extractStoragePath requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = bound(engine, "extractStoragePath")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
+            "Storages.extractStoragePath requires 1 argument",
+        ));
     };
-    set_string_out(out, services, &extract_storage_path(&value_as_string(name)));
-    0
+    Ok(string_variant(extract_storage_path(&variant_string(name))))
 }
 
-extern "C" fn native_chop_storage_ext(
+fn chop_storage_ext_member(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "chopStorageExt");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.chopStorageExt requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = bound(engine, "chopStorageExt")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.chopStorageExt requires 1 argument"));
     };
-    set_string_out(out, services, &chop_storage_ext(&value_as_string(name)));
-    0
+    Ok(string_variant(chop_storage_ext(&variant_string(name))))
 }
 
-extern "C" fn native_clear_archive_cache(
+fn clear_archive_cache(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "clearArchiveCache");
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "clearArchiveCache")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     // The reference clears both the archive cache and the auto-path cache in
     // `TVPClearStorageCaches`; drop the L2 resolver tables as well as the L3
@@ -527,31 +414,22 @@ extern "C" fn native_clear_archive_cache(
         unsafe { &mut *storage }.clear_resolution_cache();
     }
     log::debug!("Storages.clearArchiveCache: cleared the placed-path cache");
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn native_get_local_name(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getLocalName");
+fn get_local_name(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let resolved = bound(engine, "getLocalName")?;
     let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
+    // SAFETY: `bound` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let args = unsafe { args(argv, argc) };
-    let Some(name) = args.first() else {
-        return report_error(out_error, "Storages.getLocalName requires 1 argument");
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.getLocalName requires 1 argument"));
     };
-    let name = value_as_string(name);
+    let name = variant_string(name);
     // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
     let lookup = strip_file_media(&name);
     let Some(storage) = attached_storage(services) else {
-        return report_error(out_error, "Storages.getLocalName: no storage attached");
+        return Err(engine_error("Storages.getLocalName: no storage attached"));
     };
     // SAFETY: the host keeps the attached storage alive for the VM lifetime.
     let storage = unsafe { &*storage };
@@ -561,24 +439,15 @@ extern "C" fn native_get_local_name(
     // `reference/cpp/core/base/StorageIntf.cpp:546-550`). A miss outside the
     // mount returns the input unchanged.
     match storage.find(lookup) {
-        Ok(Some(Location::Archive(..))) => report_error(
-            out_error,
-            &format!(
-                "Storages.getLocalName: \"{name}\" is inside an archive and has no local name"
-            ),
-        ),
+        Ok(Some(Location::Archive(..))) => Err(engine_error(format!(
+            "Storages.getLocalName: \"{name}\" is inside an archive and has no local name"
+        ))),
         Ok(Some(Location::Disk(..))) | Ok(None) => match storage.local_name(lookup) {
-            Ok(Some(path)) => {
-                set_string_out(out, services, &path.to_string_lossy());
-                0
-            }
-            Ok(None) => {
-                set_string_out(out, services, &name);
-                0
-            }
-            Err(error) => report_error(out_error, &storage_error_message("getLocalName", &error)),
+            Ok(Some(path)) => Ok(string_variant(path.to_string_lossy().into_owned())),
+            Ok(None) => Ok(string_variant(name)),
+            Err(error) => Err(engine_error(storage_error_message("getLocalName", &error))),
         },
-        Err(error) => report_error(out_error, &storage_error_message("getLocalName", &error)),
+        Err(error) => Err(engine_error(storage_error_message("getLocalName", &error))),
     }
 }
 
@@ -587,25 +456,13 @@ extern "C" fn native_get_local_name(
 /// The reference `TVPSearchCD` always returns the empty string because the
 /// drive scan is disabled (`StorageImpl.cpp:1232-1246`). The port reproduces
 /// that inert value rather than raising.
-extern "C" fn native_search_cd(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Storages.searchCD requires 1 argument");
+fn search_cd(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("Storages.searchCD requires 1 argument"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let _label = value_as_string(&unsafe { args(argv, argc) }[0]);
-    let resolved = resolve_or_return!(engine, out_error, "searchCD");
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve_or_return!` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
+    let _resolved = bound(engine, "searchCD")?;
     log::warn!("Storages.searchCD: no disc search is available; returning an empty string");
-    set_string_out(out, services, "");
-    0
+    Ok(string_variant(""))
 }
 
 /// `Storages.selectFile(params)` → bool
@@ -614,89 +471,68 @@ extern "C" fn native_search_cd(
 /// shown (`FileSelector.cpp:100-420`); the port has no picker, so it returns
 /// that value rather than raising. The parameter object is still required
 /// (`StorageImpl.cpp:1299-1309`).
-extern "C" fn native_select_file(
-    _engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "Storages.selectFile requires 1 argument");
-    }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    if a[0].ty != VAL_OBJECT {
-        return report_error(
-            out_error,
+fn select_file(_engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let Some(first) = arguments.first() else {
+        return Err(engine_error("Storages.selectFile requires 1 argument"));
+    };
+    if !matches!(first, Variant::Object(closure) if !closure.is_null()) {
+        return Err(engine_error(
             "Storages.selectFile: the parameter object is required",
-        );
+        ));
     }
     log::warn!("Storages.selectFile: no file picker is available; returning false");
-    set_bool(out, false);
-    0
+    Ok(Variant::Integer(0))
+}
+
+fn static_method(
+    f: fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>,
+    engine: *mut c_void,
+) -> MemberFn {
+    native_seam::static_member(move |_class, arguments, _objthis| f(engine, arguments))
+}
+
+fn storages_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        ("addAutoPath", static_method(add_auto_path, engine)),
+        ("removeAutoPath", static_method(remove_auto_path, engine)),
+        ("getFullPath", static_method(get_full_path, engine)),
+        ("getPlacedPath", static_method(get_placed_path, engine)),
+        (
+            "isExistentStorage",
+            static_method(is_existent_storage, engine),
+        ),
+        (
+            "extractStorageExt",
+            static_method(extract_storage_ext_member, engine),
+        ),
+        (
+            "extractStorageName",
+            static_method(extract_storage_name_member, engine),
+        ),
+        (
+            "extractStoragePath",
+            static_method(extract_storage_path_member, engine),
+        ),
+        (
+            "chopStorageExt",
+            static_method(chop_storage_ext_member, engine),
+        ),
+        (
+            "clearArchiveCache",
+            static_method(clear_archive_cache, engine),
+        ),
+        ("getLocalName", static_method(get_local_name, engine)),
+        ("searchCD", static_method(search_cd, engine)),
+        ("selectFile", static_method(select_file, engine)),
+    ];
+    NativeClass::new("Storages", Rc::new(()), table, None)
 }
 
 /// Register the `Storages` native class (static members only).
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_class(&NativeClassBuilder {
-        name: "Storages",
-        methods: vec![
-            NativeMethodDef {
-                name: "addAutoPath",
-                f: native_add_auto_path,
-            },
-            NativeMethodDef {
-                name: "removeAutoPath",
-                f: native_remove_auto_path,
-            },
-            NativeMethodDef {
-                name: "getFullPath",
-                f: native_get_full_path,
-            },
-            NativeMethodDef {
-                name: "getPlacedPath",
-                f: native_get_placed_path,
-            },
-            NativeMethodDef {
-                name: "isExistentStorage",
-                f: native_is_existent_storage,
-            },
-            NativeMethodDef {
-                name: "extractStorageExt",
-                f: native_extract_storage_ext,
-            },
-            NativeMethodDef {
-                name: "extractStorageName",
-                f: native_extract_storage_name,
-            },
-            NativeMethodDef {
-                name: "extractStoragePath",
-                f: native_extract_storage_path,
-            },
-            NativeMethodDef {
-                name: "chopStorageExt",
-                f: native_chop_storage_ext,
-            },
-            NativeMethodDef {
-                name: "clearArchiveCache",
-                f: native_clear_archive_cache,
-            },
-            NativeMethodDef {
-                name: "getLocalName",
-                f: native_get_local_name,
-            },
-            NativeMethodDef {
-                name: "searchCD",
-                f: native_search_cd,
-            },
-            NativeMethodDef {
-                name: "selectFile",
-                f: native_select_file,
-            },
-        ],
-        properties: vec![],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
+    ctx.register_rust_class(storages_class(raw))
 }
 
 #[cfg(test)]

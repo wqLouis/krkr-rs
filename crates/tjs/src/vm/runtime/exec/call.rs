@@ -62,20 +62,23 @@
 //! through the value the call was made on and calls what it reaches. Every other
 //! value answers through its own surface.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::{Rc, Weak};
 
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::array::{ComparatorSort, SortFailure};
+use crate::vm::runtime::message::{self, TJS_NOT_IMPLEMENTED};
+use crate::vm::runtime::natives::registry::check_object_arguments;
+use crate::vm::runtime::natives::seam::{NativeClass, StaticFn};
 use crate::vm::runtime::natives::string::{OctetError, OctetMember, StringError, StringMember};
 use crate::vm::runtime::object::{
-    CallerFrame, Dispatch, MemberFlags, ObjectError, invalid_object_context,
+    CallerFrame, CustomObject, Dispatch, MemberFlags, ObjectError, invalid_object_context,
 };
 use crate::vm::runtime::octet::Octet;
 use crate::vm::runtime::octet_pack::PackError;
 use crate::vm::runtime::string::TjsString;
-#[cfg(test)]
-use crate::vm::runtime::variant::Closure;
-use crate::vm::runtime::variant::Variant;
+use crate::vm::runtime::variant::{Closure, Variant};
 
 use super::frame::{Argv, Code, Frame};
 use super::instruction::{Argument, Arguments, Call, Name, Slot};
@@ -92,6 +95,9 @@ const NOT_IMPLEMENTED: &str = "Called method is not implemented";
 
 /// The class name an array carries.
 const ARRAY_CLASS: &str = "Array";
+
+/// The member a call of a bound array method runs with a comparator.
+const SORT_MEMBER: &str = "sort";
 
 /// The argument lists a call builds its argument list in.
 ///
@@ -121,6 +127,293 @@ impl ArgumentStack {
         list.clear();
         self.lists.push(list);
     }
+}
+
+/// Inline call-site cache for one decoded call instruction.
+///
+/// Stores a weak handle to the resolved callable target so the stream never
+/// forms a handle cycle with the objects it invokes. Cloning a stream starts
+/// with an empty cache.
+#[derive(Default)]
+pub(super) struct CallSite {
+    entry: RefCell<CallCache>,
+}
+
+impl Clone for CallSite {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for CallSite {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CallSite")
+    }
+}
+
+/// How the bound receiver of a cached script member maps onto a call site.
+enum BoundThis {
+    /// The member carries no bound receiver and inherits the call's receiver.
+    Inherit,
+    /// The member is bound to the owner object itself.
+    Owner,
+    /// The member is bound to another object held weakly.
+    Other(Weak<dyn Dispatch>),
+}
+
+/// Cached resolution stored inside a [`CallSite`].
+#[derive(Default)]
+enum CallCache {
+    /// No entry recorded yet.
+    #[default]
+    Empty,
+    /// Named call resolved to a script context on an object with a stable
+    /// call generation.
+    Script {
+        owner: u64,
+        generation: u64,
+        callee: Weak<dyn Dispatch>,
+        bound: BoundThis,
+    },
+    /// Named call resolved to a static native class method.
+    NativeStatic {
+        owner: u64,
+        generation: u64,
+        class: Weak<NativeClass>,
+        func: Rc<StaticFn>,
+    },
+    /// Named call on a string value resolved to a non-delegating string member.
+    StringMethod(StringMember),
+}
+
+/// Upgraded receiver extracted from a [`CallSite`] before the borrow drops.
+enum ResolvedReceiver {
+    Inherit,
+    Owner,
+    Other(Rc<dyn Dispatch>),
+}
+
+/// Upgraded call target extracted from a [`CallSite`] so no `RefCell` borrow
+/// is held across script or native execution.
+enum ResolvedCall {
+    Script {
+        callee: Rc<dyn Dispatch>,
+        bound: ResolvedReceiver,
+    },
+    NativeStatic {
+        class: Rc<NativeClass>,
+        func: Rc<StaticFn>,
+    },
+}
+
+impl CallSite {
+    #[inline(always)]
+    fn lookup_object(&self, owner_id: u64, gen_now: u64) -> Option<ResolvedCall> {
+        let entry = self.entry.borrow();
+        match &*entry {
+            CallCache::Script {
+                owner,
+                generation,
+                callee,
+                bound,
+            } if *owner == owner_id && *generation == gen_now => {
+                let callee = callee.upgrade()?;
+                let bound = match bound {
+                    BoundThis::Inherit => ResolvedReceiver::Inherit,
+                    BoundThis::Owner => ResolvedReceiver::Owner,
+                    BoundThis::Other(weak) => ResolvedReceiver::Other(weak.upgrade()?),
+                };
+                Some(ResolvedCall::Script { callee, bound })
+            }
+            CallCache::NativeStatic {
+                owner,
+                generation,
+                class,
+                func,
+            } if *owner == owner_id && *generation == gen_now => {
+                let class = class.upgrade()?;
+                Some(ResolvedCall::NativeStatic {
+                    class,
+                    func: Rc::clone(func),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_string(&self) -> Option<StringMember> {
+        match &*self.entry.borrow() {
+            CallCache::StringMethod(member) => Some(*member),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record(&self, cache: CallCache) {
+        *self.entry.borrow_mut() = cache;
+    }
+}
+
+/// Writes a call's answer into `slot`, avoiding drop glue for scalar results.
+#[inline(always)]
+fn store_answer(frame: &mut Frame, slot: Slot, answer: Variant) {
+    if slot == Slot::DISCARD {
+        answer.clear();
+        return;
+    }
+    match answer {
+        Variant::Integer(value) => frame.registers().slot_mut(slot).store_integer(value),
+        Variant::Real(value) => frame.registers().slot_mut(slot).store_real(value),
+        other => frame.registers().slot_mut(slot).replace(other),
+    }
+}
+
+/// Executes a call instruction with its inline call-site cache.
+#[inline(always)]
+pub(super) fn execute_at(
+    machine: &Machine,
+    code: &Code,
+    frame: &mut Frame,
+    argv: Argv<'_>,
+    call: &Call,
+    site: &CallSite,
+) -> Result<(), Unwind> {
+    if !call.construct
+        && let Name::Constant(name_idx) = call.named
+        && let Arguments::Listed { start, count } = call.arguments
+    {
+        let entries = code.stream.entries(start, count)?;
+        let listed = Argv::listed(frame, entries);
+        match frame.slot(call.callee) {
+            Variant::Object(closure) => {
+                if let Some(owner_obj) = closure.object()
+                    && let (Some(owner_id), Some(generation)) =
+                        (owner_obj.object_id(), owner_obj.call_generation())
+                {
+                    if let Some(resolved) = site.lookup_object(owner_id, generation) {
+                        match resolved {
+                            ResolvedCall::Script { callee, bound } => {
+                                if let Some(context) = callee.context() {
+                                    let receiver = match &bound {
+                                        ResolvedReceiver::Inherit => {
+                                            closure.objthis().or_else(|| frame.receiver_ref())
+                                        }
+                                        ResolvedReceiver::Owner => Some(owner_obj),
+                                        ResolvedReceiver::Other(other) => Some(other),
+                                    };
+                                    let answer = machine.run_frame_borrowed(
+                                        context.code(),
+                                        Some(context),
+                                        receiver,
+                                        listed,
+                                        0,
+                                    )?;
+                                    store_answer(frame, call.result, answer);
+                                    return Ok(());
+                                }
+                            }
+                            ResolvedCall::NativeStatic { class, func } => {
+                                let objthis = closure
+                                    .objthis()
+                                    .or_else(|| frame.receiver_ref())
+                                    .map(|handle| &**handle);
+                                let answer = gather_with(machine, listed, |arguments| {
+                                    func(&class, arguments, objthis).map_err(|error| {
+                                        let named = match code.value(name_idx) {
+                                            Variant::String(text) => text,
+                                            _ => machine.empty_name(),
+                                        };
+                                        named_call_fault(owner_obj.as_ref(), named, objthis, error)
+                                    })
+                                })?;
+                                store_answer(frame, call.result, answer);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if let Variant::String(named) = code.value(name_idx)
+                        && !named.is_empty()
+                    {
+                        if let Some(Variant::Object(member_closure)) = owner_obj.rust_member(named)
+                            && let Some(callee_obj) = member_closure.object()
+                            && let Some(context) = callee_obj.context()
+                            && context.kind() != ContextType::Property
+                        {
+                            let bound = match member_closure.objthis() {
+                                None => BoundThis::Inherit,
+                                Some(bound) if Rc::ptr_eq(bound, owner_obj) => BoundThis::Owner,
+                                Some(bound) => BoundThis::Other(Rc::downgrade(bound)),
+                            };
+                            site.record(CallCache::Script {
+                                owner: owner_id,
+                                generation,
+                                callee: Rc::downgrade(callee_obj),
+                                bound,
+                            });
+                            let receiver = member_closure
+                                .objthis()
+                                .or_else(|| closure.objthis())
+                                .or_else(|| frame.receiver_ref());
+                            let answer = machine.run_frame_borrowed(
+                                context.code(),
+                                Some(context),
+                                receiver,
+                                listed,
+                                0,
+                            )?;
+                            store_answer(frame, call.result, answer);
+                            return Ok(());
+                        }
+                        if !named.eq_str(SORT_MEMBER)
+                            && let Some((class, func)) = owner_obj.static_native_call(named)
+                        {
+                            site.record(CallCache::NativeStatic {
+                                owner: owner_id,
+                                generation,
+                                class: Rc::downgrade(&class),
+                                func: Rc::clone(&func),
+                            });
+                            let objthis = closure
+                                .objthis()
+                                .or_else(|| frame.receiver_ref())
+                                .map(|handle| &**handle);
+                            let answer = gather_with(machine, listed, |arguments| {
+                                func(&class, arguments, objthis).map_err(|error| {
+                                    named_call_fault(owner_obj.as_ref(), named, objthis, error)
+                                })
+                            })?;
+                            store_answer(frame, call.result, answer);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Variant::String(text) => {
+                if let Some(member) = site.lookup_string() {
+                    let answer = gather_with(machine, listed, |arguments| {
+                        member.call(text, arguments).map_err(string_fault)
+                    })?;
+                    store_answer(frame, call.result, answer);
+                    return Ok(());
+                }
+                if let Variant::String(named) = code.value(name_idx)
+                    && let Some(member) = StringMember::lookup(named)
+                    && member != StringMember::Replace
+                {
+                    site.record(CallCache::StringMethod(member));
+                    let answer = gather_with(machine, listed, |arguments| {
+                        member.call(text, arguments).map_err(string_fault)
+                    })?;
+                    store_answer(frame, call.result, answer);
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    execute(machine, code, frame, argv, call)
 }
 
 /// Executes a call instruction.
@@ -373,6 +666,13 @@ fn call_value<'a>(
     // from here the member surface takes the values themselves and not a view of
     // a frame, so a register list is gathered into the list the machine keeps
     gather_with(machine, argv, |arguments| {
+        // an instance member reads an object argument before its rule runs; a
+        // class object has no instance, so its receiver is resolved first and
+        // the member's call applies the same rule once the receiver is known
+        if !construct && !named.is_empty() {
+            check_object_arguments(surface, named, arguments)
+                .map_err(|error| call_fault(error, Some(named)))?;
+        }
         // a member whose rule runs code is served before the surface is asked,
         // because the surface has no frame and no machine to run one in
         if !construct
@@ -395,6 +695,27 @@ fn call_value<'a>(
         match called {
             Ok(answer) => Ok(answer),
             Err(error @ ObjectError::CallNotServed) if !construct && named.is_empty() => {
+                // A bound class member carries the name it was read as. The
+                // call named nothing, so the name is asked of the callable
+                // itself before its refusal is described.
+                let carried = match surface.func_member(machine.empty_name(), borrowed(receiver)) {
+                    Some(Ok(Variant::String(text))) => Some(text),
+                    Some(Err(failure)) => return Err(call_fault(failure, None)),
+                    None | Some(Ok(_)) => None,
+                };
+                if let Some(carried) = carried
+                    && carried.eq_str(SORT_MEMBER)
+                    && let Some(array) = receiver
+                    && let Some(answer) = comparator_sort(
+                        machine,
+                        array.as_ref(),
+                        &carried,
+                        Some(array.as_ref()),
+                        arguments,
+                    )
+                {
+                    return answer;
+                }
                 // a native method with no usable native instance refuses before
                 // it reads an argument, whether the receiver is absent or an
                 // object the class did not make
@@ -404,12 +725,47 @@ fn call_value<'a>(
                     Err(unwind) => Err(unwind),
                 }
             }
+            Err(error @ ObjectError::CallNotServed) if !construct && !named.is_empty() => {
+                // A call reached a surface that cannot serve the name, but the
+                // value the name holds may still be a callable. Invoke it with
+                // the arguments this call already has before describing a
+                // failure; the fault path has no arguments to do so.
+                match callable_member(machine, surface, named, receiver, arguments, caller) {
+                    Some(answer) => answer,
+                    None => Err(named_call_fault(surface, named, borrowed(receiver), error)),
+                }
+            }
             Err(error) if !construct && !named.is_empty() => {
                 Err(named_call_fault(surface, named, borrowed(receiver), error))
             }
             Err(error) => Err(call_fault(error, Some(named))),
         }
     })
+}
+
+/// Calls a named member of `value` with `arguments`.
+///
+/// This is the call a member instruction makes when its callee and arguments
+/// are already values: the member is reached through the value's own surface,
+/// and a native member reads `result_needed` from the caller it is handed.
+pub(crate) fn call_named(
+    machine: &Machine,
+    value: &Variant,
+    name: &TjsString,
+    arguments: &[Variant],
+    receiver: Option<&Rc<dyn Dispatch>>,
+    result_needed: bool,
+) -> Result<Variant, String> {
+    let argv = Argv::values(arguments);
+    let mut writes = Vec::new();
+    let mut caller = Caller {
+        argv,
+        result_needed,
+        receiver,
+        writes: &mut writes,
+    };
+    call_value(machine, value, name, argv, receiver, false, &mut caller)
+        .map_err(|unwind| super::throw::boundary_message(&unwind))
 }
 
 /// The answer a `sort` whose order is a comparator gives, when the call is
@@ -491,9 +847,7 @@ fn script_call<'a>(
         return Err(not_callable());
     }
     if named.is_empty() {
-        // the frame this runs is the one owner of the receiver it is handed, so
-        // the handle is taken here and nowhere earlier
-        return machine.call_context_traced(context, receiver.map(Rc::clone), argv);
+        return machine.run_frame_borrowed(context.code(), Some(context), receiver, argv, 0);
     }
     // the receiver a named call works on: the one the call hands over, and the
     // object the call was made on when it hands over none
@@ -709,13 +1063,37 @@ fn splice(
     Ok(())
 }
 
-/// Calls `surface` with the argument values as a slice, gathering a register
-/// list into the list the machine keeps between calls.
+/// Calls `surface` with the argument values as a slice, avoiding buffer
+/// allocation and copying for zero- and one-argument register lists.
 ///
 /// The object surfaces take the values themselves and not a view of a frame, so
-/// a call that reaches one gathers its register list; the list a splice built,
-/// and the caller's own list, are handed over where they lie.
+/// a multi-argument register list is gathered into the list the machine keeps
+/// between calls; the list a splice built, the caller's own list, and a
+/// zero- or single-argument register list are handed over where they lie.
+#[inline(always)]
 fn gather_with<T>(
+    machine: &Machine,
+    argv: Argv<'_>,
+    surface: impl FnOnce(&[Variant]) -> Result<T, Unwind>,
+) -> Result<T, Unwind> {
+    match argv {
+        Argv::Values(values) | Argv::Spliced { values, .. } => surface(values),
+        Argv::Listed { frame, entries } => match entries {
+            [] => surface(&[]),
+            [Argument::Value(slot)] => surface(std::slice::from_ref(frame.slot(*slot))),
+            [Argument::Value(first), Argument::Value(second)] => {
+                let pair = [frame.slot(*first).clone(), frame.slot(*second).clone()];
+                surface(&pair)
+            }
+            _ => gather_listed(machine, argv, surface),
+        },
+    }
+}
+
+/// Gathers a multi-argument register list into the machine's reusable buffer.
+#[cold]
+#[inline(never)]
+fn gather_listed<T>(
     machine: &Machine,
     argv: Argv<'_>,
     surface: impl FnOnce(&[Variant]) -> Result<T, Unwind>,
@@ -810,6 +1188,98 @@ fn borrowed(receiver: Option<&Rc<dyn Dispatch>>) -> Option<&dyn Dispatch> {
     receiver.map(|receiver| &**receiver)
 }
 
+/// The engine's own not-implemented object for a call of a native instance
+/// whose default method has no implementation.
+fn native_instance_not_callable() -> Unwind {
+    let text = message::format(TJS_NOT_IMPLEMENTED, &[])
+        .unwrap_or_else(|| String::from("Called method is not implemented"));
+    let object = CustomObject::new(Vec::new());
+    object
+        .prop_set(
+            &TjsString::from("message"),
+            MemberFlags::ENSURE,
+            &Variant::String(TjsString::from(text)),
+            None,
+        )
+        .expect("a new object holds the message member");
+    Unwind::thrown(Variant::Object(Closure::bound(Rc::new(object))))
+}
+
+/// The callable value a named member holds, invoked with this call's
+/// arguments.
+///
+/// `None` means the member is absent or not callable, which leaves the failure
+/// to the fault describer.
+fn callable_member(
+    machine: &Machine,
+    holder: &dyn Dispatch,
+    named: &TjsString,
+    receiver: Option<&Rc<dyn Dispatch>>,
+    arguments: &[Variant],
+    caller: &mut Caller<'_, '_>,
+) -> Option<Result<Variant, Unwind>> {
+    if let Ok(value) = holder.prop_get(
+        named,
+        MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
+        borrowed(receiver),
+    ) && let Variant::Object(closure) = &value
+        && let Some(object) = closure.object()
+    {
+        let none = machine.empty_name();
+        if object.context().is_some() {
+            return Some(call_member_value(
+                machine,
+                &value,
+                none,
+                Argv::values(arguments),
+                receiver,
+                false,
+                caller,
+            ));
+        }
+        match is_native_function(object.as_ref()) {
+            Ok(true) => {
+                // The value the member holds is called on its own, as the
+                // surface's own member rule does: the name reached it, but
+                // it does not name the call of the value.
+                return Some(call_member_value(
+                    machine,
+                    &value,
+                    none,
+                    Argv::values(arguments),
+                    receiver,
+                    false,
+                    caller,
+                ));
+            }
+            Ok(false) => {
+                // A class static can hold an instance of the class rather
+                // than a callable. Calling that value reaches the class's own
+                // default member on the instance it holds.
+                let held = object.class_names();
+                let owner = holder.class_names();
+                if owner.first().is_some_and(|name| held.contains(name)) {
+                    // The engine refuses a call of a native instance that has
+                    // no default method with its own invalid-type object, not
+                    // with the script's exception class.
+                    return Some(Err(native_instance_not_callable()));
+                }
+                return Some(call_member_value(
+                    machine,
+                    &value,
+                    none,
+                    Argv::values(arguments),
+                    receiver,
+                    false,
+                    caller,
+                ));
+            }
+            Err(unwind) => return Some(Err(unwind)),
+        }
+    }
+    None
+}
+
 /// The raise a named call's failure becomes.
 ///
 /// A call surface that refuses a name answers one of three failures. A name
@@ -826,11 +1296,12 @@ fn named_call_fault(
     if !matches!(error, ObjectError::CallNotServed) {
         return call_fault(error, Some(name));
     }
-    match holder.prop_get(
+    let reread = holder.prop_get(
         name,
         MemberFlags::MUST_EXIST | MemberFlags::IGNORE_PROPERTY,
         receiver,
-    ) {
+    );
+    match reread {
         Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {
             match declares(holder, name) {
                 Ok(true) => not_implemented(),
@@ -840,7 +1311,8 @@ fn named_call_fault(
         }
         Ok(Variant::Object(member)) => match (is_class_object(holder), is_native_method(&member)) {
             (Ok(true), Ok(true)) => call_fault(invalid_object_context(), Some(name)),
-            (Ok(_), Ok(_)) => not_implemented(),
+            (Ok(_), Ok(true)) => call_fault(ObjectError::CallNotServed, Some(name)),
+            (Ok(_), Ok(false)) => not_implemented(),
             (Err(unwind), _) | (_, Err(unwind)) => unwind,
         },
         Ok(_) => not_implemented(),

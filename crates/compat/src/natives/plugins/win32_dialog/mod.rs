@@ -1,19 +1,7 @@
 //! `win32_dialog` plugin — the `win32dialog.dll` Win32-dialog emulation.
 //!
-//! Behavioral reference: `reference/cpp/plugins/win32dialog.cpp:6-10`, whose
-//! whole registration is:
-//!
-//! ```cpp
-//! static void InitPlugin_WIN32Dialog() {
-//!     TVPExecuteScript(TJS_W("class WIN32Dialog {") TJS_W(
-//!         "    function messageBox(message, caption, type) {return "
-//!         "!System.inform(message, caption, 2);}") TJS_W("}"));
-//! }
-//! NCB_PRE_REGIST_CALLBACK(InitPlugin_WIN32Dialog);
-//! ```
-//!
-//! It installs one class, `WIN32Dialog`, with one instance method,
-//! `messageBox(message, caption, type)`, whose body negates
+//! `win32dialog.dll` publishes one class, `WIN32Dialog`, with one instance
+//! method, `messageBox(message, caption, type)`, whose body negates
 //! `System.inform(message, caption, 2)` — looked up **on the `System` object
 //! at call time**, so a script override of `System.inform` wins, `message`
 //! and `caption` pass through unchanged (`void` when the call omitted them,
@@ -22,35 +10,36 @@
 //!
 //! The Win32 environment is emulated rather than refused: the
 //! message box is shown through the already-emulated [`System.inform`]
-//! (krkr-rs logs the text and reports the first button), so `messageBox`
+//! (the port logs the text and reports the first button), so `messageBox`
 //! returns the emulated button result instead of raising an "unsupported"
-//! typed error. The `!` is applied with the reference `operator bool`
-//! (`reference/cpp/core/tjs2/tjsVariant.h:911-932`, shared through
-//! `natives::system::value_as_bool`), so a script override's return value is
-//! negated exactly as KiriKiri would.
+//! typed error. The `!` is applied with the script language's `operator bool`
+//! (shared through `natives::system::value_as_bool`), so a script override's
+//! return value is negated exactly as the shipped engine would.
 //!
-//! The class is registered as a native instance class (rather than by
-//! executing the reference script) so the behavior is owned by L3, while the
+//! The class is registered through the Rust member-table seam rather than by
+//! running a script, so the behaviour is owned by compat, while the
 //! script-visible surface — `new WIN32Dialog().messageBox(...)` — is the
 //! same. When `System.inform` cannot be reached — `System` is not an object
 //! or the member (native or a script override) throws — the member reports a
-//! typed TJS error rather than fabricating a result, so a broken host stays
-//! visible; the reference propagates the same failure as a TJS
-//! exception thrown from the script body.
+//! typed error rather than fabricating a result, so a broken host stays
+//! visible; the shipped plugin propagates the same failure as an exception
+//! thrown from the script body.
 //!
 //! [`System.inform`]: crate::natives::system
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
-use std::ptr;
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, RetainedValue, Tjs2Engine,
-    TjsValue, VAL_INTEGER, VAL_OBJECT, VAL_REAL, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::native_seam::{self, MemberFn, NativeInstance};
+use tjs::vm::runtime::bridge::retain_host_object;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, NativeClass, Tjs2Engine, TjsValue};
 
-use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
-use crate::natives::system::{resolve, value_as_bool};
+use crate::native_util::services;
+use crate::natives::system::{resolve, tjs_string_to_integer, value_as_bool};
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
 
@@ -58,135 +47,111 @@ use crate::{CompatCtx, CompatError};
 /// synthetic dialog behavior.
 struct DialogInstance;
 
-/// Allocate the (empty) `WIN32Dialog` payload.
-extern "C" fn dialog_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(DialogInstance)) as *mut c_void
+/// An engine-facing failure, with the text a script sees.
+fn engine_error(message: impl Into<String>) -> ObjectError {
+    ObjectError::Engine(TjsString::from(message.into()))
 }
 
-/// Free a payload created by [`dialog_create`].
-extern "C" fn dialog_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if !instance.is_null() {
-        // SAFETY: `instance` came from `dialog_create`'s `Box::into_raw` and
-        // is released exactly once.
-        drop(unsafe { Box::from_raw(instance as *mut DialogInstance) });
-    }
-}
-
-/// `new WIN32Dialog()` — accepts any arguments (the reference TJS class has
-/// no constructor body).
-extern "C" fn dialog_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
-}
-
-/// An empty [`Value`] slot carrying `value`.
-fn scalar_slot(value: &TjsValue) -> Value {
+/// A scalar slot carrying `value`, for the shared `operator bool` helper.
+fn scalar_slot(value: &TjsValue) -> tjs::Value {
     let (ty, integer, real) = match value {
-        TjsValue::Integer(value) => (VAL_INTEGER, *value, 0.0),
-        TjsValue::Real(value) => (VAL_REAL, 0, *value),
-        // Objects (`Object`/`Retained`) are truthy for `operator bool`
-        // (`tjsVariant.h:917-918`: `Object.Object != nullptr`); the exact
-        // pointer is irrelevant to the coercion.
-        TjsValue::Object | TjsValue::Retained(_) => (VAL_OBJECT, 0, 0.0),
-        _ => (VAL_VOID, 0, 0.0),
+        TjsValue::Integer(value) => (tjs::VAL_INTEGER, *value, 0.0),
+        TjsValue::Real(value) => (tjs::VAL_REAL, 0, *value),
+        // Objects, `null` and retained handles are an object value for the
+        // coercion; the exact pointer is irrelevant to it.
+        TjsValue::Object | TjsValue::Retained(_) => (tjs::VAL_OBJECT, 0, 0.0),
+        _ => (tjs::VAL_VOID, 0, 0.0),
     };
-    Value {
+    tjs::Value {
         ty,
         integer,
         real,
-        string: ptr::null(),
-        array: ptr::null(),
+        string: std::ptr::null(),
+        array: std::ptr::null(),
         array_count: 0,
         retained: 0,
     }
 }
 
-/// Reference `!value` for a native result: the reference script body negates
-/// `System.inform(...)` (`reference/cpp/plugins/win32dialog.cpp:9`) with the
-/// TJS `!` operator, i.e. `operator bool` (`tjsVariant.h:911-932`) — integers
-/// and reals are non-zero, **strings parse their leading number token**
-/// (`tjsVariant.h:920-921`, `tjsVariant.cpp:301-307`), void/`null` are false
-/// and every other object is true. `natives::system::value_as_bool` carries
-/// that coercion, so an override returning `"text"`, `7` or `void` is
-/// negated exactly as KiriKiri would.
+/// `!value` for a native result: the dialog body negates the
+/// `System.inform(...)` answer with the script `!` operator, i.e.
+/// `operator bool` — integers and reals are non-zero, **strings parse their
+/// leading number token**, void/`null` are false and every other object is
+/// true. `natives::system::value_as_bool` carries that coercion, so an
+/// override returning `"text"`, `7` or `void` is negated the same way.
 fn tjs_not(value: &TjsValue) -> bool {
     if let TjsValue::String(text) = value {
         // `operator bool` on a string is `AsInteger() != 0`.
-        return crate::natives::system::tjs_string_to_integer(text) == 0;
+        return tjs_string_to_integer(text) == 0;
     }
     !value_as_bool(&scalar_slot(value))
 }
 
 /// Forward one `messageBox` argument to `System.inform` unchanged, so the
-/// reference body's parameters pass through verbatim: a call that omits an
+/// dialog body's parameters pass through verbatim: a call that omits an
 /// argument forwards `void` (the script class' parameter is `void`), and an
-/// object keeps its handle (and closure receiver) so the override sees the
-/// very same value (`tjs2_abi.cpp:339-414` records the handle per argument).
+/// object keeps its handle so the override sees the very same value.
 ///
-/// The object's [`DetachedValue`] is returned alongside the argument: the C++
-/// side consumes the retention only while it converts the argument for
-/// `System.inform`, so the caller must keep it alive until that call returns
-/// (`tjs2_abi.cpp:478-489` raises when the id is already gone).
+/// The object's [`DetachedValue`] is returned alongside the argument so the
+/// caller keeps it alive until the `System.inform` call returns.
 fn forward_arg(
     host: &Tjs2Engine,
-    argument: Option<&Value>,
-) -> Result<(TjsValue, Option<DetachedValue>), String> {
+    services: &crate::CompatServices,
+    what: &str,
+    argument: Option<&Variant>,
+) -> Result<(TjsValue, Option<DetachedValue>), ObjectError> {
     let Some(value) = argument else {
         return Ok((TjsValue::Void, None));
     };
-    match value.ty {
-        VAL_VOID => Ok((TjsValue::Void, None)),
-        VAL_INTEGER => Ok((TjsValue::Integer(value.integer), None)),
-        VAL_REAL => Ok((TjsValue::Real(value.real), None)),
-        VAL_STRING => Ok((TjsValue::String(value_as_string(value)), None)),
-        VAL_OBJECT => host.retain_object_arg(value).map(|retained| {
-            (
-                TjsValue::Retained(retained.raw_id().as_ptr() as u64),
-                Some(retained),
-            )
-        }),
-        // `null` and octets have no `TjsValue` form: `null` models as `void`
-        // (both are false for `!`), and an octet is not valid dialog text.
-        _ => Ok((TjsValue::Void, None)),
+    match value {
+        Variant::Void => Ok((TjsValue::Void, None)),
+        Variant::Integer(number) => Ok((TjsValue::Integer(*number), None)),
+        Variant::Real(number) => Ok((TjsValue::Real(*number), None)),
+        Variant::String(text) => Ok((TjsValue::String(text.to_string()), None)),
+        // `null` models as `void` (both are false for `!`), and an octet is
+        // not dialog text.
+        Variant::Object(closure) => match closure.object() {
+            None => Ok((TjsValue::Void, None)),
+            Some(object) => {
+                let retained = match object.engine_id() {
+                    Some(id) => host.duplicate_retained(id).map_err(|error| {
+                        engine_error(format!(
+                            "WIN32Dialog.messageBox: cannot forward {what}: {error}"
+                        ))
+                    })?,
+                    None => retain_host_object(host, object, &services.script_globals()).map_err(
+                        |error| {
+                            engine_error(format!(
+                                "WIN32Dialog.messageBox: cannot forward {what}: {error}"
+                            ))
+                        },
+                    )?,
+                };
+                let handle = retained.raw_id().as_ptr() as u64;
+                Ok((TjsValue::Retained(handle), Some(retained)))
+            }
+        },
+        Variant::Octet(_) => Ok((TjsValue::Void, None)),
     }
 }
 
 /// `WIN32Dialog.messageBox(message, caption, type)` → boolean.
 ///
-/// The reference body is `!System.inform(message, caption, 2)`
-/// (`win32dialog.cpp:8-9`): `message`/`caption` pass through as given (void
-/// when omitted), `type` is ignored in favour of the literal `2`, `System`
-/// is resolved through the object on every call — so a script override wins
-/// — and the result is negated with the reference `operator bool`. A failed
-/// member call is a typed error; the reference propagates the script
-/// exception the same way.
-extern "C" fn message_box(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: argv/argc follow the native-callback ABI for the call.
-    let arguments = unsafe { args(argv, argc) };
+/// The body is `!System.inform(message, caption, 2)`: `message`/`caption`
+/// pass through as given (void when omitted), `type` is ignored in favour of
+/// the literal `2`, `System` is resolved through the object on every call —
+/// so a script override wins — and the result is negated with the script
+/// `operator bool`. A failed member call is a typed error, which is the
+/// exception the dialog body would propagate.
+fn message_box(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "WIN32Dialog.messageBox: compat context is not bound",
-        );
+        ));
     };
     let host = resolved.engine();
     let ctx = resolved.ctx();
+    let bound = services(&ctx);
     // Resolve the `System` class object and call its `inform` member, so the
     // Win32 dialog and `System.inform` cannot diverge.
     let system = match ScriptScope::new(host, &ctx).evaluate(
@@ -194,74 +159,75 @@ extern "C" fn message_box(
         "WIN32Dialog.messageBox",
         ScriptOptions::default(),
     ) {
-        Ok(RetainedValue::Object(object)) => object,
+        Ok(tjs::RetainedValue::Object(object)) => object,
         Ok(_) => {
-            return report_error(out_error, "WIN32Dialog.messageBox: System is not an object");
+            return Err(engine_error(
+                "WIN32Dialog.messageBox: System is not an object",
+            ));
         }
         Err(error) => {
-            return report_error(
-                out_error,
-                &format!("WIN32Dialog.messageBox: cannot resolve System: {error}"),
-            );
+            return Err(engine_error(format!(
+                "WIN32Dialog.messageBox: cannot resolve System: {error}"
+            )));
         }
     };
-    let (message, message_retained) = match forward_arg(host, arguments.first()) {
-        Ok((value, retained)) => (value, retained),
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("WIN32Dialog.messageBox: cannot forward message: {error}"),
-            );
-        }
-    };
-    let (caption, caption_retained) = match forward_arg(host, arguments.get(1)) {
-        Ok((value, retained)) => (value, retained),
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("WIN32Dialog.messageBox: cannot forward caption: {error}"),
-            );
-        }
-    };
+    let (message, message_retained) = forward_arg(host, bound, "message", arguments.first())?;
+    let (caption, caption_retained) = forward_arg(host, bound, "caption", arguments.get(1))?;
     let result = host.call_member(
         system.raw_id(),
         "inform",
         &[message, caption, TjsValue::Integer(2)],
     );
-    // The C++ side consumed any object retention while converting the
+    // The engine consumed any object retention while converting the
     // arguments; dropping the handles now is the idempotent release.
     drop(message_retained);
     drop(caption_retained);
     match result {
-        Ok(value) => {
-            // `return !System.inform(message, caption, 2);`
-            set_bool(out, tjs_not(&value));
-            0
-        }
-        Err(error) => report_error(
-            out_error,
-            &format!("WIN32Dialog.messageBox: System.inform failed: {error}"),
-        ),
+        // `return !System.inform(message, caption, 2);`
+        Ok(value) => Ok(Variant::Integer(i64::from(tjs_not(&value)))),
+        Err(error) => Err(engine_error(format!(
+            "WIN32Dialog.messageBox: System.inform failed: {error}"
+        ))),
     }
 }
 
-/// Register the `WIN32Dialog` native class.
+/// The one class object and member table this class publishes.
+fn dialog_class(engine: *mut c_void) -> Rc<NativeClass> {
+    let table: Vec<(&'static str, MemberFn)> = vec![
+        (
+            "messageBox",
+            native_seam::instance(move |_payload: &mut DialogInstance, arguments, _objthis| {
+                message_box(engine, arguments)
+            }),
+        ),
+        ("finalize", native_seam::finalizer()),
+    ];
+    let class = NativeClass::new(
+        "WIN32Dialog",
+        Rc::new(()),
+        table,
+        Some(Rc::new(|class, _arguments| {
+            let instance: Rc<dyn Dispatch> =
+                NativeInstance::new(class, "WIN32Dialog", DialogInstance);
+            native_seam::class_named_constructor(class, &instance, |_arguments| {
+                Ok(DialogInstance)
+            })?;
+            Ok(Variant::Object(Closure::bound(instance)))
+        })),
+    );
+    class.set_base_constructor(|class, receiver| {
+        let instance = NativeInstance::new(class, "WIN32Dialog", DialogInstance);
+        let native: Rc<dyn native_seam::NativeObject> = instance.clone();
+        class.index_for(receiver.as_ref(), &native);
+        class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
+        Ok(Some(instance))
+    });
+    class
+}
+
+/// Register the `WIN32Dialog` class through the Rust member-table seam.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "WIN32Dialog",
-        create: dialog_create,
-        destroy: dialog_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "WIN32Dialog",
-                f: dialog_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "messageBox",
-                f: message_box,
-            },
-        ],
-        properties: vec![],
-    })
+    // SAFETY: a `CompatCtx` exists only for a bound, live engine.
+    let engine = unsafe { ctx.engine() };
+    ctx.register_rust_class(dialog_class(engine.raw() as *mut c_void))
 }

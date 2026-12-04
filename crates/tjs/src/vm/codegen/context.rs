@@ -132,7 +132,7 @@ pub struct NestData {
     ///
     /// The expression belongs to the loop, so it is held by the nest:
     /// two loops that are nested have two expressions.
-    pub post_loop_expr: Option<std::rc::Rc<super::node::Node>>,
+    pub post_loop_expr: Option<std::rc::Rc<super::node::NodeTree>>,
     /// The first place to patch.
     pub patch1: i32,
     /// The second place to patch.
@@ -286,7 +286,7 @@ pub struct Context {
     /// The base of the function's collapsed argument.
     pub func_decl_collapse_base: i32,
     /// The expressions the super class of the class is held by.
-    pub super_class_expr: Option<std::rc::Rc<super::node::Node>>,
+    pub super_class_expr: Option<std::rc::Rc<super::node::NodeTree>>,
     /// The places of the super class proxy's code.
     pub super_class_getter_pointer: Vec<i32>,
     /// The property's setter context.
@@ -421,22 +421,62 @@ impl Context {
         self.nest.pop()
     }
 
-    /// Puts an instruction into the code stream.
+    /// Records a source position change if it differs from the previous one.
+    #[inline(always)]
+    fn record_source_pos(&mut self, position: i32) {
+        if position != -1 && self.prev_source_pos != position {
+            self.record_source_pos_slow(position);
+        }
+    }
+
+    #[cold]
+    fn record_source_pos_slow(&mut self, position: i32) {
+        self.prev_source_pos = position;
+        self.source_pos_sorted = false;
+        let code_pos = self.code.len() as i32;
+        self.source_pos.push(SourcePos {
+            code_pos,
+            source_pos: position,
+        });
+    }
+
+    /// Puts an instruction word into the code stream.
     ///
     /// The place in the script is what the source positions name; a place
     /// of `-1` means the instruction has no place of its own.
+    #[inline]
     pub fn put_code(&mut self, word: i32, position: i32) -> i32 {
-        if position != -1 && self.prev_source_pos != position {
-            self.prev_source_pos = position;
-            self.source_pos_sorted = false;
-            let code_pos = self.code.len() as i32;
-            self.source_pos.push(SourcePos {
-                code_pos,
-                source_pos: position,
-            });
-        }
+        self.record_source_pos(position);
         self.code.push(word);
         self.code.len() as i32 - 1
+    }
+
+    /// Puts two instruction words at the same source position.
+    #[inline]
+    pub fn put_code2(&mut self, w0: i32, w1: i32, position: i32) {
+        self.record_source_pos(position);
+        self.code.extend_from_slice(&[w0, w1]);
+    }
+
+    /// Puts three instruction words at the same source position.
+    #[inline]
+    pub fn put_code3(&mut self, w0: i32, w1: i32, w2: i32, position: i32) {
+        self.record_source_pos(position);
+        self.code.extend_from_slice(&[w0, w1, w2]);
+    }
+
+    /// Puts four instruction words at the same source position.
+    #[inline]
+    pub fn put_code4(&mut self, w0: i32, w1: i32, w2: i32, w3: i32, position: i32) {
+        self.record_source_pos(position);
+        self.code.extend_from_slice(&[w0, w1, w2, w3]);
+    }
+
+    /// Puts a slice of instruction words at the same source position.
+    #[inline]
+    pub fn put_code_slice(&mut self, words: &[i32], position: i32) {
+        self.record_source_pos(position);
+        self.code.extend_from_slice(words);
     }
 
     /// Puts a value into the constant area.
@@ -444,21 +484,39 @@ impl Context {
     /// A value the area already holds is re-used: the last twenty
     /// entries are looked at, and the place of the match is returned.
     pub fn put_data(&mut self, value: Value) -> i32 {
-        if !self.data.is_empty() {
-            let mut count = 0;
-            let mut index = self.data.len();
-            while count < 20 {
-                index -= 1;
-                if self.data[index] == value {
-                    return index as i32;
-                }
-                count += 1;
-                if index == 0 {
-                    break;
-                }
+        let start = self.data.len().saturating_sub(20);
+        for (offset, existing) in self.data[start..].iter().enumerate().rev() {
+            if existing == &value {
+                return (start + offset) as i32;
             }
         }
         self.data.push(value);
+        self.data.len() as i32 - 1
+    }
+
+    /// Puts a borrowed value into the constant area, cloning only on miss.
+    pub fn put_data_ref(&mut self, value: &Value) -> i32 {
+        let start = self.data.len().saturating_sub(20);
+        for (offset, existing) in self.data[start..].iter().enumerate().rev() {
+            if existing == value {
+                return (start + offset) as i32;
+            }
+        }
+        self.data.push(value.clone());
+        self.data.len() as i32 - 1
+    }
+
+    /// Puts a string into the constant area, allocating only on miss.
+    pub fn put_data_str(&mut self, text: &str) -> i32 {
+        let start = self.data.len().saturating_sub(20);
+        for (offset, existing) in self.data[start..].iter().enumerate().rev() {
+            if let Value::String(existing_str) = existing
+                && existing_str == text
+            {
+                return (start + offset) as i32;
+            }
+        }
+        self.data.push(Value::String(text.to_owned()));
         self.data.len() as i32 - 1
     }
 
@@ -727,11 +785,16 @@ impl Context {
             let start = (fix.start_ip + fix.size) as usize;
             let end = self.code.len();
             if end > start {
-                // the code after the moved part moves with it
-                let tail = self.code.split_off(start);
-                self.code
-                    .resize(fix.start_ip as usize + fix.new_size as usize, 0);
-                self.code.extend(tail);
+                // Shift the trailing code in place without temporary heap allocation.
+                let new_start = (fix.start_ip + fix.new_size) as usize;
+                if new_start > start {
+                    let diff = new_start - start;
+                    self.code.resize(end + diff, 0);
+                    self.code.copy_within(start..end, new_start);
+                } else if new_start < start {
+                    self.code.copy_within(start..end, new_start);
+                    self.code.truncate(new_start + (end - start));
+                }
 
                 // the places in the script move with it
                 for entry in self.source_pos.iter_mut() {

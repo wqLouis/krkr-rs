@@ -63,6 +63,8 @@ struct Options {
     runs: usize,
     /// Whether to print the machine-readable record instead of the table.
     json: bool,
+    /// Whether to collect and print front-end phase timings.
+    stats: bool,
 }
 
 /// One side's measured repetitions and the output it produced.
@@ -308,6 +310,10 @@ fn main() -> ExitCode {
 /// Reads the options, measures, and reports.
 fn run() -> Result<(), String> {
     let options = read_options()?;
+    if options.stats {
+        tjs::vm::set_compile_stats_enabled(true);
+    }
+    let before_stats = options.stats.then(tjs::vm::compile_stats);
     let before = load_average()?;
     let mut harness = Harness::new(options.runs)?;
     let mut rows = Vec::new();
@@ -324,11 +330,36 @@ fn run() -> Result<(), String> {
         rows.push(harness.measure(&name, &text)?);
     }
     let after = load_average()?;
+    let after_stats = options.stats.then(tjs::vm::compile_stats);
+    if options.stats {
+        tjs::vm::set_compile_stats_enabled(false);
+    }
     let total = total_row(&rows);
     if options.json {
         print_json(&rows, &total, options.runs, before, after);
     } else {
         print_table(&rows, &total, options.runs, before, after);
+        if let (Some(b), Some(a)) = (before_stats, after_stats) {
+            let total_ms = a.total_ms - b.total_ms;
+            let lexer_ms = a.lexer_ms - b.lexer_ms;
+            let parser_ms = a.parser_ms - b.parser_ms;
+            let generator_ms = a.generator_ms - b.generator_ms;
+            let image_ms = a.image_ms - b.image_ms;
+            let denom = if total_ms > 0.0 { total_ms } else { 1.0 };
+            println!(
+                "# phases (sum over {} compiles): total {:.3} ms | lexer {:.3} ms ({:.1}%) | parser {:.3} ms ({:.1}%) | generator {:.3} ms ({:.1}%) | image {:.3} ms ({:.1}%)",
+                a.compiles - b.compiles,
+                total_ms,
+                lexer_ms,
+                lexer_ms * 100.0 / denom,
+                parser_ms,
+                parser_ms * 100.0 / denom,
+                generator_ms,
+                generator_ms * 100.0 / denom,
+                image_ms,
+                image_ms * 100.0 / denom,
+            );
+        }
     }
     Ok(())
 }
@@ -339,6 +370,7 @@ fn read_options() -> Result<Options, String> {
     let mut directory = None;
     let mut runs = DEFAULT_RUNS;
     let mut json = false;
+    let mut stats = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -357,6 +389,7 @@ fn read_options() -> Result<Options, String> {
                 directory = Some(PathBuf::from(value));
             }
             "--json" => json = true,
+            "--stats" => stats = true,
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -383,19 +416,21 @@ fn read_options() -> Result<Options, String> {
         directory,
         runs,
         json,
+        stats,
     })
 }
 
 /// Prints the usage text.
 fn print_usage() {
     println!(
-        "front_end <script> [--runs N] [--json]\n\
-         front_end --dir <directory> [--runs N] [--json]\n\
-         front_end [--runs N] [--json] < script\n\
+        "front_end <script> [--runs N] [--json] [--stats]\n\
+         front_end --dir <directory> [--runs N] [--json] [--stats]\n\
+         front_end [--runs N] [--json] [--stats] < script\n\
          \n\
          --runs N   the measured repetitions per side (default {DEFAULT_RUNS})\n\
          --dir      compile every *.tjs below the directory, recursively\n\
-         --json     print the machine-readable record instead of the table"
+         --json     print the machine-readable record instead of the table\n\
+         --stats    print phase timings (lexer, parser, generator, image)"
     );
 }
 
@@ -548,21 +583,11 @@ fn image_bytes(image: &Image) -> usize {
     bytes += size_of::<tjs2_codegen_line>() * image.lines.len();
     bytes += size_of::<tjs2_codegen_object>() * image.objects.len();
     bytes += size_of::<tjs2_codegen_property>() * image.properties.len();
-    for string in &image.strings {
-        bytes += size_of::<u16>() * string.len();
-    }
-    for octet in &image.octets {
-        bytes += octet.len();
-    }
-    for name in &image.names {
-        bytes += size_of::<u16>() * name.len();
-    }
-    for values in &image.object_values {
-        bytes += size_of::<tjs2_codegen_value>() * values.len();
-    }
-    for keys in &image.object_keys {
-        bytes += size_of::<tjs2_codegen_value>() * keys.len();
-    }
+    bytes += size_of::<u16>() * image.strings.len();
+    bytes += image.octets.len();
+    bytes += size_of::<u16>() * image.names.len();
+    bytes += size_of::<tjs2_codegen_value>() * image.object_values.len();
+    bytes += size_of::<tjs2_codegen_value>() * image.object_keys.len();
     bytes
 }
 
