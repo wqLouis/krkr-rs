@@ -23,6 +23,7 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 
 use super::appearance::{engine_error, loose_string, strict_integer};
 use super::scene_mut;
+use crate::native_util::payload_cell;
 use crate::natives::visual::{COLOR_KEY_NONE, image_candidates, resolved_image_name};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
@@ -360,16 +361,6 @@ fn make_payload(engine: *mut c_void, arguments: &[Variant]) -> Result<ImageData,
         }
         _ => Err(engine_error("GdiPlus.Image: invalid parameter")),
     }
-}
-
-/// The payload cell behind an instance of this class.
-fn payload_cell(
-    instance: &dyn tjs::native_seam::NativeObject,
-) -> Result<&RefCell<ImageData>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<ImageData>>()
-        .ok_or(ObjectError::InvalidObject)
 }
 
 /// `load(filename)` replaces the image with the decoded file.

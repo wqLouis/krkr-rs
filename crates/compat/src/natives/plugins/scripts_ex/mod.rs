@@ -33,22 +33,28 @@
 
 use super::md5::md5_hex;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::ptr;
+use std::rc::Rc;
 
-use tjs::{
-    DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_OBJECT,
-    VAL_OCTET, VAL_REAL, VAL_RETAINED, VAL_STRING, VAL_VOID, Value,
-};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
+use tjs::vm::runtime::octet::Octet;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue};
 
 use crate::binding;
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
+use crate::native_util::{engine_error, variant_string};
 use crate::natives::construct;
 use crate::natives::scripts::{run_text, script_options};
-use crate::natives::system::value_as_i64;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
+
+/// A `Scripts` member body that receives the engine pointer and owned arguments.
+type ScriptsMethod = fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>;
 
 // ---------------------------------------------------------------------------
 // reference flag constants (tjsInterface.h)
@@ -64,16 +70,13 @@ const TJS_STATICMEMBER: i64 = 0x0001_0000;
 // per-VM dispatch state
 // ---------------------------------------------------------------------------
 
-/// Reusable result scratch and lazily-built helper closures.
+/// The lazily-built helper closures.
 ///
-/// The C++ trampoline copies string/octet results immediately after the
-/// callback returns, so the scratch only has to outlive the call. Helper
-/// closures are retained on the engine (never released here: the engine's
+/// The closures are retained on the engine (never released here: the engine's
 /// retained map dies with the VM) so a deep `foreach`/`equalStruct` walk does
 /// not re-evaluate them.
 #[derive(Default)]
 struct ScriptsExState {
-    scratch: Vec<u8>,
     helpers: Map<&'static str, tjs::Tjs2ValueId>,
 }
 
@@ -98,7 +101,7 @@ enum Owned {
 
 impl Owned {
     /// Render this value as an argument for a member/function call, handing
-    /// ownership of an object retention to the C++ side.
+    /// ownership of an object retention to the callee.
     fn to_tjs_for_call(&self, engine: &Tjs2Engine) -> Result<TjsValue, String> {
         match self {
             Owned::Void => Ok(TjsValue::Void),
@@ -108,11 +111,11 @@ impl Owned {
             Owned::Object(object) => {
                 let duplicate = engine.duplicate_retained(object.raw_id())?;
                 let id = duplicate.raw_id().as_ptr() as u64;
-                // The C++ `value_to_variant` consumes the retention.
+                // The call consumes the retention it is handed.
                 std::mem::forget(duplicate);
                 Ok(TjsValue::Retained(id))
             }
-            Owned::Null => Err("scripts_ex: a null value cannot be passed across the ABI".into()),
+            Owned::Null => Err("scripts_ex: a null value cannot be passed as an argument".into()),
             Owned::Octet(_) => {
                 Err("scripts_ex: an octet cannot be passed as a member argument".into())
             }
@@ -120,171 +123,135 @@ impl Owned {
     }
 }
 
-/// Write a scalar into `out` using the shared scratch buffer.
-fn set_string_out(services: &CompatServices, out: *mut Value, value: &str) {
-    if out.is_null() {
-        return;
-    }
-    let mut state = services.state::<ScriptsExState>();
-    state.scratch.clear();
-    state.scratch.extend_from_slice(value.as_bytes());
-    state.scratch.push(0);
-    let pointer = state.scratch.as_ptr() as *const c_char;
-    drop(state);
-    // SAFETY: `out` is a valid result slot and the scratch buffer outlives
-    // the callback (the trampoline copies the string before it returns).
-    unsafe {
-        (*out).ty = VAL_STRING;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = pointer;
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
+// ---------------------------------------------------------------------------
+// value conversion
+// ---------------------------------------------------------------------------
 
-/// Write raw bytes into `out` as a TJS octet.
-fn set_octet_out(services: &CompatServices, out: *mut Value, bytes: &[u8]) {
-    if out.is_null() {
-        return;
-    }
-    let mut state = services.state::<ScriptsExState>();
-    state.scratch.clear();
-    state.scratch.extend_from_slice(bytes);
-    let pointer = state.scratch.as_ptr() as *const c_char;
-    let len = bytes.len() as c_int;
-    drop(state);
-    // SAFETY: `out` is a valid result slot and the scratch buffer outlives
-    // the callback (the trampoline copies the octet before it returns).
-    unsafe {
-        (*out).ty = VAL_OCTET;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = pointer;
-        (*out).array = ptr::null();
-        (*out).array_count = len;
-        (*out).retained = 0;
-    }
-}
-
-/// Write a real into `out`.
-fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: `out` is a valid result slot.
-    unsafe {
-        (*out).ty = VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
-
-/// Write TJS `null` into `out`.
-fn set_null(out: *mut Value) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: `out` is a valid result slot.
-    unsafe {
-        (*out).ty = VAL_NULL;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
-
-/// Write a retained object into `out` in the consuming `VAL_RETAINED` form.
-fn set_retained_out(out: *mut Value, id: usize) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: `out` is a valid result slot.
-    unsafe {
-        (*out).ty = VAL_RETAINED;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = ptr::null();
-        (*out).array = ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = id;
-    }
-}
-
-/// Marshal an [`Owned`] into the native result slot.
-fn write_owned(services: &CompatServices, out: *mut Value, value: Owned) -> c_int {
+/// The receiver a value carries; `None` when it carries none.
+fn receiver(value: &Variant) -> Option<&Rc<dyn Dispatch>> {
     match value {
-        Owned::Void => set_void(out),
-        Owned::Integer(value) => set_int(out, value),
-        Owned::Real(value) => set_real(out, value),
-        Owned::String(value) => set_string_out(services, out, &value),
-        Owned::Null => set_null(out),
-        Owned::Octet(bytes) => set_octet_out(services, out, &bytes),
-        Owned::Object(object) => {
-            set_retained_out(out, object.raw_id().as_ptr() as usize);
-            // The C++ trampoline consumes the retention.
-            std::mem::forget(object);
-        }
+        Variant::Object(closure) => closure.objthis(),
+        Variant::Void
+        | Variant::Integer(_)
+        | Variant::Real(_)
+        | Variant::String(_)
+        | Variant::Octet(_) => None,
     }
-    0
 }
 
-/// Resolve the bound VM/services and run `f`, marshalling its result.
-fn dispatch<F>(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    method: &str,
-    f: F,
-) -> c_int
+/// The raw object handle a value carries, for the options that take a
+/// context.
+fn object_handle(value: &Variant) -> *mut c_void {
+    match value {
+        Variant::Object(closure) => closure
+            .object()
+            .and_then(|object| object.engine_id())
+            .map_or(ptr::null_mut(), |id| id.as_ptr()),
+        Variant::Void
+        | Variant::Integer(_)
+        | Variant::Real(_)
+        | Variant::String(_)
+        | Variant::Octet(_) => ptr::null_mut(),
+    }
+}
+
+/// Retain an object a value carries.
+fn retain_object(
+    engine: &Tjs2Engine,
+    services: &CompatServices,
+    object: &Rc<dyn Dispatch>,
+) -> Result<DetachedValue, String> {
+    match object.engine_id() {
+        Some(id) => engine.duplicate_retained(id),
+        // An object the Rust side owns is anchored in the script scope so the
+        // engine can name it.
+        None => retain_host_object(engine, object, &services.script_globals())
+            .map_err(|error| error.to_string()),
+    }
+}
+
+/// Retain the object an argument names.
+fn retained_argument(
+    engine: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+    what: &str,
+) -> Result<DetachedValue, String> {
+    let Variant::Object(closure) = value else {
+        return Err(format!("{what}: the argument is not an object"));
+    };
+    let object = closure
+        .object()
+        .ok_or_else(|| format!("{what}: the argument is not an object"))?;
+    retain_object(engine, services, object)
+}
+
+/// An argument as the value this module's helpers walk.
+fn owned_from_variant(
+    engine: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+) -> Result<Owned, String> {
+    Ok(match value {
+        Variant::Void => Owned::Void,
+        Variant::Integer(number) => Owned::Integer(*number),
+        Variant::Real(number) => Owned::Real(*number),
+        Variant::String(text) => Owned::String(text.to_string()),
+        Variant::Octet(bytes) => Owned::Octet(bytes.as_slice().to_vec()),
+        Variant::Object(closure) => match closure.object() {
+            None => Owned::Null,
+            Some(object) => Owned::Object(retain_object(engine, services, object)?),
+        },
+    })
+}
+
+/// The member flag a `propGet`/`propSet` argument reads as.
+fn flag_argument(value: &Variant) -> i64 {
+    match value {
+        Variant::Integer(number) => *number,
+        Variant::Real(number) => *number as i64,
+        Variant::String(text) => crate::natives::system::tjs_string_to_integer(&text.to_string()),
+        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
+    }
+}
+
+/// An [`Owned`] as the value a member answers.
+fn owned_to_variant(engine: &Tjs2Engine, value: Owned) -> Result<Variant, ObjectError> {
+    Ok(match value {
+        Owned::Void => Variant::Void,
+        Owned::Null => Variant::Object(Closure::null()),
+        Owned::Integer(number) => Variant::Integer(number),
+        Owned::Real(number) => Variant::Real(number),
+        Owned::String(text) => Variant::String(TjsString::from(text)),
+        Owned::Octet(bytes) => Variant::Octet(Octet::from(bytes)),
+        Owned::Object(object) => {
+            let handle = CHandle::new(Rc::new(engine.share()), object)?;
+            Variant::Object(Closure::bound(Rc::new(handle)))
+        }
+    })
+}
+
+/// Resolve the bound engine and services, run `f`, convert its result.
+fn dispatch<F>(engine: *mut c_void, method: &str, f: F) -> Result<Variant, ObjectError>
 where
     F: for<'a> FnOnce(&'a Tjs2Engine, &'a CompatServices) -> Result<Owned, String>,
 {
     let Some(resolved) = binding::resolve(engine as *mut Engine) else {
-        return report_error(
-            out_error,
-            &format!("scripts_ex: {method}: compat context is not bound"),
-        );
+        return Err(engine_error(format!(
+            "scripts_ex: {method}: compat context is not bound"
+        )));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolved` is only produced for the installed, live binding.
     let services = unsafe { ctx.services() };
-    let engine = resolved.engine();
-    match f(engine, services) {
-        Ok(value) => write_owned(services, out, value),
-        Err(error) => report_error(out_error, &error),
-    }
+    let host = resolved.engine();
+    let value = f(host, services).map_err(engine_error)?;
+    owned_to_variant(host, value)
 }
 
 // ---------------------------------------------------------------------------
-// argument conversion
+// engine results
 // ---------------------------------------------------------------------------
-
-/// Convert a raw callback argument into an [`Owned`].
-fn owned_from_arg(engine: &Tjs2Engine, value: &Value) -> Result<Owned, String> {
-    match value.ty {
-        VAL_VOID => Ok(Owned::Void),
-        VAL_NULL => Ok(Owned::Null),
-        VAL_INTEGER => Ok(Owned::Integer(value.integer)),
-        VAL_REAL => Ok(Owned::Real(value.real)),
-        VAL_STRING => Ok(Owned::String(value_as_string(value))),
-        VAL_OCTET => {
-            // SAFETY: octet bytes are valid for the callback.
-            let bytes = unsafe { value.octet_bytes() }.unwrap_or(&[]);
-            Ok(Owned::Octet(bytes.to_vec()))
-        }
-        VAL_OBJECT => Ok(Owned::Object(engine.retain_object_arg(value)?)),
-        other => Err(format!("scripts_ex: unsupported argument type {other}")),
-    }
-}
 
 /// Convert a safe engine result into an [`Owned`], retaining an object.
 fn owned_from_tjs(engine: &Tjs2Engine, value: TjsValue) -> Result<Owned, String> {
@@ -302,16 +269,6 @@ fn owned_from_tjs(engine: &Tjs2Engine, value: TjsValue) -> Result<Owned, String>
         TjsValue::Retained(_) => {
             Err("scripts_ex: unexpected retained value in an engine result".into())
         }
-    }
-}
-
-/// The member name for a `propGet`/`propSet` key argument: integers become
-/// their decimal form so `PropGet` routes to the array's numeric lookup.
-fn member_key(value: &Value) -> String {
-    if value.ty == VAL_INTEGER {
-        value.integer.to_string()
-    } else {
-        value_as_string(value)
     }
 }
 
@@ -801,16 +758,14 @@ fn clone_dict(
 // ---------------------------------------------------------------------------
 
 /// Lowercase hex MD5 of the first octet argument.
-fn md5_hash_string(arguments: &[Value]) -> Result<Owned, String> {
-    let Some(octet) = arguments.first() else {
+fn md5_hash_string(arguments: &[Variant]) -> Result<Owned, String> {
+    let Some(value) = arguments.first() else {
         return Err("scripts_ex: getMD5HashString requires 1 argument".into());
     };
-    if octet.ty != VAL_OCTET {
+    let Variant::Octet(bytes) = value else {
         return Err("scripts_ex: getMD5HashString expects an octet".into());
-    }
-    // SAFETY: the octet bytes are valid for the callback.
-    let bytes = unsafe { octet.octet_bytes() }.unwrap_or(&[]);
-    Ok(Owned::String(md5_hex(bytes)))
+    };
+    Ok(Owned::String(md5_hex(bytes.as_slice())))
 }
 
 /// Reference `safeEvalStorage`: read the storage, evaluate
@@ -818,17 +773,17 @@ fn md5_hash_string(arguments: &[Value]) -> Result<Owned, String> {
 fn safe_eval_storage(
     engine: &Tjs2Engine,
     services: &CompatServices,
-    arguments: &[Value],
+    arguments: &[Variant],
 ) -> Result<Owned, String> {
     let Some(name) = arguments.first() else {
         return Err("scripts_ex: safeEvalStorage requires 1 argument".into());
     };
-    let name = value_as_string(name);
-    let mode = arguments.get(1).map(value_as_string).unwrap_or_default();
+    let name = variant_string(name);
+    let mode = arguments.get(1).map(variant_string).unwrap_or_default();
     let context = arguments
         .get(2)
-        .filter(|value| value.ty != VAL_VOID)
-        .map_or(ptr::null_mut(), |value| value.object_handle());
+        .filter(|value| !matches!(value, Variant::Void))
+        .map_or(ptr::null_mut(), object_handle);
     let Some(storage) = services.storage() else {
         return Err("scripts_ex: safeEvalStorage: no storage attached".into());
     };
@@ -1077,326 +1032,186 @@ fn run_prop_get(
     owned_from_tjs(engine, value)
 }
 
-extern "C" fn scripts_get_object_keys(
+fn scripts_get_object_keys(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.getObjectKeys",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            let target = arguments
-                .first()
-                .ok_or("Scripts.getObjectKeys: requires 1 argument")?;
-            let target = engine.retain_object_arg(target)?;
-            get_object_keys(engine, services, &target)
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.getObjectKeys", |engine, services| {
+        let target = arguments
+            .first()
+            .ok_or("Scripts.getObjectKeys: requires 1 argument")?;
+        let target = retained_argument(engine, services, target, "Scripts.getObjectKeys")?;
+        get_object_keys(engine, services, &target)
+    })
 }
 
-extern "C" fn scripts_get_object_count(
+fn scripts_get_object_count(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.getObjectCount",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            let target = arguments
-                .first()
-                .ok_or("Scripts.getObjectCount: requires 1 argument")?;
-            let target = engine.retain_object_arg(target)?;
-            get_object_count(engine, services, &target)
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.getObjectCount", |engine, services| {
+        let target = arguments
+            .first()
+            .ok_or("Scripts.getObjectCount: requires 1 argument")?;
+        let target = retained_argument(engine, services, target, "Scripts.getObjectCount")?;
+        get_object_count(engine, services, &target)
+    })
 }
 
-extern "C" fn scripts_clone(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.clone",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            let value = arguments
-                .first()
-                .ok_or("Scripts.clone: requires 1 argument")?;
-            // Scalars/strings/octets clone to themselves; objects go through the
-            // deep-copy walk.
-            clone_owned(engine, services, owned_from_arg(engine, value)?)
-        },
-    )
+fn scripts_clone(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.clone", |engine, services| {
+        let value = arguments
+            .first()
+            .ok_or("Scripts.clone: requires 1 argument")?;
+        // Scalars/strings/octets clone to themselves; objects go through the
+        // deep-copy walk.
+        clone_owned(
+            engine,
+            services,
+            owned_from_variant(engine, services, value)?,
+        )
+    })
 }
 
-extern "C" fn scripts_get_object_context(
+fn scripts_get_object_context(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.getObjectContext",
-        |engine, _services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            let value = arguments
-                .first()
-                .ok_or("Scripts.getObjectContext: requires 1 argument")?;
-            let context = value.object_objthis();
-            if context.is_null() {
-                return Ok(Owned::Null);
-            }
-            Ok(Owned::Object(engine.retain_object_detached(context)?))
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.getObjectContext", |engine, services| {
+        let value = arguments
+            .first()
+            .ok_or("Scripts.getObjectContext: requires 1 argument")?;
+        match receiver(value) {
+            None => Ok(Owned::Null),
+            Some(object) => Ok(Owned::Object(retain_object(engine, services, object)?)),
+        }
+    })
 }
 
-extern "C" fn scripts_is_null_context(
+fn scripts_is_null_context(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.isNullContext",
-        |_engine, _services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            let value = arguments
-                .first()
-                .ok_or("Scripts.isNullContext: requires 1 argument")?;
-            Ok(Owned::Integer(i64::from(value.object_objthis().is_null())))
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.isNullContext", |_engine, _services| {
+        let value = arguments
+            .first()
+            .ok_or("Scripts.isNullContext: requires 1 argument")?;
+        Ok(Owned::Integer(i64::from(receiver(value).is_none())))
+    })
 }
 
-extern "C" fn scripts_equal_struct(
+fn scripts_equal_struct(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.equalStruct",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            if arguments.len() < 2 {
-                return Err("Scripts.equalStruct requires 2 arguments".into());
-            }
-            let a = owned_from_arg(engine, &arguments[0])?;
-            let b = owned_from_arg(engine, &arguments[1])?;
-            equal_struct(engine, services, a, b, false)
-                .map(|value| Owned::Integer(i64::from(value)))
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.equalStruct", |engine, services| {
+        if arguments.len() < 2 {
+            return Err("Scripts.equalStruct requires 2 arguments".into());
+        }
+        let a = owned_from_variant(engine, services, &arguments[0])?;
+        let b = owned_from_variant(engine, services, &arguments[1])?;
+        equal_struct(engine, services, a, b, false).map(|value| Owned::Integer(i64::from(value)))
+    })
 }
 
-extern "C" fn scripts_equal_struct_numeric_loose(
+fn scripts_equal_struct_numeric_loose(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     dispatch(
         engine,
-        out,
-        out_error,
         "Scripts.equalStructNumericLoose",
         |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
             if arguments.len() < 2 {
                 return Err("Scripts.equalStructNumericLoose requires 2 arguments".into());
             }
-            let a = owned_from_arg(engine, &arguments[0])?;
-            let b = owned_from_arg(engine, &arguments[1])?;
+            let a = owned_from_variant(engine, services, &arguments[0])?;
+            let b = owned_from_variant(engine, services, &arguments[1])?;
             equal_struct(engine, services, a, b, true).map(|value| Owned::Integer(i64::from(value)))
         },
     )
 }
 
-extern "C" fn scripts_foreach(
+fn scripts_foreach(
     engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.foreach",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            if arguments.len() < 2 {
-                return Err("Scripts.foreach requires at least 2 arguments".into());
-            }
-            let target = engine.retain_object_arg(&arguments[0])?;
-            let function = engine.retain_object_arg(&arguments[1])?;
-            let extra = arguments[2..]
-                .iter()
-                .map(|value| owned_from_arg(engine, value))
-                .collect::<Result<Vec<_>, _>>()?;
-            run_foreach(engine, services, &target, function, extra, objthis)
-        },
-    )
+    arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError> {
+    let objthis = objthis
+        .and_then(|object| object.engine_id())
+        .map_or(ptr::null_mut(), |id| id.as_ptr());
+    dispatch(engine, "Scripts.foreach", |engine, services| {
+        if arguments.len() < 2 {
+            return Err("Scripts.foreach requires at least 2 arguments".into());
+        }
+        let target = retained_argument(engine, services, &arguments[0], "Scripts.foreach")?;
+        let function = retained_argument(engine, services, &arguments[1], "Scripts.foreach")?;
+        let extra = arguments[2..]
+            .iter()
+            .map(|value| owned_from_variant(engine, services, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        run_foreach(engine, services, &target, function, extra, objthis)
+    })
 }
 
-extern "C" fn scripts_get_md5_hash_string(
+fn scripts_get_md5_hash_string(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.getMD5HashString",
-        |_engine, _services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            md5_hash_string(arguments)
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.getMD5HashString", |_engine, _services| {
+        md5_hash_string(arguments)
+    })
 }
 
-extern "C" fn scripts_prop_set(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.propSet",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            if arguments.len() < 3 {
-                return Err("Scripts.propSet requires at least 3 arguments".into());
-            }
-            let target = engine.retain_object_arg(&arguments[0])?;
-            let key = member_key(&arguments[1]);
-            let value = owned_from_arg(engine, &arguments[2])?;
-            let flag = arguments
-                .get(3)
-                .map(value_as_i64)
-                .unwrap_or(TJS_MEMBERENSURE);
-            run_prop_set(engine, services, &target, &key, value, flag)
-        },
-    )
+fn scripts_prop_set(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.propSet", |engine, services| {
+        if arguments.len() < 3 {
+            return Err("Scripts.propSet requires at least 3 arguments".into());
+        }
+        let target = retained_argument(engine, services, &arguments[0], "Scripts.propSet")?;
+        // An integer key reads as its decimal form, so `PropSet` routes to the
+        // array's numeric lookup.
+        let key = variant_string(&arguments[1]);
+        let value = owned_from_variant(engine, services, &arguments[2])?;
+        let flag = arguments
+            .get(3)
+            .map(flag_argument)
+            .unwrap_or(TJS_MEMBERENSURE);
+        run_prop_set(engine, services, &target, &key, value, flag)
+    })
 }
 
-extern "C" fn scripts_prop_get(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.propGet",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            if arguments.len() < 2 {
-                return Err("Scripts.propGet requires at least 2 arguments".into());
-            }
-            let target = engine.retain_object_arg(&arguments[0])?;
-            let key = member_key(&arguments[1]);
-            let flag = arguments
-                .get(2)
-                .map(value_as_i64)
-                .unwrap_or(TJS_MEMBERMUSTEXIST);
-            run_prop_get(engine, services, &target, &key, flag)
-        },
-    )
+fn scripts_prop_get(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.propGet", |engine, services| {
+        if arguments.len() < 2 {
+            return Err("Scripts.propGet requires at least 2 arguments".into());
+        }
+        let target = retained_argument(engine, services, &arguments[0], "Scripts.propGet")?;
+        let key = variant_string(&arguments[1]);
+        let flag = arguments
+            .get(2)
+            .map(flag_argument)
+            .unwrap_or(TJS_MEMBERMUSTEXIST);
+        run_prop_get(engine, services, &target, &key, flag)
+    })
 }
 
-extern "C" fn scripts_safe_eval_storage(
+fn scripts_safe_eval_storage(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.safeEvalStorage",
-        |engine, services| {
-            // SAFETY: the trampoline guarantees `argc` valid entries.
-            let arguments = unsafe { args(argv, argc) };
-            safe_eval_storage(engine, services, arguments)
-        },
-    )
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    dispatch(engine, "Scripts.safeEvalStorage", |engine, services| {
+        safe_eval_storage(engine, services, arguments)
+    })
 }
 
-extern "C" fn scripts_rehash(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn scripts_rehash(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     // The member map grows itself when an insertion fills it, so there is
     // no rebuild request to make. The member still answers void, as it does
     // for every call.
-    dispatch(
-        engine,
-        out,
-        out_error,
-        "Scripts.rehash",
-        |_engine, _services| Ok(Owned::Void),
-    )
+    dispatch(engine, "Scripts.rehash", |_engine, _services| {
+        Ok(Owned::Void)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1424,7 +1239,7 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let globals = unsafe { ctx.services() }.script_globals();
 
-    let methods: [(&'static str, tjs::NativeMethodFn); 12] = [
+    let methods: [(&'static str, ScriptsMethod); 12] = [
         ("getObjectKeys", scripts_get_object_keys),
         ("getObjectCount", scripts_get_object_count),
         ("getObjectContext", scripts_get_object_context),
@@ -1442,36 +1257,29 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ("rehash", scripts_rehash),
     ];
     for (name, f) in methods {
-        tjs::vm::runtime::natives::registry::add_member(
+        registry::add_member(
             &globals,
             "Scripts",
             name,
-            tjs::native_seam::static_member(move |_class, arguments, _objthis| {
-                crate::native_util::invoke_static_c_abi(raw, f, arguments)
-            }),
+            tjs::native_seam::static_member(move |_class, arguments, _objthis| f(raw, arguments)),
         )
         .map_err(|error| CompatError::Register(format!("scripts_ex: Scripts.{name}: {error}")))?;
     }
 
     // `Scripts.foreach` runs an anonymous callback with the helper's calling
     // context as its `this` when the callback carries no receiver of its own.
-    tjs::vm::runtime::natives::registry::add_member(
+    registry::add_member(
         &globals,
         "Scripts",
         "foreach",
         tjs::native_seam::static_member(move |_class, arguments, objthis| {
-            crate::native_util::invoke_static_objthis_c_abi(
-                raw,
-                scripts_foreach,
-                arguments,
-                objthis,
-            )
+            scripts_foreach(raw, arguments, objthis)
         }),
     )
     .map_err(|error| CompatError::Register(format!("scripts_ex: Scripts.foreach: {error}")))?;
 
     for &(name, value) in PF_CONSTANTS {
-        tjs::vm::runtime::natives::registry::add_member(
+        registry::add_member(
             &globals,
             "Scripts",
             name,

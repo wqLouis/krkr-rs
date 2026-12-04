@@ -1368,7 +1368,7 @@ def parse_rust_file(
 
 
 _RUNTIME_ATTACH_RE = re.compile(
-    r"attach_class\s*\(\s*\w+\s*,\s*\"([^\"]+)\"\s*,\s*\"([^\"]+)\"\s*\)"
+    r"(?:attach_class\s*\(\s*\w+\s*,|\badd_native_member\s*\()\s*\"([^\"]+)\"\s*,\s*\"([^\"]+)\""
 )
 _SCRIPT_MEMBER_RE = re.compile(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*=")
 

@@ -23,14 +23,14 @@ use tjs::native_seam::{self, MemberFn, NativeClass, NativeObject};
 use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
-use tjs::{DetachedValue, RetainedValue, TjsValue, Value};
+use tjs::{DetachedValue, RetainedValue, TjsValue};
 
 use super::StoredValue;
 use super::adaptors::{
     D3DInst, LayerGetterInst, SeparateInst, engine_error, populate_layer_getter,
 };
 use super::animator::{Animator, ColorAnimator, ease_weight};
-use super::helpers::{eval_object, inst_mut, new_array, new_dictionary, value_as_f64};
+use super::helpers::{eval_object, new_array, new_dictionary};
 use super::model::{
     DEFAULT_NODE_COLORS, FrameState, IconInfo, MotionClip, MotionEvent, MotionNode, MotionSnapshot,
     TimelineState, VariableFrame, build_node_tree, build_node_tree_at, child_clip_time, child_slot,
@@ -40,11 +40,15 @@ use super::resource::{MotionStore, ResourceInst};
 use super::texture::{ChannelOrder, ChunkRequest, IconChunks, Pixels, pixel_offset, pixel_size};
 use crate::collections::Map;
 use crate::engine_api::layer_ops::{
-    CompositeDraw, DrawOp, FillDraw, ImageDraw, RectI, fill_mask, intersect_rect,
+    CompositeDraw, DrawOp, FillDraw, ImageDraw, RectI, fill_mask, intersect_rect, tint_crop_rgba,
 };
 use crate::engine_api::{BitmapState, DecodePool, Scene, Storage};
-use crate::native_util::{args, report_error, set_bool, set_void, value_as_string};
-use crate::natives::system::{resolve, value_as_bool, value_as_i64};
+use crate::native_util::class_only;
+use crate::native_util::{
+    variant_bool as value_as_bool, variant_f64 as value_as_f64, variant_i64 as value_as_i64,
+    variant_string as value_as_string,
+};
+use crate::natives::system::resolve;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
@@ -1108,6 +1112,10 @@ impl PlayerInst {
         if self.pending_events.is_empty() {
             return;
         }
+        #[cfg(test)]
+        if matches!(target, EventTarget::Retained { id, .. } if id.is_null()) {
+            return;
+        }
         let events = std::mem::take(&mut self.pending_events);
         for event in events {
             let name = if event.kind == 0 {
@@ -1118,9 +1126,6 @@ impl PlayerInst {
             match target {
                 #[cfg(test)]
                 EventTarget::Retained { ctx, id } => {
-                    if id.is_null() {
-                        return;
-                    }
                     let arguments = if event.kind == 0 {
                         vec![
                             TjsValue::String(event.param1.clone()),
@@ -2849,159 +2854,9 @@ fn tint_crop(
     colors: [[u8; 4]; 4],
     half_alpha: bool,
 ) -> Option<BitmapState> {
-    // The divisor is a constant, so the division is a multiply and not a
-    // per-pixel division.
-    if half_alpha {
-        tint_crop_scaled::<128>(pixels, crop, colors)
-    } else {
-        tint_crop_scaled::<255>(pixels, crop, colors)
-    }
-}
-
-/// Crop `pixels` to `crop` and scale each channel by the bilinearly
-/// interpolated corner colour, dividing by [`DIVISOR`].
-///
-/// The divisor is the constant the tint scales a channel by: 255 for the
-/// plain tint and 128 for the half-alpha one.
-fn tint_crop_scaled<const DIVISOR: u32>(
-    pixels: &Pixels,
-    crop: RectI,
-    colors: [[u8; 4]; 4],
-) -> Option<BitmapState> {
-    let width = u32::try_from(crop.2.checked_sub(crop.0)?).ok()?;
-    let height = u32::try_from(crop.3.checked_sub(crop.1)?).ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let width_usize = usize::try_from(width).ok()?;
-    let height_usize = usize::try_from(height).ok()?;
-    let row_bytes = width_usize.checked_mul(4)?;
-    let source_width = usize::try_from(pixels.width).ok()?;
-    let source_left = usize::try_from(crop.0).ok()?;
-    let span_x = i32::try_from(width).ok()?.saturating_sub(1).max(1);
-    let span_y = i32::try_from(height).ok()?.saturating_sub(1).max(1);
-    let lerp = |from: u8, to: u8, step: i32, span: i32| -> u32 {
-        let from = i32::from(from);
-        let to = i32::from(to);
-        (from + step * (to - from) / span) as u32
-    };
-    // A chunk that keeps the order the file stores has its red and blue
-    // channels exchanged when it is copied into a bitmap; a chunk that
-    // already carries the scene's order is copied as it is. The alpha is the
-    // chunk's fourth byte in every case.
-    let (red_index, green_index, blue_index) = match pixels.order {
-        ChannelOrder::File => (2, 1, 0),
-        ChannelOrder::Scene => (0, 1, 2),
-    };
-    let mut rgba = vec![0u8; row_bytes.checked_mul(height_usize)?];
-    let mut at = 0usize;
-    for y in crop.1..crop.3 {
-        let row = usize::try_from(y).ok()?.checked_mul(source_width)?;
-        let start = row.checked_add(source_left)?.checked_mul(4)?;
-        let row = pixels.rgba.get(start..start.checked_add(row_bytes)?)?;
-        let row_step = y - crop.1;
-        let left = [
-            lerp(colors[0][0], colors[3][0], row_step, span_y),
-            lerp(colors[0][1], colors[3][1], row_step, span_y),
-            lerp(colors[0][2], colors[3][2], row_step, span_y),
-            lerp(colors[0][3], colors[3][3], row_step, span_y),
-        ];
-        let right = [
-            lerp(colors[1][0], colors[2][0], row_step, span_y),
-            lerp(colors[1][1], colors[2][1], row_step, span_y),
-            lerp(colors[1][2], colors[2][2], row_step, span_y),
-            lerp(colors[1][3], colors[2][3], row_step, span_y),
-        ];
-        // The horizontal ramp of every channel. The ramp is walked with an
-        // exact incremental step, so the values are the ones the division
-        // gives and the per-pixel division disappears.
-        let mut ramps = [
-            ColorRamp::new(left[0] as u8, right[0] as u8, span_x),
-            ColorRamp::new(left[1] as u8, right[1] as u8, span_x),
-            ColorRamp::new(left[2] as u8, right[2] as u8, span_x),
-            ColorRamp::new(left[3] as u8, right[3] as u8, span_x),
-        ];
-        for pixel in row.as_chunks::<4>().0 {
-            rgba[at] = ((u32::from(pixel[red_index]) * ramps[0].value()) / DIVISOR).min(255) as u8;
-            rgba[at + 1] =
-                ((u32::from(pixel[green_index]) * ramps[1].value()) / DIVISOR).min(255) as u8;
-            rgba[at + 2] =
-                ((u32::from(pixel[blue_index]) * ramps[2].value()) / DIVISOR).min(255) as u8;
-            rgba[at + 3] = ((u32::from(pixel[3]) * ramps[3].value()) / DIVISOR).min(255) as u8;
-            at += 4;
-            ramps[0].step();
-            ramps[1].step();
-            ramps[2].step();
-            ramps[3].step();
-        }
-    }
-    Some(BitmapState::new(width, height, rgba))
-}
-
-/// The horizontal colour ramp of one channel.
-///
-/// The value at column `c` is `from + c * (to - from) / span`, with the
-/// division truncating toward zero. The ramp is walked with an exact
-/// incremental step: the whole steps of the division are taken once and the
-/// remainder is carried, so the value at every column is the one the
-/// division gives.
-struct ColorRamp {
-    /// The value at column zero.
-    from: i32,
-    /// The sign of the step: a ramp that falls carries a negative sign.
-    sign: i32,
-    /// The whole steps the division takes per column.
-    whole: i32,
-    /// The remainder of one step, below the span.
-    remainder: i32,
-    /// The span the ramp divides by.
-    span: i32,
-    /// The column the ramp is at.
-    column: i32,
-    /// The whole steps the remainder has carried so far.
-    carry: i32,
-    /// The remainder at the current column.
-    rest: i32,
-}
-
-impl ColorRamp {
-    /// The ramp from `from` to `to` over `span` columns.
-    fn new(from: u8, to: u8, span: i32) -> Self {
-        let delta = i32::from(to) - i32::from(from);
-        // A division that truncates toward zero is the floor of the positive
-        // magnitude, so a falling ramp carries the magnitude and the sign
-        // apart.
-        let (sign, magnitude) = if delta < 0 { (-1, -delta) } else { (1, delta) };
-        Self {
-            from: i32::from(from),
-            sign,
-            whole: magnitude / span,
-            remainder: magnitude % span,
-            span,
-            column: 0,
-            carry: 0,
-            rest: 0,
-        }
-    }
-
-    /// The value at the current column.
-    ///
-    /// The value lies between the two corner colours, so it is a byte.
-    fn value(&self) -> u32 {
-        (self.from + self.sign * (self.column * self.whole + self.carry)) as u32
-    }
-
-    /// Steps the ramp to the next column.
-    fn step(&mut self) {
-        self.column += 1;
-        self.rest += self.remainder;
-        // The remainder is below the span and the step's remainder is too, so
-        // one subtraction settles it.
-        if self.rest >= self.span {
-            self.rest -= self.span;
-            self.carry += 1;
-        }
-    }
+    let divisor = if half_alpha { 128 } else { 255 };
+    let swap_rb = matches!(pixels.order, ChannelOrder::File);
+    tint_crop_rgba(&pixels.rgba, pixels.width, swap_rb, crop, colors, divisor)
 }
 
 /// Map a node point through the player's draw affine.
@@ -3790,102 +3645,50 @@ fn player_ctor(
     Ok(Variant::Void)
 }
 
-extern "C" fn player_set_variable_raw(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(_res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
+fn player_set_variable_raw(
+    engine: *mut c_void,
+    inst: &mut PlayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _res = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
     if arguments.len() < 2 {
-        return report_error(out_error, "setVariable requires (label, value)");
+        return Err(engine_error("setVariable requires (label, value)"));
     }
     let label = value_as_string(&arguments[0]);
     let value = value_as_f64(&arguments[1]);
     inst.variable_values.insert(label, value);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn player_play_raw(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
+fn player_play_raw(
+    engine: *mut c_void,
+    inst: &mut PlayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let res = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
     let label = arguments.first().map(value_as_string).unwrap_or_default();
     let flags = arguments.get(1).map(value_as_i64).unwrap_or(0) as i32;
-    match inst.play(&label, flags, &res.ctx()) {
-        Ok(started) => {
-            set_bool(out, started);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let started = inst.play(&label, flags, &res.ctx()).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(started)))
 }
 
-extern "C" fn player_is_playing_raw(
+fn player_is_playing_raw(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(_res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { super::helpers::inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    set_bool(out, inst.playing_now());
-    0
+    inst: &mut PlayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _res = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+    Ok(Variant::Integer(i64::from(inst.playing_now())))
 }
 
-extern "C" fn player_stop_raw(
+fn player_stop_raw(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut c_void,
-) -> std::os::raw::c_int {
-    let Some(_res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
+    inst: &mut PlayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _res = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
     inst.allplaying = false;
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -3916,10 +3719,10 @@ pub(crate) fn register_named(
     }
     macro_rules! prop {
         ($name:literal, Some($get:ident), Some($set:ident)) => {
-            table.push(($name, property_carrier(engine, $get, Some($set))))
+            table.push(($name, property_carrier($get, Some($set))))
         };
         ($name:literal, Some($get:ident), None) => {
-            table.push(($name, property_carrier(engine, $get, None)))
+            table.push(($name, property_carrier($get, None)))
         };
     }
 
@@ -4061,11 +3864,23 @@ pub(crate) fn register_named(
 
     prop!("chara", Some(player_get_chara), Some(player_set_chara));
 
-    prop!(
+    table.push((
         "motionKey",
-        Some(player_get_motion_key),
-        Some(player_set_motion_key)
-    );
+        native_seam::property::<PlayerInst>(
+            player_get_motion_key,
+            Some(move |inst: &mut PlayerInst, value: &Variant| {
+                let res =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let key = value_as_string(value);
+                // The emote shell shares this setter and binds the key through the same
+                // resolver.
+                inst.bind_motion_key(&key, &res.ctx())
+                    .map_err(engine_error)?;
+                Ok(Variant::Void)
+            }),
+            class_only,
+        ),
+    ));
     prop!(
         "outline",
         Some(player_get_outline),
@@ -4299,49 +4114,28 @@ pub(crate) fn register_named(
 // The Rust member-table seam
 // ---------------------------------------------------------------------------
 
-/// The carrier for a member body written against the callback ABI.
+/// The carrier for a method body written against the `native_seam` ABI.
 ///
 /// A callback that takes or answers a script object, or that reads the
 /// receiver of the call, is not served by this carrier; `special_members`
 /// supplies its implementation instead.
-fn member_carrier(engine: *mut c_void, body: tjs::NativeInstanceMethodFn) -> MemberFn {
-    crate::native_util::method::<PlayerInst>(engine, body)
-}
-
-/// The carrier for a property body written against the callback ABI.
-fn property_carrier(
+fn member_carrier(
     engine: *mut c_void,
-    get: tjs::NativeInstancePropertyGetFn,
-    set: Option<tjs::NativeInstancePropertySetFn>,
+    body: fn(*mut c_void, &mut PlayerInst, &[Variant]) -> Result<Variant, ObjectError>,
 ) -> MemberFn {
-    let getter = move |payload: &PlayerInst| {
-        // The getter reads the payload only.
-        crate::native_util::get_body(engine, get, payload as *const PlayerInst as *mut c_void)
-    };
-    match set {
-        Some(set) => native_seam::property::<PlayerInst>(
-            getter,
-            Some(move |payload: &mut PlayerInst, value: &Variant| {
-                crate::native_util::set_body(
-                    engine,
-                    set,
-                    payload as *mut PlayerInst as *mut c_void,
-                    value,
-                )
-            }),
-            class_only,
-        ),
-        None => native_seam::property::<PlayerInst>(
-            getter,
-            None::<fn(&mut PlayerInst, &Variant) -> Result<Variant, ObjectError>>,
-            class_only,
-        ),
-    }
+    native_seam::instance::<PlayerInst>(move |inst, arguments, _objthis| {
+        body(engine, inst, arguments)
+    })
 }
 
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
+type PlayerPropSetter = fn(&mut PlayerInst, &Variant) -> Result<Variant, ObjectError>;
+
+/// The carrier for a property body written against the `native_seam` ABI.
+fn property_carrier(
+    get: fn(&PlayerInst) -> Result<Variant, ObjectError>,
+    set: Option<PlayerPropSetter>,
+) -> MemberFn {
+    native_seam::property::<PlayerInst>(get, set, class_only)
 }
 
 /// The script value a member hands back.
@@ -6223,8 +6017,12 @@ mod tests {
                 "motion-player-test",
             )
             .expect("define the handler");
-        let handler =
-            super::super::helpers::eval_object(&ctx, "global.handler").expect("the handler object");
+        let tjs::RetainedValue::Object(handler) = engine
+            .eval_retained("global.handler", "motion-player-test")
+            .expect("the handler object")
+        else {
+            panic!("global.handler must be an object");
+        };
         let mut player = PlayerInst {
             snapshot: Some(std::sync::Arc::new(snapshot.clone())),
             motion_key: "active".to_string(),

@@ -91,8 +91,10 @@ pub(crate) use bitmap::{
 pub(crate) mod common;
 pub(crate) use common::{ObjectKind, duplicate_object, swap_red_blue};
 pub(crate) use layer::{
-    LayerInst, clear_layer_focus, focus_layer, focus_layer_in_input_domain, from_native,
+    LayerExtras, LayerIndex, LayerInst, TransitionRuntimeState, clear_layer_focus, focus_layer,
+    focus_layer_in_input_domain, from_native,
 };
+pub(crate) use timer::TimerPosts;
 pub(crate) use window::WindowInst;
 mod draw_device;
 mod font;

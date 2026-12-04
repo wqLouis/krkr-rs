@@ -16,24 +16,15 @@ use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
+use crate::native_util::{class_only, engine_error};
 use crate::{CompatCtx, CompatError};
 
 /// The number of values in the 32-bit edge range.
 const EDGE_WIDTH: i64 = 1_i64 << 32;
 
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
 /// The failure for an argument that is not a rectangle.
 fn not_rect() -> ObjectError {
     engine_error("Rect: argument is not a Rect object")
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// One script value as a 32-bit rectangle field.

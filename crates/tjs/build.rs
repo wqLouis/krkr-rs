@@ -451,10 +451,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", tjs2_dir.display());
     // The seam's header and the C ABI shim live beside the tree; a change
     // to them must rebuild the C++.
-    println!(
-        "cargo:rerun-if-changed={}",
-        cpp_dir.display()
-    );
+    println!("cargo:rerun-if-changed={}", cpp_dir.display());
 
     // -- compile ------------------------------------------------------------
     let obj_dir = out_dir.join("obj");

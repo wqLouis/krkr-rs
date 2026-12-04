@@ -82,6 +82,7 @@ use crate::binding;
 use crate::collections::Set;
 use crate::engine_api::{DecodedImageKey, DecodedImageMode};
 use crate::host::host_desktop_rect;
+use crate::native_util::{engine_error, variant_bool, variant_i64, variant_string};
 use crate::native_util::{host_ref, services, value_as_string};
 use crate::natives::input::vk_pressed;
 use crate::natives::visual::{
@@ -106,7 +107,7 @@ struct ContinuousHandler {
 
 /// `System` dispatch state, keyed by type inside
 /// [`CompatServices::state`](crate::CompatServices::state).
-struct SystemState {
+pub(crate) struct SystemState {
     /// Ordered `name=value` command-line arguments.
     arguments: Vec<String>,
     /// Pending `System.exit`/`System.terminate` code, consumed once.
@@ -184,7 +185,7 @@ struct StringScratch(Vec<u8>);
 /// script calls `System.exit` or `System.terminate` again.
 #[must_use]
 pub fn take_exit_request(services: &CompatServices) -> Option<i32> {
-    services.state::<SystemState>().exit_request.take()
+    services.system_state().exit_request.take()
 }
 
 /// Advance every `System.addContinuousHandler` callback once, passing the
@@ -210,7 +211,7 @@ pub fn continuous_handler_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
     loop {
         // Root the handler for the call, leaving a tombstone in its slot.
         let taken = {
-            let mut state = services.state::<SystemState>();
+            let mut state = services.system_state();
             if index >= state.continuous.len() {
                 break;
             }
@@ -218,7 +219,7 @@ pub fn continuous_handler_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
         };
         if let Some(handler) = taken {
             {
-                let mut state = services.state::<SystemState>();
+                let mut state = services.system_state();
                 state.current_continuous = Some(handler.key);
                 state.remove_current_continuous = false;
             }
@@ -230,12 +231,12 @@ pub fn continuous_handler_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
             }
             let callback_ok = callback.is_ok();
             let removed = {
-                let mut state = services.state::<SystemState>();
+                let mut state = services.system_state();
                 state.current_continuous = None;
                 std::mem::replace(&mut state.remove_current_continuous, false)
             };
             if callback_ok && !removed {
-                let mut state = services.state::<SystemState>();
+                let mut state = services.system_state();
                 if index < state.continuous.len() && state.continuous[index].is_none() {
                     state.continuous[index] = Some(handler);
                 } else {
@@ -247,7 +248,7 @@ pub fn continuous_handler_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
         }
         index += 1;
     }
-    let mut state = services.state::<SystemState>();
+    let mut state = services.system_state();
     state.continuous.retain(|slot| slot.is_some());
     Ok(!state.continuous.is_empty())
 }
@@ -296,7 +297,7 @@ pub fn rehash_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
     let services = unsafe { ctx.services() };
     let tick = frame_clock_ms(services)?;
     let due = {
-        let mut state = services.state::<SystemState>();
+        let mut state = services.system_state();
         rehash_due(&mut state, tick)
     };
     Ok(due)
@@ -360,7 +361,7 @@ pub fn compact_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
     let services = unsafe { ctx.services() };
     let tick = frame_clock_ms(services)?;
     let due = {
-        let mut state = services.state::<SystemState>();
+        let mut state = services.system_state();
         match state.last_compacted_ms {
             Some(last) if tick.saturating_sub(last) <= COMPACT_INTERVAL_MS => false,
             Some(_) => {
@@ -391,7 +392,7 @@ pub fn compact_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
 /// `TVPPostEvent` drops immediate events while it is set
 /// (`EventIntf.cpp:210-224`).
 pub(crate) fn system_events_disabled(services: &CompatServices) -> bool {
-    services.state::<SystemState>().event_disabled
+    services.system_state().event_disabled
 }
 
 /// Resolve the installed engine → context binding for a native callback.
@@ -633,7 +634,7 @@ fn tick_count_ms(services: &CompatServices) -> Result<i64, String> {
 /// Reference-prefix lookup: `name` matches an entry whose next character after
 /// the prefix is `=` (value) or end-of-string (`"yes"`).
 pub(crate) fn get_command_line(services: &CompatServices, name: &str) -> Option<String> {
-    let state = services.state::<SystemState>();
+    let state = services.system_state();
     for entry in state.arguments.iter() {
         if let Some(rest) = entry.strip_prefix(name) {
             if rest.is_empty() {
@@ -650,7 +651,7 @@ pub(crate) fn get_command_line(services: &CompatServices, name: &str) -> Option<
 /// Reference `TVPSetCommandLine`: rewrite the first prefix-matching entry to
 /// `name=value`, or insert a new entry at the front when none matches.
 fn set_command_line(services: &CompatServices, name: &str, value: &str) {
-    let mut state = services.state::<SystemState>();
+    let mut state = services.system_state();
     let new_entry = format!("{name}={value}");
     for entry in state.arguments.iter_mut() {
         if let Some(rest) = entry.strip_prefix(name)
@@ -732,39 +733,6 @@ fn screen_size(ctx: &CompatCtx) -> (u32, u32) {
 // ---------------------------------------------------------------------------
 // System methods
 // ---------------------------------------------------------------------------
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) if closure.is_null() => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
-}
 
 fn string_variant(text: impl Into<String>) -> Variant {
     Variant::String(TjsString::from(text.into()))
@@ -939,9 +907,7 @@ fn record_exit(engine: *mut c_void, arguments: &[Variant]) -> Result<(), String>
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .exit_request = Some(code as i32);
+    unsafe { ctx.services() }.system_state().exit_request = Some(code as i32);
     Ok(())
 }
 
@@ -1027,7 +993,7 @@ fn native_create_uuid(engine: *mut c_void, _arguments: &[Variant]) -> Result<Var
     };
     let ctx = resolved.ctx();
     let uuid = {
-        let mut state = services(&ctx).state::<SystemState>();
+        let mut state = services(&ctx).system_state();
         make_uuid(&mut state)
     };
     Ok(string_variant(uuid))
@@ -1413,7 +1379,7 @@ fn native_add_continuous_handler(
         object_identity(object),
         closure.objthis().map(object_identity).unwrap_or(0),
     );
-    let mut state = services.state::<SystemState>();
+    let mut state = services.system_state();
     // The reference ignores a handler that is already registered (identity).
     if state.continuous.iter().flatten().any(|h| h.key == key) {
         return Ok(Variant::Void);
@@ -1456,7 +1422,7 @@ fn native_remove_continuous_handler(
     );
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    let mut state = services.state::<SystemState>();
+    let mut state = services.system_state();
     if state.current_continuous == Some(key) {
         // The running handler's slot is a tombstone; retire it after return.
         state.remove_current_continuous = true;
@@ -1538,7 +1504,7 @@ fn native_get_key_state(
     let input = unsafe { &*input_ptr };
     let held = vk_pressed(input, code);
     let newly = {
-        let mut state = services.state::<SystemState>();
+        let mut state = services.system_state();
         if held {
             state.key_query_seen.insert(code)
         } else {
@@ -1720,10 +1686,7 @@ fn prop_title_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let title = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .title
-        .clone();
+    let title = unsafe { ctx.services() }.system_state().title.clone();
     let title = if title.is_empty() {
         "krkr-rs".to_string()
     } else {
@@ -1739,7 +1702,7 @@ fn prop_title_set(engine: *mut c_void, value: &Variant) -> Result<Variant, Objec
     let title = variant_string(value);
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }.state::<SystemState>().title = title;
+    unsafe { ctx.services() }.system_state().title = title;
     Ok(Variant::Void)
 }
 
@@ -1751,9 +1714,7 @@ fn prop_event_disabled_get(engine: *mut c_void) -> Result<Variant, ObjectError> 
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let flag = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .event_disabled;
+    let flag = unsafe { ctx.services() }.system_state().event_disabled;
     Ok(Variant::Integer(i64::from(flag)))
 }
 
@@ -1766,9 +1727,7 @@ fn prop_event_disabled_set(engine: *mut c_void, value: &Variant) -> Result<Varia
     let flag = variant_bool(value);
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .event_disabled = flag;
+    unsafe { ctx.services() }.system_state().event_disabled = flag;
     Ok(Variant::Void)
 }
 
@@ -1959,7 +1918,7 @@ fn prop_exit_on_window_close_get(engine: *mut c_void) -> Result<Variant, ObjectE
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let flag = unsafe { ctx.services() }
-        .state::<SystemState>()
+        .system_state()
         .exit_on_window_close;
     Ok(Variant::Integer(i64::from(flag)))
 }
@@ -1982,7 +1941,7 @@ fn prop_exit_on_window_close_set(
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
-        .state::<SystemState>()
+        .system_state()
         .exit_on_window_close = flag;
     Ok(Variant::Void)
 }
@@ -1996,7 +1955,7 @@ fn prop_exit_on_no_window_startup_get(engine: *mut c_void) -> Result<Variant, Ob
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let flag = unsafe { ctx.services() }
-        .state::<SystemState>()
+        .system_state()
         .exit_on_no_window_startup;
     Ok(Variant::Integer(i64::from(flag)))
 }
@@ -2018,7 +1977,7 @@ fn prop_exit_on_no_window_startup_set(
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     unsafe { ctx.services() }
-        .state::<SystemState>()
+        .system_state()
         .exit_on_no_window_startup = flag;
     Ok(Variant::Void)
 }
@@ -2031,9 +1990,7 @@ fn prop_draw_thread_num_get(engine: *mut c_void) -> Result<Variant, ObjectError>
     };
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let value = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .draw_thread_num;
+    let value = unsafe { ctx.services() }.system_state().draw_thread_num;
     Ok(Variant::Integer(value))
 }
 
@@ -2049,9 +2006,7 @@ fn prop_draw_thread_num_set(engine: *mut c_void, value: &Variant) -> Result<Vari
         .map_err(|error| engine_error(error.to_string()))?;
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .draw_thread_num = n;
+    unsafe { ctx.services() }.system_state().draw_thread_num = n;
     Ok(Variant::Void)
 }
 

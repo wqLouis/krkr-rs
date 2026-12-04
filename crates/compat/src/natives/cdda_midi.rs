@@ -10,7 +10,6 @@
 //! the constructor. No object owns a mixer channel, decoder or playback
 //! device: the classes are constructed, queried and destroyed.
 
-use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
@@ -18,6 +17,7 @@ use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError}
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
+use crate::native_util::{class_only, engine_error, payload_cell};
 use crate::{CompatCtx, CompatError};
 
 /// The one member table this family publishes.
@@ -56,24 +56,6 @@ impl DiscSoundInst {
             self_object: None,
         }
     }
-}
-
-/// A native failure with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
-/// The payload cell an instance member works on.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<DiscSoundInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<DiscSoundInst>>()
-        .ok_or(ObjectError::InvalidObject)
 }
 
 /// Retain the constructor's action owner. A missing, null or scalar argument

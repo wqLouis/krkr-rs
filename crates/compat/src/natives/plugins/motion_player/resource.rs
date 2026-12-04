@@ -17,22 +17,21 @@ use std::sync::mpsc;
 use tjs::native_seam::{self, MemberFn, NativeClass};
 use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::variant::Variant;
-use tjs::{DetachedValue, TjsValue, Value};
+use tjs::{DetachedValue, TjsValue};
 
 use super::StoredValue;
 use super::adaptors::{engine_error, instance_class, require, retained_argument};
 use super::emote::ModuleSettings;
-use super::helpers::{inst_mut, new_array, new_dictionary};
+use super::helpers::{new_array, new_dictionary};
 use super::model::MotionSnapshot;
 use crate::engine_api::{JobOutcome, JobValue, JobWork, PendingStorage, StorageReadError};
-use crate::native_util::{args, report_error, set_int, set_void, value_as_string};
 use crate::natives::plugins::psb_file::container::{PsbDocument, PsbValue, parse_stream};
 use crate::natives::plugins::psb_file::media::{
     PsbMedia, install_provider as install_psb_provider, media as psb_media,
 };
 use crate::natives::plugins::psb_file::normalize_psb_domain;
 use crate::natives::storages::extract_storage_name;
-use crate::natives::system::{resolve, value_as_i64};
+use crate::natives::system::resolve;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
@@ -602,53 +601,6 @@ fn add_built(ctx: &CompatCtx, array: tjs::Tjs2ValueId, built: Built) -> Result<(
     }
 }
 
-extern "C" fn resource_unload(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<ResourceInst>(instance) }) else {
-        return report_error(out_error, "ResourceManager: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `void unload(ttstr path)` — ncbind arity 1
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.h:21`).
-    if arguments.is_empty() {
-        return report_error(out_error, "ResourceManager.unload: bad parameter count");
-    }
-    let path = arguments.first().map(value_as_string).unwrap_or_default();
-    // The reference drops every cache key that points at the same module
-    // object, then falls back to erasing the path's own keys
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.cpp:172-205`).
-    let victim = cache_keys(&path)
-        .iter()
-        .filter_map(|key| inst.loaded.get(key))
-        .find_map(StoredValue::object_id);
-    match victim {
-        Some(id) => {
-            unregister_snapshot(&res, id);
-            inst.loaded
-                .retain(|_, module| module.object_id() != Some(id));
-        }
-        None => {
-            for key in cache_keys(&path) {
-                inst.loaded.remove(&key);
-            }
-        }
-    }
-    set_void(out);
-    0
-}
-
 /// Remove the snapshot a cached module registered (reference
 /// `detail::unregisterModuleSnapshot`, called from `ResourceManager::unload`
 /// at `ResourceManager.cpp:194`). The module carries its snapshot id in the
@@ -665,84 +617,6 @@ fn unregister_snapshot(res: &crate::natives::system::EngineBinding, module_raw: 
     unsafe { ctx.services() }
         .state::<MotionStore>()
         .remove(snapshot_id as u64);
-}
-
-extern "C" fn resource_clear_cache(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<ResourceInst>(instance) }) else {
-        return report_error(out_error, "ResourceManager: null instance");
-    };
-    inst.clear_cache(&res.ctx());
-    set_void(out);
-    0
-}
-
-extern "C" fn resource_require_layer_id(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    _argc: std::os::raw::c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(_res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<ResourceInst>(instance) }) else {
-        return report_error(out_error, "ResourceManager: null instance");
-    };
-    let id = inst.require_layer_id();
-    inst.layer_ids.insert(id, String::new());
-    set_int(out, id);
-    0
-}
-
-extern "C" fn resource_release_layer_id(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    argc: std::os::raw::c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(_res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<ResourceInst>(instance) }) else {
-        return report_error(out_error, "ResourceManager: null instance");
-    };
-    // SAFETY: the trampoline guarantees `argc` valid entries.
-    let arguments = unsafe { args(argv, argc) };
-    // `void releaseLayerId(tjs_int id)` — ncbind arity 1
-    // (`reference/cpp/plugins/motionplayer/ResourceManager.h:37`).
-    if arguments.is_empty() {
-        return report_error(
-            out_error,
-            "ResourceManager.releaseLayerId: bad parameter count",
-        );
-    }
-    let id = arguments.first().map(value_as_i64).unwrap_or(0);
-    inst.used.remove(&id);
-    if let Some(name) = inst.layer_ids.remove(&id) {
-        inst.layer_names.remove(&name);
-    }
-    set_void(out);
-    0
 }
 
 /// The body of `load` and `loadSource`.
@@ -782,14 +656,6 @@ fn text_argument(value: &Variant) -> String {
     }
 }
 
-/// The carrier for a method body written against the callback ABI.
-fn refused_method(engine: *mut c_void, body: tjs::NativeInstanceMethodFn) -> MemberFn {
-    match crate::native_util::method::<ResourceInst>(engine, body) {
-        MemberFn::Instance(call) => MemberFn::Refused(call),
-        other => other,
-    }
-}
-
 /// The `ResourceManager` class.
 fn resource_class(engine: *mut c_void) -> Rc<NativeClass> {
     let table: Vec<(&'static str, MemberFn)> = vec![
@@ -811,8 +677,48 @@ fn resource_class(engine: *mut c_void) -> Rc<NativeClass> {
                 load_body(engine, inst, arguments, "ResourceManager.loadSource")
             }),
         ),
-        ("unload", refused_method(engine, resource_unload)),
-        ("clearCache", refused_method(engine, resource_clear_cache)),
+        (
+            "unload",
+            native_seam::refused_instance::<ResourceInst>(move |inst, arguments, _objthis| {
+                let res =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                // `void unload(ttstr path)` — ncbind arity 1
+                // (`reference/cpp/plugins/motionplayer/ResourceManager.h:21`).
+                let Some(arg) = arguments.first() else {
+                    return Err(engine_error("ResourceManager.unload: bad parameter count"));
+                };
+                let path = text_argument(arg);
+                // The reference drops every cache key that points at the same module
+                // object, then falls back to erasing the path's own keys
+                // (`reference/cpp/plugins/motionplayer/ResourceManager.cpp:172-205`).
+                let victim = cache_keys(&path)
+                    .iter()
+                    .filter_map(|key| inst.loaded.get(key))
+                    .find_map(StoredValue::object_id);
+                match victim {
+                    Some(id) => {
+                        unregister_snapshot(&res, id);
+                        inst.loaded
+                            .retain(|_, module| module.object_id() != Some(id));
+                    }
+                    None => {
+                        for key in cache_keys(&path) {
+                            inst.loaded.remove(&key);
+                        }
+                    }
+                }
+                Ok(Variant::Void)
+            }),
+        ),
+        (
+            "clearCache",
+            native_seam::refused_instance::<ResourceInst>(move |inst, _arguments, _objthis| {
+                let res =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                inst.clear_cache(&res.ctx());
+                Ok(Variant::Void)
+            }),
+        ),
         (
             "findSource",
             native_seam::refused_instance::<ResourceInst>(move |inst, arguments, _objthis| {
@@ -833,11 +739,33 @@ fn resource_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "requireLayerId",
-            refused_method(engine, resource_require_layer_id),
+            native_seam::refused_instance::<ResourceInst>(move |inst, _arguments, _objthis| {
+                let _res =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let id = inst.require_layer_id();
+                inst.layer_ids.insert(id, String::new());
+                Ok(Variant::Integer(id))
+            }),
         ),
         (
             "releaseLayerId",
-            refused_method(engine, resource_release_layer_id),
+            native_seam::refused_instance::<ResourceInst>(move |inst, arguments, _objthis| {
+                let _res =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                // `void releaseLayerId(tjs_int id)` — ncbind arity 1
+                // (`reference/cpp/plugins/motionplayer/ResourceManager.h:37`).
+                let Some(arg) = arguments.first() else {
+                    return Err(engine_error(
+                        "ResourceManager.releaseLayerId: bad parameter count",
+                    ));
+                };
+                let id = crate::native_util::variant_i64(arg);
+                inst.used.remove(&id);
+                if let Some(name) = inst.layer_ids.remove(&id) {
+                    inst.layer_names.remove(&name);
+                }
+                Ok(Variant::Void)
+            }),
         ),
         (
             "setEmotePSBDecryptSeed",

@@ -7,7 +7,7 @@
 //! pens stroke. The port keeps that model and rasterizes the supported paint
 //! kinds (solid, hatch, linear gradient, path gradient); a texture brush
 //! raises a typed error instead of silently drawing nothing.
-use std::cell::{RefCell, RefMut};
+use std::cell::RefMut;
 use std::rc::{Rc, Weak};
 
 use crate::engine_api::raster::hatch_foreground;
@@ -17,6 +17,9 @@ use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
 use super::argb_to_rgba;
+pub(super) use crate::native_util::class_only;
+pub(super) use crate::native_util::engine_error;
+use crate::native_util::payload_cell;
 use crate::natives::system::{tjs_string_to_integer, tjs_string_to_real};
 use crate::{CompatCtx, CompatError};
 
@@ -200,16 +203,6 @@ fn gradient_line(rect: (f64, f64, f64, f64), angle_deg: f64) -> ((f64, f64), (f6
         (cx - dx * half, cy - dy * half),
         (cx + dx * half, cy + dy * half),
     )
-}
-
-/// A native failure with the text a script sees.
-pub(super) fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// A class-level write to an instance member has no payload.
-pub(super) fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The `AsReal` conversion: scalar values coerce, objects and octets
@@ -565,14 +558,6 @@ fn make_payload(_arguments: &[Variant]) -> Result<AppearanceInst, ObjectError> {
     Ok(AppearanceInst {
         data: AppearanceData::default(),
     })
-}
-
-/// The payload cell behind an instance of this class.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<AppearanceInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<AppearanceInst>>()
-        .ok_or(ObjectError::InvalidObject)
 }
 
 /// `clear()` drops every entry.

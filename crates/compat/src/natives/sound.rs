@@ -154,15 +154,15 @@ use tjs::vm::runtime::bridge::{CHandle, scope_global};
 use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
-use tjs::{
-    DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue, VAL_INTEGER, VAL_REAL,
-    VAL_STRING, Value,
-};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use crate::collections::Map;
-use crate::native_util::{host_ref, value_as_string};
+use crate::native_util::host_ref;
+use crate::native_util::{
+    class_only, engine_error, payload_cell, variant_bool, variant_f64, variant_i64, variant_string,
+};
 use crate::natives::construct;
-use crate::natives::system::{resolve, tjs_string_to_integer, tjs_string_to_real, value_as_i64};
+use crate::natives::system::resolve;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -454,7 +454,7 @@ pub type AudioDecoder =
 /// The decoder is owned by the host's dispatch state and is called from the
 /// VM's single thread; it lives as long as the host does.
 pub fn add_audio_decoder(services: &CompatServices, decoder: AudioDecoder) {
-    services.state::<SoundState>().decoders.push(decoder);
+    services.sound_state().decoders.push(decoder);
 }
 
 // ---------------------------------------------------------------------------
@@ -671,16 +671,6 @@ struct SoundInst {
 // Marshalling helpers
 // ---------------------------------------------------------------------------
 
-/// A native failure with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
 /// Resolve the bound engine for a member and return its dispatch context.
 fn bound(
     engine: *mut c_void,
@@ -696,74 +686,6 @@ fn payload_id(payload: &SoundInst, what: &str) -> Result<u64, ObjectError> {
     payload
         .id
         .ok_or_else(|| engine_error(format!("WaveSoundBuffer.{what}: not constructed")))
-}
-
-/// TJS numeric coercion for the members that take a number.
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
-}
-
-/// TJS numeric coercion for the real-valued members (`fade`, `setPos`).
-fn variant_f64(value: &Variant) -> f64 {
-    match value {
-        Variant::Integer(number) => *number as f64,
-        Variant::Real(number) => *number,
-        Variant::String(text) => tjs_string_to_real(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0.0,
-    }
-}
-
-/// TJS truth coercion for the flag-valued members.
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
-}
-
-/// TJS text coercion for the storage name.
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-/// TJS numeric coercion for the real-valued members (`fade`, `setPos`).
-fn value_as_f64(v: &Value) -> f64 {
-    match v.ty {
-        VAL_INTEGER => v.integer as f64,
-        VAL_REAL => v.real,
-        VAL_STRING => crate::natives::system::tjs_string_to_real(&value_as_string(v)),
-        _ => 0.0,
-    }
-}
-
-/// Write a real result into `out`.
-fn set_real(out: *mut Value, value: f64) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_REAL;
-        (*out).integer = 0;
-        (*out).real = value;
-        (*out).string = std::ptr::null();
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
 }
 
 /// Build the `WaveFlags` proxy that `flags` reports.
@@ -872,7 +794,7 @@ fn with_object<R>(
     id: u64,
     f: impl FnOnce(&mut SoundObject, &mut Mixer) -> R,
 ) -> Option<R> {
-    let mut state = services.state::<SoundState>();
+    let mut state = services.sound_state();
     let SoundState { mixer, objects, .. } = &mut *state;
     objects.get_mut(&id).map(|object| f(object, mixer))
 }
@@ -919,7 +841,7 @@ fn resolve_filtered_source(
     id: u64,
 ) -> Result<Option<Arc<SoundSource>>, String> {
     let (raw_source, filters) = {
-        let state = services.state::<SoundState>();
+        let state = services.sound_state();
         let Some(object) = state.objects.get(&id) else {
             return Err("not constructed".to_string());
         };
@@ -930,7 +852,7 @@ fn resolve_filtered_source(
     };
     let configs = match filters {
         Some(filters) => {
-            let state = services.state::<SoundState>();
+            let state = services.sound_state();
             collect_vocoder_configs(host, filters, &state.vocoders)
         }
         None => Vec::new(),
@@ -1168,7 +1090,7 @@ fn drain_status_now(
 ) -> Result<(), ObjectError> {
     let mut immediate: Vec<(ObjectHandle, &'static str, Vec<TjsValue>)> = Vec::new();
     {
-        let mut state = services.state::<SoundState>();
+        let mut state = services.sound_state();
         let SoundState { mixer, objects, .. } = &mut *state;
         let Some(object) = objects.get_mut(&id) else {
             return Ok(());
@@ -1219,7 +1141,7 @@ fn drain_status_now(
 /// Returns whether an object was removed.
 fn teardown(host: Option<&Tjs2Engine>, services: &CompatServices, id: u64) -> bool {
     let removed = {
-        let mut state = services.state::<SoundState>();
+        let mut state = services.sound_state();
         let SoundState { mixer, objects, .. } = &mut *state;
         objects.remove(&id).inspect(|object| {
             mixer.remove_channel(object.channel_id);
@@ -1274,7 +1196,7 @@ fn make_instance(
     );
     {
         let dispatch: Rc<dyn Dispatch> = instance.clone();
-        let cell = payload_cell(instance.as_ref())?;
+        let cell = payload_cell::<SoundInst>(instance.as_ref())?;
         cell.borrow_mut().self_dispatch = Some(Rc::downgrade(&dispatch));
     }
     Ok(instance)
@@ -1325,14 +1247,6 @@ pub(crate) fn teardown_instance(
     Ok(())
 }
 
-/// The payload cell of one instance.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<SoundInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<SoundInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
 /// Register one buffer in the dispatch state and record the script object its
 /// events are delivered through.
 fn construct_object(
@@ -1367,7 +1281,7 @@ fn construct_object(
     };
     let owner = self_object.map(Rc::downgrade);
     let id = {
-        let mut state = services.state::<SoundState>();
+        let mut state = services.sound_state();
         let id = state.next_id.max(1);
         state.next_id = id + 1;
         let channel_id = state.mixer.spawn_channel();
@@ -1408,7 +1322,7 @@ fn install_constructor(
     let weak = Rc::downgrade(receiver);
     class.install_named_constructor(receiver, move |arguments, instance| {
         let self_object = weak.upgrade();
-        let cell = payload_cell(instance.as_ref())?;
+        let cell = payload_cell::<SoundInst>(instance.as_ref())?;
         construct_object(
             engine,
             self_object.as_ref(),
@@ -1474,7 +1388,7 @@ fn open_body(
     let mut immediate: Vec<(ObjectHandle, &'static str, Vec<TjsValue>)> = Vec::new();
     let owner;
     {
-        let mut state = services.state::<SoundState>();
+        let mut state = services.sound_state();
         let SoundState { mixer, objects, .. } = &mut *state;
         let Some(object) = objects.get_mut(&id) else {
             return Err(engine_error("WaveSoundBuffer.open: not constructed"));
@@ -1567,7 +1481,7 @@ fn open_body(
     // Call the decoder outside the state borrow (it may allocate; the
     // closure must not re-enter `CompatServices::state`).
     let source = {
-        let state = services.state::<SoundState>();
+        let state = services.sound_state();
         if state.decoders.is_empty() {
             return Err(engine_error(
                 "WaveSoundBuffer.open: no audio decoder is installed",
@@ -1951,10 +1865,7 @@ pub(crate) struct VisBufferRegistration<'a> {
 impl<'a> VisBufferRegistration<'a> {
     /// Register `ptr` as a sample buffer of `len` `i16` samples.
     pub(crate) fn register(services: &'a CompatServices, ptr: *mut i16, len: usize) -> Self {
-        services
-            .state::<SoundState>()
-            .vis_buffers
-            .insert(ptr as usize, len);
+        services.sound_state().vis_buffers.insert(ptr as usize, len);
         Self {
             services,
             ptr: ptr as usize,
@@ -1964,10 +1875,7 @@ impl<'a> VisBufferRegistration<'a> {
 
 impl Drop for VisBufferRegistration<'_> {
     fn drop(&mut self) {
-        self.services
-            .state::<SoundState>()
-            .vis_buffers
-            .remove(&self.ptr);
+        self.services.sound_state().vis_buffers.remove(&self.ptr);
     }
 }
 
@@ -2066,7 +1974,7 @@ fn read_vis_samples(
     // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
     let registered = {
-        let state = services.state::<SoundState>();
+        let state = services.sound_state();
         state.vis_buffers.get(&(dest as usize)).copied()
     };
     let result = with_object(services, id, |object, mixer| -> Result<usize, SoundError> {
@@ -2230,7 +2138,7 @@ fn forward_action(
     // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
     let (owner, target) = {
-        let state = services.state::<SoundState>();
+        let state = services.sound_state();
         match state.objects.get(&id) {
             Some(object) => (object.action_owner.clone(), object.self_object.clone()),
             None => (None, None),
@@ -2798,7 +2706,7 @@ fn global_volume_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let (_resolved, ctx) = bound(engine)?;
     // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
-    let volume = services.state::<SoundState>().mixer.global_volume();
+    let volume = services.sound_state().mixer.global_volume();
     Ok(Variant::Integer(to_script_volume(volume)))
 }
 
@@ -2807,10 +2715,7 @@ fn global_volume_set(engine: *mut c_void, value: &Variant) -> Result<Variant, Ob
     let (_resolved, ctx) = bound(engine)?;
     // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
-    services
-        .state::<SoundState>()
-        .mixer
-        .set_global_volume(volume);
+    services.sound_state().mixer.set_global_volume(volume);
     Ok(Variant::Void)
 }
 
@@ -2820,7 +2725,7 @@ fn global_focus_mode_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
     let services = unsafe { ctx.services() };
     // The reference getter just re-casts the stored static — no clamping
     // (`WaveIntf.cpp:1609-1613`, stored at `WaveImpl.cpp:1889-1891`).
-    let mode = services.state::<SoundState>().global_focus_mode;
+    let mode = services.sound_state().global_focus_mode;
     Ok(Variant::Integer(i64::from(mode)))
 }
 
@@ -2831,7 +2736,7 @@ fn global_focus_mode_set(engine: *mut c_void, value: &Variant) -> Result<Variant
     let (_resolved, ctx) = bound(engine)?;
     // SAFETY: the caller resolved the context from the installed binding.
     let services = unsafe { ctx.services() };
-    let mut state = services.state::<SoundState>();
+    let mut state = services.sound_state();
     state.global_focus_mode = mode;
     // The L2 mixer only understands the three documented modes; out-of-range
     // values fall back to “never mute”, the reference's `switch(mode)`
@@ -3153,7 +3058,7 @@ fn wave_sound_buffer_class(engine: *mut c_void) -> Rc<NativeClass> {
             let instance = make_instance(class, engine)?;
             let receiver: Rc<dyn Dispatch> = instance.clone();
             {
-                let cell = payload_cell(instance.as_ref())?;
+                let cell = payload_cell::<SoundInst>(instance.as_ref())?;
                 construct_object(engine, Some(&receiver), &mut cell.borrow_mut(), arguments)?;
             }
             install_constructor(class, &receiver, engine)?;
@@ -3185,7 +3090,7 @@ fn advance_and_dispatch(ctx: &mut CompatCtx, dt: f64) -> Result<(), CompatError>
     // frame: its entry leaves the dispatch state exactly as a released one
     // does, so its channel and retained values go with it.
     let invalidated: Vec<u64> = {
-        let state = services.state::<SoundState>();
+        let state = services.sound_state();
         state
             .objects
             .iter()
@@ -3205,7 +3110,7 @@ fn advance_and_dispatch(ctx: &mut CompatCtx, dt: f64) -> Result<(), CompatError>
     // release it before any script handler runs.
     let mut dispatches: Vec<(ObjectHandle, &'static str, Vec<TjsValue>)> = Vec::new();
     {
-        let mut state = services.state::<SoundState>();
+        let mut state = services.sound_state();
         let SoundState {
             mixer,
             objects,
@@ -3303,7 +3208,7 @@ pub fn sound_poll(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ));
     };
     let dt = {
-        let mut state = services.state::<SoundState>();
+        let mut state = services.sound_state();
         // SAFETY: `attach_clock` guarantees the pointer stays valid.
         let now_ms = unsafe { &*clock }.now_ms();
         // The first poll advances by the time elapsed since 0; timestamps that
@@ -3325,7 +3230,7 @@ pub fn sound_poll(ctx: &mut CompatCtx) -> Result<(), CompatError> {
 /// frame poll advances the mixer to the L1 clock and [`sound_render`] samples
 /// it without advancing.
 pub fn set_sound_render_driven(services: &CompatServices, enabled: bool) {
-    services.state::<SoundState>().render_driven = enabled;
+    services.sound_state().render_driven = enabled;
 }
 
 /// Render the mixer's current output into `out` (interleaved, `out_spec`).
@@ -3364,7 +3269,7 @@ pub fn sound_render(
     }
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    let mut state = services.state::<SoundState>();
+    let mut state = services.sound_state();
     let result = if state.render_driven {
         state.mixer.mix_advancing(out, out_spec)
     } else {
@@ -3386,10 +3291,7 @@ pub fn sound_render(
 pub fn set_output_latency(ctx: &CompatCtx, seconds: f64) {
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    services
-        .state::<SoundState>()
-        .mixer
-        .set_output_latency(seconds);
+    services.sound_state().mixer.set_output_latency(seconds);
 }
 
 // ---------------------------------------------------------------------------
@@ -3401,7 +3303,7 @@ pub fn set_output_latency(ctx: &CompatCtx, seconds: f64) {
 /// A host diagnostic: the buffer's cleanup removes the object, so a count that
 /// grows across create/drop cycles is a retention leak.
 pub(crate) fn object_count(services: &CompatServices) -> usize {
-    services.state::<SoundState>().objects.len()
+    services.sound_state().objects.len()
 }
 
 /// Register the `WaveSoundBuffer` class.
@@ -3899,20 +3801,11 @@ mod tests {
         let registration =
             VisBufferRegistration::register(&services, buffer.as_mut_ptr(), buffer.len());
         assert_eq!(
-            services
-                .state::<SoundState>()
-                .vis_buffers
-                .get(&ptr)
-                .copied(),
+            services.sound_state().vis_buffers.get(&ptr).copied(),
             Some(4)
         );
         drop(registration);
-        assert!(
-            !services
-                .state::<SoundState>()
-                .vis_buffers
-                .contains_key(&ptr)
-        );
+        assert!(!services.sound_state().vis_buffers.contains_key(&ptr));
     }
 
     /// `GetVisBuffer` copies from the current position plus `ahead`, downmixes

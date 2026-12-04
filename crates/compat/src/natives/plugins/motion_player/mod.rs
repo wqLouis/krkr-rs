@@ -32,6 +32,7 @@
 //! aliased into `Motion`, so they exist only as `Motion.*`.
 #![allow(unsafe_code)]
 
+use crate::native_util::engine_error;
 #[macro_use]
 mod macros;
 
@@ -56,13 +57,9 @@ use crate::{CompatCtx, CompatError};
 
 /// Per-engine scratch state shared by the `motion_player` callbacks.
 ///
-/// The C++ trampoline copies a returned string immediately after the callback
-/// returns, so the scratch buffer only has to outlive the call; keeping it in
-/// the service state preserves the single-process-wide-binding rule.
+/// Shared `motion_player` state per engine.
 #[derive(Default)]
 pub(crate) struct MotionState {
-    /// Scratch bytes for a returned string result.
-    pub(crate) string: Vec<u8>,
     /// The class-static `Player.useD3D` probe object, created once at
     /// registration and duplicated on every read
     /// (`reference/cpp/plugins/motionplayer/main.cpp:498-509`).
@@ -577,9 +574,4 @@ fn use_d3d_probe_member(engine: *mut c_void) -> tjs::native_seam::MemberFn {
         },
         None::<fn(&Variant) -> Result<Variant, tjs::ObjectError>>,
     )
-}
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> tjs::ObjectError {
-    tjs::ObjectError::Engine(TjsString::from(message.into()))
 }

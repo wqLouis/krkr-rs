@@ -1,24 +1,20 @@
 //! Callback-shape macros for the `motion_player` native surface.
 //!
-//! Every registered member has a distinct `extern "C"` function pointer, but
-//! the bodies are all one of a handful of shapes. These macros expand a
-//! one-line closure into the correct `tjs2_value` callback so the member
-//! tables stay readable.
+//! Every registered member is a `native_seam` function with a uniform
+//! `Variant` / `ObjectError` signature; these macros expand a one-line
+//! closure into the matching member function so the member tables stay readable.
 
 /// Generate a `f64` property getter.
 #[macro_export]
 macro_rules! mp_get_real {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::get_real::<$ty>(
-                engine, instance, out, out_error, $f,
-            )
+        fn $name(
+            payload: &$ty,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            Ok(::tjs::vm::runtime::variant::Variant::Real(($f)(payload)))
         }
     };
 }
@@ -27,16 +23,15 @@ macro_rules! mp_get_real {
 #[macro_export]
 macro_rules! mp_set_real {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            value: *const ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::set_real_member::<$ty>(
-                engine, instance, value, out_error, $f,
-            )
+        fn $name(
+            payload: &mut $ty,
+            value: &::tjs::vm::runtime::variant::Variant,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            ($f)(payload, $crate::native_util::variant_f64(value));
+            Ok(::tjs::vm::runtime::variant::Variant::Void)
         }
     };
 }
@@ -45,16 +40,13 @@ macro_rules! mp_set_real {
 #[macro_export]
 macro_rules! mp_get_int {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::get_int::<$ty>(
-                engine, instance, out, out_error, $f,
-            )
+        fn $name(
+            payload: &$ty,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            Ok(::tjs::vm::runtime::variant::Variant::Integer(($f)(payload)))
         }
     };
 }
@@ -63,16 +55,15 @@ macro_rules! mp_get_int {
 #[macro_export]
 macro_rules! mp_set_int {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            value: *const ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::set_int_member::<$ty>(
-                engine, instance, value, out_error, $f,
-            )
+        fn $name(
+            payload: &mut $ty,
+            value: &::tjs::vm::runtime::variant::Variant,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            ($f)(payload, $crate::native_util::variant_i64(value));
+            Ok(::tjs::vm::runtime::variant::Variant::Void)
         }
     };
 }
@@ -81,16 +72,15 @@ macro_rules! mp_set_int {
 #[macro_export]
 macro_rules! mp_get_bool {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::get_bool::<$ty>(
-                engine, instance, out, out_error, $f,
-            )
+        fn $name(
+            payload: &$ty,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            Ok(::tjs::vm::runtime::variant::Variant::Integer(i64::from(
+                ($f)(payload),
+            )))
         }
     };
 }
@@ -99,16 +89,15 @@ macro_rules! mp_get_bool {
 #[macro_export]
 macro_rules! mp_set_bool {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            value: *const ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::set_bool_member::<$ty>(
-                engine, instance, value, out_error, $f,
-            )
+        fn $name(
+            payload: &mut $ty,
+            value: &::tjs::vm::runtime::variant::Variant,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            ($f)(payload, $crate::native_util::variant_bool(value));
+            Ok(::tjs::vm::runtime::variant::Variant::Void)
         }
     };
 }
@@ -117,16 +106,15 @@ macro_rules! mp_set_bool {
 #[macro_export]
 macro_rules! mp_get_string {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::get_string::<$ty>(
-                engine, instance, out, out_error, $f,
-            )
+        fn $name(
+            payload: &$ty,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            Ok(::tjs::vm::runtime::variant::Variant::String(
+                ::tjs::vm::runtime::string::TjsString::from(($f)(payload)),
+            ))
         }
     };
 }
@@ -135,16 +123,15 @@ macro_rules! mp_get_string {
 #[macro_export]
 macro_rules! mp_set_string {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
-            engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            value: *const ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
-            $crate::natives::plugins::motion_player::helpers::set_string_member::<$ty>(
-                engine, instance, value, out_error, $f,
-            )
+        fn $name(
+            payload: &mut $ty,
+            value: &::tjs::vm::runtime::variant::Variant,
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
+            ($f)(payload, $crate::native_util::variant_string(value));
+            Ok(::tjs::vm::runtime::variant::Variant::Void)
         }
     };
 }
@@ -153,17 +140,16 @@ macro_rules! mp_set_string {
 #[macro_export]
 macro_rules! mp_method_void {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
+        fn $name(
             engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            argc: ::std::os::raw::c_int,
-            argv: *const ::tjs::Value,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
+            inst: &mut $ty,
+            arguments: &[::tjs::vm::runtime::variant::Variant],
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
             $crate::natives::plugins::motion_player::helpers::method_void::<$ty>(
-                engine, instance, argc, argv, out, out_error, $f,
+                engine, inst, arguments, $f,
             )
         }
     };
@@ -173,17 +159,16 @@ macro_rules! mp_method_void {
 #[macro_export]
 macro_rules! mp_method_int {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
+        fn $name(
             engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            argc: ::std::os::raw::c_int,
-            argv: *const ::tjs::Value,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
+            inst: &mut $ty,
+            arguments: &[::tjs::vm::runtime::variant::Variant],
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
             $crate::natives::plugins::motion_player::helpers::method_int::<$ty>(
-                engine, instance, argc, argv, out, out_error, $f,
+                engine, inst, arguments, $f,
             )
         }
     };
@@ -193,17 +178,16 @@ macro_rules! mp_method_int {
 #[macro_export]
 macro_rules! mp_method_real {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
+        fn $name(
             engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            argc: ::std::os::raw::c_int,
-            argv: *const ::tjs::Value,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
+            inst: &mut $ty,
+            arguments: &[::tjs::vm::runtime::variant::Variant],
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
             $crate::natives::plugins::motion_player::helpers::method_real::<$ty>(
-                engine, instance, argc, argv, out, out_error, $f,
+                engine, inst, arguments, $f,
             )
         }
     };
@@ -213,17 +197,16 @@ macro_rules! mp_method_real {
 #[macro_export]
 macro_rules! mp_method_bool {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
+        fn $name(
             engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            argc: ::std::os::raw::c_int,
-            argv: *const ::tjs::Value,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
+            inst: &mut $ty,
+            arguments: &[::tjs::vm::runtime::variant::Variant],
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
             $crate::natives::plugins::motion_player::helpers::method_bool::<$ty>(
-                engine, instance, argc, argv, out, out_error, $f,
+                engine, inst, arguments, $f,
             )
         }
     };
@@ -233,17 +216,16 @@ macro_rules! mp_method_bool {
 #[macro_export]
 macro_rules! mp_method_string {
     ($name:ident, $ty:ty, $f:expr) => {
-        extern "C" fn $name(
+        fn $name(
             engine: *mut ::std::ffi::c_void,
-            instance: *mut ::std::ffi::c_void,
-            argc: ::std::os::raw::c_int,
-            argv: *const ::tjs::Value,
-            out: *mut ::tjs::Value,
-            out_error: *mut *mut ::std::ffi::c_char,
-            _objthis: *mut ::std::ffi::c_void,
-        ) -> ::std::os::raw::c_int {
+            inst: &mut $ty,
+            arguments: &[::tjs::vm::runtime::variant::Variant],
+        ) -> ::std::result::Result<
+            ::tjs::vm::runtime::variant::Variant,
+            ::tjs::vm::runtime::object::ObjectError,
+        > {
             $crate::natives::plugins::motion_player::helpers::method_string::<$ty>(
-                engine, instance, argc, argv, out, out_error, $f,
+                engine, inst, arguments, $f,
             )
         }
     };

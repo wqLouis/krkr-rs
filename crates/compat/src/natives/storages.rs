@@ -48,6 +48,7 @@ use tjs::vm::runtime::variant::Variant;
 
 use crate::binding;
 use crate::collections::Map;
+use crate::native_util::{engine_error, variant_string};
 use crate::resource::{await_pending_write, is_font_file_name, resource_state};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -135,19 +136,6 @@ fn chop_storage_ext(name: &str) -> String {
 /// `TVPAutoPathCache`), keyed by the requested name.
 #[derive(Default)]
 struct PlacedCache(Map<String, String>);
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
 
 fn string_variant(text: impl Into<String>) -> Variant {
     Variant::String(TjsString::from(text.into()))

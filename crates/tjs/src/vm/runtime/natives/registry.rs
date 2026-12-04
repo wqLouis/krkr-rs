@@ -768,6 +768,16 @@ impl<C: Class + 'static> Dispatch for ClassObject<C> {
             };
         }
         if name == &self.name {
+            let receiver = objthis.filter(|object| {
+                !std::ptr::eq(
+                    *object as *const dyn Dispatch as *const (),
+                    self as *const Self as *const (),
+                )
+            });
+            if let Some(receiver) = receiver.and_then(Dispatch::owned_handle) {
+                self.initialize_base(&receiver, argv)?;
+                return receiver.func_call(name, argv, Some(&*receiver));
+            }
             return Err(ObjectError::CallNotServed);
         }
         if !self.members.is_empty()

@@ -96,8 +96,9 @@ For any behaviour, ask *does this need TVP vocabulary?*
 | platform host, window, event loop, raw IO, decode, Vulkan | **L1** |
 
 Two-sided: if moving a behaviour into L2 requires naming a TVP concept, it
-stays in L3; if an L3 file grows larger than the L2 module it wraps, the
-abstraction is leaking and the generic behaviour moves down.
+stays in L3; L3 is expected to be larger than L2 (L2 is a simple generic engine
+while L3 is the whole compatibility layer), though generic pixel, geometry or
+engine operations found in L3 still move down into L2.
 
 ---
 

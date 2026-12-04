@@ -215,6 +215,69 @@ fn point_in_polygon(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
     inside
 }
 
+/// Even-odd (alternate) point-in-polygon test across a set of closed figures.
+///
+/// The crossings of every figure are counted together, so overlapping figures
+/// cancel where an even-odd fill would leave them empty. A figure with fewer
+/// than three points contributes no crossing.
+pub fn point_in_polygons(x: f64, y: f64, figures: &[Vec<(f64, f64)>]) -> bool {
+    let mut inside = false;
+    for pts in figures {
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = pts[i];
+            let (xj, yj) = pts[j];
+            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                inside = !inside;
+            }
+            j = i;
+        }
+    }
+    inside
+}
+
+/// Dilate an 8-bit coverage mask by `radius` pixels.
+///
+/// An output pixel becomes `255` when any input pixel within the Euclidean
+/// radius is non-zero, and stays `0` otherwise. A non-positive radius returns
+/// the mask unchanged. `coverage` is row-major and `width * height` long.
+pub fn dilate_coverage(coverage: &[u8], width: u32, height: u32, radius: i32) -> Vec<u8> {
+    if radius <= 0 {
+        return coverage.to_vec();
+    }
+    let mut out = vec![0u8; coverage.len()];
+    let radius_sq = radius * radius;
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            let mut hit = false;
+            'search: for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx * dx + dy * dy > radius_sq {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                        continue;
+                    }
+                    if coverage[ny as usize * width as usize + nx as usize] > 0 {
+                        hit = true;
+                        break 'search;
+                    }
+                }
+            }
+            if hit {
+                out[y as usize * width as usize + x as usize] = 255;
+            }
+        }
+    }
+    out
+}
+
 /// Intersect an inclusive pixel box with the bitmap's bounds. Returns an
 /// empty box (`min > max`) when there is nothing to draw.
 fn clamp_bounds(
@@ -455,7 +518,7 @@ pub fn fill_polygon_hatch(
 }
 
 /// Shortest distance from `p` to the segment `a`–`b`.
-fn dist_point_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+pub fn dist_point_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let (vx, vy) = (b.0 - a.0, b.1 - a.1);
     let (wx, wy) = (p.0 - a.0, p.1 - a.1);
     let len2 = vx * vx + vy * vy;

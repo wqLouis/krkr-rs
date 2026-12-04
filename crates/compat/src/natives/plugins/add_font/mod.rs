@@ -29,27 +29,14 @@ use std::ffi::c_void;
 use tjs::native_seam;
 use tjs::vm::runtime::natives::registry;
 use tjs::vm::runtime::object::ObjectError;
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 
 use crate::engine_api::TextEngine;
+use crate::native_util::{engine_error, variant_string};
 use crate::natives::system::resolve;
 use crate::resource::resource_state;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
 
 /// `System.addFont(fontFileName[, extract])`.
 fn system_add_font(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {

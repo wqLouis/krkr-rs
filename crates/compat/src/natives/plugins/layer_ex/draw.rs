@@ -16,7 +16,9 @@ use std::rc::Rc;
 
 use crate::engine_api::BitmapState;
 use crate::engine_api::layer_ops::{self, RectI};
-use crate::engine_api::raster::{self, blend_pixel};
+use crate::engine_api::raster::{
+    self, blend_pixel, dilate_coverage, dist_point_segment, point_in_polygons,
+};
 use api::fs::FsPath;
 use tjs::native_seam::{self, MemberFn, NativeObject};
 use tjs::vm::runtime::natives::registry;
@@ -424,61 +426,6 @@ fn transform_points(points: &[(f64, f64)], ctm: Mat) -> Vec<(f64, f64)> {
 /// 4×4 supersample grid per axis (matches `engine_api::raster`).
 const AA: i32 = 4;
 
-/// Dilate an 8-bit coverage mask by `radius` pixels (a cheap outline for
-/// `drawPathString`'s pens).
-fn dilate_coverage(coverage: &[u8], width: u32, height: u32, radius: i32) -> Vec<u8> {
-    if radius <= 0 {
-        return coverage.to_vec();
-    }
-    let mut out = vec![0u8; coverage.len()];
-    let radius_sq = radius * radius;
-    for y in 0..height as i32 {
-        for x in 0..width as i32 {
-            let mut hit = false;
-            'search: for dy in -radius..=radius {
-                for dx in -radius..=radius {
-                    if dx * dx + dy * dy > radius_sq {
-                        continue;
-                    }
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
-                        continue;
-                    }
-                    if coverage[ny as usize * width as usize + nx as usize] > 0 {
-                        hit = true;
-                        break 'search;
-                    }
-                }
-            }
-            if hit {
-                out[y as usize * width as usize + x as usize] = 255;
-            }
-        }
-    }
-    out
-}
-
-fn point_in_figures(x: f64, y: f64, figures: &[Vec<(f64, f64)>]) -> bool {
-    let mut inside = false;
-    for pts in figures {
-        let n = pts.len();
-        if n < 3 {
-            continue;
-        }
-        let mut j = n - 1;
-        for i in 0..n {
-            let (xi, yi) = pts[i];
-            let (xj, yj) = pts[j];
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                inside = !inside;
-            }
-            j = i;
-        }
-    }
-    inside
-}
-
 /// Fill the transformed figures with `paint`, clipped to `clip`.
 pub(super) fn fill_figures(
     bitmap: &mut BitmapState,
@@ -514,7 +461,7 @@ pub(super) fn fill_figures(
                 for sx in 0..AA {
                     let x = px as f64 + (sx as f64 + 0.5) / AA as f64;
                     let y = py as f64 + (sy as f64 + 0.5) / AA as f64;
-                    if point_in_figures(x, y, figures) {
+                    if point_in_polygons(x, y, figures) {
                         hits += 1;
                     }
                 }
@@ -527,20 +474,6 @@ pub(super) fn fill_figures(
             blend_pixel(bitmap, px, py, color, coverage, 255);
         }
     }
-}
-
-fn dist_point_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-    let (wx, wy) = (p.0 - a.0, p.1 - a.1);
-    let len2 = vx * vx + vy * vy;
-    let t = if len2 <= f64::EPSILON {
-        0.0
-    } else {
-        ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0)
-    };
-    let dx = p.0 - (a.0 + t * vx);
-    let dy = p.1 - (a.1 + t * vy);
-    (dx * dx + dy * dy).sqrt()
 }
 
 /// Stroke a transformed polyline with `paint`, clipped to `clip`.

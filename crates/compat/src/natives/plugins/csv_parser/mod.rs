@@ -29,6 +29,7 @@ use tjs::{DetachedValue, NativeClass, Tjs2Engine, Tjs2ValueId, TjsValue, Variant
 
 use super::super::system::{resolve, tjs_string_to_integer};
 use crate::native_util::services;
+use crate::native_util::{class_only, engine_error};
 use crate::natives::construct;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
@@ -36,11 +37,6 @@ use crate::{CompatCtx, CompatError};
 // ---------------------------------------------------------------------------
 // Conversions
 // ---------------------------------------------------------------------------
-
-/// A native failure with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
 
 /// Read a text argument: only a text and the empty value are texts here.
 fn strict_string(value: &Variant, member: &str) -> Result<String, ObjectError> {
@@ -533,11 +529,6 @@ fn csv_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
         Ok(Some(instance))
     });
     class
-}
-
-/// The failure a class-level write to an instance member answers with.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The loose integer form of the optional encoding flag.

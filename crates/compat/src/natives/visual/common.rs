@@ -2,8 +2,7 @@
 #![allow(unsafe_code)]
 
 use std::any::Any;
-use std::cell::RefCell;
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
 use crate::engine_api::DecodePool;
@@ -14,7 +13,7 @@ use tjs::native_seam::{NativeClass, NativeObject};
 use tjs::vm::runtime::bridge::CHandle;
 use tjs::vm::runtime::object::Dispatch;
 use tjs::vm::runtime::string::TjsString;
-use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, Value, Variant};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, Variant};
 
 use crate::CompatCtx;
 use crate::collections::Map;
@@ -164,12 +163,6 @@ pub(crate) struct VisualState {
     pub(crate) bring_to_front: Vec<u32>,
     /// `Window.update` requests `(window_id, update_type)`.
     pub(crate) update_requests: Vec<(u32, i32)>,
-    /// Reusable `out.string` scratch. The C++ trampoline copies the string
-    /// before the callback returns, so the buffer only has to outlive the
-    /// call. (System owns a shared `StringScratch`; the visual property
-    /// setters need their own so a re-entrant visual callback cannot clobber
-    /// a System result mid-marshal.)
-    pub(crate) scratch: RefCell<Vec<u8>>,
     /// The classes this family builds through the runtime seam, by class
     /// name. A class that holds its instances in Rust indexes them itself;
     /// the weak handle keeps this state from outliving the class.
@@ -232,30 +225,6 @@ pub(crate) fn input_ref<'a>(ctx: &CompatCtx) -> Result<&'a InputState, String> {
         .ok_or_else(|| "visual: no input state attached".to_string())?;
     // SAFETY: see above.
     Ok(unsafe { &*ptr })
-}
-
-/// Write a string result into `out` using the visual family's scratch buffer.
-pub(crate) fn set_visual_string_out(ctx: &CompatCtx, out: *mut Value, text: &str) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let state = services.state::<VisualState>();
-    let mut scratch = state.scratch.borrow_mut();
-    scratch.clear();
-    scratch.extend_from_slice(text.as_bytes());
-    scratch.push(0);
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = tjs::VAL_STRING;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = scratch.as_ptr() as *const c_char;
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
 }
 
 /// ARGB (`0xAARRGGBB`) → straight-alpha RGBA.
@@ -328,7 +297,7 @@ pub(crate) fn duplicate_object(
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let services = unsafe { ctx.services() };
     let handle = {
-        let state = services.state::<VisualState>();
+        let state = services.visual_state();
         let registry = match kind {
             ObjectKind::Window => &state.objects.windows,
             ObjectKind::Layer => &state.objects.layers,
@@ -403,7 +372,7 @@ pub(crate) fn register_seam_class(
     class: Rc<NativeClass>,
 ) -> Result<(), crate::CompatError> {
     crate::native_util::services(ctx)
-        .state::<VisualState>()
+        .visual_state()
         .seam_classes
         .insert(class.name().to_string(), Rc::downgrade(&class));
     ctx.register_rust_class(class)
@@ -423,7 +392,7 @@ fn seam_instance(
     };
     let ctx = resolved.ctx();
     let class = {
-        let state = crate::native_util::services(&ctx).state::<VisualState>();
+        let state = crate::native_util::services(&ctx).visual_state();
         let Some(weak) = state.seam_classes.get(class) else {
             return Ok(None);
         };
@@ -468,7 +437,7 @@ pub(crate) fn seam_dispatch_id(
     }
     // SAFETY: `ctx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    let state = services.state::<VisualState>();
+    let state = services.visual_state();
     for class_name in classes {
         let readers = payload_readers(class_name)?;
         if let Some(read) = readers.seam

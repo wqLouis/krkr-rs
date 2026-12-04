@@ -27,15 +27,15 @@ use api::media::{DecodedAudio, RgbaFrame, VideoSpec};
 use tjs::native_seam::{self, DropHook, MemberFn, NativeInstance, NativeObject};
 use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, MemberRead, NativeClass, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use crate::collections::Map;
-use crate::natives::sound::{SoundState, TVP_VOLUME_SCALE};
-use crate::natives::system::{
-    EngineBinding, frame_clock_f64, resolve, tjs_string_to_integer, tjs_string_to_real,
+use crate::native_util::{
+    class_only, engine_error, variant_bool, variant_f64, variant_i64, variant_string,
 };
+use crate::natives::sound::{SoundState, TVP_VOLUME_SCALE};
+use crate::natives::system::{EngineBinding, frame_clock_f64, resolve};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -249,21 +249,19 @@ impl MovieAudio {
         decoded: Arc<DecodedAudio>,
     ) -> Result<Self, SoundError> {
         let source = Arc::new(SoundSource::new(decoded)?);
-        let mut sound = services.state::<SoundState>();
+        let mut sound = services.sound_state();
         let channel = sound.add_foreign_voice(source.clone())?;
         Ok(Self { source, channel })
     }
 
     /// Remove the mixer voice.
     pub(crate) fn detach(&self, services: &CompatServices) {
-        services
-            .state::<SoundState>()
-            .remove_foreign_voice(self.channel);
+        services.sound_state().remove_foreign_voice(self.channel);
     }
 
     /// Push only the volume/pan (no playback-state change).
     fn apply(&self, services: &CompatServices, volume: f32, pan: f32) {
-        let mut sound = services.state::<SoundState>();
+        let mut sound = services.sound_state();
         if let Some(channel) = sound.foreign_voice_mut(self.channel) {
             channel.set_volume(volume);
             channel.set_pan(pan);
@@ -280,7 +278,7 @@ impl MovieAudio {
         pan: f32,
         resync: Resync,
     ) {
-        let mut sound = services.state::<SoundState>();
+        let mut sound = services.sound_state();
         let Some(channel) = sound.foreign_voice_mut(self.channel) else {
             return;
         };
@@ -312,7 +310,7 @@ impl MovieAudio {
 
     /// Put the voice on the picture's position when the two have drifted apart.
     pub(crate) fn follow_picture(&self, services: &CompatServices, overlay: &VideoOverlay) {
-        let mut sound = services.state::<SoundState>();
+        let mut sound = services.sound_state();
         let Some(channel) = sound.foreign_voice_mut(self.channel) else {
             return;
         };
@@ -379,58 +377,11 @@ fn owning_dispatch(payload: &VideoOverlayInst) -> Result<Rc<dyn Dispatch>, Objec
 // Marshalling
 // ---------------------------------------------------------------------------
 
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// A write to an instance member on the class object has no payload.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
 fn bound(engine: *mut c_void, what: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
     let resolved = resolve(engine)
         .ok_or_else(|| engine_error(format!("VideoOverlay.{what}: compat context is not bound")))?;
     let ctx = resolved.ctx();
     Ok((resolved, ctx))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) if closure.is_null() => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
-}
-
-fn variant_f64(value: &Variant) -> f64 {
-    match value {
-        Variant::Integer(number) => *number as f64,
-        Variant::Real(number) => *number,
-        Variant::String(text) => tjs_string_to_real(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0.0,
-    }
 }
 
 /// Retain an object argument, whether the script handed over an engine object

@@ -39,6 +39,7 @@ mod kvp;
 mod parser;
 mod state;
 
+use crate::native_util::{class_only, engine_error, payload_cell};
 // `state` is compiled standalone in `tests/kag.rs` and uses only `super::`
 // paths, so expose the shared number coercion under a `kag::` name.
 pub(crate) use crate::natives::tjsnum;
@@ -78,16 +79,6 @@ type ClassHandle = Rc<RefCell<Option<Weak<NativeClass>>>>;
 // ---------------------------------------------------------------------------
 // values and conversions
 // ---------------------------------------------------------------------------
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a read-only property answers.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// The VM a bound member runs on.
 fn host_of(engine: *mut c_void) -> Result<&'static Tjs2Engine, ObjectError> {
@@ -245,18 +236,12 @@ impl KagParserInst {
     }
 }
 
-/// The payload cell of a parser instance.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<KagParserInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<KagParserInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
 /// Re-initialise an instance the way a construction does, keeping the object
 /// the parser belongs to.
 fn reset_payload(instance: &dyn NativeObject) -> Result<Variant, ObjectError> {
-    payload_cell(instance)?.borrow_mut().reset();
+    payload_cell::<KagParserInst>(instance)?
+        .borrow_mut()
+        .reset();
     Ok(Variant::Void)
 }
 
@@ -1274,7 +1259,7 @@ fn assign(
     let Some(source) = class_instance(class, object)? else {
         return Err(engine_error(UNSPECIFIED));
     };
-    let cell = payload_cell(source.as_ref())?;
+    let cell = payload_cell::<KagParserInst>(source.as_ref())?;
     // A source that is this very object is already borrowed by this call, and
     // copying a parser onto itself changes nothing.
     if let Ok(source) = cell.try_borrow() {
@@ -1703,7 +1688,9 @@ fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
                 reset_payload(instance.as_ref())
             })?;
             let owner = publish_owner(ctor_engine, &receiver)?;
-            payload_cell(instance.as_ref())?.borrow_mut().owner = Some(owner);
+            payload_cell::<KagParserInst>(instance.as_ref())?
+                .borrow_mut()
+                .owner = Some(owner);
             Ok(Variant::Object(Closure::bound(receiver)))
         })),
     );
@@ -1716,7 +1703,9 @@ fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
             reset_payload(instance.as_ref())
         })?;
         let owner = publish_owner(engine, receiver)?;
-        payload_cell(instance.as_ref())?.borrow_mut().owner = Some(owner);
+        payload_cell::<KagParserInst>(instance.as_ref())?
+            .borrow_mut()
+            .owner = Some(owner);
         Ok(Some(instance))
     });
     class

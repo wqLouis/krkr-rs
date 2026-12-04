@@ -23,6 +23,8 @@ use super::model::MotionNode;
 use super::resource::MotionStore;
 use crate::engine_api::Scene;
 use crate::engine_api::layer_ops::blit_copy;
+pub(crate) use crate::native_util::class_only;
+pub(crate) use crate::native_util::engine_error;
 use crate::natives::system::resolve;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -396,16 +398,6 @@ pub(crate) struct ObjSourceInst;
 // ---------------------------------------------------------------------------
 // The Rust member-table seam
 // ---------------------------------------------------------------------------
-
-/// An engine-facing failure, with the text a script sees.
-pub(crate) fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-pub(crate) fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// The write of a property the script cannot write.
 pub(crate) fn read_only(what: &str) -> ObjectError {

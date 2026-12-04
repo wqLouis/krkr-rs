@@ -23,6 +23,7 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{Engine, RetainedValue, Tjs2Engine, TjsValue};
 
 use crate::binding;
+use crate::native_util::{engine_error, variant_string};
 use crate::natives::scripts::{
     context_variant_argument, lineofs_variant_argument, run_text, script_options,
 };
@@ -40,19 +41,6 @@ impl Default for ScriptsExState {
         Self {
             output_error_log_on_eval: true,
         }
-    }
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
 }
 

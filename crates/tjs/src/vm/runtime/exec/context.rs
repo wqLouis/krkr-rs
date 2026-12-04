@@ -403,7 +403,9 @@ impl ContextObject {
         if self.kind != ContextType::Class {
             return Err(super::Raise::NotCallable.into());
         }
-        let instance: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let made = Rc::new(CustomObject::new(Vec::new()));
+        made.set_self(&made);
+        let instance: Rc<dyn Dispatch> = made;
         // the class's own code, in the object it made: the class names, the
         // members the class carries, and the statements of its body
         machine.call_context(self, Some(instance.clone()), Argv::values(&[]))?;

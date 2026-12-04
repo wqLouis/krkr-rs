@@ -62,6 +62,7 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use super::input::{MB_LEFT, MOUSE_BUTTONS, mouse_button, shift_flags, vk_from_index};
+use crate::native_util::{class_only, engine_error};
 use crate::natives::system::resolve;
 use crate::natives::visual::{clear_layer_focus, focus_layer};
 use crate::script::{ScriptOptions, ScriptScope};
@@ -162,11 +163,6 @@ fn input_snapshot(ctx: &CompatCtx) -> Option<InputSnapshot> {
         text: state.text_input().to_string(),
         button: button as i64,
     })
-}
-
-/// The failure a member reports, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
 }
 
 /// TJS `AsInteger`: numbers pass through, text is read with the integer
@@ -636,12 +632,6 @@ fn primary_layer_get(engine: *mut c_void, owner: &TreeOwnerInst) -> Result<Varia
 fn layer_tree_owner_interface_get(owner: &TreeOwnerInst) -> Result<Variant, ObjectError> {
     let object = owner.owner.upgrade().ok_or(ObjectError::InvalidObject)?;
     Ok(Variant::Object(Closure::bound(object)))
-}
-
-/// The failure a property write on the class object answers, which it never
-/// serves.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// A `fire*` member: the handler it dispatches and the payload it builds.

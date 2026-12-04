@@ -34,10 +34,10 @@ use std::rc::Rc;
 use tjs::native_seam::{self, MemberFn, NativeInstance};
 use tjs::vm::runtime::bridge::retain_host_object;
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, NativeClass, Tjs2Engine, TjsValue};
 
+use crate::native_util::engine_error;
 use crate::native_util::services;
 use crate::natives::system::{resolve, tjs_string_to_integer, value_as_bool};
 use crate::script::{ScriptOptions, ScriptScope};
@@ -46,11 +46,6 @@ use crate::{CompatCtx, CompatError};
 /// Empty per-object payload: `WIN32Dialog` carries no state beyond the
 /// synthetic dialog behavior.
 struct DialogInstance;
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
 
 /// A scalar slot carrying `value`, for the shared `operator bool` helper.
 fn scalar_slot(value: &TjsValue) -> tjs::Value {

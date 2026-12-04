@@ -37,6 +37,7 @@ use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 
+use crate::native_util::{engine_error, variant_string};
 use crate::natives::system::resolve;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -129,19 +130,6 @@ struct ClipboardState {
 /// [`CompatHost::set_clipboard_backend`](crate::CompatHost::set_clipboard_backend).
 pub(crate) fn set_backend(services: &CompatServices, backend: Box<dyn ClipboardBackend>) {
     services.state::<ClipboardState>().backend = Some(backend);
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
 }
 
 /// `Clipboard.hasFormat(format)` → bool

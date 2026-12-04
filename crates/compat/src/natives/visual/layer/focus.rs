@@ -21,20 +21,18 @@
 //! explicit state, never a silent no-op.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
 use crate::engine_api::Scene;
 use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::variant::Variant;
-use tjs::{Tjs2Engine, TjsValue, Value};
+use tjs::{Tjs2Engine, TjsValue};
 
 use super::super::common::{ObjectKind, duplicate_object, scene_mut, scene_ref};
 use super::order::remove_tree_modal_state;
 use super::util::input_mut;
-use super::{LayerExtras, LayerInst, bound, engine_error, layer_id, object_variant};
+use super::{LayerInst, bound, engine_error, layer_id, object_variant};
 use crate::CompatCtx;
-use crate::native_util::{args, report_error, set_void};
-use crate::natives::system::value_as_i64;
 
 /// Give `id` keyboard focus, in its own domain, and fire the focus events,
 /// or return without any effect when the layer is not node-focusable.
@@ -459,46 +457,32 @@ pub(super) fn focus_neighbor(
 }
 
 /// `setAttentionPos(left, top)`.
-pub(super) extern "C" fn layer_set_attention_pos(
+pub(super) fn layer_set_attention_pos(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.setAttentionPos requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(crate::native_util::engine_error(
+            "Layer.setAttentionPos requires 2 arguments",
+        ));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_attention_pos`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(crate::native_util::engine_error(
             "Layer.setAttentionPos: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.setAttentionPos: compat context is not bound",
-        );
-    };
-    let left = value_as_i64(&a[0]) as i32;
-    let top = value_as_i64(&a[1]) as i32;
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.setAttentionPos: compat context is not bound")
+    })?;
+    let left = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let top = crate::native_util::variant_i64(&arguments[1]) as i32;
+    let scene = scene_mut(&ctx).map_err(crate::native_util::engine_error)?;
     if let Some(layer) = scene.layer_mut(id) {
         layer.attention_left = left;
         layer.attention_top = top;
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `setCursorPos(x, y)` — request a pointer warp on the L2 input state.
@@ -508,38 +492,28 @@ pub(super) extern "C" fn layer_set_attention_pos(
 /// **layer-local**; the layer's and every *parented* ancestor's offset is
 /// accumulated up the parent chain (the chain's root contributes nothing),
 /// and only the resulting window coordinate is handed to the manager.
-pub(super) extern "C" fn layer_set_cursor_pos(
+pub(super) fn layer_set_cursor_pos(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.setCursorPos requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(crate::native_util::engine_error(
+            "Layer.setCursorPos requires 2 arguments",
+        ));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_cursor_pos`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(crate::native_util::engine_error(
             "Layer.setCursorPos: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setCursorPos: compat context is not bound");
-    };
-    let mut x = value_as_i64(&a[0]) as i32;
-    let mut y = value_as_i64(&a[1]) as i32;
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.setCursorPos: compat context is not bound")
+    })?;
+    let mut x = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let mut y = crate::native_util::variant_i64(&arguments[1]) as i32;
     {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
+        let scene = scene_ref(&ctx).map_err(crate::native_util::engine_error)?;
         let mut current = Some(id);
         while let Some(layer_id) = current {
             let Some(layer) = scene.layer(layer_id) else {
@@ -555,13 +529,9 @@ pub(super) extern "C" fn layer_set_cursor_pos(
             current = Some(parent);
         }
     }
-    let input = match input_mut(&ctx) {
-        Ok(input) => input,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let input = input_mut(&ctx).map_err(crate::native_util::engine_error)?;
     input.warp_pointer(x as f32, y as f32);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `releaseCapture()` — queue a mouse-capture release for the tree owner.
@@ -570,39 +540,28 @@ pub(super) extern "C" fn layer_set_cursor_pos(
 /// (`reference/cpp/core/visual/LayerIntf.cpp:3467-3472`): the manager
 /// releases the mouse capture globally, ignoring which layer captured. The
 /// port queues one request on the mouse queue (`LayerExtras::release_capture`).
-pub(super) extern "C" fn layer_release_capture(
+pub(super) fn layer_release_capture(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_release_capture`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(crate::native_util::engine_error(
             "Layer.releaseCapture: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.releaseCapture: compat context is not bound",
-        );
-    };
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.releaseCapture: compat context is not bound")
+    })?;
     {
         // SAFETY: the caller resolved `ctx` from the installed binding.
-        let mut state = unsafe { ctx.services() }.state::<LayerExtras>();
+        let mut state = unsafe { ctx.services() }.layer_extras();
         state.release_capture.push(id);
     }
     // The release drops the adapter's mouse-capture state as well as queuing
     // the tree-owner notification.
     crate::event::release_mouse_capture(&ctx);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `releaseTouchCapture([id])` — queue a touch-capture release.
@@ -613,44 +572,29 @@ pub(super) extern "C" fn layer_release_capture(
 /// argument the id is `static_cast<tjs_uint32>(param[0]->AsInteger())` — a
 /// present but `void` argument therefore selects contact `0`, and the value
 /// truncates to 32 bits. `None` in the queue models "all contacts".
-pub(super) extern "C" fn layer_release_touch_capture(
+pub(super) fn layer_release_touch_capture(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_release_touch_capture`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(crate::native_util::engine_error(
             "Layer.releaseTouchCapture: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.releaseTouchCapture: compat context is not bound",
-        );
-    };
-    let contact = if argc >= 1 {
-        Some(value_as_i64(&a[0]) as u64 & 0xffff_ffff)
-    } else {
-        None
-    };
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.releaseTouchCapture: compat context is not bound")
+    })?;
+    let contact = arguments
+        .first()
+        .map(|arg| crate::native_util::variant_i64(arg) as u64 & 0xffff_ffff);
     push_capture(&ctx, id, contact);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 fn push_capture(ctx: &CompatCtx, id: u32, contact: Option<u64>) {
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut state = unsafe { ctx.services() }.state::<LayerExtras>();
+    let mut state = unsafe { ctx.services() }.layer_extras();
     state.release_touch_capture.push((id, contact));
 }
 
@@ -659,7 +603,7 @@ fn push_capture(ctx: &CompatCtx, id: u32, contact: Option<u64>) {
 /// touch_releases)`.
 pub fn take_capture_releases(ctx: &CompatCtx) -> (Vec<u32>, Vec<(u32, Option<u64>)>) {
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut state = unsafe { ctx.services() }.state::<LayerExtras>();
+    let mut state = unsafe { ctx.services() }.layer_extras();
     (
         std::mem::take(&mut state.release_capture),
         std::mem::take(&mut state.release_touch_capture),

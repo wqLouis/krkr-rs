@@ -106,7 +106,7 @@ impl CompatHost {
         save: impl Fn(&str, &str, u32, u32, &[u8]) -> Result<(), String> + Send + Sync + 'static,
     ) {
         self.services()
-            .state::<crate::resource::ResourceResolver>()
+            .resource_resolver()
             .set_codec(decode, probe, save);
     }
 
@@ -124,7 +124,7 @@ impl CompatHost {
         check: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
     ) {
         self.services()
-            .state::<crate::resource::ResourceResolver>()
+            .resource_resolver()
             .set_save_type_check(check);
     }
 

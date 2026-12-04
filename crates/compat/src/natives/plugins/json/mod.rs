@@ -69,7 +69,8 @@ use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
 
-use super::super::system::{resolve, tjs_string_to_integer};
+use super::super::system::resolve;
+use crate::native_util::{engine_error, variant_i64, variant_string};
 use crate::natives::construct;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -794,28 +795,6 @@ fn quote_string(value: &str, out: &mut String) {
 // ---------------------------------------------------------------------------
 // result / file marshalling
 // ---------------------------------------------------------------------------
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
-}
 
 fn owned_to_variant(engine: &Tjs2Engine, value: TjsOwned) -> Result<Variant, ObjectError> {
     match value {

@@ -2752,6 +2752,235 @@ pub fn flip_ud(bitmap: &mut BitmapState) {
     bitmap.mark_dirty();
 }
 
+/// Copy `rect` out of `src` into a new standalone bitmap.
+///
+/// Pixels outside `src` stay transparent; an unusable source returns an empty
+/// transparent bitmap of `rect`'s dimensions.
+pub fn extract_region(src: &BitmapState, rect: RectI) -> BitmapState {
+    let width = (rect.2 - rect.0).max(0) as u32;
+    let height = (rect.3 - rect.1).max(0) as u32;
+    let mut out = BitmapState::new(
+        width,
+        height,
+        vec![0u8; width as usize * height as usize * 4],
+    );
+    if !pixels_usable(src, "extractRegion") || width == 0 || height == 0 {
+        return out;
+    }
+    let src_w = src.width as i32;
+    let src_h = src.height as i32;
+    let dst_w = width as usize;
+    let x0 = rect.0.max(0).min(src_w);
+    let y0 = rect.1.max(0).min(src_h);
+    let x1 = rect.2.max(x0).min(src_w);
+    let y1 = rect.3.max(y0).min(src_h);
+    let copy_cols = (x1 - x0) as usize;
+    if copy_cols == 0 || y0 >= y1 {
+        return out;
+    }
+    let row_bytes = copy_cols * 4;
+    let src_stride = src.width as usize * 4;
+    let dst_stride = dst_w * 4;
+    let dst_x_off = (x0 - rect.0) as usize * 4;
+    let src_x_off = x0 as usize * 4;
+    for y in y0..y1 {
+        let si = y as usize * src_stride + src_x_off;
+        let di = (y - rect.1) as usize * dst_stride + dst_x_off;
+        out.rgba[di..di + row_bytes].copy_from_slice(&src.rgba[si..si + row_bytes]);
+    }
+    out
+}
+
+/// Restore the alpha plane of `dst` (an extracted region at `rect`) from `src`.
+pub fn restore_region_alpha(src: &BitmapState, dst: &mut BitmapState, rect: RectI) {
+    if !pixels_usable(src, "restoreRegionAlpha") || !pixels_usable(dst, "restoreRegionAlpha") {
+        return;
+    }
+    let src_w = src.width as i32;
+    let src_h = src.height as i32;
+    let dst_w = dst.width as i32;
+    let dst_h = dst.height as i32;
+    for y in rect.1.max(0)..rect.3.min(src_h) {
+        let dy = y - rect.1;
+        if dy < 0 || dy >= dst_h {
+            continue;
+        }
+        let srow = y as usize * src.width as usize;
+        let drow = dy as usize * dst_w as usize;
+        for x in rect.0.max(0)..rect.2.min(src_w) {
+            let dx = x - rect.0;
+            if dx < 0 || dx >= dst_w {
+                continue;
+            }
+            dst.rgba[(drow + dx as usize) * 4 + 3] = src.rgba[(srow + x as usize) * 4 + 3];
+        }
+    }
+}
+
+/// Restore the RGB planes of `dst` (an extracted region at `rect`) from `src`.
+pub fn restore_region_rgb(src: &BitmapState, dst: &mut BitmapState, rect: RectI) {
+    if !pixels_usable(src, "restoreRegionRgb") || !pixels_usable(dst, "restoreRegionRgb") {
+        return;
+    }
+    let src_w = src.width as i32;
+    let src_h = src.height as i32;
+    let dst_w = dst.width as i32;
+    let dst_h = dst.height as i32;
+    for y in rect.1.max(0)..rect.3.min(src_h) {
+        let dy = y - rect.1;
+        if dy < 0 || dy >= dst_h {
+            continue;
+        }
+        let srow = y as usize * src.width as usize;
+        let drow = dy as usize * dst_w as usize;
+        for x in rect.0.max(0)..rect.2.min(src_w) {
+            let dx = x - rect.0;
+            if dx < 0 || dx >= dst_w {
+                continue;
+            }
+            let si = (srow + x as usize) * 4;
+            let di = (drow + dx as usize) * 4;
+            dst.rgba[di..di + 3].copy_from_slice(&src.rgba[si..si + 3]);
+        }
+    }
+}
+
+/// Crop `src_rgba` (`src_width` pixels wide) to `crop` and scale each channel by
+/// the bilinearly interpolated corner `colors` divided by `divisor`.
+///
+/// When `swap_rb` is true, source bytes are read in `[B, G, R, A]` order and
+/// written in `[R, G, B, A]` order.
+pub fn tint_crop_rgba(
+    src_rgba: &[u8],
+    src_width: u32,
+    swap_rb: bool,
+    crop: RectI,
+    colors: [[u8; 4]; 4],
+    divisor: u32,
+) -> Option<BitmapState> {
+    let width = u32::try_from(crop.2.checked_sub(crop.0)?).ok()?;
+    let height = u32::try_from(crop.3.checked_sub(crop.1)?).ok()?;
+    if width == 0 || height == 0 || divisor == 0 {
+        return None;
+    }
+    let width_usize = usize::try_from(width).ok()?;
+    let height_usize = usize::try_from(height).ok()?;
+    let row_bytes = width_usize.checked_mul(4)?;
+    let source_width = usize::try_from(src_width).ok()?;
+    let source_left = usize::try_from(crop.0).ok()?;
+    let mut rgba = vec![0u8; row_bytes.checked_mul(height_usize)?];
+
+    // Fast path: neutral white tint with standard 255 divisor.
+    if divisor == 255 && colors == [[255; 4]; 4] {
+        let mut at = 0usize;
+        for y in crop.1..crop.3 {
+            let row = usize::try_from(y).ok()?.checked_mul(source_width)?;
+            let start = row.checked_add(source_left)?.checked_mul(4)?;
+            let src_row = src_rgba.get(start..start.checked_add(row_bytes)?)?;
+            if !swap_rb {
+                rgba[at..at + row_bytes].copy_from_slice(src_row);
+                at += row_bytes;
+            } else {
+                for pixel in src_row.as_chunks::<4>().0 {
+                    rgba[at] = pixel[2];
+                    rgba[at + 1] = pixel[1];
+                    rgba[at + 2] = pixel[0];
+                    rgba[at + 3] = pixel[3];
+                    at += 4;
+                }
+            }
+        }
+        return Some(BitmapState::new(width, height, rgba));
+    }
+
+    let span_x = i32::try_from(width).ok()?.saturating_sub(1).max(1);
+    let span_y = i32::try_from(height).ok()?.saturating_sub(1).max(1);
+    let lerp = |from: u8, to: u8, step: i32, span: i32| -> u32 {
+        let from = i32::from(from);
+        let to = i32::from(to);
+        (from + step * (to - from) / span) as u32
+    };
+    let (red_index, green_index, blue_index) = if swap_rb { (2, 1, 0) } else { (0, 1, 2) };
+    let mut at = 0usize;
+    for y in crop.1..crop.3 {
+        let row = usize::try_from(y).ok()?.checked_mul(source_width)?;
+        let start = row.checked_add(source_left)?.checked_mul(4)?;
+        let src_row = src_rgba.get(start..start.checked_add(row_bytes)?)?;
+        let row_step = y - crop.1;
+        let left = [
+            lerp(colors[0][0], colors[3][0], row_step, span_y),
+            lerp(colors[0][1], colors[3][1], row_step, span_y),
+            lerp(colors[0][2], colors[3][2], row_step, span_y),
+            lerp(colors[0][3], colors[3][3], row_step, span_y),
+        ];
+        let right = [
+            lerp(colors[1][0], colors[2][0], row_step, span_y),
+            lerp(colors[1][1], colors[2][1], row_step, span_y),
+            lerp(colors[1][2], colors[2][2], row_step, span_y),
+            lerp(colors[1][3], colors[2][3], row_step, span_y),
+        ];
+        let mut ramps = [
+            ColorRamp::new(left[0] as u8, right[0] as u8, span_x),
+            ColorRamp::new(left[1] as u8, right[1] as u8, span_x),
+            ColorRamp::new(left[2] as u8, right[2] as u8, span_x),
+            ColorRamp::new(left[3] as u8, right[3] as u8, span_x),
+        ];
+        for pixel in src_row.as_chunks::<4>().0 {
+            rgba[at] = ((u32::from(pixel[red_index]) * ramps[0].value()) / divisor).min(255) as u8;
+            rgba[at + 1] =
+                ((u32::from(pixel[green_index]) * ramps[1].value()) / divisor).min(255) as u8;
+            rgba[at + 2] =
+                ((u32::from(pixel[blue_index]) * ramps[2].value()) / divisor).min(255) as u8;
+            rgba[at + 3] = ((u32::from(pixel[3]) * ramps[3].value()) / divisor).min(255) as u8;
+            at += 4;
+            ramps[0].step();
+            ramps[1].step();
+            ramps[2].step();
+            ramps[3].step();
+        }
+    }
+    Some(BitmapState::new(width, height, rgba))
+}
+
+/// Incremental horizontal colour ramp without per-pixel division.
+struct ColorRamp {
+    from: i32,
+    sign: i32,
+    whole: i32,
+    remainder: i32,
+    span: i32,
+    column: i32,
+    whole_sum: i32,
+    remainder_sum: i32,
+}
+
+impl ColorRamp {
+    fn new(from: u8, to: u8, span: i32) -> Self {
+        let delta = i32::from(to) - i32::from(from);
+        let distance = delta.abs();
+        Self {
+            from: i32::from(from),
+            sign: delta.signum(),
+            whole: distance / span,
+            remainder: distance % span,
+            span,
+            column: 0,
+            whole_sum: 0,
+            remainder_sum: 0,
+        }
+    }
+
+    fn value(&self) -> u32 {
+        (self.from + self.sign * (self.whole_sum + self.remainder_sum / self.span)) as u32
+    }
+
+    fn step(&mut self) {
+        self.column += 1;
+        self.whole_sum += self.whole;
+        self.remainder_sum += self.remainder;
+    }
+}
+
 /// The normalized 1-D Gaussian kernel of `radius` taps for the given `sigma`.
 fn gaussian_kernel(radius: i32, sigma: f32) -> Vec<f32> {
     let size = (2 * radius + 1) as usize;

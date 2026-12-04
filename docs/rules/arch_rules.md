@@ -107,9 +107,9 @@ Ask of any behaviour: *does it need the external engine's vocabulary?*
 Two-sided:
 
 * If moving a behaviour into L2 requires naming a TVP concept, it stays in L3.
-* If an L3 file grows larger than the L2 module it wraps, the abstraction is
-  leaking: push the generic behaviour down, or the shared behaviour struct into
-  L2.
+* L3 is expected to be larger than L2 (L2 is a simple generic engine while L3
+  is the whole compatibility layer); size alone is not a leak, but generic
+  pixel, geometry or engine operations found in L3 still move down into L2.
 * Shared behaviour across several native classes is a **struct composed** by
   thin classes, never a registration list copied per class.
 

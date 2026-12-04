@@ -22,7 +22,9 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 
 use crate::collections::Map;
 use crate::native_util::services;
-use crate::natives::system::tjs_string_to_integer;
+use crate::native_util::{
+    class_only, engine_error, payload_cell, variant_bool, variant_i64, variant_string,
+};
 use crate::{CompatCtx, CompatError, CompatServices};
 
 /// The event `type` the action receives.
@@ -40,16 +42,6 @@ type MemberTable = Vec<(&'static str, MemberFn)>;
 
 /// The shared registry, held by the class and by the frame poll.
 type SharedState = Rc<RefCell<AsyncTriggerState>>;
-
-/// A native failure with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// One live trigger: its action and a weak handle to the object it belongs to.
 struct AsyncTriggerBinding {
@@ -190,44 +182,6 @@ fn owning_dispatch(payload: &AsyncTriggerInst) -> Result<Rc<dyn Dispatch>, Objec
 struct TakenAction {
     action: Variant,
     action_name: Option<String>,
-}
-
-/// The payload cell an instance member works on.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<AsyncTriggerInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<AsyncTriggerInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
-/// The string form of one TJS variant, for the optional action name.
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) => !closure.is_null(),
-        Variant::Octet(_) => true,
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
 }
 
 /// The action event dictionary the callback receives.
@@ -512,7 +466,7 @@ fn async_trigger_class(state: SharedState) -> Rc<NativeClass> {
             );
             let receiver: Rc<dyn Dispatch> = instance.clone();
             {
-                let cell = payload_cell(instance.as_ref())?;
+                let cell = payload_cell::<AsyncTriggerInst>(instance.as_ref())?;
                 let mut payload = cell.borrow_mut();
                 construct(
                     &class_state,
@@ -537,7 +491,7 @@ fn async_trigger_class(state: SharedState) -> Rc<NativeClass> {
         let native: Rc<dyn NativeObject> = instance.clone();
         class.index_for(receiver.as_ref(), &native);
         {
-            let cell = payload_cell(instance.as_ref())?;
+            let cell = payload_cell::<AsyncTriggerInst>(instance.as_ref())?;
             cell.borrow_mut().self_dispatch = Some(Rc::downgrade(receiver));
         }
         install_constructor(class, receiver, base_state.clone())?;

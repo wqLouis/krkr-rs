@@ -8,18 +8,13 @@
 //! arguments and `setPlacement` checks for one object-typed value; `null`
 //! passes that check. Nothing is stored, so this module keeps no state.
 
-use tjs::ObjectError;
 use tjs::native_seam::{self, MemberFn};
 use tjs::vm::runtime::natives::registry;
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 
+use crate::native_util::engine_error;
 use crate::native_util::services;
 use crate::{CompatCtx, CompatError};
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
 
 fn inert_member() -> MemberFn {
     native_seam::hidden_member(|_class, _arguments, _objthis| Ok(Variant::Void))

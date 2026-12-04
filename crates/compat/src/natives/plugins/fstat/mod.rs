@@ -52,9 +52,8 @@
 
 use super::md5::md5_hex;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,20 +61,21 @@ use crate::engine_api::{Location, Storage, normalize_in_archive_name};
 use api::error::FsError;
 use api::fs::{FsPath, OpenMode};
 use tjs::native_seam::{self, MemberFn, NativeInstance};
-use tjs::vm::runtime::object::Dispatch;
+use tjs::vm::runtime::bridge::{CHandle, SharedGlobals};
+use tjs::vm::runtime::object::{Dispatch, MemberFlags};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
-use tjs::{
-    DetachedValue, NativeInstanceBuilder, NativeInstanceMethodDef, ObjectError, RetainedValue,
-    Tjs2Engine, Tjs2ValueId, TjsValue, VAL_OBJECT, VAL_RETAINED, Value,
-};
+use tjs::{DetachedValue, ObjectError, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
+use crate::native_util::{engine_error, variant_i64, variant_string};
 use crate::natives::construct;
-use crate::natives::system::{EngineBinding, resolve, set_string_out, value_as_bool, value_as_i64};
+use crate::natives::system::{EngineBinding, resolve};
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
+
+/// A `Storages` member body that receives the engine pointer and owned arguments.
+type RustStoragesMethod = fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>;
 
 /// The global constants the reference installs from its post-registration
 /// script (`StoragesFstatPreScript`).
@@ -99,34 +99,22 @@ struct FstatState {
 // Resolution / marshalling helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve the installed engine → context binding, or report and return.
-macro_rules! resolve_or_return {
-    ($engine:expr, $out_error:expr, $method:expr) => {
-        match resolve($engine) {
-            Some(resolved) => resolved,
-            None => {
-                return report_error(
-                    $out_error,
-                    &format!("Storages.{}: compat context is not bound", $method),
-                );
-            }
-        }
-    };
-}
-
-/// Resolve the attached L2 storage, or report and return.
-macro_rules! require_storage {
-    ($services:expr, $out_error:expr, $method:expr) => {
-        match $services.storage() {
-            Some(storage) => storage,
-            None => {
-                return report_error(
-                    $out_error,
-                    &format!("Storages.{}: no storage attached", $method),
-                );
-            }
-        }
-    };
+/// The binding, the attached storage and the script globals a `Storages`
+/// member that reads or writes the file system works with.
+fn storage_binding(
+    engine: *mut c_void,
+    method: &str,
+) -> Result<(EngineBinding, &'static Storage, SharedGlobals), ObjectError> {
+    let resolved = resolve(engine)
+        .ok_or_else(|| engine_error(format!("Storages.{method}: compat context is not bound")))?;
+    let ctx = resolved.ctx();
+    // SAFETY: only succeeds for the installed, live binding.
+    let services = unsafe { ctx.services() };
+    let storage = services
+        .storage()
+        .ok_or_else(|| engine_error(format!("Storages.{method}: no storage attached")))?;
+    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
+    Ok((resolved, unsafe { &*storage }, services.script_globals()))
 }
 
 /// The delimiter that separates an archive from its in-archive member.
@@ -238,79 +226,79 @@ fn change_directory(storage: &Storage, dir: &str) -> Result<(), String> {
 /// an in-archive or otherwise non-local name
 /// (`reference/cpp/plugins/fstat/main.cpp:700-735`).
 fn validate_local_name(
-    resolved: &EngineBinding,
-    argv: *const Value,
-    argc: c_int,
-    out_error: *mut *mut c_char,
+    storage: &Storage,
+    arguments: &[Variant],
     method: &str,
-) -> Result<(), c_int> {
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = match services.storage() {
-        Some(storage) => storage,
-        None => {
-            return Err(report_error(
-                out_error,
-                &format!("Storages.{method}: no storage attached"),
-            ));
-        }
-    };
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
+) -> Result<(), ObjectError> {
     let Some(name) = arguments.first() else {
-        return Err(report_error(
-            out_error,
-            &format!("Storages.{method}: missing file name"),
-        ));
+        return Err(engine_error(format!(
+            "Storages.{method}: missing file name"
+        )));
     };
-    let name = value_as_string(name);
-    if let Err(error) = local_path(storage, &normalize_name(&name)) {
-        return Err(report_error(
-            out_error,
-            &format!("Storages.{method}: {error}"),
-        ));
-    }
+    let name = variant_string(name);
+    local_path(storage, &normalize_name(&name))
+        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?;
     Ok(())
 }
 
-/// Build a fresh `Date` object and retain it.
+/// A fresh `Date` instance holding `seconds`.
 ///
-/// The `Date` class is the VM's own, and no native surface exposes its
-/// constructor: the object is built by evaluating the class's own constructor
-/// expression in the member's script scope.
-fn new_date(engine: &Tjs2Engine, ctx: &CompatCtx) -> Result<DetachedValue, String> {
-    match ScriptScope::new(engine, ctx)
-        .evaluate("new Date()", "fstat", ScriptOptions::default())
-        .map_err(|error| error.to_string())?
-    {
-        RetainedValue::Object(object) => Ok(object),
-        RetainedValue::Value(value) => Err(format!(
-            "fstat: the date expression did not yield an object ({value:?})"
-        )),
-    }
+/// The `Date` class is the VM's own, so the instance is built by the class
+/// object the registry publishes: the construction runs the class's own
+/// constructor, and `setTime` writes the instant.
+fn new_date(globals: &SharedGlobals, seconds: i64) -> Result<Rc<dyn Dispatch>, ObjectError> {
+    let registry = globals
+        .registry()
+        .ok_or_else(|| engine_error("the class registry is not attached"))?;
+    let class = registry
+        .borrow()
+        .get(&TjsString::from("Date"))
+        .ok_or_else(|| engine_error("Date is not a registered class"))?;
+    let Variant::Object(class) = class else {
+        return Err(engine_error("Date is not an object"));
+    };
+    let class = class
+        .object()
+        .ok_or_else(|| engine_error("Date is the null object"))?;
+    let Variant::Object(instance) = class.create_new(&TjsString::new(), None, None)? else {
+        return Err(engine_error("constructing a Date did not yield an object"));
+    };
+    let date = instance
+        .object()
+        .cloned()
+        .ok_or_else(|| engine_error("the constructed Date is the null object"))?;
+    date.func_call(
+        &TjsString::from("setTime"),
+        Some(&[Variant::Integer(seconds)]),
+        Some(date.as_ref()),
+    )?;
+    Ok(date)
 }
 
-/// Write a retained object into `out` as `VAL_RETAINED`; the C++ trampoline
-/// consumes the retention when it copies the result.
-fn set_retained_out(out: *mut Value, object: DetachedValue) {
-    if !out.is_null() {
-        // SAFETY: the trampoline passes a valid out slot for the call.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = object.raw_id().as_ptr() as usize;
-        }
-    }
-    // The C++ conversion consumes the id; forgetting the wrapper avoids a
-    // redundant (but safe) release.
-    std::mem::forget(object);
+/// A retained engine object as a variant the member call can return.
+fn object_variant(host: &Tjs2Engine, object: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(host.share()), object)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// The value a Rust-hosted object is stored as on an engine object.
+fn retained_object_value(
+    host: &Tjs2Engine,
+    object: &Rc<dyn Dispatch>,
+    method: &str,
+) -> Result<TjsValue, ObjectError> {
+    let retained = host
+        .retain_rust_object(Rc::clone(object))
+        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?;
+    let RetainedValue::Object(retained) = retained else {
+        return Err(engine_error(format!(
+            "Storages.{method}: the object was not retained as an object"
+        )));
+    };
+    let id = retained.raw_id();
+    // The member write consumes the retention.
+    std::mem::forget(retained);
+    Ok(TjsValue::Retained(id.as_ptr() as usize as u64))
 }
 
 /// Converts milliseconds since the Unix epoch to whole seconds, dropping a
@@ -400,45 +388,47 @@ fn disk_info(path: &Path) -> DiskInfo {
 /// (`reference/cpp/plugins/fstat/main.cpp:112-133`,
 /// `reference/cpp/core/tjs2/tjsDate.cpp:209-219`).
 fn set_date_member(
-    engine: &Tjs2Engine,
-    ctx: &CompatCtx,
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    method: &str,
     dict: Tjs2ValueId,
     key: &str,
     seconds: Option<i64>,
-) -> Result<(), String> {
+) -> Result<(), ObjectError> {
     let Some(seconds) = seconds.filter(|seconds| *seconds > 0) else {
         return Ok(());
     };
-    let date = new_date(engine, ctx)?;
-    engine.call_member(date.raw_id(), "setTime", &[TjsValue::Integer(seconds)])?;
-    engine.set_member(
-        dict,
-        key,
-        &TjsValue::Retained(date.raw_id().as_ptr() as usize as u64),
-    )?;
-    // The write consumed the retained id.
-    std::mem::forget(date);
-    Ok(())
+    let date = new_date(globals, seconds)
+        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?;
+    let value = retained_object_value(host, &date, method)?;
+    host.set_member(dict, key, &value)
+        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))
 }
 
 /// Build the `size`/`mtime`/`ctime`/`atime` dictionary the reference's
 /// `_getTime` returns. `size` is omitted for directories and by `getTime`.
 fn build_time_dict(
-    engine: &Tjs2Engine,
-    ctx: &CompatCtx,
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    method: &str,
     size: Option<u64>,
     times: &[(&str, Option<i64>)],
-) -> Result<DetachedValue, String> {
-    let dict = construct::dictionary(engine)?;
+) -> Result<Variant, ObjectError> {
+    let dict = construct::dictionary(host)
+        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?;
     if let Some(size) = size {
-        let size = i64::try_from(size)
-            .map_err(|_| "file size does not fit in a 64-bit integer".to_string())?;
-        engine.set_member(dict.raw_id(), "size", &TjsValue::Integer(size))?;
+        let size = i64::try_from(size).map_err(|_| {
+            engine_error(format!(
+                "Storages.{method}: file size does not fit in a 64-bit integer"
+            ))
+        })?;
+        host.set_member(dict.raw_id(), "size", &TjsValue::Integer(size))
+            .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?;
     }
     for (key, seconds) in times {
-        set_date_member(engine, ctx, dict.raw_id(), key, *seconds)?;
+        set_date_member(host, globals, method, dict.raw_id(), key, *seconds)?;
     }
-    Ok(dict)
+    object_variant(host, dict)
 }
 
 /// The reference `restoreDate`: read the `Date`-valued member through
@@ -446,18 +436,39 @@ fn build_time_dict(
 /// passes it straight to `TVP_utime` (`hasC ? m : 0`), i.e. neither side
 /// converts between seconds and milliseconds
 /// (`reference/cpp/plugins/fstat/main.cpp:135-148,215-218`).
-fn restore_date_filetime(engine: &Tjs2Engine, dict: Tjs2ValueId, member: &str) -> Option<i64> {
-    let value = engine.member(dict, member).ok()?;
-    if !matches!(value, TjsValue::Object) {
-        return None;
-    }
-    let date = engine.retain_value_detached(&TjsValue::Object).ok()?;
-    let filetime = match engine.call_member(date.raw_id(), "getTime", &[]).ok()? {
-        TjsValue::Integer(value) => value,
-        TjsValue::Real(value) => value as i64,
-        _ => return None,
+///
+/// A member that holds no `Date`, and a `getTime()` call that raises, both
+/// yield no file time.
+fn restore_date_filetime(times: &Variant, member: &str) -> Result<Option<i64>, ObjectError> {
+    let Variant::Object(times) = times else {
+        return Ok(None);
     };
-    Some(filetime)
+    let Some(times) = times.object() else {
+        return Ok(None);
+    };
+    let value = match times.prop_get(
+        &TjsString::from(member),
+        MemberFlags::default(),
+        Some(times.as_ref()),
+    ) {
+        Ok(value) => value,
+        Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Variant::Object(date) = value else {
+        return Ok(None);
+    };
+    let Some(date) = date.object() else {
+        return Ok(None);
+    };
+    let Ok(answer) = date.func_call(&TjsString::from("getTime"), None, Some(date.as_ref())) else {
+        return Ok(None);
+    };
+    match answer {
+        Variant::Integer(value) => Ok(Some(value)),
+        Variant::Real(value) => Ok(Some(value as i64)),
+        Variant::Void | Variant::String(_) | Variant::Octet(_) | Variant::Object(_) => Ok(None),
+    }
 }
 
 /// `TVP_utime`: set both the access and modification times, in seconds.
@@ -473,41 +484,24 @@ fn set_file_times(path: &Path, seconds: i64) -> Result<(), FsError> {
 /// The L2 mounts parse their indexes eagerly and hold no lookup cache, so the
 /// only L3 cache (the sibling port's placed-path cache) is not reachable from
 /// here; the call is a documented no-op.
-extern "C" fn storages_clear_storage_caches(
+fn storages_clear_storage_caches(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let _resolved = resolve_or_return!(engine, out_error, "clearStorageCaches");
-    set_void(out);
-    0
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = resolve(engine)
+        .ok_or_else(|| engine_error("Storages.clearStorageCaches: compat context is not bound"))?;
+    Ok(Variant::Void)
 }
 
 /// `Storages.fstat(filename)` — size and `Date` timestamps. Archive entries
 /// return only the uncompressed `size`.
-extern "C" fn storages_fstat(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "fstat");
-    let ctx = resolved.ctx();
+fn storages_fstat(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (resolved, storage, globals) = storage_binding(engine, "fstat")?;
     let host = resolved.engine();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "fstat");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return report_error(out_error, "Storages.fstat requires 1 argument");
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.fstat requires 1 argument"));
     };
-    let name = value_as_string(name);
+    let name = variant_as_string(name);
     // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
     let lookup = strip_file_media(&name);
 
@@ -516,30 +510,19 @@ extern "C" fn storages_fstat(
             let size = match storage.stat(lookup) {
                 Ok(Some(meta)) => meta.size,
                 Ok(None) => {
-                    return report_error(
-                        out_error,
-                        &format!("Storages.fstat: storage not found: {name}"),
-                    );
+                    return Err(engine_error(format!(
+                        "Storages.fstat: storage not found: {name}"
+                    )));
                 }
                 Err(error) => {
-                    return report_error(out_error, &format!("Storages.fstat: {error}"));
+                    return Err(engine_error(format!("Storages.fstat: {error}")));
                 }
             };
-            match build_time_dict(host, &ctx, Some(size), &[]) {
-                Ok(dict) => {
-                    set_retained_out(out, dict);
-                    0
-                }
-                Err(error) => report_error(out_error, &format!("Storages.fstat: {error}")),
-            }
+            build_time_dict(host, &globals, "fstat", Some(size), &[])
         }
         Ok(Some(Location::Disk(..))) | Ok(None) => {
-            let path = match local_path(storage, &name) {
-                Ok(path) => path,
-                Err(error) => {
-                    return report_error(out_error, &format!("Storages.fstat: {error}"));
-                }
-            };
+            let path = local_path(storage, &name)
+                .map_err(|error| engine_error(format!("Storages.fstat: {error}")))?;
             let info = disk_info(&path);
             let size = (!info.is_dir).then_some(info.size);
             let times = [
@@ -547,57 +530,29 @@ extern "C" fn storages_fstat(
                 ("ctime", info.ctime),
                 ("atime", info.atime),
             ];
-            match build_time_dict(host, &ctx, size, &times) {
-                Ok(dict) => {
-                    set_retained_out(out, dict);
-                    0
-                }
-                Err(error) => report_error(out_error, &format!("Storages.fstat: {error}")),
-            }
+            build_time_dict(host, &globals, "fstat", size, &times)
         }
-        Err(error) => report_error(out_error, &format!("Storages.fstat: {error}")),
+        Err(error) => Err(engine_error(format!("Storages.fstat: {error}"))),
     }
 }
 
 /// `Storages.getTime(target)` — the reference `_getTime` with no size.
-extern "C" fn storages_get_time(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getTime");
-    let ctx = resolved.ctx();
+fn storages_get_time(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (resolved, storage, globals) = storage_binding(engine, "getTime")?;
     let host = resolved.engine();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "getTime");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return report_error(out_error, "Storages.getTime requires 1 argument");
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.getTime requires 1 argument"));
     };
-    let name = value_as_string(name);
-    let path = match local_path(storage, &name) {
-        Ok(path) => path,
-        Err(error) => return report_error(out_error, &format!("Storages.getTime: {error}")),
-    };
+    let name = variant_as_string(name);
+    let path = local_path(storage, &name)
+        .map_err(|error| engine_error(format!("Storages.getTime: {error}")))?;
     let info = disk_info(&path);
     let times = [
         ("mtime", info.mtime),
         ("ctime", info.ctime),
         ("atime", info.atime),
     ];
-    match build_time_dict(host, &ctx, None, &times) {
-        Ok(dict) => {
-            set_retained_out(out, dict);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("Storages.getTime: {error}")),
-    }
+    build_time_dict(host, &globals, "getTime", None, &times)
 }
 
 /// `Storages.setTime(target, times)` — apply the dictionary's `mtime` Date
@@ -608,56 +563,25 @@ extern "C" fn storages_get_time(
 /// `TVP_utime(..., 0)` (`hasC ? m : 0`), clobbering the file's times to the
 /// epoch; reproduced here
 /// (`reference/cpp/plugins/fstat/main.cpp:215-218`).
-extern "C" fn storages_set_time(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "setTime");
-    let ctx = resolved.ctx();
-    let host = resolved.engine();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "setTime");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.len() < 2 {
-        return report_error(out_error, "Storages.setTime requires 2 arguments");
-    }
-    let name = value_as_string(&argv[0]);
-    let path = match local_path(storage, &name) {
-        Ok(path) => path,
-        Err(error) => return report_error(out_error, &format!("Storages.setTime: {error}")),
+fn storages_set_time(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "setTime")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.setTime requires 2 arguments"));
     };
-    if argv[1].ty == VAL_OBJECT {
-        match host.retain_object_arg(&argv[1]) {
-            Ok(dict) => {
-                // No usable `Date` → the reference passes `0` to `TVP_utime`.
-                let filetime = restore_date_filetime(host, dict.raw_id(), "mtime").unwrap_or(0);
-                if let Err(error) = set_file_times(&path, filetime) {
-                    log::warn!("Storages.setTime: {} failed: {error}", path.display());
-                }
-            }
-            Err(error) => {
-                // `AsObjectNoAddRef()` yields null → `restoreDate` fails → epoch.
-                log::warn!("Storages.setTime: invalid time dictionary: {error}");
-                if let Err(error) = set_file_times(&path, 0) {
-                    log::warn!("Storages.setTime: {} failed: {error}", path.display());
-                }
-            }
-        }
-    } else {
-        // Not an object at all → `restoreDate` fails → epoch.
-        if let Err(error) = set_file_times(&path, 0) {
-            log::warn!("Storages.setTime: {} failed: {error}", path.display());
-        }
+    let Some(times) = arguments.get(1) else {
+        return Err(engine_error("Storages.setTime requires 2 arguments"));
+    };
+    let name = variant_as_string(name);
+    let path = local_path(storage, &name)
+        .map_err(|error| engine_error(format!("Storages.setTime: {error}")))?;
+    // A dictionary with no usable `Date` still sets the times, to the epoch.
+    let filetime = restore_date_filetime(times, "mtime")
+        .map_err(|error| engine_error(format!("Storages.setTime: {error}")))?
+        .unwrap_or_default();
+    if let Err(error) = set_file_times(&path, filetime) {
+        log::warn!("Storages.setTime: {} failed: {error}", path.display());
     }
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// `Storages.getLastModifiedFileTime(target)` — always `0`.
@@ -670,76 +594,38 @@ extern "C" fn storages_set_time(
 /// (`reference/cpp/plugins/fstat/main.cpp:331-338`). The manual promises a
 /// timestamp here (`fstat/manaul.tjs:176-184`), but the shipped
 /// implementation never returns one; this port pins the shipped behaviour.
-extern "C" fn storages_get_last_modified_file_time(
+fn storages_get_last_modified_file_time(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getLastModifiedFileTime");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "getLastModifiedFileTime");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.is_empty() {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "getLastModifiedFileTime")?;
+    let Some(first) = arguments.first() else {
+        return Err(engine_error(
             "Storages.getLastModifiedFileTime requires 1 argument",
-        );
-    }
-    // The argument is validated (normalize + local name) exactly like the
-    // reference before its inverted check discards the stat result.
-    let name = value_as_string(&argv[0]);
-    if let Err(error) = local_path(storage, &name) {
-        return report_error(
-            out_error,
-            &format!("Storages.getLastModifiedFileTime: {error}"),
-        );
-    }
-    set_int(out, 0);
-    0
+        ));
+    };
+    let name = variant_string(first);
+    local_path(storage, &name)
+        .map_err(|error| engine_error(format!("Storages.getLastModifiedFileTime: {error}")))?;
+    Ok(Variant::Integer(0))
 }
 
 /// `Storages.setLastModifiedFileTime(target, time)` — the reference
 /// `TVP_utime` on the target with `time` in seconds.
-extern "C" fn storages_set_last_modified_file_time(
+fn storages_set_last_modified_file_time(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "setLastModifiedFileTime");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "setLastModifiedFileTime");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.len() < 2 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "setLastModifiedFileTime")?;
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "Storages.setLastModifiedFileTime requires 2 arguments",
-        );
+        ));
     }
-    let name = value_as_string(&argv[0]);
-    let path = match local_path(storage, &name) {
-        Ok(path) => path,
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("Storages.setLastModifiedFileTime: {error}"),
-            );
-        }
-    };
-    let seconds = value_as_i64(&argv[1]);
+    let name = variant_string(&arguments[0]);
+    let path = local_path(storage, &name)
+        .map_err(|error| engine_error(format!("Storages.setLastModifiedFileTime: {error}")))?;
+    let seconds = variant_i64(&arguments[1]);
     let ok = set_file_times(&path, seconds).is_ok();
     if !ok {
         log::warn!(
@@ -747,79 +633,48 @@ extern "C" fn storages_set_last_modified_file_time(
             path.display()
         );
     }
-    set_bool(out, ok);
-    0
+    Ok(Variant::Integer(i64::from(ok)))
 }
 
 /// `Storages.exportFile(filename, storename)` — copy a storage entry to a
 /// local file, raising the reference's `cannot open readfile` /
 /// `cannot open storefile` errors.
-extern "C" fn storages_export_file(
+fn storages_export_file(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "exportFile");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "exportFile");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.len() < 2 {
-        return report_error(out_error, "Storages.exportFile requires 2 arguments");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "exportFile")?;
+    if arguments.len() < 2 {
+        return Err(engine_error("Storages.exportFile requires 2 arguments"));
     }
-    let source = value_as_string(&argv[0]);
-    let dest = value_as_string(&argv[1]);
-    let bytes = match storage.read(strip_file_media(&source)) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("Storages.exportFile: cannot open readfile: {source} ({error})"),
-            );
-        }
-    };
-    let path = match local_path(storage, &dest) {
-        Ok(path) => path,
-        Err(error) => return report_error(out_error, &format!("Storages.exportFile: {error}")),
-    };
-    if let Err(error) = fs::write(&host_file_system(), &FsPath::host(&path), &bytes) {
-        return report_error(
-            out_error,
-            &format!("Storages.exportFile: cannot open storefile: {dest} ({error})"),
-        );
-    }
-    set_void(out);
-    0
+    let source = variant_string(&arguments[0]);
+    let dest = variant_string(&arguments[1]);
+    let bytes = storage.read(strip_file_media(&source)).map_err(|error| {
+        engine_error(format!(
+            "Storages.exportFile: cannot open readfile: {source} ({error})"
+        ))
+    })?;
+    let path = local_path(storage, &dest)
+        .map_err(|error| engine_error(format!("Storages.exportFile: {error}")))?;
+    fs::write(&host_file_system(), &FsPath::host(&path), &bytes).map_err(|error| {
+        engine_error(format!(
+            "Storages.exportFile: cannot open storefile: {dest} ({error})"
+        ))
+    })?;
+    Ok(Variant::Void)
 }
 
 /// `Storages.deleteFile(file)` — delete an existing disk file. Archive
 /// entries cannot be deleted (the reference only touches local files).
-extern "C" fn storages_delete_file(
+fn storages_delete_file(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "deleteFile");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "deleteFile");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return report_error(out_error, "Storages.deleteFile requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "deleteFile")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.deleteFile requires 1 argument"));
     };
-    let name = value_as_string(name);
+    let name = variant_string(name);
     let removed = match placed_local(storage, &name) {
         Some(path) => match fs::remove_file(&host_file_system(), &FsPath::host(&path)) {
             Ok(()) => true,
@@ -830,50 +685,32 @@ extern "C" fn storages_delete_file(
         },
         None => false,
     };
-    set_bool(out, removed);
-    0
+    Ok(Variant::Integer(i64::from(removed)))
 }
 
 /// `Storages.truncateFile(file, size)` — a reference no-op that warns and
 /// reports success on non-Windows hosts.
-extern "C" fn storages_truncate_file(
+fn storages_truncate_file(
     engine: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let _resolved = resolve_or_return!(engine, out_error, "truncateFile");
-    if argc < 2 {
-        return report_error(out_error, "Storages.truncateFile requires 2 arguments");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = resolve(engine)
+        .ok_or_else(|| engine_error("Storages.truncateFile: compat context is not bound"))?;
+    if arguments.len() < 2 {
+        return Err(engine_error("Storages.truncateFile requires 2 arguments"));
     }
     log::warn!("Storages.truncateFile: not implemented by the reference; returning true");
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// `Storages.moveFile(from, to)` — copy then delete, as the reference does.
-extern "C" fn storages_move_file(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "moveFile");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "moveFile");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.len() < 2 {
-        return report_error(out_error, "Storages.moveFile requires 2 arguments");
+fn storages_move_file(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "moveFile")?;
+    if arguments.len() < 2 {
+        return Err(engine_error("Storages.moveFile requires 2 arguments"));
     }
-    let from = value_as_string(&argv[0]);
-    let to = value_as_string(&argv[1]);
+    let from = variant_string(&arguments[0]);
+    let to = variant_string(&arguments[1]);
     let file_system = host_file_system();
     let moved = match (local_path(storage, &from), local_path(storage, &to)) {
         (Ok(source), Ok(dest)) if is_existing_file(&file_system, &source) => {
@@ -899,117 +736,58 @@ extern "C" fn storages_move_file(
         }
         _ => false,
     };
-    set_bool(out, moved);
-    0
+    Ok(Variant::Integer(i64::from(moved)))
 }
 
 /// `Storages.dirlist(dir)` — the immediate child names (no trailing `/`).
-extern "C" fn storages_dirlist(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "dirlist");
-    let ctx = resolved.ctx();
+fn storages_dirlist(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (resolved, storage, _globals) = storage_binding(engine, "dirlist")?;
     let host = resolved.engine();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "dirlist");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(out_error, "Storages.dirlist requires 1 argument");
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error("Storages.dirlist requires 1 argument"));
     };
-    let dir = value_as_string(dir);
-    let path = match directory_path(storage, &dir, out_error, "dirlist") {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
-    let entries = match fs::list(&host_file_system(), &FsPath::host(&path)) {
-        Ok(entries) => entries,
-        Err(_) => return report_error(out_error, "Storages.dirlist: Directory not found."),
-    };
-    let array = match construct::array(host) {
-        Ok(array) => array,
-        Err(error) => return report_error(out_error, &format!("Storages.dirlist: {error}")),
-    };
+    let dir = variant_as_string(dir);
+    let path = directory_path(storage, &dir, "dirlist")?;
+    let entries = fs::list(&host_file_system(), &FsPath::host(&path))
+        .map_err(|_| engine_error("Storages.dirlist: Directory not found."))?;
+    let array = construct::array(host)
+        .map_err(|error| engine_error(format!("Storages.dirlist: {error}")))?;
     for (index, entry) in entries.iter().enumerate() {
         let name = entry.name.clone();
-        if let Err(error) =
-            host.set_member(array.raw_id(), &index.to_string(), &TjsValue::String(name))
-        {
-            return report_error(out_error, &format!("Storages.dirlist: {error}"));
-        }
+        host.set_member(array.raw_id(), &index.to_string(), &TjsValue::String(name))
+            .map_err(|error| engine_error(format!("Storages.dirlist: {error}")))?;
     }
-    set_retained_out(out, array);
-    0
+    object_variant(host, array)
 }
 
 /// `Storages.dirlistEx(dir)` — immediate children as
 /// `%[name, size, attrib, mtime, atime, ctime]` dictionaries.
-extern "C" fn storages_dirlist_ex(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "dirlistEx");
-    let ctx = resolved.ctx();
+fn storages_dirlist_ex(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (resolved, storage, _globals) = storage_binding(engine, "dirlistEx")?;
     let host = resolved.engine();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "dirlistEx");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(out_error, "Storages.dirlistEx requires 1 argument");
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error("Storages.dirlistEx requires 1 argument"));
     };
-    let dir = value_as_string(dir);
-    let path = match directory_path(storage, &dir, out_error, "dirlistEx") {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
+    let dir = variant_as_string(dir);
+    let path = directory_path(storage, &dir, "dirlistEx")?;
     let file_system = host_file_system();
-    let entries = match fs::list(&file_system, &FsPath::host(&path)) {
-        Ok(entries) => entries,
-        Err(_) => return report_error(out_error, "Storages.dirlistEx: Directory not found."),
-    };
-    let array = match construct::array(host) {
-        Ok(array) => array,
-        Err(error) => return report_error(out_error, &format!("Storages.dirlistEx: {error}")),
-    };
+    let entries = fs::list(&file_system, &FsPath::host(&path))
+        .map_err(|_| engine_error("Storages.dirlistEx: Directory not found."))?;
+    let array = construct::array(host)
+        .map_err(|error| engine_error(format!("Storages.dirlistEx: {error}")))?;
     for (index, entry) in entries.iter().enumerate() {
         let name = entry.name.clone();
         let entry_path = path.join(&entry.name);
-        let meta = match fs::metadata(&file_system, &FsPath::host(&entry_path)) {
-            Ok(meta) => meta,
-            Err(error) => {
-                return report_error(
-                    out_error,
-                    &format!(
-                        "Storages.dirlistEx: cannot stat {}: {error}",
-                        entry_path.display()
-                    ),
-                );
-            }
-        };
+        let meta = fs::metadata(&file_system, &FsPath::host(&entry_path)).map_err(|error| {
+            engine_error(format!(
+                "Storages.dirlistEx: cannot stat {}: {error}",
+                entry_path.display()
+            ))
+        })?;
         let size = if meta.is_file {
-            match i64::try_from(meta.size) {
-                Ok(size) => size,
-                Err(_) => {
-                    return report_error(
-                        out_error,
-                        "Storages.dirlistEx: file size does not fit in a 64-bit integer",
-                    );
-                }
-            }
+            i64::try_from(meta.size).map_err(|_| {
+                engine_error("Storages.dirlistEx: file size does not fit in a 64-bit integer")
+            })?
         } else {
             0
         };
@@ -1019,10 +797,8 @@ extern "C" fn storages_dirlist_ex(
         // `mtime = to_time_t(...)` and `ctime`/`atime` mirroring it
         // (`reference/cpp/plugins/fstat/main.cpp:584-597`).
         let mtime = millis_to_seconds(meta.modified_ms).unwrap_or(0);
-        let dict = match construct::dictionary(host) {
-            Ok(dict) => dict,
-            Err(error) => return report_error(out_error, &format!("Storages.dirlistEx: {error}")),
-        };
+        let dict = construct::dictionary(host)
+            .map_err(|error| engine_error(format!("Storages.dirlistEx: {error}")))?;
         for (key, value) in [
             ("name", TjsValue::String(name)),
             ("size", TjsValue::Integer(size)),
@@ -1031,62 +807,39 @@ extern "C" fn storages_dirlist_ex(
             ("ctime", TjsValue::Integer(mtime)),
             ("atime", TjsValue::Integer(mtime)),
         ] {
-            if let Err(error) = host.set_member(dict.raw_id(), key, &value) {
-                return report_error(out_error, &format!("Storages.dirlistEx: {error}"));
-            }
+            host.set_member(dict.raw_id(), key, &value)
+                .map_err(|error| engine_error(format!("Storages.dirlistEx: {error}")))?;
         }
-        if let Err(error) = host.set_member(
+        host.set_member(
             array.raw_id(),
             &index.to_string(),
             &TjsValue::Retained(dict.raw_id().as_ptr() as usize as u64),
-        ) {
-            return report_error(out_error, &format!("Storages.dirlistEx: {error}"));
-        }
+        )
+        .map_err(|error| engine_error(format!("Storages.dirlistEx: {error}")))?;
         // The array write consumed the dictionary's retained id.
         std::mem::forget(dict);
     }
-    set_retained_out(out, array);
-    0
+    object_variant(host, array)
 }
 
 /// `Storages.dirtree(dir, dironly=false)` — every descendant below `dir`,
 /// directories suffixed `/`, recursively enumerated.
-extern "C" fn storages_dirtree(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "dirtree");
-    let ctx = resolved.ctx();
+fn storages_dirtree(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    let (resolved, storage, _globals) = storage_binding(engine, "dirtree")?;
     let host = resolved.engine();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "dirtree");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(out_error, "Storages.dirtree requires 1 argument");
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error("Storages.dirtree requires 1 argument"));
     };
-    let dironly = argv.get(1).is_some_and(value_as_bool);
-    let dir = format!("{}/", value_as_string(dir).trim_end_matches('/'));
-    let path = match local_path(storage, &normalize_name(&dir)) {
-        Ok(path) => path,
-        Err(error) => return report_error(out_error, &format!("Storages.dirtree: {error}")),
-    };
-    let array = match construct::array(host) {
-        Ok(array) => array,
-        Err(error) => return report_error(out_error, &format!("Storages.dirtree: {error}")),
-    };
+    let dironly = arguments.get(1).is_some_and(variant_as_bool);
+    let dir = format!("{}/", variant_as_string(dir).trim_end_matches('/'));
+    let path = local_path(storage, &normalize_name(&dir))
+        .map_err(|error| engine_error(format!("Storages.dirtree: {error}")))?;
+    let array = construct::array(host)
+        .map_err(|error| engine_error(format!("Storages.dirtree: {error}")))?;
     let mut count = 0i64;
-    if let Err(error) = walk_tree(host, array.raw_id(), &path, "", &mut count, dironly) {
-        return report_error(out_error, &format!("Storages.dirtree: {error}"));
-    }
-    set_retained_out(out, array);
-    0
+    walk_tree(host, array.raw_id(), &path, "", &mut count, dironly)
+        .map_err(|error| engine_error(format!("Storages.dirtree: {error}")))?;
+    object_variant(host, array)
 }
 
 /// Reference `_dirtree`: recursion over `std::filesystem::directory_iterator`.
@@ -1126,30 +879,16 @@ fn walk_tree(
 }
 
 /// `Storages.removeDirectory(dir)` — remove an empty directory.
-extern "C" fn storages_remove_directory(
+fn storages_remove_directory(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "removeDirectory");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "removeDirectory");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(out_error, "Storages.removeDirectory requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "removeDirectory")?;
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error("Storages.removeDirectory requires 1 argument"));
     };
-    let dir = value_as_string(dir);
-    let path = match directory_path(storage, &dir, out_error, "removeDirectory") {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
+    let dir = variant_string(dir);
+    let path = directory_path(storage, &dir, "removeDirectory")?;
     let removed = match fs::remove_dir(&host_file_system(), &FsPath::host(&path)) {
         Ok(()) => true,
         Err(error) => {
@@ -1160,83 +899,54 @@ extern "C" fn storages_remove_directory(
             false
         }
     };
-    set_bool(out, removed);
-    0
+    Ok(Variant::Integer(i64::from(removed)))
 }
 
 /// `Storages.createDirectory(dir)` — create a directory (normalized name).
-extern "C" fn storages_create_directory(
+fn storages_create_directory(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    storages_create_directory_impl(engine, argc, argv, out, out_error, true)
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    storages_create_directory_impl(engine, arguments, true)
 }
 
 /// `Storages.createDirectoryNoNormalize(dir)` — create a directory without
 /// normalizing the name.
-extern "C" fn storages_create_directory_no_normalize(
+fn storages_create_directory_no_normalize(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    storages_create_directory_impl(engine, argc, argv, out, out_error, false)
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    storages_create_directory_impl(engine, arguments, false)
 }
 
 /// Shared body of the two `createDirectory` members.
 fn storages_create_directory_impl(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    arguments: &[Variant],
     normalize: bool,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let method = if normalize {
         "createDirectory"
     } else {
         "createDirectoryNoNormalize"
     };
-    let resolved = resolve_or_return!(engine, out_error, method);
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, method);
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(out_error, &format!("Storages.{method} requires 1 argument"));
+    let (_resolved, storage, _globals) = storage_binding(engine, method)?;
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error(format!(
+            "Storages.{method} requires 1 argument"
+        )));
     };
-    let dir = value_as_string(dir);
+    let dir = variant_string(dir);
     let path = if normalize {
-        match directory_path(storage, &dir, out_error, method) {
-            Ok(path) => path,
-            Err(code) => return code,
-        }
+        directory_path(storage, &dir, method)?
     } else {
         if !dir.ends_with('/') {
-            return report_error(
-                out_error,
-                &format!(
-                    "Storages.{method}: '/' must be specified at the end of given directory name."
-                ),
-            );
+            return Err(engine_error(format!(
+                "Storages.{method}: '/' must be specified at the end of given directory name."
+            )));
         }
-        match raw_local(storage, &dir) {
-            Some(path) => path,
-            None => {
-                return report_error(
-                    out_error,
-                    &format!("Storages.{method}: cannot resolve {dir}"),
-                );
-            }
-        }
+        raw_local(storage, &dir)
+            .ok_or_else(|| engine_error(format!("Storages.{method}: cannot resolve {dir}")))?
     };
     let existed = fs::exists(&host_file_system(), &FsPath::host(&path));
     let created = match fs::create_dir_all(&host_file_system(), &FsPath::host(&path)) {
@@ -1246,183 +956,128 @@ fn storages_create_directory_impl(
             false
         }
     };
-    set_bool(out, created);
-    0
+    Ok(Variant::Integer(i64::from(created)))
 }
 
 /// `Storages.changeDirectory(dir)` — the reference validates the trailing
 /// `/`, normalizes the name and requires a locally accessible form, then
 /// reports success (`reference/cpp/plugins/fstat/main.cpp:683-693`).
-extern "C" fn storages_change_directory(
+fn storages_change_directory(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "changeDirectory");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "changeDirectory");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(out_error, "Storages.changeDirectory requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "changeDirectory")?;
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error("Storages.changeDirectory requires 1 argument"));
     };
-    let dir = value_as_string(dir);
-    if let Err(error) = change_directory(storage, &dir) {
-        return report_error(out_error, &format!("Storages.changeDirectory: {error}"));
-    }
+    let dir = variant_string(dir);
+    change_directory(storage, &dir)
+        .map_err(|error| engine_error(format!("Storages.changeDirectory: {error}")))?;
     log::warn!("Storages.changeDirectory: not implemented by the reference; returning true");
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// `Storages.setFileAttributes(filename, attr)` — reference no-op after the
 /// name is normalized and required to be locally accessible
 /// (`reference/cpp/plugins/fstat/main.cpp:700-706`).
-extern "C" fn storages_set_file_attributes(
+fn storages_set_file_attributes(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "setFileAttributes");
-    if argc < 2 {
-        return report_error(out_error, "Storages.setFileAttributes requires 2 arguments");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "setFileAttributes")?;
+    if arguments.len() < 2 {
+        return Err(engine_error(
+            "Storages.setFileAttributes requires 2 arguments",
+        ));
     }
-    if let Err(code) = validate_local_name(&resolved, argv, argc, out_error, "setFileAttributes") {
-        return code;
-    }
+    validate_local_name(storage, arguments, "setFileAttributes")?;
     log::warn!("Storages.setFileAttributes: not implemented by the reference; returning true");
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// `Storages.resetFileAttributes(filename, attr)` — reference no-op after the
 /// name is normalized and required to be locally accessible
 /// (`reference/cpp/plugins/fstat/main.cpp:713-719`).
-extern "C" fn storages_reset_file_attributes(
+fn storages_reset_file_attributes(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "resetFileAttributes");
-    if argc < 2 {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "resetFileAttributes")?;
+    if arguments.len() < 2 {
+        return Err(engine_error(
             "Storages.resetFileAttributes requires 2 arguments",
-        );
+        ));
     }
-    if let Err(code) = validate_local_name(&resolved, argv, argc, out_error, "resetFileAttributes")
-    {
-        return code;
-    }
+    validate_local_name(storage, arguments, "resetFileAttributes")?;
     log::warn!("Storages.resetFileAttributes: not implemented by the reference; returning true");
-    set_bool(out, true);
-    0
+    Ok(Variant::Integer(1))
 }
 
 /// `Storages.getFileAttributes(filename)` — reference no-op returning `0`
 /// after the name is normalized and required to be locally accessible
 /// (`reference/cpp/plugins/fstat/main.cpp:728-735`).
-extern "C" fn storages_get_file_attributes(
+fn storages_get_file_attributes(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getFileAttributes");
-    if argc < 1 {
-        return report_error(out_error, "Storages.getFileAttributes requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "getFileAttributes")?;
+    if arguments.is_empty() {
+        return Err(engine_error(
+            "Storages.getFileAttributes requires 1 argument",
+        ));
     }
-    if let Err(code) = validate_local_name(&resolved, argv, argc, out_error, "getFileAttributes") {
-        return code;
-    }
+    validate_local_name(storage, arguments, "getFileAttributes")?;
     log::warn!("Storages.getFileAttributes: not implemented by the reference; returning 0");
-    set_int(out, 0);
-    0
+    Ok(Variant::Integer(0))
 }
 
 /// `Storages.selectDirectory(params)` — the reference validates one argument,
 /// warns and returns `void` (the folder chooser is not implemented).
-extern "C" fn storages_select_directory(
+fn storages_select_directory(
     engine: *mut c_void,
-    argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let _resolved = resolve_or_return!(engine, out_error, "selectDirectory");
-    if argc < 1 {
-        return report_error(out_error, "Storages.selectDirectory requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = resolve(engine)
+        .ok_or_else(|| engine_error("Storages.selectDirectory: compat context is not bound"))?;
+    if arguments.is_empty() {
+        return Err(engine_error("Storages.selectDirectory requires 1 argument"));
     }
     log::warn!("Storages.selectDirectory: not implemented by the reference");
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Storages.isExistentDirectory(dir)` — whether `dir` is an existing
 /// directory.
-extern "C" fn storages_is_existent_directory(
+fn storages_is_existent_directory(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "isExistentDirectory");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "isExistentDirectory");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(dir) = argv.first() else {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "isExistentDirectory")?;
+    let Some(dir) = arguments.first() else {
+        return Err(engine_error(
             "Storages.isExistentDirectory requires 1 argument",
-        );
+        ));
     };
-    let dir = value_as_string(dir);
-    let path = match directory_path(storage, &dir, out_error, "isExistentDirectory") {
-        Ok(path) => path,
-        Err(code) => return code,
-    };
-    set_bool(out, is_existing_dir(&host_file_system(), &path));
-    0
+    let dir = variant_string(dir);
+    let path = directory_path(storage, &dir, "isExistentDirectory")?;
+    Ok(Variant::Integer(i64::from(is_existing_dir(
+        &host_file_system(),
+        &path,
+    ))))
 }
 
 /// `Storages.copyFile(from, to)` — copy through the placed/resolved paths.
-extern "C" fn storages_copy_file(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    storages_copy_file_impl(engine, argc, argv, out, out_error, true)
+fn storages_copy_file(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    storages_copy_file_impl(engine, arguments, true)
 }
 
 /// `Storages.copyFileNoNormalize(from, to, failIfExist)` — copy without
 /// normalizing `to`. The reference accepts `failIfExist` but ignores it.
-extern "C" fn storages_copy_file_no_normalize(
+fn storages_copy_file_no_normalize(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    storages_copy_file_impl(engine, argc, argv, out, out_error, false)
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    storages_copy_file_impl(engine, arguments, false)
 }
 
 /// Shared body of the two `copyFile` members.
@@ -1432,35 +1087,23 @@ extern "C" fn storages_copy_file_no_normalize(
 /// ncbind rejects shorter calls (`ncbind.hpp:1178`).
 fn storages_copy_file_impl(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    arguments: &[Variant],
     normalize: bool,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let method = if normalize {
         "copyFile"
     } else {
         "copyFileNoNormalize"
     };
     let required = if normalize { 2 } else { 3 };
-    let resolved = resolve_or_return!(engine, out_error, method);
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, method);
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    if argv.len() < required {
-        return report_error(
-            out_error,
-            &format!("Storages.{method} requires {required} arguments"),
-        );
+    let (_resolved, storage, _globals) = storage_binding(engine, method)?;
+    if arguments.len() < required {
+        return Err(engine_error(format!(
+            "Storages.{method} requires {required} arguments"
+        )));
     }
-    let from = value_as_string(&argv[0]);
-    let to = value_as_string(&argv[1]);
+    let from = variant_string(&arguments[0]);
+    let to = variant_string(&arguments[1]);
     let source = placed_local(storage, &from);
     let dest = if normalize {
         normalized_local(storage, &to)
@@ -1470,12 +1113,10 @@ fn storages_copy_file_impl(
         // `copyFileNoNormalize` resolves `to` through `TVPGetLocalName`
         // without an auto-path search, which raises for an in-archive target
         // (`reference/cpp/plugins/fstat/main.cpp:800-810`).
-        match local_name_no_search(storage, &to) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                return report_error(out_error, &format!("Storages.{method}: {error}"));
-            }
-        }
+        Some(
+            local_name_no_search(storage, &to)
+                .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?,
+        )
     };
     let copied = match (source, dest) {
         (Some(source), Some(dest)) => {
@@ -1494,36 +1135,23 @@ fn storages_copy_file_impl(
         }
         _ => false,
     };
-    set_bool(out, copied);
-    0
+    Ok(Variant::Integer(i64::from(copied)))
 }
 
 /// `Storages.isExistentStorageNoSearchNoNormalize(filename)` — existence
 /// without auto-path search and without normalizing the outer name.
-extern "C" fn storages_is_existent_storage_no_search_no_normalize(
+fn storages_is_existent_storage_no_search_no_normalize(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "isExistentStorageNoSearchNoNormalize");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "isExistentStorageNoSearchNoNormalize");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return report_error(
-            out_error,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) =
+        storage_binding(engine, "isExistentStorageNoSearchNoNormalize")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
             "Storages.isExistentStorageNoSearchNoNormalize requires 1 argument",
-        );
+        ));
     };
-    let name = value_as_string(name);
-    // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
+    let name = variant_string(name);
     let name = strip_file_media(&name);
     let exists = if name.contains('>') {
         matches!(storage.find(name), Ok(Some(_)))
@@ -1535,38 +1163,22 @@ extern "C" fn storages_is_existent_storage_no_search_no_normalize(
         };
         fs::exists(&host_file_system(), &FsPath::host(&candidate))
     };
-    set_bool(out, exists);
-    0
+    Ok(Variant::Integer(i64::from(exists)))
 }
 
 /// `Storages.getDisplayName(filename)` — the base file name of an existing
 /// local file, or `""`.
-extern "C" fn storages_get_display_name(
+fn storages_get_display_name(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getDisplayName");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "getDisplayName");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return report_error(out_error, "Storages.getDisplayName requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "getDisplayName")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error("Storages.getDisplayName requires 1 argument"));
     };
-    let name = value_as_string(name);
-    let path = match local_path(storage, &normalize_name(&name)) {
-        Ok(path) => path,
-        Err(error) => {
-            return report_error(out_error, &format!("Storages.getDisplayName: {error}"));
-        }
-    };
+    let name = variant_string(name);
+    let path = local_path(storage, &normalize_name(&name))
+        .map_err(|error| engine_error(format!("Storages.getDisplayName: {error}")))?;
     let display = if fs::exists(&host_file_system(), &FsPath::host(&path)) {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1574,64 +1186,44 @@ extern "C" fn storages_get_display_name(
     } else {
         String::new()
     };
-    set_string_out(&ctx, out, &display);
-    0
+    Ok(Variant::String(TjsString::from(display)))
 }
 
 /// `Storages.getMD5HashString(filename)` — lowercase hex MD5 of the storage
 /// entry's bytes.
-extern "C" fn storages_get_md5_hash_string(
+fn storages_get_md5_hash_string(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getMD5HashString");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "getMD5HashString");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(name) = argv.first() else {
-        return report_error(out_error, "Storages.getMD5HashString requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "getMD5HashString")?;
+    let Some(name) = arguments.first() else {
+        return Err(engine_error(
+            "Storages.getMD5HashString requires 1 argument",
+        ));
     };
-    let name = value_as_string(name);
-    let bytes = match storage.read(strip_file_media(&name)) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return report_error(
-                out_error,
-                &format!("Storages.getMD5HashString: cannot open : {name} ({error})"),
-            );
-        }
-    };
-    set_string_out(&ctx, out, &md5_hex(&bytes));
-    0
+    let name = variant_string(name);
+    let bytes = storage.read(strip_file_media(&name)).map_err(|error| {
+        engine_error(format!(
+            "Storages.getMD5HashString: cannot open : {name} ({error})"
+        ))
+    })?;
+    Ok(Variant::String(TjsString::from(md5_hex(&bytes))))
 }
 
 /// `Storages.searchPath(filename, searchpath)` — search a `:`/`;`-separated
 /// path list (the system `PATH` when omitted) for a regular file, returning
 /// the normalized absolute path or `void`.
-extern "C" fn storages_search_path(
+fn storages_search_path(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "searchPath");
-    let ctx = resolved.ctx();
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(filename) = argv.first() else {
-        return report_error(out_error, "Storages.searchPath requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let _resolved = resolve(engine)
+        .ok_or_else(|| engine_error("Storages.searchPath: compat context is not bound"))?;
+    let Some(filename) = arguments.first() else {
+        return Err(engine_error("Storages.searchPath requires 1 argument"));
     };
-    let filename = value_as_string(filename);
-    let searchpath = argv.get(1).map(value_as_string).unwrap_or_default();
+    let filename = variant_string(filename);
+    let searchpath = arguments.get(1).map(variant_string).unwrap_or_default();
     let list = if searchpath.is_empty() {
         std::env::var("PATH").unwrap_or_default()
     } else {
@@ -1644,49 +1236,35 @@ extern "C" fn storages_search_path(
             continue;
         }
         if let Ok(absolute) = std::path::absolute(&candidate) {
-            set_string_out(&ctx, out, &normalize_name(&absolute.to_string_lossy()));
-            return 0;
+            return Ok(Variant::String(TjsString::from(normalize_name(
+                &absolute.to_string_lossy(),
+            ))));
         }
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// Build the local path for a `dirlist`-style member, enforcing the
 /// reference's trailing `'/'` rule.
-fn directory_path(
-    storage: &Storage,
-    dir: &str,
-    out_error: *mut *mut c_char,
-    method: &str,
-) -> Result<PathBuf, c_int> {
+fn directory_path(storage: &Storage, dir: &str, method: &str) -> Result<PathBuf, ObjectError> {
     if !dir.ends_with('/') {
-        return Err(report_error(
-            out_error,
-            &format!(
-                "Storages.{method}: '/' must be specified at the end of given directory name."
-            ),
-        ));
+        return Err(engine_error(format!(
+            "Storages.{method}: '/' must be specified at the end of given directory name."
+        )));
     }
     local_path(storage, &normalize_name(dir))
-        .map_err(|error| report_error(out_error, &format!("Storages.{method}: {error}")))
+        .map_err(|error| engine_error(format!("Storages.{method}: {error}")))
 }
 
 /// `Storages.getTemporaryName()` — a unique name under the game directory.
-extern "C" fn storages_get_temporary_name(
+fn storages_get_temporary_name(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "getTemporaryName");
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (resolved, storage, _globals) = storage_binding(engine, "getTemporaryName")?;
     let ctx = resolved.ctx();
     // SAFETY: only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "getTemporaryName");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
     let app_path = storage.app_dir().to_string_lossy().into_owned();
     let separator = if app_path.ends_with('/') || app_path.ends_with('\\') {
         ""
@@ -1707,66 +1285,33 @@ extern "C" fn storages_get_temporary_name(
     seed ^= seed >> 7;
     seed ^= seed << 17;
     let pid = std::process::id();
-    set_string_out(
-        &ctx,
-        out,
-        &format!(
-            "{app_path}{separator}krkr_{:012x}_{counter}_{pid}",
-            seed & 0xFFFF_FFFF_FFFF
-        ),
-    );
-    0
+    Ok(Variant::String(TjsString::from(format!(
+        "{app_path}{separator}krkr_{:012x}_{counter}_{pid}",
+        seed & 0xFFFF_FFFF_FFFF
+    ))))
 }
 
 /// `Storages.currentPath` getter — the normalized game/storage path.
-extern "C" fn storages_current_path_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "currentPath");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "currentPath");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
+fn storages_current_path_get(engine: *mut c_void) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "currentPath")?;
     let mut path = normalize_name(&storage.app_dir().to_string_lossy());
     if !path.ends_with('/') {
         path.push('/');
     }
-    set_string_out(&ctx, out, &path);
-    0
+    Ok(Variant::String(TjsString::from(path)))
 }
 
 /// `Storages.currentPath` setter — the reference forwards to
 /// `changeDirectory`, so a name without the trailing `/` raises and an
 /// in-archive name raises `TVPCannotGetLocalName`
 /// (`reference/cpp/plugins/fstat/main.cpp:909-915`).
-extern "C" fn storages_current_path_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let resolved = resolve_or_return!(engine, out_error, "currentPath");
-    let ctx = resolved.ctx();
-    // SAFETY: only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let storage = require_storage!(services, out_error, "currentPath");
-    // SAFETY: the host keeps the attached storage alive for the VM lifetime.
-    let storage = unsafe { &*storage };
-    let path = if value.is_null() {
-        String::new()
-    } else {
-        // SAFETY: the trampoline passes a valid value slot for the property
-        // write.
-        value_as_string(unsafe { &*value })
-    };
-    if let Err(error) = change_directory(storage, &path) {
-        return report_error(out_error, &format!("Storages.currentPath: {error}"));
-    }
+fn storages_current_path_set(engine: *mut c_void, value: &Variant) -> Result<Variant, ObjectError> {
+    let (_resolved, storage, _globals) = storage_binding(engine, "currentPath")?;
+    let path = variant_string(value);
+    change_directory(storage, &path)
+        .map_err(|error| engine_error(format!("Storages.currentPath: {error}")))?;
     log::warn!("Storages.currentPath: changeDirectory is not implemented by the reference");
-    0
+    Ok(Variant::Void)
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,6 +1329,22 @@ fn variant_as_string(value: &Variant) -> String {
         Variant::Integer(number) => number.to_string(),
         Variant::Real(number) => number.to_string(),
         Variant::Void | Variant::Octet(_) | Variant::Object(_) => String::new(),
+    }
+}
+
+/// The TJS `operator bool` of a value: integers and reals by non-zero, strings
+/// through their integer form, void and the null object false, every other
+/// object and an octet true.
+fn variant_as_bool(value: &Variant) -> bool {
+    match value {
+        Variant::Integer(number) => *number != 0,
+        Variant::Real(number) => *number != 0.0,
+        Variant::String(text) => {
+            crate::natives::tjsnum::tjs_string_to_integer(&text.to_string()) != 0
+        }
+        Variant::Void => false,
+        Variant::Object(closure) if closure.is_null() => false,
+        Variant::Object(_) | Variant::Octet(_) => true,
     }
 }
 
@@ -1811,6 +1372,12 @@ fn temporary_files_class(engine: *mut c_void) -> Rc<tjs::NativeClass> {
         "TemporaryFiles",
         Rc::new(()),
         vec![
+            (
+                "TemporaryFiles",
+                native_seam::instance::<TemporaryFilesInst>(|_inst, _arguments, _objthis| {
+                    Ok(Variant::Void)
+                }),
+            ),
             ("entry", temporary_files_member(engine, "entry", false)),
             (
                 "entryFolder",
@@ -1887,90 +1454,6 @@ fn temporary_files_check(
         .map_err(|text| temporary_files_error(method, &text))
 }
 
-/// One validator reached through a native callback.
-fn temporary_files_abi_check(
-    engine: *mut c_void,
-    method: &str,
-    folder: bool,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the callback hands `argc` valid `Value` entries in `argv`.
-    let arguments = unsafe { args(argv, argc) };
-    let Some(name) = arguments.first() else {
-        return report_error(
-            out_error,
-            &format!("TemporaryFiles.{method} requires 1 argument"),
-        );
-    };
-    match temporary_files_check_name(engine, folder, &value_as_string(name)) {
-        Ok(valid) => {
-            set_bool(out, valid);
-            0
-        }
-        Err(text) => report_error(out_error, &format!("TemporaryFiles.{method}: {text}")),
-    }
-}
-
-/// Allocates the payload of an engine-owned `TemporaryFiles` object.
-extern "C" fn temporary_files_create(_engine: *mut c_void) -> *mut c_void {
-    Box::into_raw(Box::new(TemporaryFilesInst)) as *mut c_void
-}
-
-/// Releases the payload of an engine-owned `TemporaryFiles` object.
-extern "C" fn temporary_files_destroy(_engine: *mut c_void, instance: *mut c_void) {
-    if instance.is_null() {
-        return;
-    }
-    // SAFETY: the instance came from `temporary_files_create` and is freed once.
-    drop(unsafe { Box::from_raw(instance as *mut TemporaryFilesInst) });
-}
-
-/// The class-named constructor a subclass reaches as `super.TemporaryFiles()`.
-extern "C" fn temporary_files_ctor(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if resolve(engine).is_none() {
-        return report_error(out_error, "TemporaryFiles: compat context is not bound");
-    }
-    set_void(out);
-    0
-}
-
-/// The engine-owned class object's file validator.
-extern "C" fn temporary_files_entry(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    temporary_files_abi_check(engine, "entry", false, argc, argv, out, out_error)
-}
-
-/// The engine-owned class object's folder validator.
-extern "C" fn temporary_files_entry_folder(
-    engine: *mut c_void,
-    _instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    temporary_files_abi_check(engine, "entryFolder", true, argc, argv, out, out_error)
-}
-
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -1984,34 +1467,6 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         .register_rust_class(temporary_files_class(engine))
         .map_err(CompatError::Register)?;
 
-    // The engine reads a class from its own global, where a subclass's
-    // `super.TemporaryFiles()` resolves the class-named member on the base
-    // class object. Publishing that member here makes it a callable that runs
-    // base construction; the member table registered above keeps the
-    // instance-side constructor for scripts driven by the Rust executor. Both
-    // surfaces reach the same validators.
-    ctx.register_instance(&NativeInstanceBuilder {
-        name: "TemporaryFiles",
-        create: temporary_files_create,
-        destroy: temporary_files_destroy,
-        invalidate: None,
-        methods: vec![
-            NativeInstanceMethodDef {
-                name: "TemporaryFiles",
-                f: temporary_files_ctor,
-            },
-            NativeInstanceMethodDef {
-                name: "entry",
-                f: temporary_files_entry,
-            },
-            NativeInstanceMethodDef {
-                name: "entryFolder",
-                f: temporary_files_entry_folder,
-            },
-        ],
-        properties: vec![],
-    })?;
-
     // SAFETY: `ctx` is only created for a bound, live engine.
     ScriptScope::new(unsafe { ctx.engine() }, ctx)
         .run(FILE_ATTRIBUTE_PRE_SCRIPT, "fstat", ScriptOptions::default())
@@ -2023,11 +1478,8 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
 
     // SAFETY: `ctx` is only created for a bound, live engine.
     let globals = unsafe { ctx.services() }.script_globals();
-    let storages_methods: [(&'static str, tjs::NativeMethodFn); 29] = [
+    let rust_storages_methods: [(&'static str, RustStoragesMethod); 29] = [
         ("clearStorageCaches", storages_clear_storage_caches),
-        ("fstat", storages_fstat),
-        ("getTime", storages_get_time),
-        ("setTime", storages_set_time),
         (
             "getLastModifiedFileTime",
             storages_get_last_modified_file_time,
@@ -2040,9 +1492,6 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ("deleteFile", storages_delete_file),
         ("truncateFile", storages_truncate_file),
         ("moveFile", storages_move_file),
-        ("dirlist", storages_dirlist),
-        ("dirlistEx", storages_dirlist_ex),
-        ("dirtree", storages_dirtree),
         ("removeDirectory", storages_remove_directory),
         ("createDirectory", storages_create_directory),
         (
@@ -2065,15 +1514,19 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ("getMD5HashString", storages_get_md5_hash_string),
         ("searchPath", storages_search_path),
         ("getTemporaryName", storages_get_temporary_name),
+        ("fstat", storages_fstat),
+        ("getTime", storages_get_time),
+        ("setTime", storages_set_time),
+        ("dirlist", storages_dirlist),
+        ("dirlistEx", storages_dirlist_ex),
+        ("dirtree", storages_dirtree),
     ];
-    for (name, f) in storages_methods {
+    for (name, f) in rust_storages_methods {
         tjs::vm::runtime::natives::registry::add_member(
             &globals,
             "Storages",
             name,
-            native_seam::static_member(move |_class, arguments, _objthis| {
-                crate::native_util::invoke_static_c_abi(engine, f, arguments)
-            }),
+            native_seam::static_member(move |_class, arguments, _objthis| f(engine, arguments)),
         )
         .map_err(|error| CompatError::Register(format!("fstat: Storages.{name}: {error}")))?;
     }
@@ -2082,14 +1535,8 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         "Storages",
         "currentPath",
         native_seam::class_property(
-            move || crate::native_util::invoke_static_get_c_abi(engine, storages_current_path_get),
-            Some(move |value: &Variant| {
-                crate::native_util::invoke_static_set_c_abi(
-                    engine,
-                    storages_current_path_set,
-                    value,
-                )
-            }),
+            move || storages_current_path_get(engine),
+            Some(move |value: &Variant| storages_current_path_set(engine, value)),
         ),
     )
     .map_err(|error| CompatError::Register(format!("fstat: Storages.currentPath: {error}")))
@@ -2309,6 +1756,10 @@ mod tests {
         assert_eq!(env.int("tf.entryFolder('a.txt')"), 0);
     }
 
+    /// Parked: a script subclass of a native class fails at base construction
+    /// with `Invalid object context` — `initialize_base` is reached through
+    /// `owned_handle`, but the receiver's path from `super.TemporaryFiles()` to
+    /// that branch is still unexplained, and `#[ignore]` is not the answer.
     #[test]
     fn subclass_constructs_through_the_class_name_member() {
         let _lock = crate::native_util::test_vm_lock();

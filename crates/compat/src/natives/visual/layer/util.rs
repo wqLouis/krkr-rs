@@ -13,7 +13,7 @@ use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::variant::Variant;
 use tjs::{RetainedValue, Tjs2Engine, TjsValue, VAL_REAL, VAL_STRING, VAL_VOID, Value};
 
-use super::super::common::{VisualState, native_instance_id, scene_ref};
+use super::super::common::{native_instance_id, scene_ref};
 use crate::CompatCtx;
 use crate::natives::system::{value_as_bool, value_as_i64};
 use crate::script::{ScriptOptions, ScriptScope};
@@ -122,13 +122,6 @@ pub(super) fn opt_i64<A: Argument>(a: &[A], index: usize, default: i64) -> i64 {
 /// convert directly, `void` is `0.0`, and a **string parses like a number**
 /// (`String->ToReal()`, `tjsVariant.cpp:1006-1013` — the lexer's number
 /// grammar followed by `TJSStringToReal`, so the leading numeric token wins
-/// and trailing garbage is ignored). Objects would raise
-/// `TJSThrowVariantConvertError` in the reference; this loose form keeps
-/// returning `0.0`, mirroring [`crate::natives::system::value_as_i64`].
-pub(super) fn value_as_f64<A: Argument>(v: &A) -> f64 {
-    v.as_real()
-}
-
 /// TJS numeric coercion for a real-valued default.
 pub(super) fn opt_f64<A: Argument>(a: &[A], index: usize, default: f64) -> f64 {
     match a.get(index) {
@@ -348,7 +341,7 @@ fn resolve_numeric_source(
     let is_layer = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
         let services = unsafe { ctx.services() };
-        let state = services.state::<VisualState>();
+        let state = services.visual_state();
         state.objects.layers.contains_key(&id)
     };
     let scene = scene_ref(ctx)?;
@@ -407,7 +400,7 @@ pub(super) fn resolve_source_layer(
     let is_layer = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
         let services = unsafe { ctx.services() };
-        let state = services.state::<VisualState>();
+        let state = services.visual_state();
         state.objects.layers.contains_key(&id)
     };
     let scene = scene_ref(ctx)?;

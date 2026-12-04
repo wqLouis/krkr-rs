@@ -20,6 +20,7 @@ use super::appearance::{
     strict_real,
 };
 use super::draw::Mat;
+use crate::native_util::payload_cell;
 use crate::{CompatCtx, CompatError};
 
 /// `MatrixOrderPrepend` (`reference/cpp/plugins/layerex_draw/blend2d/
@@ -150,14 +151,6 @@ fn instance_for(class: &NativeClass, object: &dyn Dispatch) -> Option<Rc<dyn Nat
     class.instance_for_lookup(Some(receiver.as_ref()))
 }
 
-/// The payload cell behind an instance of this class.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<MatrixInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<MatrixInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
 /// A numeric member of a plain matrix dictionary.
 fn number(object: &dyn Dispatch, name: &str, what: &str) -> Result<f64, ObjectError> {
     match member(object, name) {
@@ -180,7 +173,7 @@ fn read_matrix_arg(
         return Ok(None);
     };
     if let Some(instance) = instance_for(class, object.as_ref()) {
-        let cell = payload_cell(instance.as_ref())?;
+        let cell = payload_cell::<MatrixInst>(instance.as_ref())?;
         return Ok(Some(cell.borrow().core));
     }
     if array_count(object.as_ref()).is_some_and(|count| count >= 6) {
@@ -510,7 +503,7 @@ fn matrix_class() -> Rc<NativeClass> {
         let native: Rc<dyn NativeObject> = instance.clone();
         class.index_for(receiver.as_ref(), &native);
         class.install_named_constructor(receiver, |arguments, instance| {
-            let cell = payload_cell(instance.as_ref())?;
+            let cell = payload_cell::<MatrixInst>(instance.as_ref())?;
             *cell.borrow_mut() = make_payload(arguments)?;
             Ok(Variant::Void)
         })?;

@@ -24,10 +24,10 @@ The checker exits non-zero when a missing member is **not** listed in `scripts/a
 | --- | ---: |
 | tracked classes | 25 |
 | reference members | 660 |
-| matched | 655 |
-| **missing** | **5** |
-| extra (Rust only) | 189 |
-| coverage | **99.2%** |
+| matched | 660 |
+| **missing** | **0** |
+| extra (Rust only) | 246 |
+| coverage | **100.0%** |
 
 ## Reference registration mechanisms
 
@@ -60,17 +60,17 @@ _None._
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Layer` | 149 | 220 | 149 | 0 | 71 | 100.0% |
 | `Bitmap` | 19 | 20 | 19 | 0 | 1 | 100.0% |
-| `Window` | 91 | 137 | 89 | 2 | 48 | 97.8% |
+| `Window` | 91 | 139 | 91 | 0 | 48 | 100.0% |
 | `Font` | 21 | 22 | 21 | 0 | 1 | 100.0% |
 | `Timer` | 5 | 6 | 5 | 0 | 1 | 100.0% |
-| `System` | 49 | 53 | 49 | 0 | 4 | 100.0% |
+| `System` | 49 | 67 | 49 | 0 | 18 | 100.0% |
 | `Debug` | 12 | 12 | 12 | 0 | 0 | 100.0% |
 | `Plugins` | 3 | 3 | 3 | 0 | 0 | 100.0% |
 | `VideoOverlay` | 69 | 70 | 69 | 0 | 1 | 100.0% |
 | `AsyncTrigger` | 5 | 6 | 5 | 0 | 1 | 100.0% |
 | `MenuItem` | 21 | 37 | 21 | 0 | 16 | 100.0% |
-| `Storages` | 13 | 14 | 13 | 0 | 1 | 100.0% |
-| `Scripts` | 10 | 22 | 10 | 0 | 12 | 100.0% |
+| `Storages` | 13 | 45 | 13 | 0 | 32 | 100.0% |
+| `Scripts` | 10 | 34 | 10 | 0 | 24 | 100.0% |
 | `KAGParser` | 24 | 27 | 24 | 0 | 3 | 100.0% |
 | `WaveSoundBuffer` | 33 | 40 | 33 | 0 | 7 | 100.0% |
 | `Pad` | 24 | 26 | 24 | 0 | 2 | 100.0% |
@@ -80,24 +80,13 @@ _None._
 | `BitmapLayerTreeOwner` | 36 | 37 | 36 | 0 | 1 | 100.0% |
 | `CDDASoundBuffer` | 14 | 16 | 14 | 0 | 2 | 100.0% |
 | `MIDISoundBuffer` | 15 | 16 | 15 | 0 | 1 | 100.0% |
-| `BasicDrawDevice` | 4 | 9 | 3 | 1 | 6 | 75.0% |
-| `PassThroughDrawDevice` | 5 | 9 | 3 | 2 | 6 | 60.0% |
+| `BasicDrawDevice` | 4 | 10 | 4 | 0 | 6 | 100.0% |
+| `PassThroughDrawDevice` | 5 | 11 | 5 | 0 | 6 | 100.0% |
 | `PhaseVocoder` | 5 | 7 | 5 | 0 | 2 | 100.0% |
 
 ## Missing members by class
 
-### `Window` — 2 missing
-
-`BasicDrawDevice`, `PassThroughDrawDevice`
-
-### `BasicDrawDevice` — 1 missing
-
-`recreate`
-
-### `PassThroughDrawDevice` — 2 missing
-
-`lockTouchSize`, `recreate`
-
+_None for tracked classes._
 ## Extra members by class
 
 Rust registrations with no reference counterpart; usually intentional engine internals.
@@ -122,9 +111,9 @@ Rust registrations with no reference counterpart; usually intentional engine int
 
 `finalize`
 
-### `System` — 4 extra
+### `System` — 18 extra
 
-`addFont`, `exceptionHandler`, `onActivate`, `onDeactivate`
+`addFont`, `breathe`, `exceptionHandler`, `expandEnvString`, `getAboutString`, `getCPUType`, `getCursorPos`, `getDisplayMonitors`, `getDoubleClickTime`, `getMonitorInfo`, `getSystemMetrics`, `isBreathing`, `onActivate`, `onDeactivate`, `readEnvValue`, `setApplicationIcon`, `setCursorPos`, `setIconicPreview`
 
 ### `VideoOverlay` — 1 extra
 
@@ -138,13 +127,13 @@ Rust registrations with no reference counterpart; usually intentional engine int
 
 `biClose`, `biCloseDisabled`, `biMinimize`, `biMinimizeDisabled`, `biPopupClose`, `biPopupMaximize`, `biPopupMinimize`, `biPopupRestore`, `biRestore`, `biSystem`, `bmpChecked`, `bmpItem`, `bmpUnchecked`, `finalize`, `popupEx`, `rightJustify`
 
-### `Storages` — 1 extra
+### `Storages` — 32 extra
 
-`currentPath`
+`changeDirectory`, `clearStorageCaches`, `copyFile`, `copyFileNoNormalize`, `createDirectory`, `createDirectoryNoNormalize`, `currentPath`, `deleteFile`, `dirlist`, `dirlistEx`, `dirtree`, `exportFile`, `fstat`, `getDisplayName`, `getFileAttributes`, `getLastModifiedFileTime`, `getMD5HashString`, `getTemporaryName`, `getTime`, `isExistentDirectory`, `isExistentStorageNoSearchNoNormalize`, `moveFile`, `removeDirectory`, `resetFileAttributes`, `searchPath`, `selectDirectory`, `setFileAttributes`, `setLastModifiedFileTime`, `setTime`, `setXP3ArchiveContentFilter`, `setXP3ArchiveExtractionFilter`, `truncateFile`
 
-### `Scripts` — 12 extra
+### `Scripts` — 24 extra
 
-`evalJSON`, `evalJSONStorage`, `foreach`, `pfHiddenMember`, `pfIgnoreProp`, `pfMemberEnsure`, `pfMemberMustExist`, `pfStaticMember`, `saveJSON`, `setEvalErrorLog`, `toJSONString`, `toStructString`
+`clone`, `equalStruct`, `equalStructNumericLoose`, `evalJSON`, `evalJSONStorage`, `foreach`, `getMD5HashString`, `getObjectContext`, `getObjectCount`, `getObjectKeys`, `isNullContext`, `pfHiddenMember`, `pfIgnoreProp`, `pfMemberEnsure`, `pfMemberMustExist`, `pfStaticMember`, `propGet`, `propSet`, `rehash`, `safeEvalStorage`, `saveJSON`, `setEvalErrorLog`, `toJSONString`, `toStructString`
 
 ### `KAGParser` — 3 extra
 

@@ -43,11 +43,11 @@ use std::rc::Rc;
 use crate::engine_api::Scene;
 use tjs::vm::runtime::bridge::CHandle;
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, RetainedValue, Tjs2Engine};
 
 use crate::binding;
+pub(super) use crate::native_util::engine_error;
 use crate::natives::system::resolve;
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError};
@@ -181,11 +181,6 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
 // ---------------------------------------------------------------------------
 // Member marshalling shared by the member sets
 // ---------------------------------------------------------------------------
-
-/// The failure a member reports, with the text a script sees.
-pub(super) fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
 
 /// TJS `AsReal`: numbers pass through, text is read with the number grammar,
 /// the other kinds are zero.

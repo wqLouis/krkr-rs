@@ -43,7 +43,9 @@
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use crate::engine_api::layer_ops::{self, GammaAdjust, RectI};
+use crate::engine_api::layer_ops::{
+    self, GammaAdjust, RectI, extract_region, restore_region_alpha,
+};
 use crate::engine_api::{BitmapState, DestAlpha, Scene, raster};
 use api::geometry::PixelRegion;
 use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
@@ -52,7 +54,8 @@ use tjs::vm::runtime::object::{Dispatch, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
-use crate::natives::system::{EngineBinding, actual_color_bytes, resolve, tjs_string_to_integer};
+use crate::native_util::{engine_error, variant_bool, variant_string};
+use crate::natives::system::{EngineBinding, actual_color_bytes, resolve};
 use crate::natives::visual::common::seam_dispatch_id;
 use crate::natives::visual::swap_red_blue;
 use crate::resource::{TextDrawParams, draw_text_into_bitmap, resource_state};
@@ -101,30 +104,6 @@ fn scene_mut<'a>(ctx: &CompatCtx) -> Result<&'a mut Scene, String> {
         .ok_or_else(|| "ImageFunction: no scene attached".to_string())?;
     // SAFETY: see above.
     Ok(unsafe { &mut *ptr })
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) if closure.is_null() => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
 }
 
 fn run(
@@ -568,41 +547,6 @@ fn flip_ud_region(bitmap: &mut BitmapState, rect: RectI) -> Result<(), String> {
     // rectangle and not the whole image.
     bitmap.mark_dirty_rect(region_of(r));
     Ok(())
-}
-
-/// Copy `rect` out of `src` into a new standalone bitmap (the scratch the
-/// rect-limited box blur runs on).
-fn extract_region(src: &BitmapState, rect: RectI) -> BitmapState {
-    let width = (rect.2 - rect.0) as u32;
-    let height = (rect.3 - rect.1) as u32;
-    let mut out = BitmapState::new(
-        width,
-        height,
-        vec![0u8; width as usize * height as usize * 4],
-    );
-    let src_width = src.width as usize;
-    let dst_width = width as usize;
-    for y in rect.1..rect.3 {
-        for x in rect.0..rect.2 {
-            let si = (y as usize * src_width + x as usize) * 4;
-            let di = ((y - rect.1) as usize * dst_width + (x - rect.0) as usize) * 4;
-            out.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
-        }
-    }
-    out
-}
-
-/// Restore the alpha plane of `dst` (an extracted region) from `src`.
-fn restore_region_alpha(src: &BitmapState, dst: &mut BitmapState, rect: RectI) {
-    let src_width = src.width as usize;
-    let dst_width = dst.width as usize;
-    for y in rect.1..rect.3 {
-        for x in rect.0..rect.2 {
-            let si = (y as usize * src_width + x as usize) * 4 + 3;
-            let di = ((y - rect.1) as usize * dst_width + (x - rect.0) as usize) * 4 + 3;
-            dst.rgba[di] = src.rgba[si];
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

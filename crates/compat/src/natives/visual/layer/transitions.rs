@@ -18,7 +18,7 @@
 //! at the destination's owner (`LayerIntf.cpp:8000-8015`).
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::time::Instant;
 
 use crate::engine_api::Scene;
@@ -27,16 +27,16 @@ use crate::engine_api::{
 };
 use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::variant::Variant;
-use tjs::{DetachedValue, TjsValue, Value};
+use tjs::{DetachedValue, TjsValue};
 
 use super::super::bitmap::{COLOR_KEY_NONE, load_cached_storage_image};
 use super::super::common::{ObjectKind, duplicate_object, scene_mut, scene_ref};
 use super::{
-    LayerExtras, LayerInst, LayerTransition, bound, engine_error, layer_id, object_argument_id,
-    option_object, variant_text, variant_truthy,
+    LayerInst, LayerTransition, bound, engine_error, layer_id, object_argument_id, option_object,
+    variant_text, variant_truthy,
 };
 use crate::collections::Map;
-use crate::native_util::{report_error, services, set_void};
+use crate::native_util::services;
 use crate::natives::system::{frame_clock_ms, tjs_string_to_real};
 use crate::natives::tjsnum::tjs_string_to_integer;
 
@@ -44,7 +44,7 @@ use crate::natives::tjsnum::tjs_string_to_integer;
 /// the script-driven update mode, the retained tick callback and what the
 /// transition has already reported.
 #[derive(Default)]
-struct TransitionRuntimeState {
+pub(crate) struct TransitionRuntimeState {
     entries: Map<u32, TransitionRuntime>,
 }
 
@@ -117,7 +117,7 @@ pub(super) fn begin_transition(
         // `StartTransition` rejects a second transition on the same layer up
         // front, then the mutual-source cycle.
         {
-            let extras = services(&ctx).state::<LayerExtras>();
+            let extras = services(&ctx).layer_extras();
             if extras.transitions.contains_key(&id) {
                 return Err(
                     "Layer.beginTransition: a transition is already running on this layer \
@@ -198,7 +198,7 @@ pub(super) fn begin_transition(
             scene.inc_cache_enabled_count(source);
         }
         // SAFETY: the caller resolved `ctx` from the installed binding.
-        let mut extras = unsafe { ctx.services() }.state::<LayerExtras>();
+        let mut extras = unsafe { ctx.services() }.layer_extras();
         extras.transitions.insert(
             id,
             LayerTransition {
@@ -208,7 +208,7 @@ pub(super) fn begin_transition(
             },
         );
         // SAFETY: see above.
-        let mut runtime = unsafe { ctx.services() }.state::<TransitionRuntimeState>();
+        let mut runtime = unsafe { ctx.services() }.transition_runtime();
         runtime.entries.insert(
             id,
             TransitionRuntime {
@@ -233,33 +233,23 @@ pub(super) fn begin_transition(
 /// this forwards to [`end_transition`], which does both. The event is
 /// gated by the source being alive (`transsrcalive`, `:7997-8004`), so a
 /// transition whose source was invalidated completes silently.
-pub(super) extern "C" fn layer_stop_transition(
+pub(super) fn layer_stop_transition(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_stop_transition`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(crate::native_util::engine_error(
             "Layer.stopTransition: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.stopTransition: compat context is not bound",
-        );
-    };
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.stopTransition: compat context is not bound")
+    })?;
     let source = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
         unsafe { ctx.services() }
-            .state::<LayerExtras>()
+            .layer_extras()
             .transitions
             .get(&id)
             .map(|entry| entry.source)
@@ -277,8 +267,7 @@ pub(super) extern "C" fn layer_stop_transition(
         // silent no-op.
         None => log::debug!("Layer.stopTransition: layer {id} had no active transition"),
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// A layer's main-image size in pixels, or `None` when it has no image.
@@ -956,7 +945,7 @@ fn advance(ctx: &crate::CompatCtx, drawn_layers: Option<&[u32]>) -> Result<(), S
         // SAFETY: the caller resolved `ctx` from the installed binding.
         let services = unsafe { ctx.services() };
         services
-            .state::<LayerExtras>()
+            .layer_extras()
             .transitions
             .iter()
             .map(|(&id, entry)| (id, entry.source, entry.with_children))
@@ -977,7 +966,7 @@ fn advance(ctx: &crate::CompatCtx, drawn_layers: Option<&[u32]>) -> Result<(), S
         let (self_update, callback) = {
             // SAFETY: see above.
             let services = unsafe { ctx.services() };
-            let runtime = services.state::<TransitionRuntimeState>();
+            let runtime = services.transition_runtime();
             let Some(entry) = runtime.entries.get(&id) else {
                 return Err(format!(
                     "Layer.beginTransition: transition {id} has no runtime state"
@@ -1031,7 +1020,7 @@ fn advance(ctx: &crate::CompatCtx, drawn_layers: Option<&[u32]>) -> Result<(), S
         let done = {
             // SAFETY: see above.
             let services = unsafe { ctx.services() };
-            let mut extras = services.state::<LayerExtras>();
+            let mut extras = services.layer_extras();
             let Some(entry) = extras.transitions.get_mut(&id) else {
                 continue;
             };
@@ -1080,12 +1069,12 @@ fn advance(ctx: &crate::CompatCtx, drawn_layers: Option<&[u32]>) -> Result<(), S
 fn end_transition(ctx: &crate::CompatCtx, dest: u32, source: u32, event: bool) {
     // SAFETY: the caller resolved `ctx` from the installed binding.
     unsafe { ctx.services() }
-        .state::<TransitionRuntimeState>()
+        .transition_runtime()
         .entries
         .remove(&dest);
     // SAFETY: see above.
     let removed = unsafe { ctx.services() }
-        .state::<LayerExtras>()
+        .layer_extras()
         .transitions
         .remove(&dest);
     let Some(entry) = removed else {
@@ -1530,7 +1519,7 @@ fn composite_transition(
 /// record per transition, not one per frame.
 fn report_cross_fade(ctx: &crate::CompatCtx, id: u32, trans: &Trans, reason: &TransError) {
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut runtime = unsafe { ctx.services() }.state::<TransitionRuntimeState>();
+    let mut runtime = unsafe { ctx.services() }.transition_runtime();
     let Some(entry) = runtime.entries.get_mut(&id) else {
         return;
     };
@@ -1550,7 +1539,7 @@ fn report_cross_fade(ctx: &crate::CompatCtx, id: u32, trans: &Trans, reason: &Tr
 /// is made once per transition.
 fn report_skipped_frame(ctx: &crate::CompatCtx, id: u32, trans: &Trans, reason: &str) {
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut runtime = unsafe { ctx.services() }.state::<TransitionRuntimeState>();
+    let mut runtime = unsafe { ctx.services() }.transition_runtime();
     let Some(entry) = runtime.entries.get_mut(&id) else {
         return;
     };

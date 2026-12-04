@@ -67,6 +67,7 @@ use crate::natives::tjsnum::tjs_string_to_integer;
 use crate::{CompatCtx, CompatError};
 
 use super::system::resolve;
+use crate::native_util::{class_only, engine_error};
 
 // ---------------------------------------------------------------------------
 // Mouse button indices (reference `enum tTVPMouseButton`, tvpinputdefs.h)
@@ -824,16 +825,6 @@ fn button_index(v: &Variant) -> Option<usize> {
     } else {
         None
     }
-}
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The loose integer coercion the input members have always applied.

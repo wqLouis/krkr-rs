@@ -29,7 +29,7 @@ use crate::engine_api::{
     blur_coverage, blurred_text_coverage, compose_text_into, rasterize_text_coverage,
 };
 use api::media::{DecodedImage, ImageInfo};
-use tjs::{Tjs2Engine, TjsValue, Value};
+use tjs::vm::runtime::variant::Variant;
 
 use crate::CompatCtx;
 use crate::storage::strip_file_media;
@@ -130,7 +130,7 @@ pub(crate) fn text_service<'a>(ctx: &CompatCtx) -> Result<&'a mut TextEngine, St
 /// Borrow the per-engine [`ResourceResolver`].
 pub(crate) fn resource_state(ctx: &CompatCtx) -> std::cell::RefMut<'_, ResourceResolver> {
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    unsafe { ctx.services() }.state::<ResourceResolver>()
+    unsafe { ctx.services() }.resource_resolver()
 }
 
 /// Waits for the write of `name` that is still in flight.
@@ -615,16 +615,20 @@ pub(crate) fn is_font_file_name(face: &str) -> bool {
     )
 }
 
-/// Extract the text a `drawGlyph` glyph argument carries: a string, or an
-/// object's `text`/`char`/`character` member.
-pub(crate) fn glyph_text(host: &Tjs2Engine, value: &Value) -> Option<String> {
-    match value.ty {
-        tjs::VAL_STRING => Some(crate::native_util::value_as_string(value)),
-        tjs::VAL_OBJECT if !value.object_handle().is_null() => {
-            let object = host.retain_object_arg(value).ok()?;
+/// Extract glyph text from a `Variant` argument (string or object with
+/// `text`/`char`/`character`).
+pub(crate) fn glyph_text_variant(value: &Variant) -> Option<String> {
+    match value {
+        Variant::String(text) => Some(text.to_string()),
+        Variant::Object(closure) => {
+            let object = closure.object()?;
             for name in ["text", "char", "character"] {
-                if let Ok(TjsValue::String(text)) = host.member(object.raw_id(), name) {
-                    return Some(text);
+                if let Ok(Variant::String(text)) = object.prop_get(
+                    &tjs::vm::runtime::string::TjsString::from(name),
+                    tjs::vm::runtime::object::MemberFlags::IGNORE_PROPERTY,
+                    Some(object.as_ref()),
+                ) {
+                    return Some(text.to_string());
                 }
             }
             None

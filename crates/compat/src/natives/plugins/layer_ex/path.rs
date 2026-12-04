@@ -13,7 +13,6 @@
 //! is flattened to a polyline as it is added, using the L2
 //! `engine_api::raster` flattening primitives, so `Layer.drawPath` can fill
 //! and stroke it with the existing CPU rasterizer.
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::engine_api::raster::{flatten_arc, flatten_cubic};
@@ -22,6 +21,7 @@ use tjs::vm::runtime::object::{Dispatch, ObjectError};
 use tjs::vm::runtime::variant::{Closure, Variant};
 
 use super::appearance::{engine_error, points_like, rects_like, strict_integer, strict_real};
+use crate::native_util::payload_cell;
 use crate::{CompatCtx, CompatError};
 
 /// One closed or open figure of a path, already flattened to a polyline.
@@ -247,14 +247,6 @@ fn make_payload(_arguments: &[Variant]) -> Result<PathInst, ObjectError> {
     Ok(PathInst {
         data: PathData::default(),
     })
-}
-
-/// The payload cell behind an instance of this class.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<PathInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<PathInst>>()
-        .ok_or(ObjectError::InvalidObject)
 }
 
 /// `startFigure()` installs an empty placeholder for the next primitive to

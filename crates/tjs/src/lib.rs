@@ -1829,7 +1829,7 @@ impl Tjs2Engine {
             }
         }
         let arguments = self.rust_arguments(args)?;
-        let machine = crate::vm::runtime::exec::Machine::with_global(self.rust_global());
+        let machine = self.script_machine();
         crate::vm::runtime::exec::call::call_named(
             &machine,
             &receiver,
@@ -3334,6 +3334,86 @@ impl Tjs2Engine {
         Ok(take_value(&out))
     }
 
+    /// The execution machine backed by the script scope's global object.
+    ///
+    /// The engine's private global object holds the members the Rust executor
+    /// publishes for itself; script callbacks must run against `script_globals`
+    /// so references to script-defined globals resolve.
+    fn script_machine(&self) -> crate::vm::runtime::exec::Machine {
+        let global: std::rc::Rc<dyn crate::vm::runtime::object::Dispatch> =
+            match crate::vm::runtime::bridge::scope_global(&self.script_globals()) {
+                Some(global) => global,
+                None => self.rust_global(),
+            };
+        crate::vm::runtime::exec::Machine::with_global(global)
+    }
+
+    fn call_value_with_scope(
+        &self,
+        id: Tjs2ValueId,
+        args: &[TjsValue],
+        receiver: Option<Tjs2ValueId>,
+        result_needed: bool,
+    ) -> Result<Variant, String> {
+        let handle = handle_from_id(id).ok_or("invalid retained value")?;
+        let value = self
+            .core()
+            .value_handle(handle)
+            .map_err(|error| error.to_string())?;
+        let fallback = match receiver {
+            Some(id) if !id.is_null() => {
+                let handle = handle_from_id(id).ok_or("invalid receiver retained value")?;
+                match self
+                    .core()
+                    .value_handle(handle)
+                    .map_err(|error| error.to_string())?
+                {
+                    Variant::Object(closure) => closure.object().cloned(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let arguments = self.rust_arguments(args)?;
+        let machine = self.script_machine();
+        crate::vm::runtime::exec::call::call_named(
+            &machine,
+            &value,
+            &TjsString::new(),
+            &arguments,
+            fallback.as_ref(),
+            result_needed,
+        )
+    }
+
+    /// Call a callable value the way a script calls a function it holds.
+    ///
+    /// No member name is involved: the body runs with the receiver the value
+    /// carries, and with none when it carries none — which leaves the body's
+    /// `this` the scope the function was written in, so its `var`s resolve
+    /// there. `receiver` is the fallback a value with no receiver of its own
+    /// runs with; `None` leaves the function its own context.
+    ///
+    /// # Errors
+    ///
+    /// The value is not retained, the call raised, or the answer cannot cross.
+    pub fn call_value(
+        &self,
+        id: Tjs2ValueId,
+        args: &[TjsValue],
+        receiver: Option<Tjs2ValueId>,
+    ) -> Result<TjsValue, String> {
+        let answer = self.call_value_with_scope(id, args, receiver, true)?;
+        match self.rust_answer(answer)? {
+            CallAnswer::Scalar(value) => Ok(value),
+            CallAnswer::Null => Ok(TjsValue::Object),
+            CallAnswer::Object(value) => {
+                self.remember_answer(value);
+                Ok(TjsValue::Object)
+            }
+        }
+    }
+
     /// Invoke a named member and keep the shape of its answer.
     ///
     /// `objthis` is the retained id of the receiver the caller computed, or
@@ -3406,11 +3486,8 @@ impl Tjs2Engine {
         objthis: Option<Tjs2ValueId>,
         result_needed: bool,
     ) -> Result<CallAnswer, String> {
-        if let Some(handle) = handle_from_id(id) {
-            let answer = self
-                .core()
-                .call_value_handle(handle, &self.rust_arguments(args)?)
-                .map_err(|error| error.to_string())?;
+        if handle_from_id(id).is_some() {
+            let answer = self.call_value_with_scope(id, args, objthis, result_needed)?;
             if !result_needed {
                 return Ok(CallAnswer::Scalar(TjsValue::Void));
             }
@@ -3571,9 +3648,15 @@ impl Tjs2Engine {
                 .core()
                 .member_read_handle(handle, &key)
                 .map_err(|error| error.to_string())?;
-            return value
-                .map(tjs_value_from_variant)
-                .ok_or_else(|| format!("Member \"{membername}\" does not exist"));
+            let answer = value.ok_or_else(|| format!("Member \"{membername}\" does not exist"))?;
+            return match self.rust_answer(answer)? {
+                CallAnswer::Scalar(value) => Ok(value),
+                CallAnswer::Null => Ok(TjsValue::Object),
+                CallAnswer::Object(value) => {
+                    self.remember_answer(value);
+                    Ok(TjsValue::Object)
+                }
+            };
         }
         // SAFETY: `out` was filled by the VM on success.
         Ok(take_value(&self.member_raw(id, membername, flags)?))
@@ -4389,14 +4472,11 @@ impl Tjs2Engine {
         if !std::ptr::eq(dv.engine, self.inner) {
             return Err("detached value belongs to a different engine".into());
         }
-        if let Some(handle) = handle_from_id(dv.id) {
+        if handle_from_id(dv.id).is_some() {
             if !objthis.is_null() {
                 return Err("a Rust-held value cannot take a raw receiver".into());
             }
-            let answer = self
-                .core()
-                .call_value_handle(handle, &self.rust_arguments(args)?)
-                .map_err(|error| error.to_string())?;
+            let answer = self.call_value_with_scope(dv.id, args, None, true)?;
             return match self.rust_answer(answer)? {
                 CallAnswer::Scalar(value) => Ok(value),
                 CallAnswer::Null => Ok(TjsValue::Object),
@@ -5081,7 +5161,7 @@ mod tests {
         e.register_native_class(&test_natives_builder()).unwrap();
 
         // Error returned from Rust → error from eval, with the Rust message.
-        let err = e.eval("TestNatives.add(1)", "test").unwrap_err();
+        let err = e.eval_cpp("TestNatives.add(1)", "test").unwrap_err();
         assert!(
             err.to_string().contains("add requires 2 arguments"),
             "unexpected error: {err}"
@@ -5168,7 +5248,7 @@ mod tests {
         unsafe { e.set_log_cb(Some(record_vm_log), ptr::null_mut()) };
         VM_LOG_RECORDS.with(|logs| logs.borrow_mut().clear());
 
-        let err = e.eval("TestNatives.add(1)", "test").unwrap_err();
+        let err = e.eval_cpp("TestNatives.add(1)", "test").unwrap_err();
         assert!(
             err.to_string().contains("add requires 2 arguments"),
             "the uncaught error must still surface: {err}"
@@ -5791,7 +5871,7 @@ var ra = a.get(); var rb = b.get();",
         let e = Tjs2Engine::new().unwrap();
         e.register_native_class_instance(&counter_builder())
             .unwrap();
-        e.exec_script_discard("global.discardedRan = 1; new Counter();", "discard")
+        e.exec_script_discard_cpp("global.discardedRan = 1; new Counter();", "discard")
             .unwrap();
         assert_eq!(
             COUNTER_CREATED.load(std::sync::atomic::Ordering::SeqCst),
@@ -5873,10 +5953,10 @@ var ra = a.get(); var rb = b.get();",
         let e = Tjs2Engine::new().unwrap();
         e.register_native_class_instance(&counter_builder())
             .unwrap();
-        e.exec_script("var c = new Counter(); c.value = 41; invalidate c;", "test")
+        e.exec_script_cpp("var c = new Counter(); c.value = 41; invalidate c;", "test")
             .unwrap();
         let value = e
-            .eval("c", "test")
+            .eval_cpp("c", "test")
             .expect("the object survives invalidation");
         let id = e.retain_value_detached(&value).unwrap();
         let payload = e
@@ -5887,7 +5967,7 @@ var ra = a.get(); var rb = b.get();",
             "an invalidated instance still belongs to its class"
         );
         // Direct dispatch on a finalized object is still refused.
-        let err = e.eval("c.inc()", "test").unwrap_err();
+        let err = e.eval_cpp("c.inc()", "test").unwrap_err();
         assert!(
             err.to_string().contains("invalidated"),
             "expected an invalidated-instance error, got: {err}"
@@ -5959,22 +6039,24 @@ var ra = a.get(); var rb = b.get();",
     fn eval_retained_returns_callable_function_and_scalars() {
         let _vm_lock = vm_lock();
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script_cpp("var f = function(a, b) { return a + b; };", "test")
+        e.exec_script("var f = function(a, b) { return a + b; };", "test")
             .unwrap();
+
+        let before = e.retained_count();
 
         // Object/function result: retained (RAII) and callable.
         let f = e.eval_retained("f", "test").unwrap();
         let RetainedValue::Object(f) = f else {
             panic!("eval_retained('f') must be an object")
         };
-        assert_eq!(e.retained_count(), 1);
+        assert_eq!(e.retained_count(), before + 1);
         assert_eq!(
             e.call_detached(&f, &[TjsValue::Integer(2), TjsValue::Integer(40)])
                 .unwrap(),
             TjsValue::Integer(42)
         );
         drop(f);
-        assert_eq!(e.retained_count(), 0);
+        assert_eq!(e.retained_count(), before);
 
         // Scalar results pass through and never allocate a retention.
         assert!(matches!(
@@ -5985,12 +6067,13 @@ var ra = a.get(); var rb = b.get();",
             e.eval_retained("'a' + 'b'", "test").unwrap(),
             RetainedValue::Value(TjsValue::String(s)) if s == "ab"
         ));
-        e.exec_script_cpp("function nothing() { }", "test").unwrap();
+        e.exec_script("function nothing() { }", "test").unwrap();
+        let before_void = e.retained_count();
         assert!(matches!(
             e.eval_retained("nothing()", "test").unwrap(),
             RetainedValue::Value(TjsValue::Void)
         ));
-        assert_eq!(e.retained_count(), 0);
+        assert_eq!(e.retained_count(), before_void);
 
         // A scalar eval after an object eval does not resurrect the object
         // (`tjs2_eval` clears `last_object` at entry).
@@ -5998,7 +6081,7 @@ var ra = a.get(); var rb = b.get();",
             e.eval_retained("1 + 1", "test").unwrap(),
             RetainedValue::Value(TjsValue::Integer(2))
         ));
-        assert_eq!(e.retained_count(), 0);
+        assert_eq!(e.retained_count(), before_void);
     }
 
     /// The Rust-owned retained table must give a caller exactly one held id,
@@ -6148,9 +6231,9 @@ var ra = a.get(); var rb = b.get();",
         // still releases every retained id at engine drop — no leak, no
         // crash.
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script("var f = function() { return 42; };", "test")
+        e.exec_script_cpp("var f = function() { return 42; };", "test")
             .unwrap();
-        let f = e.eval("f", "test").unwrap();
+        let f = e.eval_cpp("f", "test").unwrap();
         let id = e.retain_value(&f).unwrap();
         std::mem::forget(id);
         drop(e);
@@ -6975,7 +7058,7 @@ var ra = a.get(); var rb = b.get();",
         // The map still works for live retentions afterwards.
         e.exec_script_cpp("var f = function() { return 3; };", "test")
             .unwrap();
-        let f = e.eval("f", "test").unwrap();
+        let f = e.eval_cpp("f", "test").unwrap();
         let dv = e.retain_value_detached(&f).unwrap();
         assert_eq!(e.call_detached(&dv, &[]).unwrap(), TjsValue::Integer(3));
         assert_eq!(e.retained_count(), 1);
@@ -6993,7 +7076,7 @@ var ra = a.get(); var rb = b.get();",
         let e = Tjs2Engine::new().unwrap();
         e.exec_script_cpp("var f = function() { return 1; };", "test")
             .unwrap();
-        let f = e.eval("f", "test").unwrap();
+        let f = e.eval_cpp("f", "test").unwrap();
         let id = e.retain_value(&f).unwrap();
         let raw = id.id;
         drop(id); // first release
@@ -7008,10 +7091,10 @@ var ra = a.get(); var rb = b.get();",
         };
         unsafe { tjs2_release_value(e.inner, Tjs2ValueId::null()) };
         // engine still fully usable, and retains still work
-        assert_eq!(e.eval("1 + 1", "test").unwrap(), TjsValue::Integer(2));
+        assert_eq!(e.eval_cpp("1 + 1", "test").unwrap(), TjsValue::Integer(2));
         e.exec_script_cpp("var g = function() { return 5; };", "test")
             .unwrap();
-        let g = e.eval("g", "test").unwrap();
+        let g = e.eval_cpp("g", "test").unwrap();
         let dv2 = e.retain_value_detached(&g).unwrap();
         assert_eq!(e.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(5));
     }
@@ -7024,9 +7107,9 @@ var ra = a.get(); var rb = b.get();",
         // subsequent call-value lookup must fail cleanly instead of reading
         // through a dangling map iterator (the pre-fix UB).
         let e = Tjs2Engine::new().unwrap();
-        e.exec_script("var f = function() { return 42; };", "test")
+        e.exec_script_cpp("var f = function() { return 42; };", "test")
             .unwrap();
-        let f = e.eval("f", "test").unwrap();
+        let f = e.eval_cpp("f", "test").unwrap();
         let id = e.retain_value(&f).unwrap();
         // The argument is a RETAINED value for the SAME id being called.
         let retained_arg = Value {
@@ -7844,14 +7927,14 @@ var ra = a.get(); var rb = b.get();",
             "test",
         )
         .unwrap();
-        let v = e.eval("o", "test").unwrap();
+        let v = e.eval_cpp("o", "test").unwrap();
         let id = e.retain_value_detached(&v).unwrap();
 
         // Before enabling it, the `missing` handler does not run (a missing
         // read yields void rather than a hard error in TJS).
-        let _ = e.eval("o.absentMember", "test");
+        let _ = e.eval_cpp("o.absentMember", "test");
         assert_eq!(
-            e.eval("probe", "test").unwrap(),
+            e.eval_cpp("probe", "test").unwrap(),
             TjsValue::String(String::new())
         );
 
@@ -7860,7 +7943,10 @@ var ra = a.get(); var rb = b.get();",
 
         // After enabling it, the `missing` method receives the member name;
         // it returns true (found) with no value, so the read is void.
-        assert_eq!(e.eval("o.absentMember", "test").unwrap(), TjsValue::Void);
+        assert_eq!(
+            e.eval_cpp("o.absentMember", "test").unwrap(),
+            TjsValue::Void
+        );
         assert_eq!(
             e.eval("probe", "test").unwrap(),
             TjsValue::String("absentMember".into())
@@ -8164,8 +8250,8 @@ var ra = a.get(); var rb = b.get();",
                  var b = [];\n\
                  b.load({path_lit}, '{mode}');"
             );
-            e.exec_script(&setup, name).unwrap();
-            let v = e.eval("b[0] + '|' + b[1] + '|' + b[2]", name).unwrap();
+            e.exec_script_cpp(&setup, name).unwrap();
+            let v = e.eval_cpp("b[0] + '|' + b[1] + '|' + b[2]", name).unwrap();
             assert_eq!(
                 v,
                 TjsValue::String("alpha|beta|gamma".into()),
@@ -8207,7 +8293,7 @@ var ra = a.get(); var rb = b.get();",
             std::fs::write(&path, prefix).unwrap();
             let path_lit = format!("{:?}", path.to_string_lossy());
             let setup = format!("var a = ['x']; a.save({path_lit}, '{mode}');");
-            e.exec_script(&setup, name).unwrap();
+            e.exec_script_cpp(&setup, name).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(
                 &bytes[prefix.len()..prefix.len() + expected.len()],
@@ -8256,7 +8342,7 @@ var ra = a.get(); var rb = b.get();",
             "var a = ['Round Trip', '05_12', 42];\n\
              a.saveStruct({path_lit}, 'o8');"
         );
-        e.exec_script(&script, "test").unwrap();
+        e.exec_script_cpp(&script, "test").unwrap();
 
         // The BMP-like prefix must survive the write.
         let bytes = std::fs::read(&path).unwrap();

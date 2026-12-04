@@ -19,20 +19,29 @@
 //! `k2compat/k2compat_scrinfo.tjs` are the shape's oracle.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
+use std::rc::Rc;
 
-use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue, VAL_STRING, Value};
+use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::natives::registry;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::variant::{Closure, Variant};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
 
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
 use crate::natives::construct;
 use crate::script::{ScriptOptions, ScriptScope};
-use crate::{CompatCtx, CompatError};
+use crate::{CompatCtx, CompatError, CompatServices};
 
 use super::host;
-use super::util::{as_bool, as_integer, is_object, resolve, set_retained_out, set_string_out};
+use super::util::{as_bool, as_integer, is_object, resolve};
+use crate::native_util::{engine_error, variant_string};
 
 /// The monitor rectangle tuple shared with the host seam.
 type MonitorRect = (i32, i32, i32, i32, i32, i32, i32, i32, bool);
+
+/// A member body that receives the engine pointer and owned arguments.
+type SystemMethod = fn(*mut c_void, &[Variant]) -> Result<Variant, ObjectError>;
 
 /// Build a TJS array of monitor dictionaries from the host tuples.
 fn monitors_to_array(
@@ -169,51 +178,36 @@ fn write_monitor(
     Ok(())
 }
 
-/// Build a dictionary holding one monitor.
-fn monitor_dict_out(
+/// A dictionary holding one monitor.
+fn monitor_dict(
     resolved: &crate::binding::Resolved,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
     monitor: MonitorRect,
     what: &str,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let engine = resolved.engine();
-    let dict = match super::util::make_dict(engine, what) {
-        Ok(dict) => dict,
-        Err(error) => return report_error(out_error, &error),
-    };
-    if let Err(error) = write_monitor(engine, dict.raw_id(), monitor) {
-        return report_error(out_error, &format!("{what}: {error}"));
-    }
-    set_retained_out(out, dict.raw_id());
-    std::mem::forget(dict);
-    0
+    let dict = super::util::make_dict(engine, what).map_err(engine_error)?;
+    write_monitor(engine, dict.raw_id(), monitor)
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    object_variant(engine, dict)
 }
 
 /// A `(x, y)` dictionary.
-fn point_dict_out(
+fn point_dict(
     resolved: &crate::binding::Resolved,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
     point: (i32, i32),
     what: &str,
-) -> c_int {
+) -> Result<Variant, ObjectError> {
     let engine = resolved.engine();
-    let dict = match super::util::make_dict(engine, what) {
-        Ok(dict) => dict,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let dict = super::util::make_dict(engine, what).map_err(engine_error)?;
     for (key, value) in [
         ("x", TjsValue::Integer(i64::from(point.0))),
         ("y", TjsValue::Integer(i64::from(point.1))),
     ] {
-        if let Err(error) = engine.set_member(dict.raw_id(), key, &value) {
-            return report_error(out_error, &format!("{what}: {error}"));
-        }
+        engine
+            .set_member(dict.raw_id(), key, &value)
+            .map_err(|error| engine_error(format!("{what}: {error}")))?;
     }
-    set_retained_out(out, dict.raw_id());
-    std::mem::forget(dict);
-    0
+    object_variant(engine, dict)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,9 +238,11 @@ enum MonitorTarget {
 /// `MONITOR_DEFAULTTONULL`.
 fn monitor_target(
     resolved: &crate::binding::Resolved,
-    arguments: &[Value],
+    arguments: &[Variant],
 ) -> Result<MonitorTarget, String> {
     let engine = resolved.engine();
+    let ctx = resolved.ctx();
+    let services = crate::native_util::services(&ctx);
     match arguments.len() {
         0 => Ok(MonitorTarget::Primary),
         2 => {
@@ -254,10 +250,10 @@ fn monitor_target(
             if !is_object(&arguments[1]) {
                 return Err("the window argument must be an object".into());
             }
-            let left = window_member(engine, &arguments[1], "left")?;
-            let top = window_member(engine, &arguments[1], "top")?;
-            let width = window_member(engine, &arguments[1], "width")?;
-            let height = window_member(engine, &arguments[1], "height")?;
+            let left = window_member(engine, services, &arguments[1], "left")?;
+            let top = window_member(engine, services, &arguments[1], "top")?;
+            let width = window_member(engine, services, &arguments[1], "width")?;
+            let height = window_member(engine, services, &arguments[1], "height")?;
             let right = left
                 .checked_add(width)
                 .ok_or("window right edge overflows")?;
@@ -295,11 +291,42 @@ fn monitor_target(
     }
 }
 
+/// A retained object as the value a member answers.
+fn object_variant(engine: &Tjs2Engine, object: DetachedValue) -> Result<Variant, ObjectError> {
+    let handle = CHandle::new(Rc::new(engine.share()), object)?;
+    Ok(Variant::Object(Closure::bound(Rc::new(handle))))
+}
+
+/// Retain the object an argument names.
+fn argument_object(
+    engine: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+    what: &str,
+) -> Result<DetachedValue, String> {
+    let Variant::Object(closure) = value else {
+        return Err(format!("{what}: the argument is not an object"));
+    };
+    let object = closure
+        .object()
+        .ok_or_else(|| format!("{what}: the argument is not an object"))?;
+    match object.engine_id() {
+        Some(id) => engine.duplicate_retained(id),
+        // An object the Rust side owns is anchored in the script scope so the
+        // engine can name it.
+        None => retain_host_object(engine, object, &services.script_globals())
+            .map_err(|error| error.to_string()),
+    }
+}
+
 /// Read an integer member from a window argument.
-fn window_member(engine: &Tjs2Engine, value: &Value, name: &str) -> Result<i32, String> {
-    let object = engine
-        .retain_object_arg(value)
-        .map_err(|error| format!("windowEx: {error}"))?;
+fn window_member(
+    engine: &Tjs2Engine,
+    services: &CompatServices,
+    value: &Variant,
+    name: &str,
+) -> Result<i32, String> {
+    let object = argument_object(engine, services, value, "windowEx")?;
     let integer = match engine.member(object.raw_id(), name) {
         Ok(TjsValue::Integer(value)) => value,
         Ok(TjsValue::Real(value)) => value as i64,
@@ -428,177 +455,121 @@ fn interval_distance(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> i64 {
 // Callbacks (static native signature)
 // ---------------------------------------------------------------------------
 
-extern "C" fn sys_get_display_monitors(
+fn sys_get_display_monitors(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getDisplayMonitors: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let Some(result) = host::display_monitors(services) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getDisplayMonitors: no host display-monitor provider is installed",
-        );
+        ));
     };
-    let monitors = match result {
-        Ok(monitors) => monitors,
-        Err(error) => {
-            return report_error(out_error, &format!("System.getDisplayMonitors: {error}"));
-        }
-    };
-    match monitors_to_array(resolved.engine(), &monitors) {
-        Ok(array) => {
-            set_retained_out(out, array.raw_id());
-            std::mem::forget(array);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let monitors =
+        result.map_err(|error| engine_error(format!("System.getDisplayMonitors: {error}")))?;
+    let array = monitors_to_array(resolved.engine(), &monitors).map_err(engine_error)?;
+    object_variant(resolved.engine(), array)
 }
 
-extern "C" fn sys_get_monitor_info(
+fn sys_get_monitor_info(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getMonitorInfo: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let target = match monitor_target(&resolved, arguments) {
-        Ok(target) => target,
-        Err(error) => return report_error(out_error, &format!("System.getMonitorInfo: {error}")),
-    };
+    let target = monitor_target(&resolved, arguments)
+        .map_err(|error| engine_error(format!("System.getMonitorInfo: {error}")))?;
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let Some(result) = host::display_monitors(services) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getMonitorInfo: no host display-monitor provider is installed",
-        );
+        ));
     };
-    let monitors = match result {
-        Ok(monitors) => monitors,
-        Err(error) => return report_error(out_error, &format!("System.getMonitorInfo: {error}")),
-    };
+    let monitors =
+        result.map_err(|error| engine_error(format!("System.getMonitorInfo: {error}")))?;
     match resolve_monitor(target, &monitors) {
-        Some(monitor) => {
-            monitor_dict_out(&resolved, out, out_error, monitor, "System.getMonitorInfo")
-        }
-        None => {
-            set_void(out);
-            0
-        }
+        Some(monitor) => monitor_dict(&resolved, monitor, "System.getMonitorInfo"),
+        None => Ok(Variant::Void),
     }
 }
 
-extern "C" fn sys_get_cursor_pos(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn sys_get_cursor_pos(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getCursorPos: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let Some(result) = host::cursor_pos(services) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getCursorPos: no host cursor provider is installed",
-        );
+        ));
     };
     match result {
-        Ok(point) => point_dict_out(&resolved, out, out_error, point, "System.getCursorPos"),
-        Err(error) => report_error(out_error, &format!("System.getCursorPos: {error}")),
+        Ok(point) => point_dict(&resolved, point, "System.getCursorPos"),
+        Err(error) => Err(engine_error(format!("System.getCursorPos: {error}"))),
     }
 }
 
-extern "C" fn sys_set_cursor_pos(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "System.setCursorPos requires 2 arguments");
+fn sys_set_cursor_pos(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("System.setCursorPos requires 2 arguments"));
     }
+    let x = as_i32(as_integer(&arguments[0]).map_err(engine_error)?, "x").map_err(engine_error)?;
+    let y = as_i32(as_integer(&arguments[1]).map_err(engine_error)?, "y").map_err(engine_error)?;
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.setCursorPos: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let x = arguments[0].integer as i32;
-    let y = arguments[1].integer as i32;
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     if let Some(Err(error)) = host::set_cursor_pos(services, x, y) {
-        return report_error(out_error, &format!("System.setCursorPos: {error}"));
+        return Err(engine_error(format!("System.setCursorPos: {error}")));
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn sys_get_system_metrics(
+fn sys_get_system_metrics(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
         // `if(n < 1) return TJS_E_BADPARAMCOUNT;`
         // (`reference/cpp/plugins/windowEx.cpp:1450-1451`).
-        return report_error(out_error, "System.getSystemMetrics requires 1 argument");
+        return Err(engine_error("System.getSystemMetrics requires 1 argument"));
     }
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getSystemMetrics: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments[0].ty != VAL_STRING {
+    if !matches!(arguments[0], Variant::String(_)) {
         // `if(p[0]->Type() != tvtString) return TJS_E_INVALIDPARAM;`
         // (`windowEx.cpp:1454-1455`).
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getSystemMetrics: the metric name must be a string",
-        );
+        ));
     }
-    let name = value_as_string(&arguments[0]);
+    let name = variant_string(&arguments[0]);
     if name.is_empty() {
         // (`windowEx.cpp:1456-1457`).
-        return report_error(out_error, "System.getSystemMetrics: empty metric name");
+        return Err(engine_error("System.getSystemMetrics: empty metric name"));
     }
     // `key.ToUpperCase();` (`windowEx.cpp:1458`).
     let name = name.to_ascii_uppercase();
@@ -607,263 +578,186 @@ extern "C" fn sys_get_system_metrics(
     let services = unsafe { ctx.services() };
     // The reference path: ensure `System.metrics` and read the uppercased
     // key (`windowEx.cpp:1466-1481`).
-    match metrics_lookup(&ctx, &name, "System.getSystemMetrics") {
-        Ok(Some(value)) => {
-            set_int(out, value);
-            return 0;
-        }
-        Ok(None) => {}
-        Err(error) => return report_error(out_error, &format!("System.getSystemMetrics: {error}")),
+    let found = metrics_lookup(&ctx, &name, "System.getSystemMetrics")
+        .map_err(|error| engine_error(format!("System.getSystemMetrics: {error}")))?;
+    if let Some(value) = found {
+        return Ok(Variant::Integer(value));
     }
     // Port extension: the reference would raise `TJS_E_INVALIDPARAM` for a
     // missing key; ask the host seam first (errors when nothing is installed).
     let Some(result) = host::system_metrics(services, &name) else {
-        return report_error(
-            out_error,
-            &format!(
-                "System.getSystemMetrics: {name} is not in System.metrics \
-                 and no host system-metrics provider is installed"
-            ),
-        );
+        return Err(engine_error(format!(
+            "System.getSystemMetrics: {name} is not in System.metrics \
+             and no host system-metrics provider is installed"
+        )));
     };
-    match result {
-        Ok(value) => {
-            set_int(out, value);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("System.getSystemMetrics: {error}")),
-    }
+    result
+        .map(Variant::Integer)
+        .map_err(|error| engine_error(format!("System.getSystemMetrics: {error}")))
 }
 
-extern "C" fn sys_read_env_value(
-    engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
+fn sys_read_env_value(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
         // `if(n < 1) return TJS_E_BADPARAMCOUNT;`
         // (`reference/cpp/plugins/windowEx.cpp:1487-1488`).
-        return report_error(out_error, "System.readEnvValue requires 1 argument");
+        return Err(engine_error("System.readEnvValue requires 1 argument"));
     }
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.readEnvValue: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    if arguments[0].ty != VAL_STRING {
+    if !matches!(arguments[0], Variant::String(_)) {
         // `if(p[0]->Type() != tvtString) return TJS_E_INVALIDPARAM;`
         // (`windowEx.cpp:1490-1491`).
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.readEnvValue: the variable name must be a string",
-        );
+        ));
     }
-    let name = value_as_string(&arguments[0]);
+    let name = variant_string(&arguments[0]);
     if name.is_empty() {
         // (`windowEx.cpp:1492-1493`).
-        return report_error(out_error, "System.readEnvValue: empty variable name");
+        return Err(engine_error("System.readEnvValue: empty variable name"));
     }
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let Some(result) = host::read_env(services, &name) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.readEnvValue: no host environment provider is installed",
-        );
+        ));
     };
     match result {
-        Ok(Some(value)) => {
-            set_string_out(out, services, &value);
-            0
-        }
-        Ok(None) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("System.readEnvValue: {error}")),
+        Ok(Some(value)) => Ok(Variant::String(TjsString::from(value))),
+        Ok(None) => Ok(Variant::Void),
+        Err(error) => Err(engine_error(format!("System.readEnvValue: {error}"))),
     }
 }
 
-extern "C" fn sys_expand_env_string(
+fn sys_expand_env_string(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
-        return report_error(out_error, "System.expandEnvString requires 1 argument");
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
+        return Err(engine_error("System.expandEnvString requires 1 argument"));
     }
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.expandEnvString: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let value = value_as_string(&arguments[0]);
+    let value = variant_string(&arguments[0]);
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let Some(result) = host::expand_env(services, &value) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.expandEnvString: no host environment provider is installed",
-        );
+        ));
     };
     match result {
-        Ok(expanded) => {
-            set_string_out(out, services, &expanded);
-            0
-        }
-        Err(error) => report_error(out_error, &format!("System.expandEnvString: {error}")),
+        Ok(expanded) => Ok(Variant::String(TjsString::from(expanded))),
+        Err(error) => Err(engine_error(format!("System.expandEnvString: {error}"))),
     }
 }
 
-extern "C" fn sys_set_application_icon(
+fn sys_set_application_icon(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     // The reference body performs no argument validation at all
     // (`reference/cpp/plugins/windowEx.cpp:1504-1507`), so any argument
     // count is accepted; without a path there is nothing to hand the host.
-    if argc < 1 {
-        set_void(out);
-        return 0;
+    if arguments.is_empty() {
+        return Ok(Variant::Void);
     }
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.setApplicationIcon: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let path = value_as_string(&arguments[0]);
+    let path = variant_string(&arguments[0]);
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     if let Some(Err(error)) = host::set_application_icon(services, &path) {
-        return report_error(out_error, &format!("System.setApplicationIcon: {error}"));
+        return Err(engine_error(format!("System.setApplicationIcon: {error}")));
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn sys_set_iconic_preview(
+fn sys_set_iconic_preview(
     engine: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    if argc < 1 {
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.is_empty() {
         // The reference signature is `setIconicPreview(bool en)`
         // (`windowEx.cpp:1509`), which ncbind enforces as a one-parameter
         // call (`reference/cpp/core/plugin/ncbind.hpp:1178`).
-        return report_error(out_error, "System.setIconicPreview requires 1 argument");
+        return Err(engine_error("System.setIconicPreview requires 1 argument"));
     }
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.setIconicPreview: compat context is not bound",
-        );
+        ));
     };
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let arguments = unsafe { args(argv, argc) };
-    let enabled = match as_bool(&arguments[0]) {
-        Ok(enabled) => enabled,
-        Err(error) => {
-            return report_error(out_error, &format!("System.setIconicPreview: {error}"));
-        }
-    };
+    let enabled = as_bool(&arguments[0])
+        .map_err(|error| engine_error(format!("System.setIconicPreview: {error}")))?;
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     let enabled = match host::set_iconic_preview(services, enabled) {
         Some(Ok(enabled)) => enabled,
         Some(Err(error)) => {
-            return report_error(out_error, &format!("System.setIconicPreview: {error}"));
+            return Err(engine_error(format!("System.setIconicPreview: {error}")));
         }
         // `static bool setIconicPreview(bool en) { return true; }`
         // (`windowEx.cpp:1509`) — true regardless of the flag.
         None => true,
     };
-    set_bool(out, enabled);
-    0
+    Ok(Variant::Integer(i64::from(enabled)))
 }
 
-extern "C" fn sys_get_double_click_time(
+fn sys_get_double_click_time(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "System.getDoubleClickTime: compat context is not bound",
-        );
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     match host::double_click_time(services) {
-        Some(Ok(value)) => {
-            set_int(out, value);
-            0
-        }
-        Some(Err(error)) => report_error(out_error, &format!("System.getDoubleClickTime: {error}")),
+        Some(Ok(value)) => Ok(Variant::Integer(value)),
+        Some(Err(error)) => Err(engine_error(format!("System.getDoubleClickTime: {error}"))),
         // `static tjs_int getDoubleClickTime() { return -1; }`
         // (`reference/cpp/plugins/windowEx.cpp:1422`) — the reference never
         // consults a host, so -1 is the default reading.
-        None => {
-            set_int(out, -1);
-            0
-        }
+        None => Ok(Variant::Integer(-1)),
     }
 }
 
-extern "C" fn sys_breathe(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn sys_breathe(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.breathe: compat context is not bound");
+        return Err(engine_error("System.breathe: compat context is not bound"));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     if let Some(Err(error)) = host::breathe(services) {
-        return report_error(out_error, &format!("System.breathe: {error}"));
+        return Err(engine_error(format!("System.breathe: {error}")));
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
-extern "C" fn sys_is_breathing(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn sys_is_breathing(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.isBreathing: compat context is not bound");
+        return Err(engine_error(
+            "System.isBreathing: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
@@ -871,67 +765,47 @@ extern "C" fn sys_is_breathing(
     let breathing = match host::is_breathing(services) {
         Some(Ok(breathing)) => breathing,
         Some(Err(error)) => {
-            return report_error(out_error, &format!("System.isBreathing: {error}"));
+            return Err(engine_error(format!("System.isBreathing: {error}")));
         }
         // No host breathing loop: the process is never "breathing".
         None => false,
     };
-    set_bool(out, breathing);
-    0
+    Ok(Variant::Integer(i64::from(breathing)))
 }
 
-extern "C" fn sys_get_about_string(
+fn sys_get_about_string(
     engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if resolve(engine).is_none() {
+        return Err(engine_error(
             "System.getAboutString: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolve` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    set_string_out(
-        out,
-        services,
-        concat!("krkr-rs windowEx compat ", env!("CARGO_PKG_VERSION")),
-    );
-    0
+        ));
+    }
+    Ok(Variant::String(TjsString::from(concat!(
+        "krkr-rs windowEx compat ",
+        env!("CARGO_PKG_VERSION")
+    ))))
 }
 
-extern "C" fn sys_get_cpu_type(
-    engine: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
+fn sys_get_cpu_type(engine: *mut c_void, _arguments: &[Variant]) -> Result<Variant, ObjectError> {
     let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.getCPUType: compat context is not bound");
+        return Err(engine_error(
+            "System.getCPUType: compat context is not bound",
+        ));
     };
     let ctx = resolved.ctx();
     // SAFETY: `resolve` only succeeds for the installed, live binding.
     let services = unsafe { ctx.services() };
     match host::cpu_type(services) {
-        Some(Ok(flags)) => {
-            set_int(out, flags);
-            0
-        }
-        Some(Err(error)) => report_error(out_error, &format!("System.getCPUType: {error}")),
+        Some(Ok(flags)) => Ok(Variant::Integer(flags)),
+        Some(Err(error)) => Err(engine_error(format!("System.getCPUType: {error}"))),
         // The reference attaches `TVPGetCPUType`, a `tjs_uint32`
         // CPU-feature bitmask (`reference/cpp/plugins/windowEx.cpp:1527`,
         // `reference/cpp/core/environ/DetectCPU.cpp:170-175`), so the result
         // is an *integer*; L3 owns no platform code, so the port reads 0
         // ("no features detected") until the host installs the real flags.
-        None => {
-            set_int(out, 0);
-            0
-        }
+        None => Ok(Variant::Integer(0)),
     }
 }
 
@@ -945,7 +819,7 @@ pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     let raw = unsafe { ctx.engine() }.raw() as *mut c_void;
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let globals = unsafe { ctx.services() }.script_globals();
-    let methods: [(&'static str, tjs::NativeMethodFn); 14] = [
+    let methods: [(&'static str, SystemMethod); 14] = [
         ("getDisplayMonitors", sys_get_display_monitors),
         ("getMonitorInfo", sys_get_monitor_info),
         ("getCursorPos", sys_get_cursor_pos),
@@ -962,13 +836,11 @@ pub(super) fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
         ("getCPUType", sys_get_cpu_type),
     ];
     for (name, f) in methods {
-        tjs::vm::runtime::natives::registry::add_member(
+        registry::add_member(
             &globals,
             "System",
             name,
-            tjs::native_seam::static_member(move |_class, arguments, _objthis| {
-                crate::native_util::invoke_static_c_abi(raw, f, arguments)
-            }),
+            tjs::native_seam::static_member(move |_class, arguments, _objthis| f(raw, arguments)),
         )
         .map_err(|error| CompatError::Register(format!("windowEx: System.{name}: {error}")))?;
     }

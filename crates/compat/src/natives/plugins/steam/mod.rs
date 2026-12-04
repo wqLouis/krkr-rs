@@ -35,6 +35,7 @@ use tjs::vm::runtime::object::{Dispatch, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
+use crate::native_util::{class_only, engine_error};
 use crate::{CompatCtx, CompatError};
 
 // ---------------------------------------------------------------------------
@@ -57,17 +58,6 @@ const DLC_COUNT: i64 = 2;
 // ---------------------------------------------------------------------------
 // Member table entries
 // ---------------------------------------------------------------------------
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance member it has no
-/// instance for.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// A class-level member that answers `value` and ignores its arguments.
 fn fixed(value: Variant) -> MemberFn {

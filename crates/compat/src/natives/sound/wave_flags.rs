@@ -14,7 +14,6 @@ use std::rc::Rc;
 
 use tjs::native_seam::{self, MemberFn, NativeClass};
 use tjs::vm::runtime::object::Dispatch;
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{NativeInstance, ObjectError};
 
@@ -22,6 +21,7 @@ use crate::engine_api::LOOP_FLAG_COUNT;
 use crate::{CompatCtx, CompatError, CompatServices};
 
 use super::bound;
+use crate::native_util::{class_only, engine_error};
 
 /// The names the numeric flag properties are published under.
 const FLAG_NAMES: [&str; LOOP_FLAG_COUNT] = [
@@ -45,16 +45,6 @@ fn payload(arguments: &[Variant]) -> Result<WaveFlagsInst, ObjectError> {
     Ok(WaveFlagsInst {
         buffer: Some(buffer),
     })
-}
-
-/// The failure a write to a class-level instance member answers with.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
-/// An engine-facing failure, with the message a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
 }
 
 /// Runs `f` with the bound services and the owning buffer id.

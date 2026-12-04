@@ -94,33 +94,6 @@ mp_set_string!(
 mp_get_string!(player_get_motion_key, PlayerInst, |p: &PlayerInst| p
     .motion_key
     .clone());
-extern "C" fn player_set_motion_key(
-    engine: *mut std::ffi::c_void,
-    instance: *mut std::ffi::c_void,
-    value: *const Value,
-    out_error: *mut *mut std::ffi::c_char,
-    _objthis: *mut std::ffi::c_void,
-) -> std::os::raw::c_int {
-    let Some(res) = resolve(engine) else {
-        return report_error(out_error, super::helpers::NO_BINDING);
-    };
-    // SAFETY: the VM guarantees the live payload.
-    let Some(inst) = (unsafe { inst_mut::<PlayerInst>(instance) }) else {
-        return report_error(out_error, "Player: null instance");
-    };
-    // SAFETY: the VM passes a valid value for the duration of the call.
-    let key = if value.is_null() {
-        String::new()
-    } else {
-        value_as_string(unsafe { &*value })
-    };
-    // The emote shell shares this setter and binds the key through the same
-    // resolver.
-    match inst.bind_motion_key(&key, &res.ctx()) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
-}
 mp_get_string!(player_get_outline, PlayerInst, |p: &PlayerInst| p
     .outline
     .clone());
@@ -425,7 +398,7 @@ fn tjs_value_as_f64(value: &TjsValue) -> f64 {
 mp_method_real!(
     player_random,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // The reference delegates to the player's `Math.RandomGenerator`
         // and converts its `random()` result to a double — a fresh real in
         // `[0, 1)` per call
@@ -440,7 +413,7 @@ mp_method_real!(
 mp_method_void!(
     player_set_mirror,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setMirror(bool)` — ncbind arity 1 on both classes
         // (`reference/cpp/plugins/motionplayer/Player.h:266`,
         // `EmotePlayer.h:160`).
@@ -459,7 +432,7 @@ macro_rules! scale_setter {
         mp_method_void!(
             $name,
             PlayerInst,
-            |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+            |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
                 // `void set*Scale(double)` — ncbind arity 1
                 // (`reference/cpp/plugins/motionplayer/Player.h:268-270`,
                 // `EmotePlayer.h:95-101`, `ncbind.hpp:1178`).
@@ -478,7 +451,7 @@ scale_setter!(player_set_bust_scale, bust_scale);
 mp_method_void!(
     player_set_camera_offset,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setCameraOffset(tTJSVariant offset)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:279`).
         super::helpers::require_args(args, 1, "setCameraOffset")?;
@@ -490,13 +463,13 @@ mp_method_void!(
 mp_method_void!(
     player_debug_print,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| Ok(())
 );
 
 mp_method_void!(
     player_unload,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void unload(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:298`).
         // Every cached motion whose key or source path matches is dropped,
@@ -511,7 +484,7 @@ mp_method_void!(
 mp_method_void!(
     player_unload_all,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // `void unloadAll()` drops the player's cache, its runtime motion
         // state and the bound manager's cache.
         p.unload_all(ctx);
@@ -522,7 +495,7 @@ mp_method_void!(
 mp_method_bool!(
     player_is_exist_motion,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `bool isExistMotion(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:300`).
         // The name resolves through the player's lookup candidates.
@@ -535,7 +508,7 @@ mp_method_bool!(
 mp_method_int!(
     player_require_layer_id,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `tjs_int requireLayerId(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:302`).
         super::helpers::require_args(args, 1, "requireLayerId")?;
@@ -547,7 +520,7 @@ mp_method_int!(
 mp_method_void!(
     player_release_layer_id,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void releaseLayerId(tjs_int id)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:303`).
         super::helpers::require_args(args, 1, "releaseLayerId")?;
@@ -561,7 +534,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_clear_color,
     PlayerInst,
-    |_p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setClearColor(tjs_int color)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:306`).
         // The colour is not kept: no draw reads it, and the target layer is
@@ -574,7 +547,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_resizable,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setResizable(bool v)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:307`).
         super::helpers::require_args(args, 1, "setResizable")?;
@@ -586,13 +559,13 @@ mp_method_void!(
 mp_method_void!(
     player_remove_all_textures,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| Ok(())
 );
 
 mp_method_void!(
     player_remove_all_bg,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.backgrounds.clear();
         Ok(())
     }
@@ -601,7 +574,7 @@ mp_method_void!(
 mp_method_void!(
     player_remove_all_caption,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.captions.clear();
         Ok(())
     }
@@ -610,13 +583,13 @@ mp_method_void!(
 mp_method_void!(
     player_unload_unused_textures,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| Ok(())
 );
 
 mp_method_int!(
     player_alpha_op_add,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.next_layer_id += 1;
         Ok(i64::from(p.next_layer_id))
     }
@@ -625,7 +598,7 @@ mp_method_int!(
 mp_method_string!(
     player_find_source,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `tTJSVariant findSource(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:316`).
         super::helpers::require_args(args, 1, "findSource")?;
@@ -640,7 +613,7 @@ mp_method_string!(
 mp_method_void!(
     player_load_source,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void loadSource(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:317`).
         super::helpers::require_args(args, 1, "loadSource")?;
@@ -653,7 +626,7 @@ mp_method_void!(
 mp_method_void!(
     player_clear_cache,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // The source cache holds the decoded sources: clearing it drops the
         // tinted bitmaps and the decoded pixel chunks, so the next draw reads
         // and decodes them again.
@@ -665,7 +638,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_size,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setSize(tjs_int w, tjs_int h)` — ncbind arity 2
         // (`reference/cpp/plugins/motionplayer/Player.h:319`).
         super::helpers::require_args(args, 2, "setSize")?;
@@ -677,7 +650,7 @@ mp_method_void!(
 mp_method_void!(
     player_copy_rect,
     PlayerInst,
-    |_p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void copyRect(tTJSVariant args)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:320`).
         super::helpers::require_args(args, 1, "copyRect")?;
@@ -688,7 +661,7 @@ mp_method_void!(
 mp_method_void!(
     player_adjust_gamma,
     PlayerInst,
-    |_p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void adjustGamma(tTJSVariant args)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:321`).
         super::helpers::require_args(args, 1, "adjustGamma")?;
@@ -699,7 +672,7 @@ mp_method_void!(
 mp_method_void!(
     player_frame_progress,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void frameProgress(double dt)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:324`).
         super::helpers::require_args(args, 1, "frameProgress")?;
@@ -712,7 +685,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_flip,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setFlip(bool v)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:327`).
         super::helpers::require_args(args, 1, "setFlip")?;
@@ -725,7 +698,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_opacity,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setOpacity(double v)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:328`).
         super::helpers::require_args(args, 1, "setOpacity")?;
@@ -738,7 +711,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_visible,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setVisible(bool v)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:329`).
         super::helpers::require_args(args, 1, "setVisible")?;
@@ -751,7 +724,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_slant,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setSlant(double v)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:330`).
         super::helpers::require_args(args, 1, "setSlant")?;
@@ -764,7 +737,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_zoom,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setZoom(double v)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:331`).
         super::helpers::require_args(args, 1, "setZoom")?;
@@ -777,7 +750,7 @@ mp_method_void!(
 mp_method_void!(
     player_release_sync_wait,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // `releaseSyncWait` clears both sync flags
         // (`reference/cpp/plugins/motionplayer/PlayerLayerQuery.cpp:118-121`).
         p.sync_waiting = false;
@@ -816,7 +789,7 @@ fn skip_to_sync(p: &mut PlayerInst) {
 mp_method_void!(
     player_skip_to_sync,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // `skipToSync` lazily resolves the active motion first
         // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:12-13`).
         p.ensure_motion_loaded(ctx)?;
@@ -828,7 +801,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_stereo_camera,
     PlayerInst,
-    |_p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void setStereovisionCameraPosition(double x, double y, double z)`
         // — ncbind arity 3
         // (`reference/cpp/plugins/motionplayer/Player.h:339`).
@@ -840,7 +813,7 @@ mp_method_void!(
 mp_method_real!(
     player_get_variable,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `double getVariable(ttstr label)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:344`); the reference
         // resolves the active motion lazily before reading
@@ -855,7 +828,7 @@ mp_method_real!(
 mp_method_int!(
     player_count_variables,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // The reference lazily resolves the active motion first
         // (`reference/cpp/plugins/motionplayer/PlayerVariable.cpp:568-574`).
         p.ensure_motion_loaded(ctx)?;
@@ -868,7 +841,7 @@ mp_method_int!(
 mp_method_string!(
     player_variable_label_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `ttstr getVariableLabelAt(tjs_int idx)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:346`); the reference
         // lazily resolves the active motion first
@@ -885,7 +858,7 @@ mp_method_string!(
 mp_method_int!(
     player_count_variable_frame,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `tjs_int countVariableFrameAt(tjs_int idx)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:347`); the reference
         // routes through `getVariableLabelAt`, which loads lazily
@@ -900,7 +873,7 @@ mp_method_int!(
 mp_method_string!(
     player_variable_frame_label_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `ttstr getVariableFrameLabelAt(tjs_int idx, tjs_int frameIdx)` —
         // ncbind arity 2 (`reference/cpp/plugins/motionplayer/Player.h:348`);
         // the reference routes through `getVariableLabelAt`, which loads
@@ -919,7 +892,7 @@ mp_method_string!(
 mp_method_real!(
     player_variable_frame_value_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `double getVariableFrameValueAt(tjs_int idx, tjs_int frameIdx)` —
         // ncbind arity 2 (`reference/cpp/plugins/motionplayer/Player.h:349`);
         // the reference routes through `getVariableLabelAt`, which loads
@@ -938,7 +911,7 @@ mp_method_real!(
 mp_method_bool!(
     player_timeline_playing,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `bool getTimelinePlaying(ttstr label)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:350`); the reference
         // lazily resolves the active motion first
@@ -953,7 +926,7 @@ mp_method_bool!(
 mp_method_int!(
     player_count_main_timelines,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // The reference lazily resolves the active motion first
         // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:75-76`).
         p.ensure_motion_loaded(ctx)?;
@@ -966,7 +939,7 @@ mp_method_int!(
 mp_method_string!(
     player_main_timeline_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `ttstr getMainTimelineLabelAt(tjs_int idx)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:354`); the reference
         // lazily resolves the active motion first
@@ -983,7 +956,7 @@ mp_method_string!(
 mp_method_int!(
     player_count_diff_timelines,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // The reference lazily resolves the active motion first
         // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:103-104`).
         p.ensure_motion_loaded(ctx)?;
@@ -996,7 +969,7 @@ mp_method_int!(
 mp_method_string!(
     player_diff_timeline_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `ttstr getDiffTimelineLabelAt(tjs_int idx)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:357`); the reference
         // lazily resolves the active motion first
@@ -1013,7 +986,7 @@ mp_method_string!(
 mp_method_bool!(
     player_loop_timeline,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `bool getLoopTimeline(ttstr label)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:359`); the reference
         // lazily resolves the active motion first
@@ -1030,7 +1003,7 @@ mp_method_bool!(
 mp_method_int!(
     player_count_playing,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // The reference lazily resolves the active motion first
         // (`reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:150-151`).
         p.ensure_motion_loaded(ctx)?;
@@ -1042,7 +1015,7 @@ mp_method_int!(
 mp_method_string!(
     player_playing_label_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `ttstr getPlayingTimelineLabelAt(tjs_int idx)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:361`); the reference
         // lazily resolves the active motion first
@@ -1057,7 +1030,7 @@ mp_method_string!(
 mp_method_int!(
     player_playing_flags_at,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `tjs_int getPlayingTimelineFlagsAt(tjs_int idx)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:362`); the reference
         // lazily resolves the active motion first
@@ -1076,7 +1049,7 @@ mp_method_int!(
 mp_method_int!(
     player_timeline_total_frames,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `tjs_int getTimelineTotalFrameCount(ttstr label)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:363`); the reference
         // lazily resolves the active motion first
@@ -1099,7 +1072,7 @@ mp_method_int!(
 mp_method_void!(
     player_play_timeline,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `void playTimeline(ttstr label, tjs_int flags)` — ncbind arity 2
         // (`reference/cpp/plugins/motionplayer/Player.h:364`).
         super::helpers::require_args(args, 2, "playTimeline")?;
@@ -1121,7 +1094,7 @@ mp_method_void!(
 mp_method_void!(
     player_stop_timeline,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void stopTimeline(ttstr label)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:365`).
         super::helpers::require_args(args, 1, "stopTimeline")?;
@@ -1134,7 +1107,7 @@ mp_method_void!(
 mp_method_void!(
     player_set_timeline_blend,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `void setTimelineBlendRatio(ttstr label, double ratio)` — ncbind
         // arity 2 (`reference/cpp/plugins/motionplayer/Player.h:366`); the
         // reference lazily resolves the active motion first
@@ -1158,7 +1131,7 @@ mp_method_void!(
 mp_method_real!(
     player_get_timeline_blend,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `double getTimelineBlendRatio(ttstr label)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:367`).
         super::helpers::require_args(args, 1, "getTimelineBlendRatio")?;
@@ -1173,7 +1146,7 @@ mp_method_real!(
 mp_method_bool!(
     player_is_selector_target,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `bool isSelectorTarget(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:373`).
         super::helpers::require_args(args, 1, "isSelectorTarget")?;
@@ -1185,7 +1158,7 @@ mp_method_bool!(
 mp_method_void!(
     player_deactivate_selector_target,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `void deactivateSelectorTarget(ttstr name)` — ncbind arity 1
         // (`reference/cpp/plugins/motionplayer/Player.h:374`).
         super::helpers::require_args(args, 1, "deactivateSelectorTarget")?;
@@ -1198,19 +1171,19 @@ mp_method_void!(
 mp_method_bool!(
     player_get_d3d,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(true)
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| Ok(true)
 );
 
 mp_method_void!(
     player_do_alpha_mask,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| Ok(())
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| Ok(())
 );
 
 mp_method_void!(
     player_on_find_motion,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `void onFindMotion(ttstr name, int flags = 0)` registers an
         // ncbind arity of 2 — the default is invisible to the binder, so a
         // one-argument call fails (`reference/cpp/plugins/motionplayer/
@@ -1282,7 +1255,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_create,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // `create()` is "destroy/reset": it drops the module and the
         // player's motion state but leaves the transform fields alone
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:183-187`).
@@ -1296,7 +1269,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_show,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.visible = true;
         Ok(())
     }
@@ -1305,7 +1278,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_hide,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.visible = false;
         Ok(())
     }
@@ -1314,7 +1287,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_assign_state,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.ensure_root_offsets();
         // `assignState()` clears the dirty flag when it re-applies the
         // cached shell state
@@ -1327,7 +1300,7 @@ mp_method_void!(
 mp_method_real!(
     player_emote_get_rot,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // The binary getter returns a hardcoded 0.0
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:325-326`).
         Ok(0.0)
@@ -1337,7 +1310,7 @@ mp_method_real!(
 mp_method_void!(
     player_emote_set_coord,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `setCoord(double x, double y, ...)` — the compat requires both
         // coordinates (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:345-347`).
         super::helpers::require_args(args, 2, "setCoord")?;
@@ -1361,7 +1334,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_set_scale,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `setScale(double s, ...)` — the compat requires the scale
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:375-377`).
         super::helpers::require_args(args, 1, "setScale")?;
@@ -1380,7 +1353,7 @@ mp_method_void!(
 mp_method_real!(
     player_emote_get_scale,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // The binary getter returns a hardcoded 1.0
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:387-388`).
         Ok(1.0)
@@ -1390,7 +1363,7 @@ mp_method_real!(
 mp_method_void!(
     player_emote_set_color,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `setColor(tjs_int color, ...)` — the compat requires the colour
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:415-417`).
         super::helpers::require_args(args, 1, "setColor")?;
@@ -1404,7 +1377,7 @@ mp_method_void!(
 mp_method_int!(
     player_emote_get_color,
     PlayerInst,
-    |_p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |_p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // The binary getter returns a hardcoded 0
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:426-427`).
         Ok(0)
@@ -1414,7 +1387,7 @@ mp_method_int!(
 mp_method_void!(
     player_emote_start_wind,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `startWindCompat` demands all five parameters even though the
         // C++ convenience signature defaults the two frequencies
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:492-509`,
@@ -1434,7 +1407,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_stop_wind,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // `stopWind()` marks the shell dirty
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:511-514`).
         p.wind.active = false;
@@ -1446,7 +1419,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_set_outer_force,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `setOuterForceCompat(label, x, y, transition = 0, ease = 0)` —
         // three required parameters, routed by label
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:853-879`).
@@ -1470,7 +1443,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_skip,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], ctx: &CompatCtx| {
         // `skip()` delegates to `skipToSync()`, which loads the motion
         // lazily (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:800-812`,
         // `reference/cpp/plugins/motionplayer/PlayerTimeline.cpp:12-13`).
@@ -1484,7 +1457,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_pass,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         // `pass()` is parameterless and only releases the sync wait —
         // time advances through `progress(tickStep)` called separately
         // (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:815-819`,
@@ -1499,7 +1472,7 @@ mp_method_void!(
 mp_method_void!(
     player_emote_add_play_callback,
     PlayerInst,
-    |p: &mut PlayerInst, _args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, _args: &[Variant], _ctx: &CompatCtx| {
         p.play_callback = true;
         Ok(())
     }
@@ -1508,7 +1481,7 @@ mp_method_void!(
 mp_method_bool!(
     player_emote_contains,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], _ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], _ctx: &CompatCtx| {
         // `containsCompat` accepts `(label, x, y)` or `(x, y)` and fails
         // otherwise (`reference/cpp/plugins/motionplayer/EmotePlayer.cpp:913-937`).
         if args.len() >= 3 {
@@ -1554,7 +1527,7 @@ mp_method_bool!(
 mp_method_void!(
     player_emote_set_timeline,
     PlayerInst,
-    |p: &mut PlayerInst, args: &[Value], ctx: &CompatCtx| {
+    |p: &mut PlayerInst, args: &[Variant], ctx: &CompatCtx| {
         // `void setTimeline(ttstr label, bool loop)` — ncbind arity 2; the
         // reference ignores the `loop` argument and just starts the
         // timeline (`reference/cpp/plugins/motionplayer/EmotePlayer.h:217`,

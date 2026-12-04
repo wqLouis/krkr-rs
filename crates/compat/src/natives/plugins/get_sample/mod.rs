@@ -52,6 +52,7 @@ use tjs::vm::runtime::variant::Variant;
 use tjs::{Tjs2Engine, TjsValue};
 
 use crate::collections::Map;
+use crate::native_util::{class_only, engine_error, variant_i64};
 use crate::natives::sound::{
     VisBufferRegistration, enable_vis_buffer, instance_dispatch, payload_dispatch,
     read_vis_samples_from_payload, retain_handle, teardown_instance,
@@ -139,16 +140,6 @@ impl Default for GetSampleState {
 // Marshalling helpers
 // ---------------------------------------------------------------------------
 
-/// A native failure with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// A write to an instance property on the class object has no payload.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
 /// Resolve the bound engine.
 fn bound(
     engine: *mut c_void,
@@ -157,17 +148,6 @@ fn bound(
         resolve(engine).ok_or_else(|| engine_error("getSample: compat context is not bound"))?;
     let ctx = resolved.ctx();
     Ok((resolved, ctx))
-}
-
-/// TJS `AsInteger` coercion: reals truncate and strings read their leading
-/// number, the way a `(int)` cast of a variant does.
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => crate::natives::system::tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
 }
 
 /// Read (initializing on first use) the per-object parameters of `key`.

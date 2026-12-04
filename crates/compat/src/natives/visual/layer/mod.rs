@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
 use crate::engine_api::InputState;
@@ -12,19 +12,18 @@ use api::blend::BlendMode;
 use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
 use tjs::vm::runtime::bridge::CHandle;
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
-use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue, VAL_VOID, Value};
+use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
 
 use super::common::{
     DEFAULT_FONT_COLOR, DEFAULT_FONT_FACE, DEFAULT_FONT_HEIGHT, ObjectHandle, ObjectKind,
-    VisualState, actual_color_bytes, argb_to_rgba, bound, duplicate_object, input_ref,
-    register_seam_class, reparent_layer, scene_mut, scene_ref, set_visual_string_out,
+    actual_color_bytes, argb_to_rgba, bound, duplicate_object, input_ref, register_seam_class,
+    reparent_layer, scene_mut, scene_ref,
 };
 use crate::collections::Map;
-use crate::native_util::{args, report_error, set_bool, set_int, set_void, value_as_string};
+pub(super) use crate::native_util::engine_error;
+use crate::native_util::{class_only, payload_cell};
 use crate::natives::construct;
-use crate::natives::system::{value_as_bool, value_as_i64};
 use crate::{CompatCtx, CompatError};
 
 mod blend;
@@ -40,6 +39,7 @@ pub use focus::take_capture_releases;
 pub(crate) use focus::{
     blur_tree, clear_domain_focus, clear_layer_focus, focus_layer, focus_layer_in_input_domain,
 };
+pub(crate) use transitions::TransitionRuntimeState;
 pub use transitions::{
     advance_self_updating_transitions, advance_transitions, advance_transitions_timed,
 };
@@ -55,7 +55,7 @@ const PRIMARY_NEUTRAL_COLOR: i64 = 0xffff_ffff;
 /// Keyed by [`std::any::TypeId`] in [`CompatServices::state`](crate::CompatServices::state),
 /// never a process global.
 #[derive(Default)]
-struct LayerExtras {
+pub(crate) struct LayerExtras {
     /// Active `beginTransition` state per layer id.
     transitions: Map<u32, LayerTransition>,
     /// The scene's structure and content revisions the last
@@ -116,7 +116,7 @@ pub fn refresh_cached_layers(ctx: &crate::CompatCtx) -> Result<(), String> {
     let (last_revisions, in_transition, whole_subtree_transitions) = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
         let services = unsafe { ctx.services() };
-        let extras = services.state::<LayerExtras>();
+        let extras = services.layer_extras();
         (
             extras.cache_revisions,
             extras.transitions.keys().copied().collect::<Vec<u32>>(),
@@ -191,7 +191,7 @@ pub fn refresh_cached_layers(ctx: &crate::CompatCtx) -> Result<(), String> {
     let revisions = (scene.structure_revision(), scene.content_revision());
     // SAFETY: see above.
     let services = unsafe { ctx.services() };
-    let mut extras = services.state::<LayerExtras>();
+    let mut extras = services.layer_extras();
     extras.cache_revisions = Some(revisions);
     Ok(())
 }
@@ -314,27 +314,9 @@ pub(super) fn layer_seam_payload_id(payload: &dyn Any) -> Option<u32> {
 /// keeps its own weak index so a member can release the state of a layer
 /// whose scene record is already gone.
 #[derive(Default)]
-struct LayerIndex {
+pub(crate) struct LayerIndex {
     /// The payload-bearing object behind each scene id, held weakly.
     instances: crate::collections::Map<u32, Weak<dyn NativeObject>>,
-}
-
-/// The payload cell of one instance.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<LayerInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<LayerInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
-/// A member failure carrying a message.
-pub(super) fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// A retained script object as a member result.
@@ -449,12 +431,12 @@ fn register_layer_object(
 ) {
     let services = crate::native_util::services(ctx);
     services
-        .state::<VisualState>()
+        .visual_state()
         .objects
         .layers
         .insert(id, ObjectHandle::runtime(receiver));
     services
-        .state::<LayerIndex>()
+        .layer_index()
         .instances
         .insert(id, Rc::downgrade(instance));
 }
@@ -462,8 +444,8 @@ fn register_layer_object(
 /// Release the script object of a layer from the object registry.
 fn unregister_layer_object(ctx: &CompatCtx, id: u32) {
     let services = crate::native_util::services(ctx);
-    services.state::<VisualState>().objects.layers.remove(&id);
-    services.state::<LayerIndex>().instances.remove(&id);
+    services.visual_state().objects.layers.remove(&id);
+    services.layer_index().instances.remove(&id);
 }
 
 /// The window pointer position, preferring an active touch contact.
@@ -590,7 +572,7 @@ fn release_orphaned_layer_state(ctx: &CompatCtx) {
     };
     let services = crate::native_util::services(ctx);
     let candidates: Vec<(u32, Rc<dyn NativeObject>)> = services
-        .state::<LayerIndex>()
+        .layer_index()
         .instances
         .iter()
         .filter(|(id, _)| scene.layer(**id).is_none())
@@ -599,18 +581,18 @@ fn release_orphaned_layer_state(ctx: &CompatCtx) {
     // The scene record is gone, so drop the entries before touching the
     // payloads; a re-entrant release then sees no stale candidate.
     services
-        .state::<LayerIndex>()
+        .layer_index()
         .instances
         .retain(|id, _| scene.layer(*id).is_some());
     services
-        .state::<VisualState>()
+        .visual_state()
         .objects
         .layers
         .retain(|id, _| scene.layer(*id).is_some());
     for (id, instance) in candidates {
         // A candidate whose payload is missing or not a `LayerInst` has no font
         // object to release, and the scene record above is already gone.
-        match payload_cell(instance.as_ref()) {
+        match payload_cell::<LayerInst>(instance.as_ref()) {
             Ok(cell) => drop(cell.borrow_mut().font_object.borrow_mut().take()),
             // Not a layer payload: there is no font object to release.
             Err(ObjectError::InvalidObject) => continue,
@@ -1097,64 +1079,46 @@ fn children_member(engine: *mut c_void) -> MemberFn {
 }
 
 /// `Layer.setPos(left, top [, width, height])`.
-extern "C" fn layer_set_pos(
+fn layer_set_pos(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.setPos requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Layer.setPos requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    // A bounds request is exactly four arguments whose third and fourth are
-    // not void; otherwise the call is a position-only move.
-    let size = if argc == 4 && a[2].ty != VAL_VOID && a[3].ty != VAL_VOID {
-        Some((value_as_i64(&a[2]) as i32, value_as_i64(&a[3]) as i32))
+    let x = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let y = crate::native_util::variant_i64(&arguments[1]) as i32;
+    let size = if arguments.len() == 4
+        && !matches!(arguments[2], Variant::Void)
+        && !matches!(arguments[3], Variant::Void)
+    {
+        Some((
+            crate::native_util::variant_i64(&arguments[2]) as i32,
+            crate::native_util::variant_i64(&arguments[3]) as i32,
+        ))
     } else {
         None
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setPos: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_pos`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.setPos: this layer is not constructed");
+        return Err(engine_error("Layer.setPos: this layer is not constructed"));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // A negative extent is rejected before the move is considered.
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if let Some((width, height)) = size
         && (width < 0 || height < 0)
     {
-        return report_error(out_error, "Layer.setPos: Invalid argument");
+        return Err(engine_error("Layer.setPos: Invalid argument"));
     }
     let Some((current_x, current_y)) = scene.layer(id).map(|layer| (layer.rect.x, layer.rect.y))
     else {
-        return report_error(out_error, "Layer.setPos: this layer is not constructed");
+        return Err(engine_error("Layer.setPos: this layer is not constructed"));
     };
-    // Only a position change is refused on the primary layer; a size-only
-    // change, or writing the position it already holds, is allowed.
     if (current_x != x || current_y != y) && scene.is_primary_layer(id) && (x != 0 || y != 0) {
-        return report_error(out_error, "Layer.setPos: Cannot move primary layer");
+        return Err(engine_error("Layer.setPos: Cannot move primary layer"));
     }
-    // The position guard and the size guard are independent: a repeated
-    // position write does not run `layer_size_changed`, and a repeated size
-    // write does not re-run the position half. The position is the layer's
-    // placement, which redraws the parent's area and leaves the layer's own
-    // content alone; the extent is what the layer draws, which redraws the
-    // layer.
     if scene.set_layer_offset(id, x, y).is_none() {
-        return report_error(out_error, "Layer.setPos: this layer is not constructed");
+        return Err(engine_error("Layer.setPos: this layer is not constructed"));
     }
     if let Some((w, h)) = size {
         let (w, h) = (w as u32, h as u32);
@@ -1170,39 +1134,25 @@ extern "C" fn layer_set_pos(
             scene.layer_size_changed(id);
         }
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.setSize(width, height)`.
-extern "C" fn layer_set_size(
+fn layer_set_size(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.setSize requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Layer.setSize requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let width = value_as_i64(&a[0]).max(0) as u32;
-    let height = value_as_i64(&a[1]).max(0) as u32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setSize: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_size`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let width = crate::native_util::variant_i64(&arguments[0]).max(0) as u32;
+    let height = crate::native_util::variant_i64(&arguments[1]).max(0) as u32;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.setSize: this layer is not constructed");
+        return Err(engine_error("Layer.setSize: this layer is not constructed"));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if scene.update_layer(id, |layer| {
         if layer.rect.w == width && layer.rect.h == height {
             return false;
@@ -1214,49 +1164,31 @@ extern "C" fn layer_set_size(
     {
         scene.layer_size_changed(id);
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.setSizeToImageSize()` — size the layer to its MainImage.
-extern "C" fn layer_set_size_to_image_size(
+fn layer_set_size_to_image_size(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.setSizeToImageSize: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_size_to_image_size`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setSizeToImageSize: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // A layer with no MainImage raises instead of leaving the rect unchanged.
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let Some((width, height)) = scene
         .layer(id)
         .and_then(|l| l.bitmap)
         .and_then(|bitmap| scene.bitmap(bitmap))
         .map(|b| (b.width, b.height))
     else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setSizeToImageSize: Not drawable layer type",
-        );
+        ));
     };
     if scene.update_layer(id, |layer| {
         if layer.rect.w == width && layer.rect.h == height {
@@ -1269,8 +1201,7 @@ extern "C" fn layer_set_size_to_image_size(
     {
         scene.layer_size_changed(id);
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// The image-offset guard the `imageLeft`/`imageTop` setters and
@@ -1282,37 +1213,23 @@ fn image_offset_allowed(offset: i32, image_extent: u32, rect_extent: u32) -> boo
 }
 
 /// `Layer.setImagePos(left, top)`.
-extern "C" fn layer_set_image_pos(
+fn layer_set_image_pos(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.setImagePos requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Layer.setImagePos requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let left = value_as_i64(&a[0]) as i32;
-    let top = value_as_i64(&a[1]) as i32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setImagePos: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_image_pos`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let left = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let top = crate::native_util::variant_i64(&arguments[1]) as i32;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setImagePos: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let (has_image, image_width, image_height, rect_w, rect_h, current_left, current_top) =
         match scene.layer(id) {
             Some(layer) => (
@@ -1325,67 +1242,52 @@ extern "C" fn layer_set_image_pos(
                 layer.image_top,
             ),
             None => {
-                return report_error(
-                    out_error,
+                return Err(engine_error(
                     "Layer.setImagePos: this layer is not constructed",
-                );
+                ));
             }
         };
     if !has_image {
-        return report_error(out_error, "Layer.setImagePos: this layer has no main image");
+        return Err(engine_error(
+            "Layer.setImagePos: this layer has no main image",
+        ));
     }
     if current_left != left || current_top != top {
         if !image_offset_allowed(left, image_width, rect_w)
             || !image_offset_allowed(top, image_height, rect_h)
         {
-            return report_error(out_error, "Layer.setImagePos: invalid image position");
+            return Err(engine_error("Layer.setImagePos: invalid image position"));
         }
         if let Some(layer) = scene.layer_mut(id) {
             layer.image_left = left;
             layer.image_top = top;
         }
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.setImageSize(width, height)`.
-extern "C" fn layer_set_image_size(
+fn layer_set_image_size(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.setImageSize requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Layer.setImageSize requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let width = value_as_i64(&a[0]).max(0) as u32;
-    let height = value_as_i64(&a[1]).max(0) as u32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setImageSize: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_image_size`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let width = crate::native_util::variant_i64(&arguments[0]).max(0) as u32;
+    let height = crate::native_util::variant_i64(&arguments[1]).max(0) as u32;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setImageSize: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if width == 0 || height == 0 {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setImageSize: cannot create an empty layer image",
-        );
+        ));
     }
     let (has_image, current_width, current_height) = match scene.layer(id) {
         Some(layer) => (
@@ -1394,31 +1296,25 @@ extern "C" fn layer_set_image_size(
             layer.image_height,
         ),
         None => {
-            return report_error(
-                out_error,
+            return Err(engine_error(
                 "Layer.setImageSize: this layer is not constructed",
-            );
+            ));
         }
     };
     if !has_image {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setImageSize: this layer has no main image",
-        );
+        ));
     }
     if width == current_width && height == current_height {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     }
-    // The size change defers to the engine's own rectangle/offset adjustment.
     if !scene.internal_set_image_size(id, width, height) {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setImageSize: could not resize the layer image",
-        );
+        ));
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// The pixels of a scene bitmap, with a still-decoding image resolved first.
@@ -1617,45 +1513,23 @@ fn assign_images(scene: &mut Scene, dest: u32, source: u32) -> Result<(), String
 
 /// `Layer.independMainImage()` — give the layer a private copy of its
 /// MainImage.
-extern "C" fn layer_independ_main_image(
+fn layer_independ_main_image(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.independMainImage: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_independ_main_image`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.independMainImage: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let Some(bitmap_id) = scene.layer(id).and_then(|l| l.bitmap) else {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     };
-    // The image may still be decoding: the copy is of the resolved pixels.
-    let (width, height, rgba) =
-        match resolved_bitmap_pixels(scene, bitmap_id, "Layer.independMainImage") {
-            Ok(pixels) => pixels,
-            Err(error) => return report_error(out_error, &error),
-        };
-    // Install the fresh copy, then release the layer's reference to the
-    // replaced image.
+    let (width, height, rgba) = resolved_bitmap_pixels(scene, bitmap_id, "Layer.independMainImage")
+        .map_err(engine_error)?;
     let replaced = scene.layer_mut(id).and_then(|layer| layer.bitmap.take());
     let new_bitmap = scene.add_bitmap(width, height, rgba);
     if let Some(layer) = scene.layer_mut(id) {
@@ -1667,38 +1541,24 @@ extern "C" fn layer_independ_main_image(
     if let Some(replaced) = replaced {
         scene.release_bitmap(replaced);
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.bringToFront()`.
-extern "C" fn layer_bring_to_front(
+fn layer_bring_to_front(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.bringToFront: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_bring_to_front`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.bringToFront: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     scene.layer_move_to_front(id);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.focus([direction])` — give the layer keyboard focus.
@@ -1706,59 +1566,35 @@ extern "C" fn layer_bring_to_front(
 /// The optional argument is the focus direction: the reference native reads
 /// `param[0]->operator bool()`, defaulting to `true`
 /// (`reference/cpp/core/visual/LayerIntf.cpp:9726-9742`).
-extern "C" fn layer_focus(
+fn layer_focus(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.focus: compat context is not bound");
-    };
-    let direction = if argc >= 1 {
-        // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-        value_as_bool(&unsafe { args(argv, argc) }[0])
-    } else {
-        true
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_focus`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let direction = arguments
+        .first()
+        .is_none_or(crate::native_util::variant_bool);
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.focus: this layer is not constructed");
+        return Err(engine_error("Layer.focus: this layer is not constructed"));
     };
     focus_layer(&ctx, id, direction);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.update()` — request the layer's `onPaint` and a repaint.
-extern "C" fn layer_update(
+fn layer_update(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.update: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_update`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.update: this layer is not constructed");
+        return Err(engine_error("Layer.update: this layer is not constructed"));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     scene.set_layer_pending_paint(id, true);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// Fire `onPaint` for every layer whose `pending_paint` flag is set — the
@@ -1809,41 +1645,26 @@ pub fn paint_poll(ctx: &CompatCtx) -> Result<(), String> {
 /// A call with no arguments resets the clip rectangle to the whole
 /// MainImage; otherwise the four edges are required (reference `setClip`,
 /// `reference/cpp/core/visual/LayerIntf.cpp:8635-8658`).
-extern "C" fn layer_set_clip(
+fn layer_set_clip(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc != 0 && argc < 4 {
-        return report_error(out_error, "Layer.setClip requires 4 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if !arguments.is_empty() && arguments.len() < 4 {
+        return Err(engine_error("Layer.setClip requires 4 arguments"));
     }
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setClip: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_clip`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.setClip: this layer is not constructed");
+        return Err(engine_error("Layer.setClip: this layer is not constructed"));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // A layer with no MainImage raises rather than storing or resetting the
-    // rectangle.
-    let result = if argc == 0 {
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    let result = if arguments.is_empty() {
         reset_clip(scene, id)
     } else {
-        // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-        let a = unsafe { args(argv, argc) };
-        let left = value_as_i64(&a[0]) as i32;
-        let top = value_as_i64(&a[1]) as i32;
-        let width = value_as_i64(&a[2]) as i32;
-        let height = value_as_i64(&a[3]) as i32;
+        let left = crate::native_util::variant_i64(&arguments[0]) as i32;
+        let top = crate::native_util::variant_i64(&arguments[1]) as i32;
+        let width = crate::native_util::variant_i64(&arguments[2]) as i32;
+        let height = crate::native_util::variant_i64(&arguments[3]) as i32;
         set_clip_rect(
             scene,
             id,
@@ -1853,156 +1674,97 @@ extern "C" fn layer_set_clip(
             i64::from(height),
         )
     };
-    if let Err(error) = result {
-        return report_error(out_error, &format!("Layer.setClip: {error}"));
-    }
-    set_void(out);
-    0
+    result.map_err(|error| engine_error(format!("Layer.setClip: {error}")))?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.getProvincePixel(x, y)`.
-extern "C" fn layer_get_province_pixel(
+fn layer_get_province_pixel(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Layer.getProvincePixel requires 2 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 2 {
+        return Err(engine_error("Layer.getProvincePixel requires 2 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.getProvincePixel: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_get_province_pixel`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let x = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let y = crate::native_util::variant_i64(&arguments[1]) as i32;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.getProvincePixel: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, i64::from(scene.province_pixel(id, x, y)));
-    0
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(scene.province_pixel(id, x, y))))
 }
 
 /// `Layer.setProvincePixel(x, y, n)`.
-extern "C" fn layer_set_province_pixel(
+fn layer_set_province_pixel(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 3 {
-        return report_error(out_error, "Layer.setProvincePixel requires 3 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("Layer.setProvincePixel requires 3 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let n = value_as_i64(&a[2]) as i32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.setProvincePixel: compat context is not bound",
-        );
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_province_pixel`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let x = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let y = crate::native_util::variant_i64(&arguments[1]) as i32;
+    let n = crate::native_util::variant_i64(&arguments[2]) as i32;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.setProvincePixel: this layer is not constructed",
-        );
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     scene.set_province_pixel(id, x, y, n);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 /// `Layer.fillRect(left, top, width, height, color)`.
-extern "C" fn layer_fill_rect(
+fn layer_fill_rect(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 5 {
-        return report_error(out_error, "Layer.fillRect requires 5 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 5 {
+        return Err(engine_error("Layer.fillRect requires 5 arguments"));
     }
-    // SAFETY: the C++ trampoline passes `argc` valid `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    let x = value_as_i64(&a[0]) as i32;
-    let y = value_as_i64(&a[1]) as i32;
-    let w = value_as_i64(&a[2]) as i32;
-    let h = value_as_i64(&a[3]) as i32;
-    let script_color = value_as_i64(&a[4]);
+    let x = crate::native_util::variant_i64(&arguments[0]) as i32;
+    let y = crate::native_util::variant_i64(&arguments[1]) as i32;
+    let w = crate::native_util::variant_i64(&arguments[2]) as i32;
+    let h = crate::native_util::variant_i64(&arguments[3]) as i32;
+    let script_color = crate::native_util::variant_i64(&arguments[4]);
     let color = argb_to_rgba(script_color);
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.fillRect: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_fill_rect`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.fillRect: this layer is not constructed");
+        return Err(engine_error(
+            "Layer.fillRect: this layer is not constructed",
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let clip = util::layer_clip(scene, id);
     let Some(dest) = crate::engine_api::layer_ops::intersect_rect(
         (x, y, x.saturating_add(w), y.saturating_add(h)),
         clip,
     ) else {
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     };
     if scene.layer(id).and_then(|layer| layer.bitmap).is_none() {
-        return report_error(out_error, "Layer.fillRect: this layer has no main image");
+        return Err(engine_error("Layer.fillRect: this layer has no main image"));
     }
     let face = pixels::draw_face(scene, id);
     if face == pixels::DF_PROVINCE {
         pixels::fill_province_region(scene, id, dest, color[2]);
-        set_void(out);
-        return 0;
+        return Ok(Variant::Void);
     }
     let hold_alpha = scene.layer(id).is_some_and(|layer| layer.hold_alpha);
-    // The image may still be decoding: the fill lands on the decoded pixels,
-    // and an image that resolved without its pixels is an error rather than a
-    // silently dropped fill.
-    let bitmap_id = match util::main_bitmap(scene, id, "fillRect") {
-        Ok(bitmap_id) => bitmap_id,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let bitmap_id = util::main_bitmap(scene, id, "fillRect").map_err(engine_error)?;
     let Some(bitmap) = scene.bitmap_mut(bitmap_id) else {
-        return report_error(
-            out_error,
+        return Err(engine_error(
             "Layer.fillRect: the layer image no longer exists",
-        );
+        ));
     };
     let width = (dest.2 - dest.0) as u32;
     let height = (dest.3 - dest.1) as u32;
@@ -2020,10 +1782,6 @@ extern "C" fn layer_fill_rect(
             true
         }
         pixels::DF_OPAQUE => {
-            // The whole colour goes through the system-colour table on this
-            // face, so an identifier names its table entry and the red and
-            // blue bytes are swapped. The destination alpha is held, so the
-            // colour names no alpha of its own.
             let rgb = actual_color_bytes(script_color);
             crate::engine_api::layer_ops::fill_color_hold_alpha(
                 bitmap,
@@ -2040,12 +1798,9 @@ extern "C" fn layer_fill_rect(
         _ => false,
     };
     if modified {
-        // The fill marked the rectangle it wrote, so the upload needs that
-        // rectangle and not the whole image.
         pixels::mark_image_modified(scene, id);
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }
 
 // --- Layer property helpers ------------------------------------------------
@@ -2053,20 +1808,18 @@ extern "C" fn layer_fill_rect(
 /// Read a layer through the bound scene.
 fn with_layer_read<R>(
     engine: *mut c_void,
-    instance: *mut c_void,
+    inst: &LayerInst,
     f: impl FnOnce(&LayerState) -> R,
-) -> Result<R, String> {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_layer_read`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+) -> Result<R, ObjectError> {
     let id = inst
         .id
-        .ok_or_else(|| "Layer: this layer is not constructed".to_string())?;
-    let (_resolved, ctx) = bound(engine)?;
-    let scene = scene_ref(&ctx)?;
+        .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
     scene
         .layer(id)
         .map(f)
-        .ok_or_else(|| "Layer: layer no longer exists".to_string())
+        .ok_or_else(|| engine_error("Layer: layer no longer exists"))
 }
 
 /// Mutate a layer through the bound scene. `f` returns true when it changed
@@ -2074,20 +1827,18 @@ fn with_layer_read<R>(
 /// revision, so a setter that receives the stored value is free.
 fn with_layer_write(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: &Value,
-    f: impl FnOnce(&mut LayerState, &Value) -> bool,
-) -> Result<(), String> {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_layer_write`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+    value: &Variant,
+    f: impl FnOnce(&mut LayerState, &Variant) -> bool,
+) -> Result<(), ObjectError> {
     let id = inst
         .id
-        .ok_or_else(|| "Layer: this layer is not constructed".to_string())?;
-    let (_resolved, ctx) = bound(engine)?;
-    let scene = scene_mut(&ctx)?;
+        .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     match scene.update_layer(id, |layer| f(layer, value)) {
         Some(_) => Ok(()),
-        None => Err("Layer: layer no longer exists".to_string()),
+        None => Err(engine_error("Layer: layer no longer exists")),
     }
 }
 
@@ -2099,21 +1850,19 @@ fn with_layer_write(
 /// `:3683-3696`).
 fn with_layer_write_blur(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: &Value,
-    f: impl FnOnce(&mut LayerState, &Value) -> bool,
+    inst: &LayerInst,
+    value: &Variant,
+    f: impl FnOnce(&mut LayerState, &Variant) -> bool,
     off: impl FnOnce(&LayerState) -> bool,
-) -> Result<(), String> {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_layer_write_blur`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+) -> Result<(), ObjectError> {
     let id = inst
         .id
-        .ok_or_else(|| "Layer: this layer is not constructed".to_string())?;
-    let (_resolved, ctx) = bound(engine)?;
-    let scene = scene_mut(&ctx)?;
+        .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     let changed = match scene.update_layer(id, |layer| f(layer, value)) {
         Some(changed) => changed,
-        None => return Err("Layer: layer no longer exists".to_string()),
+        None => return Err(engine_error("Layer: layer no longer exists")),
     };
     if changed && scene.layer(id).is_some_and(off) {
         blur_tree(&ctx, id);
@@ -2129,18 +1878,16 @@ fn with_layer_write_blur(
 /// and whether its follow-up runs.
 fn with_layer_scene(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: &Value,
-    f: impl FnOnce(&mut Scene, u32, &Value) -> Result<(), String>,
-) -> Result<(), String> {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_layer_scene`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+    value: &Variant,
+    f: impl FnOnce(&mut Scene, u32, &Variant) -> Result<(), String>,
+) -> Result<(), ObjectError> {
     let id = inst
         .id
-        .ok_or_else(|| "Layer: this layer is not constructed".to_string())?;
-    let (_resolved, ctx) = bound(engine)?;
-    let scene = scene_mut(&ctx)?;
-    f(scene, id, value)
+        .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    f(scene, id, value).map_err(engine_error)
 }
 
 /// The clip rectangle the `clip*` getters report: the stored clip, or the
@@ -2223,20 +1970,8 @@ fn reset_clip(scene: &mut Scene, id: u32) -> Result<(), String> {
 /// Define a read-only `Layer` integer property (getter only, no setter).
 macro_rules! layer_int_get {
     ($get:ident, $getter:expr) => {
-        extern "C" fn $get(
-            engine: *mut c_void,
-            instance: *mut c_void,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            match with_layer_read(engine, instance, $getter) {
-                Ok(value) => {
-                    set_int(out, value);
-                    0
-                }
-                Err(error) => report_error(out_error, &error),
-            }
+        fn $get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+            with_layer_read(engine, inst, $getter).map(Variant::Integer)
         }
     };
 }
@@ -2245,19 +1980,13 @@ macro_rules! layer_int_get {
 macro_rules! layer_int_prop {
     ($get:ident, $set:ident, $getter:expr, $setter:expr) => {
         layer_int_get!($get, $getter);
-        extern "C" fn $set(
+        fn $set(
             engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: the trampoline passes a valid value slot.
-            let value = unsafe { &*value };
-            match with_layer_write(engine, instance, value, $setter) {
-                Ok(()) => 0,
-                Err(error) => report_error(out_error, &error),
-            }
+            inst: &mut LayerInst,
+            value: &Variant,
+        ) -> Result<Variant, ObjectError> {
+            with_layer_write(engine, inst, value, $setter)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -2268,19 +1997,13 @@ macro_rules! layer_int_prop {
 macro_rules! layer_blur_off_prop {
     ($get:ident, $set:ident, $getter:expr, $setter:expr, $off:expr) => {
         layer_int_get!($get, $getter);
-        extern "C" fn $set(
+        fn $set(
             engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: the trampoline passes a valid value slot.
-            let value = unsafe { &*value };
-            match with_layer_write_blur(engine, instance, value, $setter, $off) {
-                Ok(()) => 0,
-                Err(error) => report_error(out_error, &error),
-            }
+            inst: &mut LayerInst,
+            value: &Variant,
+        ) -> Result<Variant, ObjectError> {
+            with_layer_write_blur(engine, inst, value, $setter, $off)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -2292,19 +2015,13 @@ macro_rules! layer_blur_off_prop {
 macro_rules! layer_int_prop_scene {
     ($get:ident, $set:ident, $getter:expr, $setter:expr) => {
         layer_int_get!($get, $getter);
-        extern "C" fn $set(
+        fn $set(
             engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: the trampoline passes a valid value slot.
-            let value = unsafe { &*value };
-            match with_layer_scene(engine, instance, value, $setter) {
-                Ok(()) => 0,
-                Err(error) => report_error(out_error, &error),
-            }
+            inst: &mut LayerInst,
+            value: &Variant,
+        ) -> Result<Variant, ObjectError> {
+            with_layer_scene(engine, inst, value, $setter)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -2314,19 +2031,13 @@ macro_rules! layer_int_prop_scene {
 /// [`with_layer_scene`].
 macro_rules! layer_scene_set {
     ($set:ident, $setter:expr) => {
-        extern "C" fn $set(
+        fn $set(
             engine: *mut c_void,
-            instance: *mut c_void,
-            value: *const Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            // SAFETY: the trampoline passes a valid value slot.
-            let value = unsafe { &*value };
-            match with_layer_scene(engine, instance, value, $setter) {
-                Ok(()) => 0,
-                Err(error) => report_error(out_error, &error),
-            }
+            inst: &mut LayerInst,
+            value: &Variant,
+        ) -> Result<Variant, ObjectError> {
+            with_layer_scene(engine, inst, value, $setter)?;
+            Ok(Variant::Void)
         }
     };
 }
@@ -2335,8 +2046,8 @@ layer_blur_off_prop!(
     layer_visible_get,
     layer_visible_set,
     |l: &LayerState| i64::from(l.visible),
-    |l: &mut LayerState, v: &Value| {
-        let visible = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        let visible = crate::native_util::variant_bool(v);
         log::trace!("Layer {} .visible -> {visible}", l.id);
         if l.visible == visible {
             return false;
@@ -2351,107 +2062,71 @@ layer_blur_off_prop!(
 /// The number is the layer's own, so a value that names no type reads back as
 /// it was written; the layer keeps the blend it had. A named type carries the
 /// blend the engine resolves into the draw face and the operation mode.
-extern "C" fn layer_type_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline passes the live `LayerInst` payload the VM allocated for this script object.
-    let inst = unsafe { &*(instance as *const LayerInst) };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer: compat context is not bound");
-    };
-    let Ok(scene) = scene_ref(&ctx) else {
-        return report_error(out_error, "Layer: compat context is not bound");
-    };
+fn layer_type_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    let (_resolved, ctx) =
+        bound(engine).map_err(|_| engine_error("Layer: compat context is not bound"))?;
+    let scene = scene_ref(&ctx).map_err(|_| engine_error("Layer: compat context is not bound"))?;
     let Some(layer) = inst.id.and_then(|id| scene.layer(id)) else {
-        return report_error(out_error, "Layer: this layer is not constructed");
+        return Err(engine_error("Layer: this layer is not constructed"));
     };
-    // The number the script wrote. A blend that names another type replaced
-    // the layer's blend without the property knowing, and the number follows
-    // it; a type that names no blend keeps the blend the layer had and still
-    // reads back as it was written.
     let stored = inst.type_value;
     let number = match blend::from_native(stored) {
         None => stored,
         Some(blend) if blend == layer.blend => stored,
         Some(_) => blend::to_native(layer.blend),
     };
-    set_int(out, number);
-    0
+    Ok(Variant::Integer(number))
 }
 
 /// The `Layer.type` setter: the number is stored on the layer, the type
 /// gives the layer its blend and its neutral colour, and the container types
 /// take the layer's image away while every other type gives it one.
-extern "C" fn layer_type_set(
+fn layer_type_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline passes a valid value slot.
-    let value = unsafe { &*value };
-    let number = value_as_i64(value);
-    let result = (|| {
-        // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_type_set`.
-        let inst = unsafe { &*(instance as *const LayerInst) };
-        let id = inst
-            .id
-            .ok_or_else(|| "Layer: this layer is not constructed".to_string())?;
-        let (_resolved, ctx) = bound(engine)?;
-        let scene = scene_mut(&ctx)?;
-        // A type the layer already holds changes nothing, so an image the
-        // script dropped stays dropped.
-        if inst.type_value == number {
-            return Ok(());
-        }
-        let Some(facts) = blend::type_facts(number) else {
-            // A type that names no type at all leaves the layer alone.
-            return Ok(());
-        };
-        match scene.update_layer(id, |layer| {
-            if layer.blend == facts.blend && layer.neutral_color == facts.neutral_color {
-                return false;
-            }
-            layer.blend = facts.blend;
-            layer.neutral_color = facts.neutral_color;
-            true
-        }) {
-            Some(_) => {}
-            None => return Err("Layer: layer no longer exists".to_string()),
-        }
-        // The container types hold no image; every other type holds one of
-        // the layer's rectangle's size.
-        let held = if facts.carries_image {
-            scene.allocate_layer_image(id)
-        } else {
-            scene.deallocate_layer_image(id)
-        };
-        if !held && facts.carries_image {
-            return Err("Layer: could not give the layer its image".to_string());
-        }
-        Ok(())
-    })();
-    if result.is_ok() {
-        // SAFETY: the trampoline passes the live `LayerInst` payload the VM allocated for this script object.
-        let inst = unsafe { &mut *(instance as *mut LayerInst) };
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let number = crate::native_util::variant_i64(value);
+    let id = inst
+        .id
+        .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    if inst.type_value == number {
+        return Ok(Variant::Void);
+    }
+    let Some(facts) = blend::type_facts(number) else {
         inst.type_value = number;
+        return Ok(Variant::Void);
+    };
+    match scene.update_layer(id, |layer| {
+        if layer.blend == facts.blend && layer.neutral_color == facts.neutral_color {
+            return false;
+        }
+        layer.blend = facts.blend;
+        layer.neutral_color = facts.neutral_color;
+        true
+    }) {
+        Some(_) => {}
+        None => return Err(engine_error("Layer: layer no longer exists")),
     }
-    match result {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
+    let held = if facts.carries_image {
+        scene.allocate_layer_image(id)
+    } else {
+        scene.deallocate_layer_image(id)
+    };
+    if !held && facts.carries_image {
+        return Err(engine_error("Layer: could not give the layer its image"));
     }
+    inst.type_value = number;
+    Ok(Variant::Void)
 }
 layer_int_prop_scene!(
     layer_left_get,
     layer_left_set,
     |l: &LayerState| i64::from(l.rect.x),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let left = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let left = crate::native_util::variant_i64(v) as i32;
         let (current_left, current_top) = scene
             .layer(id)
             .map(|layer| (layer.rect.x, layer.rect.y))
@@ -2472,8 +2147,8 @@ layer_int_prop_scene!(
     layer_top_get,
     layer_top_set,
     |l: &LayerState| i64::from(l.rect.y),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let top = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let top = crate::native_util::variant_i64(v) as i32;
         let (current_left, current_top) = scene
             .layer(id)
             .map(|layer| (layer.rect.x, layer.rect.y))
@@ -2494,8 +2169,8 @@ layer_int_prop_scene!(
     layer_width_get,
     layer_width_set,
     |l: &LayerState| i64::from(l.rect.w),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let width = value_as_i64(v).max(0) as u32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let width = crate::native_util::variant_i64(v).max(0) as u32;
         match scene.update_layer(id, |layer| {
             if layer.rect.w == width {
                 return false;
@@ -2519,8 +2194,8 @@ layer_int_prop_scene!(
     layer_height_get,
     layer_height_set,
     |l: &LayerState| i64::from(l.rect.h),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let height = value_as_i64(v).max(0) as u32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let height = crate::native_util::variant_i64(v).max(0) as u32;
         match scene.update_layer(id, |layer| {
             if layer.rect.h == height {
                 return false;
@@ -2543,80 +2218,56 @@ layer_int_prop_scene!(
 /// Read a layer property that needs its parent/sibling context.
 fn with_layer_scene_read<R>(
     engine: *mut c_void,
-    instance: *mut c_void,
+    inst: &LayerInst,
     f: impl FnOnce(&Scene, u32) -> R,
-) -> Result<R, String> {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `with_layer_scene_read`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+) -> Result<R, ObjectError> {
     let id = inst
         .id
-        .ok_or_else(|| "Layer: this layer is not constructed".to_string())?;
-    let (_resolved, ctx) = bound(engine)?;
-    let scene = scene_ref(&ctx)?;
+        .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
     if scene.layer(id).is_none() {
-        return Err("Layer: layer no longer exists".to_string());
+        return Err(engine_error("Layer: layer no longer exists"));
     }
     Ok(f(scene, id))
 }
 
 /// `Layer.absolute` getter: the stored absolute index while the parent is in
 /// absolute mode, otherwise the sibling position.
-extern "C" fn layer_absolute_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match with_layer_scene_read(engine, instance, |scene, id| {
-        scene.absolute_order_index(id).unwrap_or(0)
-    }) {
-        Ok(value) => {
-            set_int(out, i64::from(value));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn layer_absolute_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    with_layer_scene_read(engine, inst, |scene, id| {
+        i64::from(scene.absolute_order_index(id).unwrap_or(0))
+    })
+    .map(Variant::Integer)
 }
 
 // `Layer.absolute` setter: a parent is required, the parent enters absolute
 // order mode, the sibling list is reordered, and the requested index is
 // stored.
 layer_scene_set!(layer_absolute_set, |scene, id, value| {
-    scene.set_absolute_order_index(id, value_as_i64(value) as i32)
+    scene.set_absolute_order_index(id, crate::native_util::variant_i64(value) as i32)
 });
 
 /// `Layer.order` getter: the sibling position.
-extern "C" fn layer_order_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match with_layer_scene_read(engine, instance, |scene, id| {
-        scene.order_index(id).unwrap_or(0)
-    }) {
-        Ok(value) => {
-            set_int(out, i64::from(value));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn layer_order_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    with_layer_scene_read(engine, inst, |scene, id| {
+        i64::from(scene.order_index(id).unwrap_or(0))
+    })
+    .map(Variant::Integer)
 }
 
 // `Layer.order` setter: a parent is required, the parent leaves absolute
 // order mode, the index is clamped to the sibling range and the layer is
 // moved there.
 layer_scene_set!(layer_order_set, |scene, id, value| {
-    scene.set_order_index(id, value_as_i64(value) as i32)
+    scene.set_order_index(id, crate::native_util::variant_i64(value) as i32)
 });
 layer_int_prop!(
     layer_hit_threshold_get,
     layer_hit_threshold_set,
     |l: &LayerState| i64::from(l.hit_threshold),
-    |l: &mut LayerState, v: &Value| {
-        l.hit_threshold = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.hit_threshold = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -2624,8 +2275,8 @@ layer_int_prop!(
     layer_hit_type_get,
     layer_hit_type_set,
     |l: &LayerState| i64::from(l.hit_type),
-    |l: &mut LayerState, v: &Value| {
-        l.hit_type = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.hit_type = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -2633,8 +2284,8 @@ layer_int_prop!(
     layer_cursor_get,
     layer_cursor_set,
     |l: &LayerState| i64::from(l.cursor),
-    |l: &mut LayerState, v: &Value| {
-        l.cursor = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.cursor = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -2642,8 +2293,8 @@ layer_int_prop!(
     layer_face_get,
     layer_face_set,
     |l: &LayerState| i64::from(l.face),
-    |l: &mut LayerState, v: &Value| {
-        l.face = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.face = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -2651,34 +2302,23 @@ layer_int_prop!(
     layer_hold_alpha_get,
     layer_hold_alpha_set,
     |l: &LayerState| i64::from(l.hold_alpha),
-    |l: &mut LayerState, v: &Value| {
-        l.hold_alpha = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.hold_alpha = crate::native_util::variant_bool(v);
         true
     }
 );
 
 /// `Layer.imageLeft` — the stored image offset. An imageless layer is not
 /// drawable and raises instead.
-extern "C" fn layer_image_left_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_image_value_get(
-        engine,
-        instance,
-        out,
-        out_error,
-        "Layer.imageLeft",
-        |layer| i64::from(layer.image_left),
-    )
+fn layer_image_left_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_image_value_get(engine, inst, "Layer.imageLeft", |layer| {
+        i64::from(layer.image_left)
+    })
 }
 layer_scene_set!(
     layer_image_left_set,
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let left = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let left = crate::native_util::variant_i64(v) as i32;
         store_image_offset(
             scene,
             id,
@@ -2698,26 +2338,15 @@ layer_scene_set!(
 );
 
 /// `Layer.imageTop`; the vertical counterpart of [`layer_image_left_get`].
-extern "C" fn layer_image_top_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_image_value_get(
-        engine,
-        instance,
-        out,
-        out_error,
-        "Layer.imageTop",
-        |layer| i64::from(layer.image_top),
-    )
+fn layer_image_top_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_image_value_get(engine, inst, "Layer.imageTop", |layer| {
+        i64::from(layer.image_top)
+    })
 }
 layer_scene_set!(
     layer_image_top_set,
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let top = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let top = crate::native_util::variant_i64(v) as i32;
         store_image_offset(
             scene,
             id,
@@ -2772,76 +2401,42 @@ fn store_image_offset(
 /// behave that way.
 fn layer_image_value_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    inst: &LayerInst,
     name: &str,
     value: impl FnOnce(&LayerState) -> i64,
-) -> c_int {
-    match with_layer_read(engine, instance, |layer| {
+) -> Result<Variant, ObjectError> {
+    with_layer_read(engine, inst, |layer| {
         if layer.bitmap.is_none() {
-            Err(format!("{name}: Not drawable layer type"))
+            Err(engine_error(format!("{name}: Not drawable layer type")))
         } else {
-            Ok(value(layer))
+            Ok(Variant::Integer(value(layer)))
         }
-    }) {
-        Ok(Ok(value)) => {
-            set_int(out, value);
-            0
-        }
-        Ok(Err(error)) | Err(error) => report_error(out_error, &error),
-    }
+    })?
 }
 
-extern "C" fn layer_image_width_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_image_value_get(
-        engine,
-        instance,
-        out,
-        out_error,
-        "Layer.imageWidth",
-        |layer| i64::from(layer.image_width),
-    )
+fn layer_image_width_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_image_value_get(engine, inst, "Layer.imageWidth", |layer| {
+        i64::from(layer.image_width)
+    })
 }
 
-extern "C" fn layer_image_height_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_image_value_get(
-        engine,
-        instance,
-        out,
-        out_error,
-        "Layer.imageHeight",
-        |layer| i64::from(layer.image_height),
-    )
+fn layer_image_height_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_image_value_get(engine, inst, "Layer.imageHeight", |layer| {
+        i64::from(layer.image_height)
+    })
 }
 
 /// `Layer.imageWidth = width` — the reference `SetImageWidth`
 /// (`LayerIntf.cpp:2565-2585`): raise on an imageless layer, treat an
 /// unchanged width as a no-op, shrink the layer rect and clamp the image
 /// offset, then resize the MainImage to the new width keeping its height.
-extern "C" fn layer_image_width_set(
+fn layer_image_width_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline passes a valid value slot.
-    let value = unsafe { &*value };
-    match with_layer_scene(engine, instance, value, |scene, id, v| {
-        let width = value_as_i64(v) as u32;
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    with_layer_scene(engine, inst, value, |scene, id, v| {
+        let width = crate::native_util::variant_i64(v) as u32;
         let Some((has_image, image_width)) = scene
             .layer(id)
             .map(|layer| (layer.bitmap.is_some(), layer.image_width))
@@ -2854,8 +2449,6 @@ extern "C" fn layer_image_width_set(
         if width == image_width {
             return Ok(());
         }
-        // `SetWidth` shrinks the rect and clears the offset, then
-        // `ImageLayerSizeChanged` grows the image back to cover the rect.
         let mut rect_changed = false;
         if let Some(layer) = scene.layer_mut(id)
             && (width as i32) < layer.rect.w as i32
@@ -2867,7 +2460,6 @@ extern "C" fn layer_image_width_set(
         if rect_changed {
             scene.layer_size_changed(id);
         }
-        // The clamp reads the rect width the shrink above left behind.
         let Some(rect_w) = scene.layer(id).map(|layer| layer.rect.w) else {
             return Err("Layer: layer no longer exists".to_string());
         };
@@ -2886,27 +2478,21 @@ extern "C" fn layer_image_width_set(
             return Err("Layer.imageWidth: could not resize the layer image".to_string());
         }
         Ok(())
-    }) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    })?;
+    Ok(Variant::Void)
 }
 
 /// `Layer.imageHeight = height` — the reference `SetImageHeight`
 /// (`LayerIntf.cpp:2594-2614`): raise on an imageless layer, treat an
 /// unchanged height as a no-op, shrink the layer rect and clamp the image
 /// offset, then resize the MainImage to the new height keeping its width.
-extern "C" fn layer_image_height_set(
+fn layer_image_height_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline passes a valid value slot.
-    let value = unsafe { &*value };
-    match with_layer_scene(engine, instance, value, |scene, id, v| {
-        let height = value_as_i64(v) as u32;
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    with_layer_scene(engine, inst, value, |scene, id, v| {
+        let height = crate::native_util::variant_i64(v) as u32;
         let Some((has_image, image_height)) = scene
             .layer(id)
             .map(|layer| (layer.bitmap.is_some(), layer.image_height))
@@ -2919,8 +2505,6 @@ extern "C" fn layer_image_height_set(
         if height == image_height {
             return Ok(());
         }
-        // `SetHeight` shrinks the rect and clears the offset, then
-        // `ImageLayerSizeChanged` grows the image back to cover the rect.
         let mut rect_changed = false;
         if let Some(layer) = scene.layer_mut(id)
             && (height as i32) < layer.rect.h as i32
@@ -2932,7 +2516,6 @@ extern "C" fn layer_image_height_set(
         if rect_changed {
             scene.layer_size_changed(id);
         }
-        // The clamp reads the rect height the shrink above left behind.
         let Some(rect_h) = scene.layer(id).map(|layer| layer.rect.h) else {
             return Err("Layer: layer no longer exists".to_string());
         };
@@ -2951,17 +2534,15 @@ extern "C" fn layer_image_height_set(
             return Err("Layer.imageHeight: could not resize the layer image".to_string());
         }
         Ok(())
-    }) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    })?;
+    Ok(Variant::Void)
 }
 layer_blur_off_prop!(
     layer_focusable_get,
     layer_focusable_set,
     |l: &LayerState| i64::from(l.focusable),
-    |l: &mut LayerState, v: &Value| {
-        let focusable = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        let focusable = crate::native_util::variant_bool(v);
         if l.focusable == focusable {
             return false;
         }
@@ -2974,8 +2555,8 @@ layer_int_prop!(
     layer_join_focus_chain_get,
     layer_join_focus_chain_set,
     |l: &LayerState| i64::from(l.join_focus_chain),
-    |l: &mut LayerState, v: &Value| {
-        l.join_focus_chain = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.join_focus_chain = crate::native_util::variant_bool(v);
         true
     }
 );
@@ -2983,8 +2564,8 @@ layer_blur_off_prop!(
     layer_enabled_get,
     layer_enabled_set,
     |l: &LayerState| i64::from(l.enabled),
-    |l: &mut LayerState, v: &Value| {
-        let enabled = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        let enabled = crate::native_util::variant_bool(v);
         if l.enabled == enabled {
             return false;
         }
@@ -2997,8 +2578,8 @@ layer_int_prop_scene!(
     layer_cached_get,
     layer_cached_set,
     |l: &LayerState| i64::from(l.cached),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let cached = value_as_bool(v);
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let cached = crate::native_util::variant_bool(v);
         let current = scene
             .layer(id)
             .map(|layer| layer.cached)
@@ -3023,8 +2604,8 @@ layer_int_prop!(
     layer_image_modified_get,
     layer_image_modified_set,
     |l: &LayerState| i64::from(l.image_modified),
-    |l: &mut LayerState, v: &Value| {
-        l.image_modified = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.image_modified = crate::native_util::variant_bool(v);
         true
     }
 );
@@ -3032,8 +2613,8 @@ layer_int_prop!(
     layer_attention_left_get,
     layer_attention_left_set,
     |l: &LayerState| i64::from(l.attention_left),
-    |l: &mut LayerState, v: &Value| {
-        l.attention_left = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.attention_left = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -3041,8 +2622,8 @@ layer_int_prop!(
     layer_attention_top_get,
     layer_attention_top_set,
     |l: &LayerState| i64::from(l.attention_top),
-    |l: &mut LayerState, v: &Value| {
-        l.attention_top = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.attention_top = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -3050,8 +2631,8 @@ layer_int_prop!(
     layer_use_attention_get,
     layer_use_attention_set,
     |l: &LayerState| i64::from(l.use_attention),
-    |l: &mut LayerState, v: &Value| {
-        l.use_attention = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.use_attention = crate::native_util::variant_bool(v);
         true
     }
 );
@@ -3059,8 +2640,8 @@ layer_int_prop!(
     layer_show_parent_hint_get,
     layer_show_parent_hint_set,
     |l: &LayerState| i64::from(l.show_parent_hint),
-    |l: &mut LayerState, v: &Value| {
-        l.show_parent_hint = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.show_parent_hint = crate::native_util::variant_bool(v);
         true
     }
 );
@@ -3068,8 +2649,8 @@ layer_int_prop!(
     layer_ignore_hint_sensing_get,
     layer_ignore_hint_sensing_set,
     |l: &LayerState| i64::from(l.ignore_hint_sensing),
-    |l: &mut LayerState, v: &Value| {
-        l.ignore_hint_sensing = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.ignore_hint_sensing = crate::native_util::variant_bool(v);
         true
     }
 );
@@ -3077,8 +2658,8 @@ layer_int_prop!(
     layer_ime_mode_get,
     layer_ime_mode_set,
     |l: &LayerState| i64::from(l.ime_mode),
-    |l: &mut LayerState, v: &Value| {
-        l.ime_mode = value_as_i64(v) as i32;
+    |l: &mut LayerState, v: &Variant| {
+        l.ime_mode = crate::native_util::variant_i64(v) as i32;
         true
     }
 );
@@ -3086,8 +2667,8 @@ layer_int_prop!(
     layer_neutral_color_get,
     layer_neutral_color_set,
     |l: &LayerState| l.neutral_color,
-    |l: &mut LayerState, v: &Value| {
-        l.neutral_color = value_as_i64(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.neutral_color = crate::native_util::variant_i64(v);
         true
     }
 );
@@ -3097,15 +2678,15 @@ layer_int_get!(layer_absolute_order_mode_get, |l: &LayerState| i64::from(
 // `Layer.absoluteOrderMode` setter: enabling the mode seeds each child's
 // absolute index from its current sibling position.
 layer_scene_set!(layer_absolute_order_mode_set, |scene, id, value| {
-    scene.set_absolute_order_mode(id, value_as_bool(value));
+    scene.set_absolute_order_mode(id, crate::native_util::variant_bool(value));
     Ok(())
 });
 layer_int_prop!(
     layer_call_on_paint_get,
     layer_call_on_paint_set,
     |l: &LayerState| i64::from(l.call_on_paint),
-    |l: &mut LayerState, v: &Value| {
-        l.call_on_paint = value_as_bool(v);
+    |l: &mut LayerState, v: &Variant| {
+        l.call_on_paint = crate::native_util::variant_bool(v);
         true
     }
 );
@@ -3113,8 +2694,8 @@ layer_int_prop_scene!(
     layer_clip_left_get,
     layer_clip_left_set,
     |l: &LayerState| i64::from(effective_clip(l).x),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let left = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let left = crate::native_util::variant_i64(v) as i32;
         let clip = current_clip(scene, id)?;
         set_clip_rect(
             scene,
@@ -3131,8 +2712,8 @@ layer_int_prop_scene!(
     layer_clip_top_get,
     layer_clip_top_set,
     |l: &LayerState| i64::from(effective_clip(l).y),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let top = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let top = crate::native_util::variant_i64(v) as i32;
         let clip = current_clip(scene, id)?;
         set_clip_rect(
             scene,
@@ -3149,8 +2730,8 @@ layer_int_prop_scene!(
     layer_clip_width_get,
     layer_clip_width_set,
     |l: &LayerState| i64::from(effective_clip(l).w),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let width = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let width = crate::native_util::variant_i64(v) as i32;
         let clip = current_clip(scene, id)?;
         set_clip_rect(
             scene,
@@ -3167,8 +2748,8 @@ layer_int_prop_scene!(
     layer_clip_height_get,
     layer_clip_height_set,
     |l: &LayerState| i64::from(effective_clip(l).h),
-    |scene: &mut Scene, id: u32, v: &Value| {
-        let height = value_as_i64(v) as i32;
+    |scene: &mut Scene, id: u32, v: &Variant| {
+        let height = crate::native_util::variant_i64(v) as i32;
         let clip = current_clip(scene, id)?;
         set_clip_rect(
             scene,
@@ -3187,18 +2768,16 @@ layer_int_prop_scene!(
 /// reference `GetCursorX`/`GetCursorY`.
 fn layer_cursor_axis(
     engine: *mut c_void,
-    instance: *mut c_void,
+    inst: &LayerInst,
     axis: &str,
     x_axis: bool,
-) -> Result<i32, String> {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_cursor_axis`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+) -> Result<i32, ObjectError> {
     let id = inst
         .id
-        .ok_or_else(|| format!("Layer.{axis}: this layer is not constructed"))?;
-    let (_resolved, ctx) = bound(engine)?;
-    let scene = scene_ref(&ctx)?;
-    let input = input_ref(&ctx).map_err(|error| format!("Layer.{axis}: {error}"))?;
+        .ok_or_else(|| engine_error(format!("Layer.{axis}: this layer is not constructed")))?;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    let input = input_ref(&ctx).map_err(|error| engine_error(format!("Layer.{axis}: {error}")))?;
     let (px, py) = pointer_or_touch(input);
     let mut value = if x_axis { px } else { py };
     let mut current = scene.layer(id);
@@ -3217,83 +2796,43 @@ fn layer_cursor_axis(
 }
 
 /// `Layer.cursorX` — the window pointer X in the layer's coordinate space.
-extern "C" fn layer_cursor_x_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match layer_cursor_axis(engine, instance, "cursorX", true) {
-        Ok(value) => {
-            set_int(out, i64::from(value));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn layer_cursor_x_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_cursor_axis(engine, inst, "cursorX", true).map(|v| Variant::Integer(i64::from(v)))
 }
 
 /// `Layer.cursorY` — the window pointer Y in the layer's coordinate space.
-extern "C" fn layer_cursor_y_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match layer_cursor_axis(engine, instance, "cursorY", false) {
-        Ok(value) => {
-            set_int(out, i64::from(value));
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn layer_cursor_y_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_cursor_axis(engine, inst, "cursorY", false).map(|v| Variant::Integer(i64::from(v)))
 }
 
 /// `layer.cursorX = x` — the reference `SetCursorX` stores `CursorX_Work` for
 /// the next `SetCursorY` (`reference/cpp/core/visual/LayerIntf.cpp:3108-3112`).
-extern "C" fn layer_cursor_x_set(
+fn layer_cursor_x_set(
     _engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline passes a valid value slot.
-    let x = value_as_i64(unsafe { &*value }) as i32;
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_cursor_x_set`.
-    let inst = unsafe { &mut *(instance as *mut LayerInst) };
-    inst.cursor_x_work = x;
-    0
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    inst.cursor_x_work = crate::native_util::variant_i64(value) as i32;
+    Ok(Variant::Void)
 }
 
 /// `layer.cursorY = y` — the reference `SetCursorY` warps the pointer to the
 /// pending `cursorX` and `y`, adding this layer's and every *parented*
 /// ancestor's rect offset and stopping before the parentless root
 /// (`reference/cpp/core/visual/LayerIntf.cpp:3132-3145`).
-extern "C" fn layer_cursor_y_set(
+fn layer_cursor_y_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: the trampoline passes a valid value slot.
-    let y = value_as_i64(unsafe { &*value }) as i32;
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.cursorY: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_cursor_y_set`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let y = crate::native_util::variant_i64(value) as i32;
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.cursorY: this layer is not constructed");
+        return Err(engine_error("Layer.cursorY: this layer is not constructed"));
     };
     let x = inst.cursor_x_work;
     let (x, y) = {
-        let scene = match scene_ref(&ctx) {
-            Ok(scene) => scene,
-            Err(error) => return report_error(out_error, &error),
-        };
+        let scene = scene_ref(&ctx).map_err(engine_error)?;
         let mut x = x;
         let mut y = y;
         let mut current = Some(id);
@@ -3301,8 +2840,6 @@ extern "C" fn layer_cursor_y_set(
             let Some(layer) = scene.layer(layer_id) else {
                 break;
             };
-            // The reference adds `p->Rect` only when `p->Parent` exists and
-            // stops before the root (`LayerIntf.cpp:3154-3160`).
             let Some(parent) = layer.parent else {
                 break;
             };
@@ -3312,100 +2849,60 @@ extern "C" fn layer_cursor_y_set(
         }
         (x, y)
     };
-    let input = match util::input_mut(&ctx) {
-        Ok(input) => input,
-        Err(error) => return report_error(out_error, &format!("Layer.cursorY: {error}")),
-    };
+    let input =
+        util::input_mut(&ctx).map_err(|error| engine_error(format!("Layer.cursorY: {error}")))?;
     input.warp_pointer(x as f32, y as f32);
-    0
+    Ok(Variant::Void)
 }
 
 /// `layer.opacity` (0..255 scale, reference `GetOpacity`/`SetOpacity`).
-extern "C" fn layer_opacity_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match with_layer_read(engine, instance, |l| {
+fn layer_opacity_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    with_layer_read(engine, inst, |l| {
         (f64::from(l.opacity) * 255.0).round() as i64
-    }) {
-        Ok(value) => {
-            set_int(out, value);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    })
+    .map(Variant::Integer)
 }
 
-extern "C" fn layer_opacity_set(
+fn layer_opacity_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let value = unsafe { &*value };
-    match with_layer_write(engine, instance, value, |l, v| {
-        let opacity = (value_as_i64(v) as f64 / 255.0).clamp(0.0, 1.0) as f32;
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    with_layer_write(engine, inst, value, |l, v| {
+        let opacity = (crate::native_util::variant_i64(v) as f64 / 255.0).clamp(0.0, 1.0) as f32;
         if l.opacity == opacity {
             return false;
         }
         l.opacity = opacity;
         true
-    }) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    })?;
+    Ok(Variant::Void)
 }
 
 /// `layer.hasImage` — whether the layer has a MainImage.
-extern "C" fn layer_has_image_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    match with_layer_read(engine, instance, |l| l.bitmap.is_some()) {
-        Ok(value) => {
-            set_bool(out, value);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+fn layer_has_image_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    with_layer_read(engine, inst, |l| i64::from(l.bitmap.is_some())).map(Variant::Integer)
 }
 
-extern "C" fn layer_has_image_set(
+fn layer_has_image_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let wanted = value_as_bool(unsafe { &*value });
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_has_image_set`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let wanted = crate::native_util::variant_bool(value);
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.hasImage: this layer is not constructed");
+        return Err(engine_error(
+            "Layer.hasImage: this layer is not constructed",
+        ));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.hasImage: compat context is not bound");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if wanted {
         let (w, h) = scene.layer(id).map_or((1, 1), |l| (l.rect.w, l.rect.h));
         if !scene.ensure_layer_image(id, w, h) {
-            return report_error(
-                out_error,
+            return Err(engine_error(
                 "Layer.hasImage: could not allocate the main image",
-            );
+            ));
         }
         if let Some(layer) = scene.layer_mut(id) {
             layer.clip = None;
@@ -3420,424 +2917,221 @@ extern "C" fn layer_has_image_set(
             layer.image_modified = true;
         }
     }
-    0
+    Ok(Variant::Void)
 }
 
 /// `layer.mainImageBuffer` — the MainImage pixel address (0 when absent).
-extern "C" fn layer_main_image_buffer_get(
+fn layer_main_image_buffer_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_main_image_buffer_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.mainImageBuffer: compat context is not bound",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if let Some(bitmap) = scene.layer(id).and_then(|layer| layer.bitmap) {
         scene.resolve_bitmap(bitmap);
     }
-    set_int(out, scene.main_image_pixel_buffer(id) as i64);
-    0
+    Ok(Variant::Integer(scene.main_image_pixel_buffer(id) as i64))
 }
 
 /// `layer.mainImageBufferForWrite` — the MainImage pixel address, marking the
 /// image modified.
-extern "C" fn layer_main_image_buffer_for_write_get(
+fn layer_main_image_buffer_for_write_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_main_image_buffer_for_write_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.mainImageBufferForWrite: compat context is not bound",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     if let Some(bitmap) = scene.layer(id).and_then(|layer| layer.bitmap) {
         scene.resolve_bitmap(bitmap);
     }
-    set_int(out, scene.main_image_pixel_buffer_for_write(id) as i64);
-    0
+    Ok(Variant::Integer(
+        scene.main_image_pixel_buffer_for_write(id) as i64,
+    ))
 }
 
 /// `layer.mainImageBufferPitch` — the MainImage row pitch in bytes.
-extern "C" fn layer_main_image_buffer_pitch_get(
+fn layer_main_image_buffer_pitch_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_main_image_buffer_pitch_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.mainImageBufferPitch: compat context is not bound",
-        );
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, i64::from(scene.main_image_pitch(id)));
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(scene.main_image_pitch(id))))
 }
 
 /// `layer.provinceImageBuffer` — the province plane address (0 when absent).
-extern "C" fn layer_province_image_buffer_get(
+fn layer_province_image_buffer_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_province_image_buffer_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.provinceImageBuffer: compat context is not bound",
-        );
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, scene.province_image_pixel_buffer(id) as i64);
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(
+        scene.province_image_pixel_buffer(id) as i64
+    ))
 }
 
 /// `layer.provinceImageBufferForWrite` — allocate the province plane and
 /// return its address.
-extern "C" fn layer_province_image_buffer_for_write_get(
+fn layer_province_image_buffer_for_write_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_province_image_buffer_for_write_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.provinceImageBufferForWrite: compat context is not bound",
-        );
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, scene.province_image_pixel_buffer_for_write(id) as i64);
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(
+        scene.province_image_pixel_buffer_for_write(id) as i64,
+    ))
 }
 
 /// `layer.provinceImageBufferPitch` — the province plane row pitch.
-extern "C" fn layer_province_image_buffer_pitch_get(
+fn layer_province_image_buffer_pitch_get(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_province_image_buffer_pitch_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &LayerInst,
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_int(out, 0);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(
-            out_error,
-            "Layer.provinceImageBufferPitch: compat context is not bound",
-        );
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_int(out, i64::from(scene.province_image_pitch(id)));
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(scene.province_image_pitch(id))))
 }
 
 /// `layer.nodeVisible` / `nodeEnabled` / `nodeFocusable`.
-extern "C" fn layer_node_visible_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_node_flag(engine, instance, out, out_error, Scene::node_visible)
+fn layer_node_visible_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_node_flag(engine, inst, Scene::node_visible)
 }
 
-extern "C" fn layer_node_enabled_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_node_flag(engine, instance, out, out_error, Scene::node_enabled)
+fn layer_node_enabled_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_node_flag(engine, inst, Scene::node_enabled)
 }
 
-extern "C" fn layer_node_focusable_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    layer_node_flag(engine, instance, out, out_error, Scene::node_focusable)
+fn layer_node_focusable_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    layer_node_flag(engine, inst, Scene::node_focusable)
 }
 
 fn layer_node_flag(
     engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
+    inst: &LayerInst,
     f: impl Fn(&Scene, u32) -> bool,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_node_flag`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_bool(out, false);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer: compat context is not bound");
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_bool(out, f(scene, id));
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(f(scene, id))))
 }
 
 /// `layer.focused` — whether the layer holds the focus of its own focus
 /// domain.
-extern "C" fn layer_focused_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_focused_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+fn layer_focused_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_bool(out, false);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.focused: compat context is not bound");
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // Reference `GetFocused` compares the layer against its **own
-    // manager's** focus (`reference/cpp/core/visual/LayerIntf.cpp:3569-3572`),
-    // not the window-bound one.
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
     let focused = scene
         .layer(id)
         .and_then(|layer| scene.focused_in(layer.window, layer.domain))
         == Some(id);
-    set_bool(out, focused);
-    0
+    Ok(Variant::Integer(i64::from(focused)))
 }
 
 /// `layer.isPrimary`.
-extern "C" fn layer_is_primary_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_is_primary_get`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+fn layer_is_primary_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        set_bool(out, false);
-        return 0;
+        return Ok(Variant::Integer(0));
     };
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.isPrimary: compat context is not bound");
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_bool(out, scene.is_primary_layer(id));
-    0
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    let scene = scene_ref(&ctx).map_err(engine_error)?;
+    Ok(Variant::Integer(i64::from(scene.is_primary_layer(id))))
 }
 
 /// `layer.name`.
-extern "C" fn layer_name_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.name: compat context is not bound");
-    };
-    let name = match with_layer_read(engine, instance, |l| l.name.clone()) {
-        Ok(name) => name,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_visual_string_out(&ctx, out, &name);
-    0
+fn layer_name_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    let name = with_layer_read(engine, inst, |l| l.name.clone())?;
+    Ok(Variant::String(tjs::vm::runtime::string::TjsString::from(
+        name,
+    )))
 }
 
-extern "C" fn layer_name_set(
+fn layer_name_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let text = value_as_string(unsafe { &*value });
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    match with_layer_write(engine, instance, unsafe { &*value }, |l, _| {
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let text = crate::native_util::variant_string(value);
+    with_layer_write(engine, inst, value, |l, _| {
         l.name = text;
         true
-    }) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    })?;
+    Ok(Variant::Void)
 }
 
 /// `layer.hint`.
-extern "C" fn layer_hint_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.hint: compat context is not bound");
-    };
-    let hint = match with_layer_read(engine, instance, |l| l.hint.clone()) {
-        Ok(hint) => hint,
-        Err(error) => return report_error(out_error, &error),
-    };
-    set_visual_string_out(&ctx, out, &hint);
-    0
+fn layer_hint_get(engine: *mut c_void, inst: &LayerInst) -> Result<Variant, ObjectError> {
+    let hint = with_layer_read(engine, inst, |l| l.hint.clone())?;
+    Ok(Variant::String(tjs::vm::runtime::string::TjsString::from(
+        hint,
+    )))
 }
 
-extern "C" fn layer_hint_set(
+fn layer_hint_set(
     engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let text = value_as_string(unsafe { &*value });
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    match with_layer_write(engine, instance, unsafe { &*value }, |l, _| {
+    inst: &mut LayerInst,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let text = crate::native_util::variant_string(value);
+    with_layer_write(engine, inst, value, |l, _| {
         l.hint = text;
         true
-    }) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    })?;
+    Ok(Variant::Void)
 }
 
-/// The carrier for a member body written against the callback ABI.
-///
-/// The class object publishes a callable that refuses the call, as it does for
-/// every member that needs an instance. A member that takes or answers a script
-/// object is not served by this carrier; its own implementation supplies the
-/// entry instead.
-fn member(engine: *mut c_void, body: tjs::NativeInstanceMethodFn) -> MemberFn {
-    match crate::native_util::method::<LayerInst>(engine, body) {
-        MemberFn::Instance(call) => MemberFn::Refused(call),
-        other => other,
-    }
+fn rust_member(
+    engine: *mut c_void,
+    body: fn(*mut c_void, &mut LayerInst, &[Variant]) -> Result<Variant, ObjectError>,
+) -> MemberFn {
+    native_seam::refused_instance::<LayerInst>(
+        move |payload: &mut LayerInst, arguments, _objthis| body(engine, payload, arguments),
+    )
 }
 
-/// A read-only `Layer` property entry built from its callback-ABI getter.
+/// A read-only `Layer` property entry built from its `native_seam` getter.
 macro_rules! layer_read_prop {
     ($engine:expr, $get:expr) => {
         native_seam::property::<LayerInst>(
-            move |payload: &LayerInst| {
-                crate::native_util::get_body(
-                    $engine,
-                    $get,
-                    payload as *const LayerInst as *mut c_void,
-                )
-            },
+            move |payload: &LayerInst| $get($engine, payload),
             None::<fn(&mut LayerInst, &Variant) -> Result<Variant, ObjectError>>,
             class_only,
         )
     };
 }
 
-/// A writable `Layer` property entry built from its callback-ABI getter and
+/// A writable `Layer` property entry built from its `native_seam` getter and
 /// setter.
 macro_rules! layer_write_prop {
     ($engine:expr, $get:expr, $set:expr) => {
         native_seam::property::<LayerInst>(
-            move |payload: &LayerInst| {
-                crate::native_util::get_body(
-                    $engine,
-                    $get,
-                    payload as *const LayerInst as *mut c_void,
-                )
-            },
-            Some(move |payload: &mut LayerInst, value: &Variant| {
-                crate::native_util::set_body(
-                    $engine,
-                    $set,
-                    payload as *mut LayerInst as *mut c_void,
-                    value,
-                )
-            }),
+            move |payload: &LayerInst| $get($engine, payload),
+            Some(move |payload: &mut LayerInst, value: &Variant| $set($engine, payload, value)),
             class_only,
         )
     };
@@ -3846,25 +3140,31 @@ macro_rules! layer_write_prop {
 /// The one class object and member table this class publishes.
 fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
     let table: Vec<(&'static str, MemberFn)> = vec![
-        ("setPos", member(engine, layer_set_pos)),
-        ("setSize", member(engine, layer_set_size)),
+        ("setPos", rust_member(engine, layer_set_pos)),
+        ("setSize", rust_member(engine, layer_set_size)),
         (
             "setSizeToImageSize",
-            member(engine, layer_set_size_to_image_size),
+            rust_member(engine, layer_set_size_to_image_size),
         ),
-        ("setImagePos", member(engine, layer_set_image_pos)),
-        ("setImageSize", member(engine, layer_set_image_size)),
+        ("setImagePos", rust_member(engine, layer_set_image_pos)),
+        ("setImageSize", rust_member(engine, layer_set_image_size)),
         (
             "independMainImage",
-            member(engine, layer_independ_main_image),
+            rust_member(engine, layer_independ_main_image),
         ),
-        ("bringToFront", member(engine, layer_bring_to_front)),
-        ("focus", member(engine, layer_focus)),
-        ("update", member(engine, layer_update)),
-        ("setClip", member(engine, layer_set_clip)),
-        ("getProvincePixel", member(engine, layer_get_province_pixel)),
-        ("setProvincePixel", member(engine, layer_set_province_pixel)),
-        ("fillRect", member(engine, layer_fill_rect)),
+        ("bringToFront", rust_member(engine, layer_bring_to_front)),
+        ("focus", rust_member(engine, layer_focus)),
+        ("update", rust_member(engine, layer_update)),
+        ("setClip", rust_member(engine, layer_set_clip)),
+        (
+            "getProvincePixel",
+            rust_member(engine, layer_get_province_pixel),
+        ),
+        (
+            "setProvincePixel",
+            rust_member(engine, layer_set_province_pixel),
+        ),
+        ("fillRect", rust_member(engine, layer_fill_rect)),
         (
             "visible",
             layer_write_prop!(engine, layer_visible_get, layer_visible_set),
@@ -4206,7 +3506,7 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
                 },
             ),
         ),
-        ("colorRect", member(engine, pixels::layer_color_rect)),
+        ("colorRect", rust_member(engine, pixels::layer_color_rect)),
         (
             "copy9Patch",
             native_seam::refused_instance::<LayerInst>(
@@ -4223,17 +3523,29 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
                 },
             ),
         ),
-        ("convertType", member(engine, pixels::layer_convert_type)),
-        ("flipLR", member(engine, pixels::layer_flip_lr)),
-        ("flipUD", member(engine, pixels::layer_flip_ud)),
-        ("doBoxBlur", member(engine, pixels::layer_do_box_blur)),
-        ("gaussianBlur", member(engine, pixels::layer_gaussian_blur)),
-        ("adjustGamma", member(engine, pixels::layer_adjust_gamma)),
-        ("doGrayScale", member(engine, pixels::layer_do_gray_scale)),
-        ("light", member(engine, pixels::layer_light)),
+        (
+            "convertType",
+            rust_member(engine, pixels::layer_convert_type),
+        ),
+        ("flipLR", rust_member(engine, pixels::layer_flip_lr)),
+        ("flipUD", rust_member(engine, pixels::layer_flip_ud)),
+        ("doBoxBlur", rust_member(engine, pixels::layer_do_box_blur)),
+        (
+            "gaussianBlur",
+            rust_member(engine, pixels::layer_gaussian_blur),
+        ),
+        (
+            "adjustGamma",
+            rust_member(engine, pixels::layer_adjust_gamma),
+        ),
+        (
+            "doGrayScale",
+            rust_member(engine, pixels::layer_do_gray_scale),
+        ),
+        ("light", rust_member(engine, pixels::layer_light)),
         (
             "independProvinceImage",
-            member(engine, pixels::layer_independ_province_image),
+            rust_member(engine, pixels::layer_independ_province_image),
         ),
         (
             "loadImages",
@@ -4245,60 +3557,93 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "loadProvinceImage",
-            member(engine, pixels::layer_load_province_image),
+            rust_member(engine, pixels::layer_load_province_image),
         ),
         (
             "saveLayerImage",
-            member(engine, pixels::layer_save_layer_image),
+            rust_member(engine, pixels::layer_save_layer_image),
         ),
-        ("getMainPixel", member(engine, pixels::layer_get_main_pixel)),
-        ("setMainPixel", member(engine, pixels::layer_set_main_pixel)),
-        ("getMaskPixel", member(engine, pixels::layer_get_mask_pixel)),
-        ("setMaskPixel", member(engine, pixels::layer_set_mask_pixel)),
-        ("dump", member(engine, pixels::layer_dump)),
-        ("drawText", member(engine, pixels::layer_draw_text)),
-        ("drawGlyph", member(engine, pixels::layer_draw_glyph)),
-        ("getTextWidth", member(engine, pixels::layer_get_text_width)),
+        (
+            "getMainPixel",
+            rust_member(engine, pixels::layer_get_main_pixel),
+        ),
+        (
+            "setMainPixel",
+            rust_member(engine, pixels::layer_set_main_pixel),
+        ),
+        (
+            "getMaskPixel",
+            rust_member(engine, pixels::layer_get_mask_pixel),
+        ),
+        (
+            "setMaskPixel",
+            rust_member(engine, pixels::layer_set_mask_pixel),
+        ),
+        ("dump", rust_member(engine, pixels::layer_dump)),
+        ("drawText", rust_member(engine, pixels::layer_draw_text)),
+        ("drawGlyph", rust_member(engine, pixels::layer_draw_glyph)),
+        (
+            "getTextWidth",
+            rust_member(engine, pixels::layer_get_text_width),
+        ),
         (
             "getTextHeight",
-            member(engine, pixels::layer_get_text_height),
+            rust_member(engine, pixels::layer_get_text_height),
         ),
         // The event handlers.
-        ("onBeforeFocus", member(engine, events::on_before_focus)),
-        ("onBlur", member(engine, events::on_blur)),
-        ("onClick", member(engine, events::on_click)),
-        ("onDoubleClick", member(engine, events::on_double_click)),
-        ("onFocus", member(engine, events::on_focus)),
-        ("onHitTest", member(engine, events::on_hit_test)),
-        ("onKeyDown", member(engine, events::on_key_down)),
-        ("onKeyPress", member(engine, events::on_key_press)),
-        ("onKeyUp", member(engine, events::on_key_up)),
-        ("onMouseDown", member(engine, events::on_mouse_down)),
-        ("onMouseEnter", member(engine, events::on_mouse_enter)),
-        ("onMouseLeave", member(engine, events::on_mouse_leave)),
-        ("onMouseMove", member(engine, events::on_mouse_move)),
-        ("onMouseUp", member(engine, events::on_mouse_up)),
-        ("onMouseWheel", member(engine, events::on_mouse_wheel)),
-        ("onMultiTouch", member(engine, events::on_multi_touch)),
-        ("onNodeDisabled", member(engine, events::on_node_disabled)),
-        ("onNodeEnabled", member(engine, events::on_node_enabled)),
-        ("onPaint", member(engine, events::on_paint)),
+        (
+            "onBeforeFocus",
+            rust_member(engine, events::on_before_focus),
+        ),
+        ("onBlur", rust_member(engine, events::on_blur)),
+        ("onClick", rust_member(engine, events::on_click)),
+        (
+            "onDoubleClick",
+            rust_member(engine, events::on_double_click),
+        ),
+        ("onFocus", rust_member(engine, events::on_focus)),
+        ("onHitTest", rust_member(engine, events::on_hit_test)),
+        ("onKeyDown", rust_member(engine, events::on_key_down)),
+        ("onKeyPress", rust_member(engine, events::on_key_press)),
+        ("onKeyUp", rust_member(engine, events::on_key_up)),
+        ("onMouseDown", rust_member(engine, events::on_mouse_down)),
+        ("onMouseEnter", rust_member(engine, events::on_mouse_enter)),
+        ("onMouseLeave", rust_member(engine, events::on_mouse_leave)),
+        ("onMouseMove", rust_member(engine, events::on_mouse_move)),
+        ("onMouseUp", rust_member(engine, events::on_mouse_up)),
+        ("onMouseWheel", rust_member(engine, events::on_mouse_wheel)),
+        ("onMultiTouch", rust_member(engine, events::on_multi_touch)),
+        (
+            "onNodeDisabled",
+            rust_member(engine, events::on_node_disabled),
+        ),
+        (
+            "onNodeEnabled",
+            rust_member(engine, events::on_node_enabled),
+        ),
+        ("onPaint", rust_member(engine, events::on_paint)),
         (
             "onSearchNextFocusable",
-            member(engine, events::on_search_next_focusable),
+            rust_member(engine, events::on_search_next_focusable),
         ),
         (
             "onSearchPrevFocusable",
-            member(engine, events::on_search_prev_focusable),
+            rust_member(engine, events::on_search_prev_focusable),
         ),
-        ("onTouchDown", member(engine, events::on_touch_down)),
-        ("onTouchMove", member(engine, events::on_touch_move)),
-        ("onTouchRotate", member(engine, events::on_touch_rotate)),
-        ("onTouchScaling", member(engine, events::on_touch_scaling)),
-        ("onTouchUp", member(engine, events::on_touch_up)),
+        ("onTouchDown", rust_member(engine, events::on_touch_down)),
+        ("onTouchMove", rust_member(engine, events::on_touch_move)),
+        (
+            "onTouchRotate",
+            rust_member(engine, events::on_touch_rotate),
+        ),
+        (
+            "onTouchScaling",
+            rust_member(engine, events::on_touch_scaling),
+        ),
+        ("onTouchUp", rust_member(engine, events::on_touch_up)),
         (
             "onTransitionCompleted",
-            member(engine, events::on_transition_completed),
+            rust_member(engine, events::on_transition_completed),
         ),
         // The focus family.
         (
@@ -4319,16 +3664,19 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "setAttentionPos",
-            member(engine, focus::layer_set_attention_pos),
+            rust_member(engine, focus::layer_set_attention_pos),
         ),
-        ("setCursorPos", member(engine, focus::layer_set_cursor_pos)),
+        (
+            "setCursorPos",
+            rust_member(engine, focus::layer_set_cursor_pos),
+        ),
         (
             "releaseCapture",
-            member(engine, focus::layer_release_capture),
+            rust_member(engine, focus::layer_release_capture),
         ),
         (
             "releaseTouchCapture",
-            member(engine, focus::layer_release_touch_capture),
+            rust_member(engine, focus::layer_release_touch_capture),
         ),
         // The sibling-order family.
         (
@@ -4347,9 +3695,12 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
                 },
             ),
         ),
-        ("bringToBack", member(engine, order::layer_bring_to_back)),
-        ("setMode", member(engine, order::layer_set_mode)),
-        ("removeMode", member(engine, order::layer_remove_mode)),
+        (
+            "bringToBack",
+            rust_member(engine, order::layer_bring_to_back),
+        ),
+        ("setMode", rust_member(engine, order::layer_set_mode)),
+        ("removeMode", rust_member(engine, order::layer_remove_mode)),
         // The transition family.
         (
             "beginTransition",
@@ -4361,7 +3712,7 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "stopTransition",
-            member(engine, transitions::layer_stop_transition),
+            rust_member(engine, transitions::layer_stop_transition),
         ),
     ];
     let class = NativeClass::new(

@@ -11,10 +11,10 @@ use std::rc::Rc;
 
 use tjs::native_seam::{self, MemberFn, NativeClass};
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 
 use super::resource::MotionStore;
+use crate::native_util::{class_only, engine_error};
 use crate::natives::system::resolve;
 use crate::{CompatCtx, CompatError};
 
@@ -63,16 +63,6 @@ impl Default for ModuleSettings {
 /// the payload only marks the instance.
 #[derive(Default)]
 pub(crate) struct ModuleInst;
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// Require the named number of arguments.
 fn require(arguments: &[Variant], count: usize, method: &str) -> Result<(), ObjectError> {

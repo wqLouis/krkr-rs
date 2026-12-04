@@ -84,11 +84,11 @@ use crate::engine_api::StorageReadError;
 use tjs::native_seam;
 use tjs::vm::runtime::bridge::retain_host_object;
 use tjs::vm::runtime::object::ObjectError;
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 use tjs::{DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue};
 
 use crate::binding;
+use crate::native_util::engine_error;
 use crate::natives::construct;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -665,10 +665,6 @@ fn apply_extraction_filter(
 // ---------------------------------------------------------------------------
 // `Storages` static members
 // ---------------------------------------------------------------------------
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
 
 /// Shared body of the two setters: retain the argument (or clear on
 /// `null`) and store it in the per-family dispatch state.

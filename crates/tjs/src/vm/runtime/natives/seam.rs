@@ -488,8 +488,13 @@ impl NativeClass {
         };
         let class = Rc::clone(self);
         if let Some(attached) = attached {
+            receiver.retain_base(Rc::clone(&attached));
             for index in 0..self.member_count() {
-                let name = TjsString::from(self.member_at(index));
+                let raw_name = self.member_at(index);
+                if raw_name == self.name {
+                    continue;
+                }
+                let name = TjsString::from(raw_name);
                 if let Some((getter, setter)) = attached.property_pair(&name) {
                     // A property is copied as its accessors, so the subclass
                     // receiver reads the array the base actually attached.
@@ -1177,9 +1182,7 @@ impl<P: 'static> Dispatch for NativeInstance<P> {
         let Variant::Object(closure) = &value else {
             return None;
         };
-        if closure.objthis().is_none() {
-            return None;
-        }
+        closure.objthis()?;
         Some(value)
     }
 

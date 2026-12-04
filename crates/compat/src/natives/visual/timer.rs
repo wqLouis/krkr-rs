@@ -25,9 +25,11 @@ use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError}
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
-use super::common::{DEFAULT_TIMER_CAPACITY, TimerBinding, VisualState, bound};
+use super::common::{DEFAULT_TIMER_CAPACITY, TimerBinding, bound};
 use crate::collections::Map;
-use crate::natives::system::{tjs_string_to_integer, tjs_string_to_real};
+use crate::native_util::{
+    class_only, engine_error, payload_cell, variant_bool, variant_f64, variant_i64, variant_string,
+};
 use crate::{CompatCtx, CompatError, CompatServices};
 
 /// The reference `TVPActionName` — the default action member
@@ -63,52 +65,6 @@ struct TimerInst {
     self_dispatch: Option<Weak<dyn Dispatch>>,
 }
 
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) if closure.is_null() => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
-}
-
-fn variant_f64(value: &Variant) -> f64 {
-    match value {
-        Variant::Real(number) => *number,
-        Variant::Integer(number) => *number as f64,
-        Variant::String(text) => tjs_string_to_real(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0.0,
-    }
-}
-
 /// Deferred `onTimer` deliveries for the current poll.
 ///
 /// The reference `tTJSNI_BaseTimer::Fire` does not call the action: it
@@ -127,7 +83,7 @@ fn variant_f64(value: &Variant) -> f64 {
 /// reference cancels on (`SetEnabled(false)`, `SetInterval`), so the drain
 /// skips a cancelled entry.
 #[derive(Default)]
-struct TimerPosts {
+pub(crate) struct TimerPosts {
     /// Posts in fire order; [`timer_posts_poll`] sorts a copy by priority
     /// before delivery.
     pending: Vec<TimerPost>,
@@ -215,9 +171,9 @@ fn mode_priority(mode: i64) -> u8 {
 /// fires a thousand timers pays a thousand lookups and not a million post
 /// reads.
 fn post_on_timer(services: &CompatServices, id: TimerId, fires: u64) {
-    let mut posts = services.state::<TimerPosts>();
+    let mut posts = services.timer_posts();
     let (mode, capacity) = {
-        let state = services.state::<VisualState>();
+        let state = services.visual_state();
         let Some(binding) = state.timers.get(&id) else {
             return;
         };
@@ -243,7 +199,7 @@ fn post_on_timer(services: &CompatServices, id: TimerId, fires: u64) {
 /// Bump `id`'s cancellation generation, invalidating every entry already
 /// queued for it (the reference `CancelEvents`, `TimerIntf.cpp:62-67`).
 fn cancel_pending(services: &CompatServices, id: TimerId) {
-    let mut posts = services.state::<TimerPosts>();
+    let mut posts = services.timer_posts();
     let entry = posts.generation.entry(id).or_insert(0);
     *entry = entry.wrapping_add(1);
 }
@@ -251,7 +207,7 @@ fn cancel_pending(services: &CompatServices, id: TimerId) {
 /// Drop all queue state for a torn-down timer, so a long session does not
 /// accumulate generation entries for ids that can never be reused.
 fn forget_posts(services: &CompatServices, id: TimerId) {
-    let mut posts = services.state::<TimerPosts>();
+    let mut posts = services.timer_posts();
     posts.forget(id);
     posts.generation.remove(&id);
 }
@@ -259,11 +215,11 @@ fn forget_posts(services: &CompatServices, id: TimerId) {
 /// Whether a queued post may still be delivered: its timer has not been
 /// invalidated and no schedule write cancelled it since it was posted.
 fn timer_post_is_live(services: &CompatServices, id: TimerId, generation: u64) -> bool {
-    if !services.state::<VisualState>().timers.contains_key(&id) {
+    if !services.visual_state().timers.contains_key(&id) {
         return false;
     }
     services
-        .state::<TimerPosts>()
+        .timer_posts()
         .generation
         .get(&id)
         .copied()
@@ -280,7 +236,7 @@ fn timer_post_is_live(services: &CompatServices, id: TimerId, generation: u64) -
 /// A host diagnostic: `timer_destroy` removes the binding, so a count that
 /// grows across create/drop cycles is a retention leak.
 pub(crate) fn binding_count(services: &CompatServices) -> usize {
-    services.state::<VisualState>().timers.len()
+    services.visual_state().timers.len()
 }
 
 fn timer_cleanup(engine: *mut c_void) -> DropHook<TimerInst> {
@@ -358,7 +314,7 @@ fn timer_ctor(
             .map_err(|error| engine_error(format!("Timer: {error}")))?;
         id
     };
-    services.state::<VisualState>().timers.insert(
+    services.visual_state().timers.insert(
         id,
         TimerBinding {
             action_owner,
@@ -387,7 +343,7 @@ fn timer_invalidate(engine: *mut c_void, inst: &mut TimerInst) {
     let services = unsafe { ctx.services() };
     // Reference `CancelEvents()` + `Owner`/`ActionOwner` release: the entry's
     // drop releases both retentions, so `timer_poll` has nothing to dispatch.
-    services.state::<VisualState>().timers.remove(&id);
+    services.visual_state().timers.remove(&id);
     forget_posts(services, id);
     // Reference `tTVPTimerThread::Remove(this)`: the timer must not tick
     // again, and `timer_poll` must stop reporting an armed timer.
@@ -424,7 +380,7 @@ fn timer_callback(engine: *mut c_void) -> TimerCallback {
 /// has no disable-on-error path in `TimerIntf.cpp`/`TimerImpl.cpp`.
 fn dispatch_on_timer(services: &CompatServices, id: TimerId) {
     let owner = {
-        let state = services.state::<VisualState>();
+        let state = services.visual_state();
         state
             .timers
             .get(&id)
@@ -436,7 +392,14 @@ fn dispatch_on_timer(services: &CompatServices, id: TimerId) {
         return;
     };
     let on_timer = TjsString::from("onTimer");
-    if let Err(error) = owner.func_call(&on_timer, Some(&[]), Some(owner.as_ref())) {
+    let receiver = Variant::Object(Closure::bound(owner));
+    if let Err(error) = tjs::vm::runtime::bridge::call_in_scope(
+        &services.script_globals(),
+        &receiver,
+        &on_timer,
+        &[],
+        None,
+    ) {
         // Reference: `onTimer` returns `TJS_S_OK` whatever happened
         // (`TimerIntf.cpp:169`) and no reference code path disables a timer
         // because its callback failed — keep delivering.
@@ -451,7 +414,7 @@ fn invoke_action(
     target: Option<Rc<dyn Dispatch>>,
 ) -> Result<(), String> {
     let (action, action_name) = {
-        let mut state = services.state::<VisualState>();
+        let mut state = services.visual_state();
         match state.timers.get_mut(&id) {
             Some(binding) => (binding.action_owner.take(), binding.action_name.clone()),
             None => return Ok(()),
@@ -461,7 +424,7 @@ fn invoke_action(
         return Ok(());
     };
     let restore = |action: Variant| {
-        if let Some(binding) = services.state::<VisualState>().timers.get_mut(&id) {
+        if let Some(binding) = services.visual_state().timers.get_mut(&id) {
             binding.action_owner = Some(action);
         } else {
             drop(action);
@@ -501,18 +464,20 @@ fn invoke_action(
         return Err(error.to_string());
     }
     let event_arg = Variant::Object(Closure::bound(event));
-    let result = if action_name.is_empty() {
-        object.func_call(
-            &TjsString::new(),
-            Some(&[event_arg]),
-            closure.objthis().map(Rc::as_ref),
-        )
+    let member = if action_name.is_empty() {
+        TjsString::new()
     } else {
-        let member = TjsString::from(action_name.as_str());
-        object.func_call(&member, Some(&[event_arg]), Some(object.as_ref()))
+        TjsString::from(action_name.as_str())
     };
+    let result = tjs::vm::runtime::bridge::call_in_scope(
+        &services.script_globals(),
+        &action,
+        &member,
+        &[event_arg],
+        closure.objthis(),
+    );
     restore(action);
-    result.map(|_| ()).map_err(|error| error.to_string())
+    result.map(|_| ())
 }
 
 /// The native `onTimer` method: dispatch the constructor's action owner.
@@ -605,7 +570,7 @@ fn sync_schedule(
     cancel_events: bool,
 ) {
     let (want, interval_ms, was_armed) = {
-        let state = services.state::<VisualState>();
+        let state = services.visual_state();
         let Some(binding) = state.timers.get(&id) else {
             // The binding vanished re-entrantly (teardown during the write):
             // there is nothing left to schedule.
@@ -651,7 +616,7 @@ fn sync_schedule(
         _ => {}
     }
     if was_armed != want {
-        let mut state = services.state::<VisualState>();
+        let mut state = services.visual_state();
         if let Some(binding) = state.timers.get_mut(&id) {
             binding.armed = want;
         }
@@ -672,7 +637,7 @@ fn timer_interval_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, 
         Some(id) => {
             // SAFETY: the caller resolved `ctx` from the installed binding.
             unsafe { ctx.services() }
-                .state::<VisualState>()
+                .visual_state()
                 .timers
                 .get(&id)
                 .map_or(DEFAULT_INTERVAL_UNITS, |timer| timer.interval_units)
@@ -710,7 +675,7 @@ fn timer_interval_set(
         unsafe { &*timer_ptr }.now_ms
     };
     {
-        let mut state = services.state::<VisualState>();
+        let mut state = services.visual_state();
         let Some(binding) = state.timers.get_mut(&id) else {
             return Ok(Variant::Void);
         };
@@ -730,7 +695,7 @@ fn timer_enabled_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, O
         Some(id) => {
             // SAFETY: the caller resolved `ctx` from the installed binding.
             unsafe { ctx.services() }
-                .state::<VisualState>()
+                .visual_state()
                 .timers
                 .get(&id)
                 .is_some_and(|binding| binding.enabled)
@@ -768,7 +733,7 @@ fn timer_enabled_set(
         unsafe { &*timer_ptr }.now_ms
     };
     {
-        let mut state = services.state::<VisualState>();
+        let mut state = services.visual_state();
         let Some(binding) = state.timers.get_mut(&id) else {
             return Ok(Variant::Void);
         };
@@ -776,7 +741,7 @@ fn timer_enabled_set(
     }
     sync_schedule(services, id, now, false, !enabled);
     let armed = services
-        .state::<VisualState>()
+        .visual_state()
         .timers
         .get(&id)
         .map(|binding| binding.armed);
@@ -795,7 +760,7 @@ fn timer_capacity_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, 
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let capacity = unsafe { ctx.services() }
-        .state::<VisualState>()
+        .visual_state()
         .timers
         .get(&id)
         .map_or(DEFAULT_TIMER_CAPACITY, |timer| timer.capacity);
@@ -829,7 +794,7 @@ fn timer_capacity_set(
         unsafe { &*timer_ptr }.now_ms
     };
     {
-        let mut state = services.state::<VisualState>();
+        let mut state = services.visual_state();
         let Some(binding) = state.timers.get_mut(&id) else {
             return Ok(Variant::Void);
         };
@@ -849,7 +814,7 @@ fn timer_mode_get(engine: *mut c_void, inst: &TimerInst) -> Result<Variant, Obje
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let mode = unsafe { ctx.services() }
-        .state::<VisualState>()
+        .visual_state()
         .timers
         .get(&id)
         .map_or(0, |timer| timer.mode);
@@ -869,11 +834,7 @@ fn timer_mode_set(
         return Ok(Variant::Void);
     };
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    if let Some(timer) = unsafe { ctx.services() }
-        .state::<VisualState>()
-        .timers
-        .get_mut(&id)
-    {
+    if let Some(timer) = unsafe { ctx.services() }.visual_state().timers.get_mut(&id) {
         timer.mode = mode;
     }
     Ok(Variant::Void)
@@ -910,7 +871,7 @@ pub fn timer_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError> {
     // L3 mirrors what it pushed to L2 (`TimerBinding::armed`).
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let any_armed = unsafe { ctx.services() }
-        .state::<VisualState>()
+        .visual_state()
         .timers
         .values()
         .any(|binding| binding.armed);
@@ -938,7 +899,7 @@ pub(crate) fn timer_posts_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     let mut posts = {
-        let mut queue = services.state::<TimerPosts>();
+        let mut queue = services.timer_posts();
         queue.take_pending()
     };
     if posts.is_empty() {
@@ -952,15 +913,6 @@ pub(crate) fn timer_posts_poll(ctx: &mut CompatCtx) -> Result<bool, CompatError>
         dispatch_on_timer(services, post.id);
     }
     Ok(true)
-}
-
-fn payload_cell(
-    instance: &dyn NativeObject,
-) -> Result<&std::cell::RefCell<TimerInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<std::cell::RefCell<TimerInst>>()
-        .ok_or_else(|| engine_error("Timer: invalid native instance"))
 }
 
 fn timer_class(engine: *mut c_void) -> Rc<NativeClass> {
@@ -1036,7 +988,7 @@ fn timer_class(engine: *mut c_void) -> Rc<NativeClass> {
             );
             let receiver: Rc<dyn Dispatch> = instance.clone();
             {
-                let cell = payload_cell(instance.as_ref())?;
+                let cell = payload_cell::<TimerInst>(instance.as_ref())?;
                 let mut payload = cell.borrow_mut();
                 let owner = Rc::downgrade(&receiver);
                 payload.self_dispatch = Some(Weak::clone(&owner));
@@ -1056,12 +1008,12 @@ fn timer_class(engine: *mut c_void) -> Rc<NativeClass> {
         let native: Rc<dyn NativeObject> = instance.clone();
         class.index_for(receiver.as_ref(), &native);
         {
-            let cell = payload_cell(instance.as_ref())?;
+            let cell = payload_cell::<TimerInst>(instance.as_ref())?;
             cell.borrow_mut().self_dispatch = Some(Rc::downgrade(receiver));
         }
         let owner = Rc::downgrade(receiver);
         class.install_named_constructor(receiver, move |arguments, instance| {
-            let cell = payload_cell(instance.as_ref())?;
+            let cell = payload_cell::<TimerInst>(instance.as_ref())?;
             let mut payload = cell.borrow_mut();
             timer_ctor(engine, &mut payload, arguments, Weak::clone(&owner))?;
             Ok(Variant::Void)

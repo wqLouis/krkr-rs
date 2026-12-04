@@ -29,7 +29,8 @@ use tjs::{
     Tjs2ValueId, TjsValue,
 };
 
-use super::system::{EngineBinding, get_command_line, resolve, tjs_string_to_integer};
+use super::system::{EngineBinding, get_command_line, resolve};
+use crate::native_util::{class_only, engine_error, variant_bool, variant_i64, variant_string};
 use crate::natives::storages::normalize_storage_name;
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
@@ -342,44 +343,11 @@ fn start_log_file(services: &CompatServices, clear: bool) {
 // Marshalling
 // ---------------------------------------------------------------------------
 
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
 fn bound(engine: *mut c_void, what: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
     let resolved = resolve(engine)
         .ok_or_else(|| engine_error(format!("Debug.{what}: compat context is not bound")))?;
     let ctx = resolved.ctx();
     Ok((resolved, ctx))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) if closure.is_null() => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
 }
 
 /// `AsInteger` conversion; objects and octets raise.
@@ -785,11 +753,6 @@ fn window_visible_set(
 // ---------------------------------------------------------------------------
 // The Rust member tables
 // ---------------------------------------------------------------------------
-
-/// A write to an instance member on its class object has no payload.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 fn debug_class(engine: *mut c_void) -> Rc<NativeClass> {
     let static_method =

@@ -372,6 +372,23 @@ pub fn scope_global(scope: &SharedGlobals) -> Option<Rc<GlobalObject>> {
     root.global.borrow().clone()
 }
 
+/// Calls `name` on `value` (or `value` itself when `name` is empty) in the
+/// global scope `scope` holds.
+pub fn call_in_scope(
+    scope: &SharedGlobals,
+    value: &Variant,
+    name: &TjsString,
+    arguments: &[Variant],
+    receiver: Option<&Rc<dyn Dispatch>>,
+) -> Result<Variant, String> {
+    let global: Rc<dyn Dispatch> = match scope_global(scope) {
+        Some(global) => global,
+        None => Rc::new(GlobalObject::new()),
+    };
+    let machine = crate::vm::runtime::exec::Machine::with_global(global);
+    crate::vm::runtime::exec::call::call_named(&machine, value, name, arguments, receiver, false)
+}
+
 /// Gives the engine every global member the scope has changed but not written
 /// through, so the engine's own code reads what the scope wrote.
 ///

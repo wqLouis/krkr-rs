@@ -1,8 +1,7 @@
 //! The L3 registration/dispatch context and its explicit L2 service handles.
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
-use std::ffi::c_char;
+use std::cell::{OnceCell, RefCell, RefMut};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -72,18 +71,20 @@ pub struct CompatServices {
     /// `None` when the host attached no pool: the loads then decode
     /// synchronously, exactly as they did before the pool existed.
     decode_pool: Option<*mut DecodePool>,
-    /// Scratch buffers for `Plugins.getList` (see `plugins_native`): the C++
-    /// trampoline copies the string array immediately after the callback
-    /// returns, so the buffers must outlive the call. Owned here rather than
-    /// in a thread-local so the only process-wide state stays the documented
-    /// binding.
-    linked_array: RefCell<(Vec<*const c_char>, Vec<Vec<u8>>)>,
     /// Per-family L3 dispatch state, keyed by type. Natives that need state
     /// that outlives a callback (the `System` command line, the `Debug` log
     /// ring, timer/sound/input registries, ...) stash it here instead of in a
     /// process global, so the single documented binding stays the only
     /// process-wide state.
     states: StateMap,
+    visual_state: OnceCell<RefCell<crate::natives::visual::common::VisualState>>,
+    sound_state: OnceCell<RefCell<crate::natives::sound::SoundState>>,
+    resource_resolver: OnceCell<RefCell<crate::resource::ResourceResolver>>,
+    system_state: OnceCell<RefCell<crate::natives::system::SystemState>>,
+    timer_posts: OnceCell<RefCell<crate::natives::visual::TimerPosts>>,
+    layer_extras: OnceCell<RefCell<crate::natives::visual::LayerExtras>>,
+    layer_index: OnceCell<RefCell<crate::natives::visual::LayerIndex>>,
+    transition_runtime: OnceCell<RefCell<crate::natives::visual::TransitionRuntimeState>>,
     /// The members the Rust executor keeps outside the engine's global object.
     ///
     /// Every script entry from the compatibility surface shares this store, so
@@ -91,12 +92,21 @@ pub struct CompatServices {
     /// A host that has its own store attaches it before the surface is
     /// installed; the default store is enough for a host that does not.
     script_globals: SharedGlobals,
+    /// Scratch buffers for `Plugins.getList()`'s returned `VAL_ARRAY`.
+    linked_array: RefCell<(Vec<*const std::ffi::c_char>, Vec<Vec<u8>>)>,
 }
 
 impl CompatServices {
     /// Create an empty service set.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Borrow the scratch buffers for `Plugins.getList()`.
+    pub(crate) fn linked_array_scratch(
+        &self,
+    ) -> RefMut<'_, (Vec<*const std::ffi::c_char>, Vec<Vec<u8>>)> {
+        self.linked_array.borrow_mut()
     }
 
     /// Attach the L2 scene graph (state) the visual natives will compose.
@@ -252,13 +262,6 @@ impl CompatServices {
         std::rc::Rc::clone(&self.script_globals)
     }
 
-    /// The mutable `Plugins.getList` scratch buffers.
-    pub(crate) fn linked_array_scratch(
-        &self,
-    ) -> std::cell::RefMut<'_, (Vec<*const c_char>, Vec<Vec<u8>>)> {
-        self.linked_array.borrow_mut()
-    }
-
     /// Borrow (creating if absent) the per-family dispatch state of type `T`.
     ///
     /// This is the extension point that keeps native-family state out of
@@ -288,6 +291,52 @@ impl CompatServices {
         RefMut::map(cell.borrow_mut(), |any| {
             any.downcast_mut::<T>().expect("state is keyed by TypeId")
         })
+    }
+
+    /// Borrow the per-engine `VisualState` directly without `TypeId` lookup.
+    pub(crate) fn visual_state(&self) -> RefMut<'_, crate::natives::visual::common::VisualState> {
+        self.visual_state.get_or_init(Default::default).borrow_mut()
+    }
+
+    /// Borrow the per-engine `SoundState` directly without `TypeId` lookup.
+    pub(crate) fn sound_state(&self) -> RefMut<'_, crate::natives::sound::SoundState> {
+        self.sound_state.get_or_init(Default::default).borrow_mut()
+    }
+
+    /// Borrow the per-engine `ResourceResolver` directly without `TypeId` lookup.
+    pub(crate) fn resource_resolver(&self) -> RefMut<'_, crate::resource::ResourceResolver> {
+        self.resource_resolver
+            .get_or_init(Default::default)
+            .borrow_mut()
+    }
+
+    /// Borrow the per-engine `SystemState` directly without `TypeId` lookup.
+    pub(crate) fn system_state(&self) -> RefMut<'_, crate::natives::system::SystemState> {
+        self.system_state.get_or_init(Default::default).borrow_mut()
+    }
+
+    /// Borrow the per-engine `TimerPosts` directly without `TypeId` lookup.
+    pub(crate) fn timer_posts(&self) -> RefMut<'_, crate::natives::visual::TimerPosts> {
+        self.timer_posts.get_or_init(Default::default).borrow_mut()
+    }
+
+    /// Borrow the per-engine `LayerExtras` directly without `TypeId` lookup.
+    pub(crate) fn layer_extras(&self) -> RefMut<'_, crate::natives::visual::LayerExtras> {
+        self.layer_extras.get_or_init(Default::default).borrow_mut()
+    }
+
+    /// Borrow the per-engine `LayerIndex` directly without `TypeId` lookup.
+    pub(crate) fn layer_index(&self) -> RefMut<'_, crate::natives::visual::LayerIndex> {
+        self.layer_index.get_or_init(Default::default).borrow_mut()
+    }
+
+    /// Borrow the per-engine `TransitionRuntimeState` directly without `TypeId` lookup.
+    pub(crate) fn transition_runtime(
+        &self,
+    ) -> RefMut<'_, crate::natives::visual::TransitionRuntimeState> {
+        self.transition_runtime
+            .get_or_init(Default::default)
+            .borrow_mut()
     }
 }
 

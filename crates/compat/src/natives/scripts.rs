@@ -61,6 +61,7 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{Engine, RetainedValue, Tjs2Engine, TjsValue};
 
 use crate::binding;
+use crate::native_util::{engine_error, variant_string};
 use crate::natives::storages::extract_storage_name;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
@@ -127,19 +128,6 @@ impl Drop for ScriptExecTimer<'_> {
         let ms = self.started.elapsed().as_secs_f64() * 1000.0;
         let indent = "  ".repeat(self.depth as usize);
         log::debug!("startup: script {indent}{} in {ms:.1} ms", self.label);
-    }
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
 }
 

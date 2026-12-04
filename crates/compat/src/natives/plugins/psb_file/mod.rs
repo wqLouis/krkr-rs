@@ -77,6 +77,7 @@
 //! game script sees the same shapes as the reference `toTJSVal` conversions.
 #![allow(unsafe_code)]
 
+use crate::native_util::{class_only, engine_error};
 pub(crate) use psd::container;
 
 pub(crate) mod media;
@@ -90,7 +91,6 @@ use std::time::{Duration, Instant};
 use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
 use tjs::vm::runtime::bridge::CHandle;
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, Tjs2Engine, TjsValue};
 
@@ -114,17 +114,6 @@ struct PsbFileInst {
     /// The container the document is held in, with the index of its chunks.
     container: Option<Rc<media::PsbContainer>>,
     path: Option<String>,
-}
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property it has no
-/// instance for.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The engine binding a member runs on.

@@ -10,11 +10,27 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-use tjs::{Engine, NativeClassBuilder, NativeMethodDef, VAL_ARRAY, Value};
+use tjs::{Engine, NativeClassBuilder, NativeMethodDef, VAL_ARRAY, VAL_INTEGER, Value};
 
 use crate::binding;
-use crate::native_util::{args, report_error, set_int, value_as_string};
+use crate::native_util::{args, report_error, value_as_string};
 use crate::{CompatCtx, CompatError, PluginOutcome};
+
+fn set_int(out: *mut Value, value: i64) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the trampoline passes a valid out slot for the call.
+    unsafe {
+        (*out).ty = VAL_INTEGER;
+        (*out).integer = value;
+        (*out).real = 0.0;
+        (*out).string = std::ptr::null();
+        (*out).array = std::ptr::null();
+        (*out).array_count = 0;
+        (*out).retained = 0;
+    }
+}
 
 /// Write the linked-name array into `out`.
 ///

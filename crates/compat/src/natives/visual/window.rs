@@ -21,11 +21,12 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, NativeClass, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use super::common::{
-    ObjectHandle, ObjectKind, VisualState, WindowObject as RegisteredWindowObject, bound,
-    duplicate_object, input_ref, scene_mut, scene_ref,
+    ObjectHandle, ObjectKind, WindowObject as RegisteredWindowObject, bound, duplicate_object,
+    input_ref, scene_mut, scene_ref,
 };
 use super::{clear_layer_focus, focus_layer_in_input_domain};
 use crate::collections::Map;
+use crate::native_util::{class_only, engine_error, payload_cell, variant_bool, variant_string};
 use crate::native_util::{object_is_valid, services};
 use crate::natives::event::event_dictionary;
 use crate::natives::system::{EngineBinding, tjs_string_to_integer};
@@ -368,14 +369,6 @@ impl Dispatch for WindowObject {
     }
 }
 
-/// The payload cell of a `Window` instance.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<WindowInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<WindowInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
 /// The window object that owns `payload`, for the deliveries it must queue.
 fn owning_dispatch(payload: &WindowInst) -> Result<Rc<dyn Dispatch>, ObjectError> {
     payload
@@ -400,16 +393,6 @@ pub(super) fn window_seam_payload_id(payload: &dyn Any) -> Option<u32> {
 // Marshalling
 // ---------------------------------------------------------------------------
 
-/// A member failure carrying a message.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
 /// The bound engine and context a member runs on.
 fn bind(engine: *mut c_void, member: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
     bound(engine).map_err(|_| engine_error(format!("Window.{member}: compat context is not bound")))
@@ -432,28 +415,6 @@ fn value_as_f64(value: &Variant) -> f64 {
         Variant::Real(number) => *number,
         Variant::Integer(number) => *number as f64,
         _ => 0.0,
-    }
-}
-
-/// TJS `operator bool`.
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) => !closure.is_null(),
-        Variant::Octet(_) => true,
-    }
-}
-
-/// The text form a member uses for a string argument.
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
     }
 }
 
@@ -646,7 +607,7 @@ fn apply_message_receiver_mode(
 /// count of zero and its teardown runs.
 fn register_window_object(ctx: &CompatCtx, id: u32, object: &Rc<dyn Dispatch>) {
     services(ctx)
-        .state::<VisualState>()
+        .visual_state()
         .objects
         .windows
         .insert(id, ObjectHandle::runtime(object));
@@ -662,7 +623,7 @@ fn release_window_objects(ctx: &CompatCtx, host: &Tjs2Engine, id: u32) {
     let registered = {
         let services = services(ctx);
         services.state::<MouseVelocityState>().last.remove(&id);
-        let mut state = services.state::<VisualState>();
+        let mut state = services.visual_state();
         state.objects.windows.remove(&id);
         state.window_objects.remove(&id)
     };
@@ -749,7 +710,7 @@ fn construct_window(
     receiver: &Rc<dyn Dispatch>,
 ) -> Result<(), ObjectError> {
     let (resolved, ctx) = bind(engine, "Window")?;
-    let cell = payload_cell(instance.as_ref())?;
+    let cell = payload_cell::<WindowInst>(instance.as_ref())?;
     let id = {
         let mut payload = cell.borrow_mut();
         if payload.attached {
@@ -844,7 +805,7 @@ fn add(
     let window = payload
         .id
         .ok_or_else(|| engine_error("Window.add: this window is not constructed"))?;
-    let mut registered = services(&ctx).state::<VisualState>();
+    let mut registered = services(&ctx).visual_state();
     let entries = registered.window_objects.entry(window).or_default();
     if entries.iter().any(|entry| entry.identity == identity) {
         return Ok(Variant::Void);
@@ -884,11 +845,7 @@ fn remove(
         .id
         .ok_or_else(|| engine_error("Window.remove: this window is not constructed"))?;
     let registered = services(&ctx);
-    if let Some(entries) = registered
-        .state::<VisualState>()
-        .window_objects
-        .get_mut(&window)
-    {
+    if let Some(entries) = registered.visual_state().window_objects.get_mut(&window) {
         entries.retain(|entry| entry.identity != identity);
     }
     Ok(Variant::Void)
@@ -898,10 +855,7 @@ fn remove(
 fn bring_to_front(engine: *mut c_void, payload: &WindowInst) -> Result<Variant, ObjectError> {
     let (_resolved, ctx) = bind(engine, "bringToFront")?;
     if let Some(id) = payload.id {
-        services(&ctx)
-            .state::<VisualState>()
-            .bring_to_front
-            .push(id);
+        services(&ctx).visual_state().bring_to_front.push(id);
     }
     Ok(Variant::Void)
 }
@@ -932,7 +886,7 @@ fn update(
         }
     }
     services(&ctx)
-        .state::<VisualState>()
+        .visual_state()
         .update_requests
         .push((id, update_type));
     Ok(Variant::Void)
@@ -1788,7 +1742,7 @@ fn layer_tree_owner_get(payload: &WindowInst) -> Result<Variant, ObjectError> {
 /// The queue is emptied; the returned window ids are the scene ids the script
 /// asked to raise.
 pub fn take_bring_to_front_requests(services: &crate::CompatServices) -> Vec<u32> {
-    std::mem::take(&mut services.state::<VisualState>().bring_to_front)
+    std::mem::take(&mut services.visual_state().bring_to_front)
 }
 
 /// Drain the queued `Window.update` requests (`(window_id, update_type)`).
@@ -1796,7 +1750,7 @@ pub fn take_bring_to_front_requests(services: &crate::CompatServices) -> Vec<u32
 /// The queue is emptied; the returned pairs are the scene ids the script asked
 /// to redraw and the update type it passed.
 pub fn take_update_requests(services: &crate::CompatServices) -> Vec<(u32, i32)> {
-    std::mem::take(&mut services.state::<VisualState>().update_requests)
+    std::mem::take(&mut services.visual_state().update_requests)
 }
 
 // ---------------------------------------------------------------------------

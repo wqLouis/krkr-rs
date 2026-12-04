@@ -32,11 +32,13 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, Tjs2Engine, TjsValue};
 
 use super::common::{
-    DEFAULT_FONT_COLOR, DEFAULT_FONT_FACE, DEFAULT_FONT_HEIGHT, VisualState, argb_to_rgba, bound,
+    DEFAULT_FONT_COLOR, DEFAULT_FONT_FACE, DEFAULT_FONT_HEIGHT, argb_to_rgba, bound,
     register_seam_class, scene_mut, scene_ref,
 };
 use crate::collections::Map;
-use crate::natives::system::tjs_string_to_integer;
+use crate::native_util::{
+    class_only, engine_error, payload_cell, variant_bool, variant_i64, variant_string,
+};
 use crate::resource::{PrerenderedBody, PrerenderedKey};
 use crate::{CompatCtx, CompatError};
 
@@ -62,43 +64,6 @@ pub(super) fn font_seam_payload_id(payload: &dyn Any) -> Option<u32> {
         .try_borrow()
         .ok()?
         .id
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) if closure.is_null() => false,
-        Variant::Object(_) | Variant::Octet(_) => true,
-    }
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
-    }
 }
 
 /// Explicit `Font` dispatch state, keyed by type inside
@@ -371,7 +336,7 @@ pub(super) fn create_bound_font(
     // SAFETY: `ctx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
     let class = services
-        .state::<VisualState>()
+        .visual_state()
         .seam_classes
         .get("Font")
         .and_then(std::rc::Weak::upgrade)
@@ -793,13 +758,6 @@ fn font_default_face_name_get(engine: *mut c_void) -> Result<Variant, ObjectErro
         resolver.default_face_name(&ctx)
     };
     Ok(Variant::String(TjsString::from(name)))
-}
-
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<FontInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<FontInst>>()
-        .ok_or_else(|| engine_error("Font: invalid native instance"))
 }
 
 fn font_class(engine: *mut c_void) -> Rc<NativeClass> {

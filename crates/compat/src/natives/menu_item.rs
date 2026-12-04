@@ -27,10 +27,9 @@ use tjs::{
 
 use crate::collections::Map;
 use crate::native_util::services;
+use crate::native_util::{class_only, engine_error, payload_cell, variant_bool, variant_string};
 use crate::natives::construct;
-use crate::natives::system::{
-    EngineBinding, resolve, system_events_disabled, tjs_string_to_integer,
-};
+use crate::natives::system::{EngineBinding, resolve, system_events_disabled};
 use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -127,40 +126,11 @@ type ClassHandle = Rc<RefCell<Option<Weak<tjs::NativeClass>>>>;
 // Marshalling
 // ---------------------------------------------------------------------------
 
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// A write to an instance member on the class object has no payload.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
 fn bound(engine: *mut c_void, what: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {
     let resolved = resolve(engine)
         .ok_or_else(|| engine_error(format!("MenuItem.{what}: compat context is not bound")))?;
     let ctx = resolved.ctx();
     Ok((resolved, ctx))
-}
-
-fn variant_string(value: &Variant) -> String {
-    match value {
-        Variant::String(text) => text.to_string(),
-        Variant::Integer(number) => number.to_string(),
-        Variant::Real(number) => number.to_string(),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => String::new(),
-    }
-}
-
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()) != 0,
-        Variant::Void => false,
-        Variant::Object(closure) => !closure.is_null(),
-        Variant::Octet(_) => true,
-    }
 }
 
 fn variant_i64(value: &Variant) -> Result<i64, ObjectError> {
@@ -208,13 +178,6 @@ fn object_variant(host: &Tjs2Engine, raw: Tjs2ValueId) -> Result<Variant, Object
     Ok(Variant::Object(Closure::bound(Rc::new(handle))))
 }
 
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<MenuItemInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<MenuItemInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
 fn class_from(handle: &ClassHandle) -> Result<Rc<tjs::NativeClass>, ObjectError> {
     handle
         .borrow()
@@ -254,7 +217,7 @@ fn item_id_from_arg(
     let Some(instance) = instance_for(class, object) else {
         return Ok(None);
     };
-    let cell = payload_cell(instance.as_ref())?;
+    let cell = payload_cell::<MenuItemInst>(instance.as_ref())?;
     Ok(cell.borrow().id)
 }
 
@@ -610,7 +573,7 @@ fn install_constructor(
 ) -> Result<(), ObjectError> {
     let weak = Rc::downgrade(receiver);
     class.install_named_constructor(receiver, move |arguments, instance| {
-        let cell = payload_cell(instance.as_ref())?;
+        let cell = payload_cell::<MenuItemInst>(instance.as_ref())?;
         let mut payload = cell.borrow_mut();
         construct_item(engine, arguments, &mut payload, weak.upgrade())?;
         Ok(Variant::Void)
@@ -1390,7 +1353,7 @@ fn construct_root(
     let instance = make_instance(class, engine)?;
     let receiver: Rc<dyn Dispatch> = instance.clone();
     {
-        let cell = payload_cell(instance.as_ref())?;
+        let cell = payload_cell::<MenuItemInst>(instance.as_ref())?;
         let mut payload = cell.borrow_mut();
         construct_item(engine, arguments, &mut payload, Some(Rc::clone(&receiver)))?;
     }

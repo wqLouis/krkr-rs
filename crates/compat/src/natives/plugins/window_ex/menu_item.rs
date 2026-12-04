@@ -20,6 +20,7 @@ use tjs::vm::runtime::variant::Variant;
 
 use crate::collections::Map;
 use crate::native_util::services;
+use crate::native_util::{class_only, engine_error};
 use crate::natives::tjsnum::tjs_string_to_integer;
 use crate::{CompatCtx, CompatError};
 
@@ -38,15 +39,6 @@ struct ItemFlags {
     bmp_item: bool,
     bmp_checked: bool,
     bmp_unchecked: bool,
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(tjs::vm::runtime::string::TjsString::from(message.into()))
-}
-
-/// A write to an instance property on the class object has no payload.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The address of the instance payload: one stable identity per item.

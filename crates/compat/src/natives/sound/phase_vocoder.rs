@@ -27,19 +27,18 @@
 #![allow(unsafe_code)]
 
 use std::f64::consts::PI;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use api::media::AudioSpec;
-use tjs::Value;
 use tjs::native_seam::{self, MemberFn, NativeObject};
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
 use crate::engine_api::{AudioStream, LoopInfo, LoopLink, SoundError, SoundLabel, SoundSource};
-use crate::native_util::{getter, method, report_error, set_int, set_void, value_ref};
+use crate::native_util::{engine_error, variant_f64, variant_i64};
 use crate::{CompatCtx, CompatError};
 
 /// A validated `PhaseVocoder` configuration, mirrored into
@@ -72,178 +71,6 @@ impl Default for VocoderConfig {
 #[derive(Clone)]
 struct PhaseVocoderInst {
     config: VocoderConfig,
-}
-
-/// Run `f` with the payload of a `PhaseVocoder` instance.
-fn with_payload<R>(instance: *mut c_void, f: impl FnOnce(&mut PhaseVocoderInst) -> R) -> R {
-    // SAFETY: the dispatcher guarantees `instance` is the create payload.
-    let payload = unsafe { &mut *(instance as *mut PhaseVocoderInst) };
-    f(payload)
-}
-
-/// Mirror the payload config into the shared registry.
-fn publish(engine: *mut c_void, instance: *mut c_void) {
-    let Some(resolved) = super::resolve(engine) else {
-        return;
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let config = with_payload(instance, |payload| payload.config);
-    services
-        .state::<super::SoundState>()
-        .vocoders
-        .insert(instance as usize, config);
-}
-
-/// `interface` — the opaque filter token the `filters` chain resolves. The
-/// reference returns the `iTVPBasicWaveFilter*` as an integer; the instance
-/// address is the port's analogue.
-extern "C" fn pv_interface_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, instance as usize as i64);
-    0
-}
-
-extern "C" fn pv_window_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(
-        out,
-        with_payload(instance, |payload| payload.config.window as i64),
-    );
-    0
-}
-
-extern "C" fn pv_window_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let window = super::value_as_i64(unsafe { &*value });
-    // Reference `SetWindow`: only the powers of two 64..=32768 are accepted.
-    if !matches!(
-        window,
-        64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768
-    ) {
-        return report_error(out_error, "Invalid window size must be in 64 to 32768");
-    }
-    with_payload(instance, |payload| payload.config.window = window as usize);
-    publish(engine, instance);
-    0
-}
-
-extern "C" fn pv_overlap_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(
-        out,
-        i64::from(with_payload(instance, |payload| payload.config.overlap)),
-    );
-    0
-}
-
-extern "C" fn pv_overlap_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let overlap = super::value_as_i64(unsafe { &*value });
-    // Reference `SetOverlap`: 0 (auto) or one of 2, 4, 8, 16, 32.
-    if !matches!(overlap, 0 | 2 | 4 | 8 | 16 | 32) {
-        return report_error(out_error, "Invalid overlap count must be in 2 to 32");
-    }
-    with_payload(instance, |payload| payload.config.overlap = overlap as u32);
-    publish(engine, instance);
-    0
-}
-
-extern "C" fn pv_pitch_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    super::set_real(
-        out,
-        f64::from(with_payload(instance, |payload| payload.config.pitch)),
-    );
-    0
-}
-
-extern "C" fn pv_pitch_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_payload(instance, |payload| {
-        payload.config.pitch = super::value_as_f64(value_ref(value)) as f32;
-    });
-    publish(engine, instance);
-    0
-}
-
-extern "C" fn pv_time_get(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    super::set_real(
-        out,
-        f64::from(with_payload(instance, |payload| payload.config.time)),
-    );
-    0
-}
-
-extern "C" fn pv_time_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    with_payload(instance, |payload| {
-        payload.config.time = super::value_as_f64(value_ref(value)) as f32;
-    });
-    publish(engine, instance);
-    0
-}
-
-extern "C" fn pv_ctor(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_void(out);
-    0
 }
 
 /// Register the hidden `__TvpPhaseVocoder` class.
@@ -304,47 +131,99 @@ pub(super) fn nested_class_property(engine: *mut c_void) -> MemberFn {
     )
 }
 
-/// The class object's one Rust member table. The `extern "C"` callbacks are
-/// implementations reached through this table, not a second registration.
+/// The class object's one Rust member table.
 fn rust_class(engine: *mut c_void) -> Rc<tjs::NativeClass> {
     let table = vec![
         (
             "__TvpPhaseVocoder",
-            method::<PhaseVocoderInst>(engine, pv_ctor),
+            native_seam::instance(|_payload: &mut PhaseVocoderInst, _arguments, _objthis| {
+                Ok(Variant::Void)
+            }),
         ),
         (
             "interface",
-            getter::<PhaseVocoderInst>(engine, pv_interface_get),
+            native_seam::property::<PhaseVocoderInst>(
+                |payload| {
+                    Ok(Variant::Integer(
+                        payload as *const PhaseVocoderInst as usize as i64,
+                    ))
+                },
+                None::<fn(&mut PhaseVocoderInst, &Variant) -> Result<Variant, ObjectError>>,
+                not_served,
+            ),
         ),
         (
             "window",
             native_seam::property::<PhaseVocoderInst>(
-                getter_body(engine, pv_window_get),
-                Some(setter_body(engine, pv_window_set)),
+                |payload| Ok(Variant::Integer(payload.config.window as i64)),
+                Some(move |payload: &mut PhaseVocoderInst, value: &Variant| {
+                    let window = variant_i64(value);
+                    if !matches!(
+                        window,
+                        64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768
+                    ) {
+                        return Err(engine_error("Invalid window size must be in 64 to 32768"));
+                    }
+                    payload.config.window = window as usize;
+                    publish_config(
+                        engine,
+                        payload as *const PhaseVocoderInst as usize,
+                        payload.config,
+                    );
+                    Ok(Variant::Void)
+                }),
                 not_served,
             ),
         ),
         (
             "overlap",
             native_seam::property::<PhaseVocoderInst>(
-                getter_body(engine, pv_overlap_get),
-                Some(setter_body(engine, pv_overlap_set)),
+                |payload| Ok(Variant::Integer(i64::from(payload.config.overlap))),
+                Some(move |payload: &mut PhaseVocoderInst, value: &Variant| {
+                    let overlap = variant_i64(value);
+                    if !matches!(overlap, 0 | 2 | 4 | 8 | 16 | 32) {
+                        return Err(engine_error("Invalid overlap count must be in 2 to 32"));
+                    }
+                    payload.config.overlap = overlap as u32;
+                    publish_config(
+                        engine,
+                        payload as *const PhaseVocoderInst as usize,
+                        payload.config,
+                    );
+                    Ok(Variant::Void)
+                }),
                 not_served,
             ),
         ),
         (
             "pitch",
             native_seam::property::<PhaseVocoderInst>(
-                getter_body(engine, pv_pitch_get),
-                Some(setter_body(engine, pv_pitch_set)),
+                |payload| Ok(Variant::Real(f64::from(payload.config.pitch))),
+                Some(move |payload: &mut PhaseVocoderInst, value: &Variant| {
+                    payload.config.pitch = variant_f64(value) as f32;
+                    publish_config(
+                        engine,
+                        payload as *const PhaseVocoderInst as usize,
+                        payload.config,
+                    );
+                    Ok(Variant::Void)
+                }),
                 not_served,
             ),
         ),
         (
             "time",
             native_seam::property::<PhaseVocoderInst>(
-                getter_body(engine, pv_time_get),
-                Some(setter_body(engine, pv_time_set)),
+                |payload| Ok(Variant::Real(f64::from(payload.config.time))),
+                Some(move |payload: &mut PhaseVocoderInst, value: &Variant| {
+                    payload.config.time = variant_f64(value) as f32;
+                    publish_config(
+                        engine,
+                        payload as *const PhaseVocoderInst as usize,
+                        payload.config,
+                    );
+                    Ok(Variant::Void)
+                }),
                 not_served,
             ),
         ),
@@ -385,31 +264,6 @@ fn rust_class(engine: *mut c_void) -> Rc<tjs::NativeClass> {
     )
 }
 
-fn getter_body(
-    engine: *mut c_void,
-    f: tjs::NativeInstancePropertyGetFn,
-) -> impl Fn(&PhaseVocoderInst) -> Result<Variant, ObjectError> + 'static {
-    move |payload| {
-        // The callback reads only the payload's fields; its key is stable for
-        // the instance's lifetime.
-        crate::native_util::get_body(engine, f, payload as *const PhaseVocoderInst as *mut c_void)
-    }
-}
-
-fn setter_body(
-    engine: *mut c_void,
-    f: tjs::NativeInstancePropertySetFn,
-) -> impl Fn(&mut PhaseVocoderInst, &Variant) -> Result<Variant, ObjectError> + 'static {
-    move |payload, value| {
-        crate::native_util::set_body(
-            engine,
-            f,
-            payload as *mut PhaseVocoderInst as *mut c_void,
-            value,
-        )
-    }
-}
-
 fn publish_config(engine: *mut c_void, key: usize, config: VocoderConfig) {
     let Some(resolved) = super::resolve(engine) else {
         return;
@@ -423,10 +277,7 @@ fn publish_config(engine: *mut c_void, key: usize, config: VocoderConfig) {
     // threads, and `services()` lends a shared borrow whose `RefMut` from
     // `state` ends at the insert below.
     let services = unsafe { ctx.services() };
-    services
-        .state::<super::SoundState>()
-        .vocoders
-        .insert(key, config);
+    services.sound_state().vocoders.insert(key, config);
 }
 
 fn unpublish_config(engine: *mut c_void, key: usize) {
@@ -442,7 +293,7 @@ fn unpublish_config(engine: *mut c_void, key: usize) {
     // threads, and `services()` lends a shared borrow whose `RefMut` from
     // `state` ends at the remove below.
     let services = unsafe { ctx.services() };
-    services.state::<super::SoundState>().vocoders.remove(&key);
+    services.sound_state().vocoders.remove(&key);
 }
 
 // ---------------------------------------------------------------------------

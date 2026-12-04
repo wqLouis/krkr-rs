@@ -25,20 +25,20 @@ use std::rc::Rc;
 
 use crate::engine_api::{FrameCopy, VideoEvent, VideoOverlay, blit_frame_to_layer};
 use api::blend::BlendMode;
-use tjs::Tjs2Engine;
 use tjs::native_seam::{self, MemberFn};
 use tjs::vm::runtime::natives::registry;
 use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
+use tjs::{RetainedValue, Tjs2Engine};
 
 use super::{VideoSource, bound, engine_error, scene_mut, truthy, value_text};
 use crate::collections::Map;
 use crate::native_util::services;
 use crate::natives::system::frame_clock_f64;
 use crate::natives::video::{MovieAudio, Resync, decoded_audio, frame_resync};
-use crate::natives::visual::common::{ObjectHandle, VisualState};
-use crate::natives::visual::{LayerInst, ObjectKind, duplicate_object};
+use crate::natives::visual::LayerInst;
+use crate::natives::visual::common::ObjectHandle;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -359,29 +359,58 @@ fn dispatch_callback(ctx: &CompatCtx, host: &Tjs2Engine, layer_id: u32, member: 
         // No receiver is registered for this id: the layer was invalidated
         // (the destroy hook drops its entry) or never ran its `Layer`
         // constructor.
-        log::debug!("compat.layer: LayerExMovie: layer #{layer_id} has no script object for {member}");
+        log::debug!(
+            "compat.layer: LayerExMovie: layer #{layer_id} has no script object for {member}"
+        );
         return;
     };
     let name = TjsString::from(member);
-    match object.prop_get(&name, MemberFlags::IGNORE_PROPERTY, Some(object.as_ref())) {
-        Ok(_) => {}
+    let handler = match object.prop_get(&name, MemberFlags::IGNORE_PROPERTY, Some(object.as_ref()))
+    {
+        Ok(Variant::Object(closure)) => closure,
+        Ok(_) => {
+            log::debug!(
+                "compat.layer: LayerExMovie: layer #{layer_id}: {member} is not a callable"
+            );
+            return;
+        }
         Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {
             log::debug!("compat.layer: LayerExMovie: layer #{layer_id} defines no {member}");
             return;
         }
         Err(error) => {
-            log::warn!("compat.layer: LayerExMovie: layer #{layer_id}: {member} cannot be read: {error}");
+            log::warn!(
+                "compat.layer: LayerExMovie: layer #{layer_id}: {member} cannot be read: {error}"
+            );
             return;
         }
-    }
-    // The call goes through the retained handle, so the handler runs with the
-    // layer as its receiver whether the script defined it on the instance or
-    // the class answers it.
-    let Some(retained) = duplicate_object(ctx, host, ObjectKind::Layer, layer_id) else {
-        log::debug!("compat.layer: LayerExMovie: layer #{layer_id} left the layer registry");
+    };
+    // The handler is the value the layer's store holds, so the call is that
+    // value's own call and not a named call on the layer: a script function
+    // runs in the scope it was written in, where its `var`s live. A named
+    // call would run it through the object's engine value, whose members are
+    // published for the engine and whose scope is not the script's.
+    let Some(function) = handler.object() else {
+        log::debug!("compat.layer: LayerExMovie: layer #{layer_id}: {member} is null");
         return;
     };
-    if let Err(error) = host.call_member(retained.raw_id(), member, &[]) {
+    // The value is called, not the member, and with no fallback receiver: the
+    // body then runs with the scope it was written in as its `this`, which is
+    // where its `var`s live. A named call — or a call that hands it a receiver
+    // — writes those names on the receiver instead.
+    let answer = match host.retain_rust_object(Rc::clone(function)) {
+        Ok(RetainedValue::Object(retained)) => host.call_value(retained.raw_id(), &[], None),
+        Ok(RetainedValue::Value(_)) => {
+            log::warn!("compat.layer: LayerExMovie: {member} is not a callable");
+            return;
+        }
+        Err(error) => {
+            log::warn!("compat.layer: LayerExMovie: {member} cannot be retained: {error}");
+            return;
+        }
+    };
+    let _ = handler;
+    if let Err(error) = answer {
         log::warn!("compat.layer: LayerExMovie: {member}: {error}");
     }
 }
@@ -390,7 +419,7 @@ fn dispatch_callback(ctx: &CompatCtx, host: &Tjs2Engine, layer_id: u32, member: 
 fn registered_layer(ctx: &CompatCtx, layer_id: u32) -> Option<Rc<dyn Dispatch>> {
     // SAFETY: the caller holds a live, bound context.
     let services = unsafe { ctx.services() };
-    let state = services.state::<VisualState>();
+    let state = services.visual_state();
     match state.objects.layers.get(&layer_id)? {
         ObjectHandle::Runtime(object) => object.upgrade(),
     }

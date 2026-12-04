@@ -648,6 +648,10 @@ pub trait Dispatch {
         None
     }
 
+    /// Attaches a native base instance so it outlives `initialize_base` for as
+    /// long as this receiver stays alive.
+    fn retain_base(&self, _base: Rc<dyn Dispatch>) {}
+
     /// The accessors of a native property this surface declares under `name`.
     ///
     /// A base class copies its members onto a subclass receiver and needs the
@@ -1132,6 +1136,13 @@ pub struct CustomObject {
     id: u64,
     /// The generation of the member changes the bridge mirrors.
     mirror_generation: Cell<u64>,
+    /// The object's own handle, once the code that made it has one to give.
+    ///
+    /// A caller that only borrowed the object can name it by this; it is the
+    /// same `Rc` that made the object, never a second one.
+    this: RefCell<Option<std::rc::Weak<CustomObject>>>,
+    /// Native base instances attached during subclass initialization.
+    bases: RefCell<Vec<Rc<dyn Dispatch>>>,
 }
 
 // The counter the next id comes from. An id is not a value any script sees: it
@@ -1225,6 +1236,8 @@ impl CustomObject {
             has_fallback: Cell::new(false),
             invalid: Cell::new(false),
             id: next_object_id(),
+            this: RefCell::new(None),
+            bases: RefCell::new(Vec::new()),
             mirror_generation: Cell::new(0),
         }
     }
@@ -1534,7 +1547,29 @@ impl CustomObject {
     }
 }
 
+impl CustomObject {
+    /// Gives the object its own handle.
+    ///
+    /// The code that made the object has the `Rc` and calls this once; a
+    /// caller that only borrowed the object then names it through
+    /// [`Dispatch::owned_handle`]. The handle is the object's own, so two
+    /// handles over one object still name one object.
+    pub(crate) fn set_self(&self, this: &std::rc::Rc<CustomObject>) {
+        *self.this.borrow_mut() = Some(std::rc::Rc::downgrade(this));
+    }
+}
+
 impl Dispatch for CustomObject {
+    /// The object's own handle, when the code that made it gave one.
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        let this = self.this.borrow().as_ref()?.upgrade()?;
+        Some(this as Rc<dyn Dispatch>)
+    }
+
+    fn retain_base(&self, base: Rc<dyn Dispatch>) {
+        self.bases.borrow_mut().push(base);
+    }
+
     fn define_native_property(
         &self,
         name: &TjsString,
@@ -1806,6 +1841,9 @@ impl Dispatch for CustomObject {
         }
         self.invalid.set(true);
         self.members.borrow_mut().clear();
+        for base in self.bases.borrow_mut().drain(..) {
+            base.invalidate();
+        }
         self.bump_generation();
         true
     }

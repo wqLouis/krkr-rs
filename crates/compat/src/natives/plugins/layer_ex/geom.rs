@@ -13,6 +13,7 @@ use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
+use crate::native_util::{class_only, engine_error};
 use crate::natives::system::tjs_string_to_real;
 use crate::{CompatCtx, CompatError};
 
@@ -21,16 +22,6 @@ type ClassHandle = Rc<RefCell<Option<Weak<NativeClass>>>>;
 
 /// One member of a table.
 type Member = (&'static str, MemberFn);
-
-/// The failure for a script-visible conversion.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance value member.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// The class behind a handle filled after the class table was built.
 fn class_from(handle: &ClassHandle) -> Result<Rc<NativeClass>, ObjectError> {

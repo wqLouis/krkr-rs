@@ -29,10 +29,9 @@ use std::rc::Rc;
 use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
 use tjs::vm::runtime::natives::registry;
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
-use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 
-use crate::natives::system::tjs_string_to_integer;
+use crate::native_util::{class_only, engine_error, variant_i64};
 use crate::{CompatCtx, CompatError};
 
 /// Reference `tTVPDrawDevice::tDrawerType` (`BasicDrawDevice.h`): `dtNone`.
@@ -76,23 +75,6 @@ impl DrawDeviceInst {
         } else {
             (0, 0)
         }
-    }
-}
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
-fn variant_i64(value: &Variant) -> i64 {
-    match value {
-        Variant::Integer(number) => *number,
-        Variant::Real(number) => *number as i64,
-        Variant::String(text) => tjs_string_to_integer(&text.to_string()),
-        Variant::Void | Variant::Object(_) | Variant::Octet(_) => 0,
     }
 }
 
@@ -160,29 +142,11 @@ fn common_members() -> Vec<(&'static str, MemberFn)> {
     ]
 }
 
-fn build_draw_device_class(
+fn attach_draw_device_hooks(
+    class: &Rc<NativeClass>,
     name: &'static str,
     make_default: fn() -> DrawDeviceInst,
-    extra_members: Vec<(&'static str, MemberFn)>,
-) -> Rc<NativeClass> {
-    let mut table = common_members();
-    table.push((
-        name,
-        native_seam::instance::<DrawDeviceInst>(|_inst, _arguments, _objthis| Ok(Variant::Void)),
-    ));
-    table.extend(extra_members);
-
-    let class = NativeClass::new(
-        name,
-        Rc::new(()),
-        table,
-        Some(Rc::new(move |class, _arguments| {
-            let instance = NativeInstance::new(class, name, make_default());
-            let receiver: Rc<dyn Dispatch> = instance.clone();
-            native_seam::class_named_constructor(class, &receiver, |_arguments| Ok(()))?;
-            Ok(Variant::Object(Closure::bound(receiver)))
-        })),
-    );
+) {
     class.set_base_constructor(move |class, receiver| {
         let instance = NativeInstance::new(class, name, make_default());
         let native: Rc<dyn NativeObject> = instance.clone();
@@ -190,69 +154,104 @@ fn build_draw_device_class(
         class.install_named_constructor(receiver, |_arguments, _instance| Ok(Variant::Void))?;
         Ok(Some(instance))
     });
-    class
+}
+
+fn draw_device_ctor(
+    name: &'static str,
+    make_default: fn() -> DrawDeviceInst,
+) -> Option<Rc<tjs::native_seam::ConstructorFn>> {
+    Some(Rc::new(move |class, _arguments| {
+        let instance = NativeInstance::new(class, name, make_default());
+        let receiver: Rc<dyn Dispatch> = instance.clone();
+        native_seam::class_named_constructor(class, &receiver, |_arguments| Ok(()))?;
+        Ok(Variant::Object(Closure::bound(receiver)))
+    }))
 }
 
 /// Register the two draw-device classes and attach them to `Window`.
 pub(super) fn register_draw_devices(ctx: &mut CompatCtx) -> Result<(), CompatError> {
-    let basic = build_draw_device_class(
+    let mut basic_table = common_members();
+    basic_table.push((
         "BasicDrawDevice",
-        basic_default,
-        vec![(
-            "recreate",
-            native_seam::instance::<DrawDeviceInst>(|_inst, _arguments, _objthis| {
-                // `recreate` is a no-op stub (`#if 0` in `BasicDrawDevice`).
-                Ok(Variant::Void)
-            }),
-        )],
+        native_seam::instance::<DrawDeviceInst>(|_inst, _arguments, _objthis| Ok(Variant::Void)),
+    ));
+    basic_table.push((
+        "recreate",
+        native_seam::instance::<DrawDeviceInst>(|_inst, _arguments, _objthis| {
+            // `recreate` is a no-op stub (`#if 0` in `BasicDrawDevice`).
+            Ok(Variant::Void)
+        }),
+    ));
+    let basic = NativeClass::new(
+        "BasicDrawDevice",
+        Rc::new(()),
+        basic_table,
+        draw_device_ctor("BasicDrawDevice", basic_default),
     );
+    attach_draw_device_hooks(&basic, "BasicDrawDevice", basic_default);
     let basic_obj = registry::rust_class_object(Rc::clone(&basic));
     ctx.register_rust_class(basic)?;
 
-    let pass_through = build_draw_device_class(
+    let mut pass_table = common_members();
+    pass_table.push((
         "PassThroughDrawDevice",
-        pass_through_default,
-        vec![
-            (
-                "recreate",
-                native_seam::instance::<DrawDeviceInst>(|inst, _arguments, _objthis| {
-                    let (src_w, src_h) = inst.src_size();
-                    log::debug!("PassThroughDrawDevice.recreate: source size {src_w}x{src_h}");
-                    inst.drawer = DT_DRAW_DIB;
-                    Ok(Variant::Void)
-                }),
-            ),
-            (
-                "lockTouchSize",
-                native_seam::instance::<DrawDeviceInst>(|inst, arguments, _objthis| {
-                    if arguments.len() < 2 {
-                        return Err(engine_error(
-                            "PassThroughDrawDevice.lockTouchSize requires 2 arguments",
-                        ));
-                    }
-                    inst.locked = (variant_i64(&arguments[0]), variant_i64(&arguments[1]));
-                    Ok(Variant::Void)
-                }),
-            ),
-        ],
+        native_seam::instance::<DrawDeviceInst>(|_inst, _arguments, _objthis| Ok(Variant::Void)),
+    ));
+    pass_table.push((
+        "recreate",
+        native_seam::instance::<DrawDeviceInst>(|inst, _arguments, _objthis| {
+            let (src_w, src_h) = inst.src_size();
+            log::debug!("PassThroughDrawDevice.recreate: source size {src_w}x{src_h}");
+            inst.drawer = DT_DRAW_DIB;
+            Ok(Variant::Void)
+        }),
+    ));
+    pass_table.push((
+        "lockTouchSize",
+        native_seam::instance::<DrawDeviceInst>(|inst, arguments, _objthis| {
+            if arguments.len() < 2 {
+                return Err(engine_error(
+                    "PassThroughDrawDevice.lockTouchSize requires 2 arguments",
+                ));
+            }
+            inst.locked = (variant_i64(&arguments[0]), variant_i64(&arguments[1]));
+            Ok(Variant::Void)
+        }),
+    ));
+    let pass_through = NativeClass::new(
+        "PassThroughDrawDevice",
+        Rc::new(()),
+        pass_table,
+        draw_device_ctor("PassThroughDrawDevice", pass_through_default),
     );
+    attach_draw_device_hooks(&pass_through, "PassThroughDrawDevice", pass_through_default);
     let pass_obj = registry::rust_class_object(Rc::clone(&pass_through));
     ctx.register_rust_class(pass_through)?;
 
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    for (name, obj) in [
-        ("BasicDrawDevice", basic_obj),
-        ("PassThroughDrawDevice", pass_obj),
-    ] {
-        engine
-            .add_native_member("Window", name, native_seam::value(move |_| obj.clone()))
-            .map_err(|error| {
-                CompatError::Engine(format!(
-                    "draw_device: cannot attach {name} to Window: {error}"
-                ))
-            })?;
-    }
+    engine
+        .add_native_member(
+            "Window",
+            "BasicDrawDevice",
+            native_seam::value(move |_| basic_obj.clone()),
+        )
+        .map_err(|error| {
+            CompatError::Engine(format!(
+                "draw_device: cannot attach BasicDrawDevice to Window: {error}"
+            ))
+        })?;
+    engine
+        .add_native_member(
+            "Window",
+            "PassThroughDrawDevice",
+            native_seam::value(move |_| pass_obj.clone()),
+        )
+        .map_err(|error| {
+            CompatError::Engine(format!(
+                "draw_device: cannot attach PassThroughDrawDevice to Window: {error}"
+            ))
+        })?;
     Ok(())
 }
 

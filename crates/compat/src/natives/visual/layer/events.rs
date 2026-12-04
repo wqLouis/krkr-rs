@@ -26,56 +26,43 @@
 //! whose check is unconditional (`LayerIntf.cpp:9960-9961`). Handlers with
 //! `argnum == 0` (`onPaint`, `onMouseEnter`, …) can never fail the check.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
-use tjs::Value;
+use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::variant::Variant;
 
 use super::super::common::scene_mut;
 use super::{LayerInst, bound};
-use crate::native_util::{args, report_error, set_void};
-use crate::natives::system::value_as_bool;
+use crate::native_util::{engine_error, variant_bool};
 
 /// Define one event handler method with its reference `TVP_ACTION_INVOKE_BEGIN`
 /// argument count.
 macro_rules! event_method {
     ($name:ident, $method:literal, 0) => {
-        pub(super) extern "C" fn $name(
+        pub(super) fn $name(
             _engine: *mut c_void,
-            _instance: *mut c_void,
-            _argc: c_int,
-            _argv: *const Value,
-            out: *mut Value,
-            _out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            set_void(out);
-            0
+            _inst: &mut LayerInst,
+            _arguments: &[Variant],
+        ) -> Result<Variant, ObjectError> {
+            Ok(Variant::Void)
         }
     };
     ($name:ident, $method:literal, $argnum:expr) => {
-        pub(super) extern "C" fn $name(
+        pub(super) fn $name(
             _engine: *mut c_void,
-            _instance: *mut c_void,
-            argc: c_int,
-            _argv: *const Value,
-            out: *mut Value,
-            out_error: *mut *mut c_char,
-            _objthis: *mut c_void,
-        ) -> c_int {
-            if argc < $argnum {
-                return report_error(
-                    out_error,
-                    concat!(
-                        "Layer.",
-                        $method,
-                        ": requires ",
-                        stringify!($argnum),
-                        " arguments"
-                    ),
-                );
+            _inst: &mut LayerInst,
+            arguments: &[Variant],
+        ) -> Result<Variant, ObjectError> {
+            if arguments.len() < $argnum {
+                return Err(engine_error(concat!(
+                    "Layer.",
+                    $method,
+                    ": requires ",
+                    stringify!($argnum),
+                    " arguments"
+                )));
             }
-            set_void(out);
-            0
+            Ok(Variant::Void)
         }
     };
 }
@@ -115,35 +102,23 @@ event_method!(on_transition_completed, "onTransitionCompleted", 2);
 /// The member requires three arguments and stores the third one's truthiness
 /// as the layer's hit flag. The action owner is not called, so the member is
 /// a plain setter.
-pub(super) extern "C" fn on_hit_test(
+pub(super) fn on_hit_test(
     engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 3 {
-        return report_error(out_error, "Layer.onHitTest: requires 3 arguments");
+    inst: &mut LayerInst,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    if arguments.len() < 3 {
+        return Err(engine_error("Layer.onHitTest: requires 3 arguments"));
     }
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let a = unsafe { args(argv, argc) };
-    let hit = value_as_bool(&a[2]);
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.onHitTest: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for
-    // this script object; no `&mut` to it is live in `on_hit_test`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    let hit = variant_bool(&arguments[2]);
+    let (_resolved, ctx) =
+        bound(engine).map_err(|_| engine_error("Layer.onHitTest: compat context is not bound"))?;
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.onHitTest: this layer is not constructed");
+        return Err(engine_error(
+            "Layer.onHitTest: this layer is not constructed",
+        ));
     };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
+    let scene = scene_mut(&ctx).map_err(engine_error)?;
     scene.set_hit_test_accepted(id, hit);
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }

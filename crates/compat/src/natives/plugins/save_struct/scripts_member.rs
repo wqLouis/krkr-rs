@@ -51,6 +51,7 @@ use tjs::vm::runtime::variant::Variant;
 use tjs::{DetachedValue, MemberRead, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
 
 use super::super::super::system::resolve;
+use crate::native_util::engine_error;
 use crate::natives::scripts::{run_text, script_options};
 use crate::{CompatCtx, CompatError};
 
@@ -736,10 +737,6 @@ impl<'a> Tokens<'a> {
 // ---------------------------------------------------------------------------
 // The member
 // ---------------------------------------------------------------------------
-
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
 
 /// `Scripts.toStructString(target [, newline [, option]])`.
 ///

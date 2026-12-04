@@ -11,20 +11,17 @@
 //! visibility/enabled predicates do not model modes yet.
 #![allow(unsafe_code)]
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 
 use crate::engine_api::Scene;
-use tjs::Value;
 use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::variant::Variant;
 
 use super::super::common::{scene_mut, scene_ref};
 use super::{
-    LayerExtras, LayerInst, bound, clear_domain_focus, engine_error, focus_layer, layer_id,
-    object_argument_id,
+    LayerInst, bound, clear_domain_focus, engine_error, focus_layer, layer_id, object_argument_id,
 };
 use crate::CompatCtx;
-use crate::native_util::{report_error, set_void};
 
 /// Mutable access to the sibling order vector that holds `id`.
 fn siblings_mut(scene: &mut Scene, id: u32) -> Option<&mut Vec<u32>> {
@@ -114,37 +111,22 @@ fn move_relative(scene: &mut Scene, id: u32, target: u32, before: bool) -> Resul
 }
 
 /// `bringToBack()`.
-pub(super) extern "C" fn layer_bring_to_back(
+pub(super) fn layer_bring_to_back(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_bring_to_back`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(
-            out_error,
+        return Err(crate::native_util::engine_error(
             "Layer.bringToBack: this layer is not constructed",
-        );
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.bringToBack: compat context is not bound");
-    };
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    match bring_to_back(scene, id) {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.bringToBack: compat context is not bound")
+    })?;
+    let scene = scene_mut(&ctx).map_err(crate::native_util::engine_error)?;
+    bring_to_back(scene, id).map_err(crate::native_util::engine_error)?;
+    Ok(Variant::Void)
 }
 
 /// `moveBefore(sibling)` / `moveBehind(sibling)`.
@@ -222,7 +204,7 @@ fn is_in_subtree(scene: &Scene, root: u32, node: u32) -> bool {
 pub(super) fn remove_tree_modal_state(ctx: &CompatCtx, root: u32) -> bool {
     let doomed: Vec<u32> = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
-        let extras = unsafe { ctx.services() }.state::<LayerExtras>();
+        let extras = unsafe { ctx.services() }.layer_extras();
         if extras.modes.is_empty() {
             return false;
         }
@@ -241,7 +223,7 @@ pub(super) fn remove_tree_modal_state(ctx: &CompatCtx, root: u32) -> bool {
     }
     {
         // SAFETY: the caller resolved `ctx` from the installed binding.
-        let mut extras = unsafe { ctx.services() }.state::<LayerExtras>();
+        let mut extras = unsafe { ctx.services() }.layer_extras();
         extras.modes.retain(|&id| !doomed.contains(&id));
     }
     // The focus moves to the next focusable layer after `root`.
@@ -305,29 +287,25 @@ fn first_focusable_subtree(scene: &Scene, root: u32) -> Option<u32> {
 ///    (`SetFocusTo(layer->SearchFirstFocusable(), true)`), clearing focus
 ///    when the subtree has none;
 /// 5. only then is the layer pushed onto the modal stack.
-pub(super) extern "C" fn layer_set_mode(
+pub(super) fn layer_set_mode(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_set_mode`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.setMode: this layer is not constructed");
+        return Err(crate::native_util::engine_error(
+            "Layer.setMode: this layer is not constructed",
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.setMode: compat context is not bound");
-    };
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.setMode: compat context is not bound")
+    })?;
     let result: Result<(), String> = (|| {
         // Validate against the *top* of the modal stack without holding the
         // scene borrow (`LayerManager.cpp:840-843`).
         let current = {
             // SAFETY: the caller resolved `ctx` from the installed binding.
-            let extras = unsafe { ctx.services() }.state::<LayerExtras>();
+            let extras = unsafe { ctx.services() }.layer_extras();
             extras.modes.last().copied()
         };
         let scene = scene_mut(&ctx)?;
@@ -378,51 +356,40 @@ pub(super) extern "C" fn layer_set_mode(
         }
         {
             // SAFETY: the caller resolved `ctx` from the installed binding.
-            let mut extras = unsafe { ctx.services() }.state::<LayerExtras>();
+            let mut extras = unsafe { ctx.services() }.layer_extras();
             extras.modes.push(id);
         }
         Ok(())
     })();
-    match result {
-        Ok(()) => {
-            set_void(out);
-            0
-        }
-        Err(error) => report_error(out_error, &error),
-    }
+    result
+        .map(|()| Variant::Void)
+        .map_err(crate::native_util::engine_error)
 }
 
 /// `removeMode()`.
-pub(super) extern "C" fn layer_remove_mode(
+pub(super) fn layer_remove_mode(
     engine: *mut c_void,
-    instance: *mut c_void,
-    _argc: c_int,
-    _argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    // SAFETY: `instance` is the live `LayerInst` payload the VM allocated for this script object; no `&mut` to it is live in `layer_remove_mode`.
-    let inst = unsafe { &*(instance as *const LayerInst) };
+    inst: &mut LayerInst,
+    _arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
     let Some(id) = inst.id else {
-        return report_error(out_error, "Layer.removeMode: this layer is not constructed");
+        return Err(crate::native_util::engine_error(
+            "Layer.removeMode: this layer is not constructed",
+        ));
     };
-    let Ok((_host, ctx)) = bound(engine) else {
-        return report_error(out_error, "Layer.removeMode: compat context is not bound");
-    };
+    let (_host, ctx) = bound(engine).map_err(|_| {
+        crate::native_util::engine_error("Layer.removeMode: compat context is not bound")
+    })?;
     let was_modal = {
         // SAFETY: the caller resolved `ctx` from the installed binding.
-        let mut extras = unsafe { ctx.services() }.state::<LayerExtras>();
+        let mut extras = unsafe { ctx.services() }.layer_extras();
         let had = extras.modes.contains(&id);
         extras.modes.retain(|&m| m != id);
         had
     };
     if was_modal {
         let (window, domain, next) = {
-            let scene = match scene_ref(&ctx) {
-                Ok(scene) => scene,
-                Err(error) => return report_error(out_error, &error),
-            };
+            let scene = scene_ref(&ctx).map_err(crate::native_util::engine_error)?;
             (
                 scene.layer(id).map(|l| l.window),
                 scene.layer(id).map(|l| l.domain),
@@ -447,6 +414,5 @@ pub(super) extern "C" fn layer_remove_mode(
             }
         }
     }
-    set_void(out);
-    0
+    Ok(Variant::Void)
 }

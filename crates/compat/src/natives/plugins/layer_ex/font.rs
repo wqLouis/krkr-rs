@@ -9,7 +9,6 @@
 //! cannot be loaded is a typed error, never a fabricated metric.
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -25,6 +24,7 @@ use tjs::vm::runtime::variant::{Closure, Variant};
 use super::appearance::{
     Paint, class_only, engine_error, loose_string, paint_color_at, strict_integer, strict_real,
 };
+use crate::native_util::{payload_cell, variant_bool};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
 
@@ -257,28 +257,6 @@ fn make_payload(arguments: &[Variant]) -> Result<FontInst, ObjectError> {
             force_self_path_draw: false,
         },
     })
-}
-
-/// The payload cell behind an instance of this class.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<FontInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<FontInst>>()
-        .ok_or(ObjectError::InvalidObject)
-}
-
-/// The `operator bool` conversion.
-fn variant_bool(value: &Variant) -> bool {
-    match value {
-        Variant::Integer(number) => *number != 0,
-        Variant::Real(number) => *number != 0.0,
-        Variant::String(text) => {
-            crate::natives::system::tjs_string_to_integer(&text.to_string()) != 0
-        }
-        Variant::Void => false,
-        Variant::Object(closure) => !closure.is_null(),
-        Variant::Octet(_) => true,
-    }
 }
 
 /// The `FontInfo` metrics derived from the L2 text engine.

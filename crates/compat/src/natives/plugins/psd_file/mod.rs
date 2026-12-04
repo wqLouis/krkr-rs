@@ -45,6 +45,7 @@ use crate::natives::visual::from_native;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
+use crate::native_util::{class_only, engine_error};
 use psd::decode;
 use psd::parse::{
     BlendMode, GridGuideResource, ImageMode, LayerInfo, LayerType, PsdFile, SliceResource,
@@ -152,17 +153,6 @@ fn set_obj_member(
         .map_err(|error| error.to_string())?;
     std::mem::forget(child);
     Ok(())
-}
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property it has no
-/// instance for.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
 }
 
 /// The engine binding a member runs on.

@@ -37,6 +37,7 @@ use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
 
 use super::notifications;
 use crate::native_util::services;
+use crate::native_util::{class_only, engine_error};
 use crate::natives::system::{EngineBinding, resolve};
 use crate::natives::visual::WindowInst;
 use crate::{CompatCtx, CompatError};
@@ -50,16 +51,6 @@ const MESSAGE_HOOK_LIMIT: i64 = 0x400;
 // ---------------------------------------------------------------------------
 // Marshalling
 // ---------------------------------------------------------------------------
-
-/// A member failure carrying a message.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// The bound engine and context a member runs on.
 fn bind(engine: *mut c_void, member: &str) -> Result<(EngineBinding, CompatCtx), ObjectError> {

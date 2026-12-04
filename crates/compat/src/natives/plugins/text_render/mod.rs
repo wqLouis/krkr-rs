@@ -46,6 +46,7 @@ use crate::{CompatCtx, CompatError, CompatServices};
 
 use state::{CharacterInfo, TextRenderOptions, TextRenderState};
 
+use crate::native_util::{class_only, engine_error};
 /// Per-object `TextRenderBase` payload: the layout state the class's private
 /// members hold.
 pub(super) struct TextRenderInst {
@@ -89,16 +90,6 @@ impl Default for TextRenderInst {
 // ---------------------------------------------------------------------------
 // Conversions and values
 // ---------------------------------------------------------------------------
-
-/// An engine-facing failure, with the text a script sees.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
 
 /// The VM and the context a bound member runs on.
 struct Bound {

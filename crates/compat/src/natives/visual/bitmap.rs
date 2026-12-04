@@ -28,10 +28,11 @@ use super::common::{
 };
 use crate::collections::Map;
 use crate::native_util::services;
+use crate::native_util::{class_only, engine_error, payload_cell};
 use crate::natives::construct;
 use crate::natives::storages::extract_storage_ext;
 use crate::natives::system::{EngineBinding, resolve, tjs_string_to_integer};
-use crate::resource::{ResourceResolver, await_pending_write, resource_state};
+use crate::resource::{await_pending_write, resource_state};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -337,9 +338,7 @@ pub(crate) fn decode_image(
     name: &str,
     bytes: &[u8],
 ) -> Result<DecodedImage, String> {
-    services
-        .state::<ResourceResolver>()
-        .decode(bytes, Some(name))
+    services.resource_resolver().decode(bytes, Some(name))
 }
 
 /// The host decoder that reads an image's 8-bit index plane.
@@ -381,9 +380,7 @@ fn installed_index_plane_decoder(
 
 /// Probe image bytes through the installed host prober.
 fn probe_image(services: &CompatServices, name: &str, bytes: &[u8]) -> Result<ImageInfo, String> {
-    services
-        .state::<ResourceResolver>()
-        .probe(bytes, Some(name))
+    services.resource_resolver().probe(bytes, Some(name))
 }
 
 /// `TVP_clNone`: no color key.
@@ -1275,16 +1272,6 @@ fn decoded_size_bytes(width: u32, height: u32) -> Option<u64> {
 // Bitmap
 // ---------------------------------------------------------------------------
 
-/// The failure a script sees for a member that got bad input.
-fn engine_error(message: impl Into<String>) -> ObjectError {
-    ObjectError::Engine(TjsString::from(message.into()))
-}
-
-/// The write a class object answers for an instance property.
-fn class_only() -> ObjectError {
-    ObjectError::CallNotServed
-}
-
 /// The integer form a member uses for a script value: numbers pass through,
 /// text is read with the TJS number grammar, the other kinds are zero.
 fn loose_integer(value: &Variant) -> i64 {
@@ -1441,14 +1428,6 @@ fn write_bitmap_pixel(scene: &mut Scene, id: u32, x: i32, y: i32, rgb: [u8; 3]) 
     // The write touched one pixel, so the upload needs that pixel and not
     // the whole image.
     bitmap.mark_dirty_rect(PixelRegion::new(x as u32, y as u32, 1, 1));
-}
-
-/// The payload cell of one instance.
-fn payload_cell(instance: &dyn NativeObject) -> Result<&RefCell<BitmapInst>, ObjectError> {
-    instance
-        .payload()
-        .downcast_ref::<RefCell<BitmapInst>>()
-        .ok_or(ObjectError::InvalidObject)
 }
 
 /// A weak handle to the class, for a member that resolves another instance.
@@ -1899,7 +1878,7 @@ fn bitmap_class(engine: *mut c_void) -> Rc<NativeClass> {
             let id = bitmap_id(payload, "save")?;
             let (_resolved, ctx) = bind(engine, "save")?;
             let services = services(&ctx);
-            let mut resolver = services.state::<ResourceResolver>();
+            let mut resolver = services.resource_resolver();
             let scene = scene_mut(&ctx).map_err(engine_error)?;
             scene.resolve_bitmap(id);
             let bitmap = scene
