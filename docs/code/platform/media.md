@@ -310,6 +310,16 @@ The FFmpeg backend decodes the whole audio track eagerly at `open`; the
 decoded track is handed out shared, so the eager decode is paid once and not
 copied per caller.
 
+**The binding is a maintained fork.** `ffmpeg-next` and `ffmpeg-sys-next` are
+vendored under [`vendor/`](../../../vendor/README.md) and applied through
+`[patch.crates-io]`. The bindings are generated from *the host's* headers, and
+a host whose FFmpeg is newer than the crate's snapshot carries enum values the
+crate's conversion tables do not name — a build that no longer compiles, on a
+machine whose library is otherwise fine. The fork names those values behind a
+per-value gate that the sys crate reports from the bindings it generated, so a
+host with an older FFmpeg (the one the CI image installs) and a host with a
+newer one compile the same tree.
+
 The MediaCodec backend derives the frame rate and the total frame count from
 a walk of the sample table and reports the cropped frame dimensions — the
 deliberate deviations from the reference are recorded in

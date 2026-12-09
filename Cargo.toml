@@ -25,6 +25,10 @@ members = [
     "crates/devtools",
 ]
 default-members = ["crates/app"]
+# The FFmpeg bindings are a maintained fork (see `vendor/README.md`); it is a
+# patch source, not a crate of this workspace, so the gates and the formatter
+# never read it.
+exclude = ["vendor/ffmpeg-next", "vendor/ffmpeg-sys-next"]
 
 [workspace.package]
 version = "1.0.0"
@@ -80,6 +84,16 @@ ffmpeg-next = { version = "9", default-features = false, features = [
     "software-resampling",
     "software-scaling",
 ] }
+
+# The FFmpeg binding is maintained in place under `vendor/`: the upstream 9.0
+# snapshot knows the enum values of the header set it was written against, and a
+# host whose FFmpeg headers are newer cannot compile it. The fork names the extra
+# values behind a per-value gate the sys crate reports from the headers it
+# actually generated bindings for, so a host with an older FFmpeg (the CI image)
+# compiles the same tree, and one with a newer FFmpeg compiles it too.
+[patch.crates-io]
+ffmpeg-next = { path = "vendor/ffmpeg-next" }
+ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next" }
 
 [profile.release]
 lto = "thin"
