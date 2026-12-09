@@ -74,6 +74,9 @@ pub struct FontRegistry {
     /// A name that is registered again moves to the front, so the last entry
     /// is the oldest name and the face it resolves is the default face.
     order: Vec<String>,
+    /// Explicit default face when the host default face is resolved after a
+    /// script face was already registered.
+    default_override: Option<FontId>,
 }
 
 impl Default for FontRegistry {
@@ -82,6 +85,7 @@ impl Default for FontRegistry {
             faces: Vec::new(),
             by_name: map(),
             order: Vec::new(),
+            default_override: None,
         }
     }
 }
@@ -104,6 +108,33 @@ impl FontRegistry {
         }
         self.faces.push(face);
         id
+    }
+
+    /// Registers a face as the host default face (oldest in registration
+    /// order), without overriding names already claimed by script-registered
+    /// faces.
+    pub(crate) fn register_host_default(&mut self, face: FontFace) -> FontId {
+        let id = FontId(self.faces.len());
+        for name in &face.names {
+            let key = name.to_lowercase();
+            self.by_name.entry(key).or_insert(id);
+            if !self
+                .order
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(name))
+            {
+                self.order.push(name.clone());
+            }
+        }
+        self.faces.push(face);
+        self.default_override = Some(id);
+        id
+    }
+
+    /// Resolves `name` to a face if not already mapped, without adding it to
+    /// the registered-name list.
+    pub(crate) fn alias_if_absent(&mut self, name: &str, id: FontId) {
+        self.by_name.entry(name.to_lowercase()).or_insert(id);
     }
 
     /// Resolves `name` to a face, without adding it to the registered-name
@@ -147,24 +178,20 @@ impl FontRegistry {
 
     /// The name the default face is registered under: the face's first name.
     pub fn default_name(&self) -> Option<&str> {
-        self.faces
-            .first()
+        self.default_face()
+            .and_then(|id| self.face(id))
             .and_then(|face| face.names.first())
             .map(String::as_str)
     }
 
-    /// The default face: the OLDEST registered face.
-    ///
-    /// The faces are indexed by [`FontId`] and the ids are issued in
-    /// registration order, so the oldest face is the first one. The name
-    /// order cannot answer this: a name that is registered again moves to
-    /// the front, so the oldest NAME resolves to the newest face under it.
+    /// The default face: the host default face when installed, otherwise the
+    /// oldest registered face.
     ///
     /// The default face supplies the metrics of a face name that resolves to
-    /// nothing, so the composition root installs the host's own default font
-    /// before any script runs.
+    /// nothing, so the composition root installs the host's own default font.
     pub fn default_face(&self) -> Option<FontId> {
-        (!self.faces.is_empty()).then_some(FontId(0))
+        self.default_override
+            .or_else(|| (!self.faces.is_empty()).then_some(FontId(0)))
     }
 
     /// The number of registered faces.

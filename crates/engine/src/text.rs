@@ -679,8 +679,9 @@ impl TextEngine {
     /// face. The face is registered under every family name its name table
     /// carries, so it is found under each of them.
     ///
-    /// The host's default face is resolved first, so the host's own face
-    /// stays the oldest one and the default face is the host's.
+    /// Adding an explicit face does not block on the host font scan: when the
+    /// host default face is later resolved, it is installed in the default
+    /// slot without shadowing script-registered names.
     ///
     /// # Errors
     ///
@@ -688,7 +689,6 @@ impl TextEngine {
     /// and [`TextError::InvalidFont`] when `index` is not a face in the
     /// collection.
     pub fn add_font(&mut self, bytes: &[u8], index: u32) -> Result<FontId, TextError> {
-        self.resolve_host_default_face();
         let face = render::load_font(&self.render_system, bytes, index)?;
         self.register_face(bytes, index, face)
     }
@@ -698,6 +698,17 @@ impl TextEngine {
     /// The face enters the shaping database from the bytes it was parsed
     /// from, so the layout and the rasterization agree on it.
     fn register_face(&mut self, bytes: &[u8], index: u32, face: Font) -> Result<FontId, TextError> {
+        let font_face = self.build_font_face(bytes, index, face)?;
+        Ok(self.registry.register(font_face))
+    }
+
+    /// Builds a [`FontFace`] and loads its bytes into the shaping database.
+    fn build_font_face(
+        &mut self,
+        bytes: &[u8],
+        index: u32,
+        face: Font,
+    ) -> Result<FontFace, TextError> {
         let source = cosmic_text::fontdb::Source::Binary(Arc::new(bytes.to_vec()));
         let ids = self.cosmic.db_mut().load_font_source(source);
         let cosmic = *ids
@@ -716,12 +727,11 @@ impl TextEngine {
         if !family.is_empty() && !names.iter().any(|name| name == &family) {
             names.push(family.clone());
         }
-        let id = self.registry.register(FontFace {
+        Ok(FontFace {
             names,
             family,
             render: face,
-        });
-        Ok(id)
+        })
     }
 
     /// Looks up a face registered under `family` (case-insensitive).
@@ -1150,17 +1160,34 @@ impl TextEngine {
     /// the host's font directories could not be read, and propagates the
     /// registration errors of [`TextEngine::add_font`].
     fn install_default_face(&mut self, families: &[String]) -> Result<FontId, TextError> {
-        if let Some(default) = self.default_face_id() {
-            return Ok(default);
-        }
         let mut failure: Option<TextError> = None;
         for family in families {
-            match self.load_system_font(family) {
-                Ok(id) => return Ok(id),
-                // The host does not provide the family: the next one is tried.
-                Err(TextError::FontNotFound { .. }) => continue,
-                // The host's faces could not be read: the failure is kept and
-                // the families that follow are still tried.
+            let key = family.to_lowercase();
+            if self.missing_system_families.get(&key).is_some() {
+                continue;
+            }
+            match self.system_face_bytes(family) {
+                Ok((bytes, index)) => {
+                    self.missing_system_families.remove(&key);
+                    match render::load_font(&self.render_system, &bytes, index)
+                        .map_err(TextError::from)
+                        .and_then(|face| self.build_font_face(&bytes, index, face))
+                    {
+                        Ok(font_face) => {
+                            let id = self.registry.register_host_default(font_face);
+                            self.registry.alias_if_absent(family, id);
+                            return Ok(id);
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            continue;
+                        }
+                    }
+                }
+                Err(TextError::FontNotFound { .. }) => {
+                    self.missing_system_families.insert(key, ());
+                    continue;
+                }
                 Err(error) => {
                     failure = Some(error);
                     continue;
@@ -1169,13 +1196,33 @@ impl TextEngine {
         }
         // The preferred families did not resolve: the host's own face is the
         // default face.
-        match self.install_host_face() {
-            Ok(Some(id)) => Ok(id),
+        match self.first_usable_host_face() {
+            Ok(Some(font_face)) => Ok(self.registry.register_host_default(font_face)),
             Ok(None) => Err(failure.unwrap_or(TextError::FontNotFound {
                 family: families.join(", "),
             })),
             Err(error) => Err(failure.unwrap_or(error)),
         }
+    }
+
+    /// Loads the first usable face from the host's font database.
+    fn first_usable_host_face(&mut self) -> Result<Option<FontFace>, TextError> {
+        let scanned = self.system_database()?;
+        let system = &scanned.database;
+        for face in system.faces() {
+            let Some((bytes, index)) =
+                system.with_face_data(face.id, |data, index| (data.to_vec(), index))
+            else {
+                continue;
+            };
+            let Ok(face) = render::load_font(&self.render_system, &bytes, index) else {
+                continue;
+            };
+            if let Ok(font_face) = self.build_font_face(&bytes, index, face) {
+                return Ok(Some(font_face));
+            }
+        }
+        Ok(None)
     }
 
     /// Registers one of the host's own faces.
@@ -1194,22 +1241,9 @@ impl TextEngine {
     /// Returns [`TextError::HostFontScan`] when the host's font directories
     /// could not be read.
     pub fn install_host_face(&mut self) -> Result<Option<FontId>, TextError> {
-        let scanned = self.system_database()?;
-        let system = &scanned.database;
-        for face in system.faces() {
-            let Some((bytes, index)) =
-                system.with_face_data(face.id, |data, index| (data.to_vec(), index))
-            else {
-                continue;
-            };
-            let Ok(face) = render::load_font(&self.render_system, &bytes, index) else {
-                continue;
-            };
-            if let Ok(id) = self.register_face(&bytes, index, face) {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .first_usable_host_face()?
+            .map(|font_face| self.registry.register(font_face)))
     }
 
     /// The host face that carries `codepoint`, if the host has one.
@@ -1597,16 +1631,18 @@ impl Default for TextEngine {
 
 /// Scans the host's font directories into the database the text service uses.
 ///
-/// `fontdb`'s own scan knows the Windows, macOS and Unix font directories but
-/// excludes Android, so `dirs` (the host's system-font directories, supplied
-/// through [`TextEngine::set_system_font_dirs`]) is scanned in addition. The
-/// resulting face count and directory count travel with the database, so the
-/// report is printed where the faces are used and a missing font source is
-/// visible in the log rather than only in a later failure.
+/// When `dirs` is non-empty, only those caller-supplied directories are
+/// scanned; when `dirs` is empty, `fontdb`'s built-in system font scan is
+/// used. This avoids scanning the same system directories twice when the host
+/// supplies its full platform font list.
 fn scan_host_faces(dirs: &[PathBuf]) -> HostFontDatabase {
     let mut db = fontdb::Database::new();
-    db.load_system_fonts();
-    let directories = load_font_directories(&mut db, dirs);
+    let directories = if dirs.is_empty() {
+        db.load_system_fonts();
+        0
+    } else {
+        load_font_directories(&mut db, dirs)
+    };
     let faces = db.len();
     HostFontDatabase {
         database: db,
