@@ -602,11 +602,14 @@ impl AutoPathTable {
     }
 }
 
-/// The listing of one directory: its entries and the moment it was read.
+/// The listing of one directory: its entries, an ASCII-lowercase name index
+/// and the moment it was read.
 struct DirectoryListing {
     /// The directory's entries: the name and whether the entry is a
     /// directory.
     entries: Vec<(String, bool)>,
+    /// Indices into [`Self::entries`] grouped by ASCII-lowercase entry name.
+    by_lower: crate::hasher::Map<String, Vec<usize>>,
     /// The directory's modification time when the listing was read.
     ///
     /// A directory's modification time moves when an entry is added or
@@ -620,6 +623,9 @@ struct DirectoryListing {
 struct ResolutionCache {
     /// Candidate tables keyed by the auto-path entry string.
     auto_paths: crate::hasher::Map<String, Rc<AutoPathTable>>,
+    /// Merged auto-path lookup index across all registered auto paths, built
+    /// lazily in later-added-wins order.
+    auto_path_merged: Option<crate::hasher::Map<String, Location>>,
     /// Resolved hits keyed by the requested storage name: a hit is cached, a
     /// miss is not.
     placed: crate::hasher::Map<String, Location>,
@@ -641,6 +647,7 @@ impl Default for ResolutionCache {
     fn default() -> Self {
         Self {
             auto_paths: crate::hasher::map(),
+            auto_path_merged: None,
             placed: crate::hasher::map(),
             listings: crate::hasher::map(),
             probes: ProbeCounts::default(),
@@ -2009,9 +2016,7 @@ impl Storage {
         options: MountOptions,
     ) -> Result<Self, MountError> {
         let mut storage = Self::with_base_dir(fs, base_dir.into(), options.preload_archives)?;
-        for path in archives {
-            storage.mount_archive(path.as_ref())?;
-        }
+        storage.mount_batch(archives, false)?;
         Ok(storage)
     }
 
@@ -2057,15 +2062,94 @@ impl Storage {
         options: MountOptions,
     ) -> Result<Self, MountError> {
         let mut storage = Self::with_base_dir(fs, base_dir.into(), options.preload_archives)?;
-        for path in archives {
-            if let Err(error) = storage.mount_archive(path.as_ref()) {
-                log::warn!(
-                    "engine.storage: skipping archive {}: {error}",
-                    archive_name(path.as_ref())
-                );
+        storage.mount_batch(archives, true)?;
+        Ok(storage)
+    }
+
+    /// Opens and mounts a sequence of archives, parsing their indices in
+    /// parallel when more than one unique archive is requested and appending
+    /// them in the caller's order.
+    fn mount_batch(
+        &mut self,
+        archives: impl IntoIterator<Item = impl AsRef<Path>>,
+        skip_errors: bool,
+    ) -> Result<(), MountError> {
+        let mut paths = Vec::new();
+        for raw in archives {
+            let raw = raw.as_ref();
+            let path = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                self.game_dir.join(raw)
+            };
+            if self.archives.iter().any(|m| m.path == path) || paths.contains(&path) {
+                continue;
+            }
+            paths.push(path);
+        }
+        let fs = &self.fs;
+        let preload = self.preload_archives;
+        let opened: Vec<(PathBuf, Result<MountedArchive, MountError>)> = if paths.len() <= 1 {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let result = open_mounted_archive(fs, path.clone(), preload);
+                    (path, result)
+                })
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let open_path = path.clone();
+                        let handle =
+                            scope.spawn(move || open_mounted_archive(fs, open_path, preload));
+                        (path, handle)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(path, handle)| {
+                        let result = match handle.join() {
+                            Ok(result) => result,
+                            Err(_payload) => Err(MountError::Fs(FsError::Io {
+                                message: format!(
+                                    "archive mount worker panicked: {}",
+                                    path.display()
+                                ),
+                            })),
+                        };
+                        (path, result)
+                    })
+                    .collect()
+            })
+        };
+        let mut mounted_any = false;
+        for (path, result) in opened {
+            match result {
+                Ok(mounted) => {
+                    log::info!(
+                        "engine.storage: opened {} entries={}",
+                        archive_name(&mounted.path),
+                        mounted.archive.len()
+                    );
+                    self.archives.push(mounted);
+                    mounted_any = true;
+                }
+                Err(error) if skip_errors => {
+                    log::warn!(
+                        "engine.storage: skipping archive {}: {error}",
+                        archive_name(&path)
+                    );
+                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(storage)
+        if mounted_any {
+            self.clear_resolution_cache();
+        }
+        Ok(())
     }
 
     /// Sets the project path a relative auto path is resolved against.
@@ -2199,33 +2283,13 @@ impl Storage {
         if self.archives.iter().any(|m| m.path == path) {
             return Ok(());
         }
-        let file = fs::open(&self.fs, &FsPath::host(&path), OpenMode::Read)?;
-        let archive = Arc::new(Xp3Archive::open(&self.fs, &file)?);
-        let backing = if self.preload_archives {
-            let size = fs::file_size(&self.fs, &file)?;
-            let len = usize::try_from(size).map_err(|_| MountError::ArchiveTooLarge {
-                path: path.display().to_string(),
-                size,
-            })?;
-            ArchiveBacking::Image(ArchiveImage::start(&self.fs, &Arc::new(file), &path, len))
-        } else {
-            ArchiveBacking::Stream(Arc::new(file))
-        };
-        let file_name = path
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let mounted = open_mounted_archive(&self.fs, path, self.preload_archives)?;
         log::info!(
             "engine.storage: opened {} entries={}",
-            archive_name(&path),
-            archive.len()
+            archive_name(&mounted.path),
+            mounted.archive.len()
         );
-        self.archives.push(MountedArchive {
-            path,
-            file_name,
-            backing,
-            archive,
-        });
+        self.archives.push(mounted);
         self.clear_resolution_cache();
         Ok(())
     }
@@ -2337,6 +2401,7 @@ impl Storage {
     pub fn clear_resolution_cache(&mut self) {
         let cache = self.resolution_cache.get_mut();
         cache.auto_paths.clear();
+        cache.auto_path_merged = None;
         cache.placed.clear();
         cache.listings.clear();
         // The resolution changed, so a read that was scheduled against the
@@ -2351,7 +2416,9 @@ impl Storage {
     /// the disk namespace drops the listings, so the next probe of that
     /// name finds the file.
     pub fn invalidate_disk_listings(&self) {
-        self.resolution_cache.borrow_mut().listings.clear();
+        let mut cache = self.resolution_cache.borrow_mut();
+        cache.listings.clear();
+        cache.auto_path_merged = None;
     }
 
     /// Resolves a storage name into the entry it names, without reading it.
@@ -2859,38 +2926,42 @@ impl Storage {
         }
 
         // Auto paths, last added first ("later added wins").
-        // Each auto path's candidate table is built once and cached, so the
-        // lookup is an in-memory hit rather than a directory probe. Archive
-        // prefixes are opened on demand when the table is built. The trace
-        // groups the entries by resolution shape, so a 41-entry list names each
-        // entry once instead of repeating the candidate boilerplate per line.
-        let mut auto_trace = if trace.enabled {
-            Some(AutoPathTrace::new(base))
+        // Each auto path's candidate table is built once and cached, and
+        // merged into a single index when miss tracing is off so lookups hit
+        // one map instead of walking every auto-path entry.
+        if !trace.enabled && !self.auto_paths.is_empty() {
+            if let Some(location) = self.lookup_auto_path_merged(base)? {
+                return Ok(Some(location));
+            }
         } else {
-            None
-        };
-        for entry in self.auto_paths.iter().rev() {
-            if let Some((arc, dir)) = entry.split_once('>') {
-                if let Some(auto_trace) = auto_trace.as_mut() {
-                    auto_trace.record_archive(entry, format!("{arc}>{dir}{base}"));
-                }
+            let mut auto_trace = if trace.enabled {
+                Some(AutoPathTrace::new(base))
             } else {
-                let dir = entry.trim_end_matches('/');
-                if dir.is_empty() {
-                    continue;
+                None
+            };
+            for entry in self.auto_paths.iter().rev() {
+                if let Some((arc, dir)) = entry.split_once('>') {
+                    if let Some(auto_trace) = auto_trace.as_mut() {
+                        auto_trace.record_archive(entry, format!("{arc}>{dir}{base}"));
+                    }
+                } else {
+                    let dir = entry.trim_end_matches('/');
+                    if dir.is_empty() {
+                        continue;
+                    }
+                    if let Some(auto_trace) = auto_trace.as_mut() {
+                        auto_trace.record_folder(entry, format!("{dir}/{base}"));
+                    }
                 }
-                if let Some(auto_trace) = auto_trace.as_mut() {
-                    auto_trace.record_folder(entry, format!("{dir}/{base}"));
+                match self.auto_path_table(entry)?.lookup(base) {
+                    Some(AutoPathHit::File(location)) => return Ok(Some(location)),
+                    Some(AutoPathHit::Directory) => continue,
+                    None => {}
                 }
             }
-            match self.auto_path_table(entry)?.lookup(base) {
-                Some(AutoPathHit::File(location)) => return Ok(Some(location)),
-                Some(AutoPathHit::Directory) => continue,
-                None => {}
+            if let Some(auto_trace) = auto_trace.filter(|trace| !trace.is_empty()) {
+                trace.attempt(|| auto_trace.render());
             }
-        }
-        if let Some(auto_trace) = auto_trace.filter(|trace| !trace.is_empty()) {
-            trace.attempt(|| auto_trace.render());
         }
 
         // The remaining mounted archives, later mounts first (later-mounted
@@ -2998,8 +3069,16 @@ impl Storage {
             return Ok(listing);
         }
         let entries = self.read_directory_listing(dir)?;
+        let mut by_lower = crate::hasher::map();
+        for (index, (name, _)) in entries.iter().enumerate() {
+            by_lower
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
         let listing = Rc::new(DirectoryListing {
             entries,
+            by_lower,
             modified_ms: modified,
         });
         self.resolution_cache
@@ -3007,6 +3086,53 @@ impl Storage {
             .listings
             .insert(dir.to_path_buf(), Rc::clone(&listing));
         Ok(listing)
+    }
+
+    /// Looks up `base` across all registered auto paths using a lazily merged
+    /// map built in later-added-wins order.
+    fn lookup_auto_path_merged(&self, base: &str) -> Result<Option<Location>, StorageReadError> {
+        if let Some(merged) = self.resolution_cache.borrow().auto_path_merged.as_ref() {
+            return Ok(merged.get(base).cloned());
+        }
+        let mut merged = crate::hasher::map();
+        for entry in self.auto_paths.iter().rev() {
+            if !entry.contains('>') && entry.trim_end_matches('/').is_empty() {
+                continue;
+            }
+            let table = self.auto_path_table(entry)?;
+            match table.as_ref() {
+                AutoPathTable::Folder {
+                    root,
+                    exact,
+                    first_file,
+                } => {
+                    for (name, is_dir) in exact {
+                        if !*is_dir {
+                            merged
+                                .entry(name.clone())
+                                .or_insert_with(|| Location::Disk(root.join(name)));
+                        }
+                    }
+                    for (lower, real) in first_file {
+                        if !exact.contains_key(lower) {
+                            merged
+                                .entry(lower.clone())
+                                .or_insert_with(|| Location::Disk(root.join(real.as_str())));
+                        }
+                    }
+                }
+                AutoPathTable::Archive { archive, entries } => {
+                    for (name, full) in entries {
+                        merged
+                            .entry(name.clone())
+                            .or_insert_with(|| Location::Archive(archive.clone(), full.clone()));
+                    }
+                }
+            }
+        }
+        let hit = merged.get(base).cloned();
+        self.resolution_cache.borrow_mut().auto_path_merged = Some(merged);
+        Ok(hit)
     }
 
     /// The directory's modification time, or `None` when it has none.
@@ -3331,10 +3457,14 @@ impl Storage {
         if relative.is_empty() {
             return Ok(None);
         }
+        let normalized = normalize_in_archive_name(relative);
+        let first = normalized.split('/').find(|p| !p.is_empty());
+        let Some(first) = first else {
+            return Ok(None);
+        };
         // Storage names are normalized to lowercase before lookup, so the
         // lowercase spelling wins when both a lowercase
         // and a mixed-case file exist.
-        let normalized = normalize_in_archive_name(relative);
         let candidate = root.join(&normalized);
         trace.attempt(|| format!("disk {}", candidate.display()));
         if let Some(is_dir) = self.stat_probe(&candidate)? {
@@ -3348,6 +3478,15 @@ impl Storage {
                 return Ok(Some((exact, is_dir)));
             }
         }
+        // The two live probes have missed, so only a case-insensitive walk can
+        // still match. A name whose leading component is absent from the
+        // directory cannot match any spelling, so the walk is skipped without
+        // reading the tree; the listing only ever prunes the walk, it never
+        // answers a probe the file system could answer.
+        let root_listing = self.directory_listing(root)?;
+        if !root_listing.by_lower.contains_key(first) {
+            return Ok(None);
+        }
         // Bounded, component-wise case-insensitive walk.
         trace.attempt(|| {
             format!(
@@ -3355,7 +3494,7 @@ impl Storage {
                 root.display()
             )
         });
-        self.find_disk_case_insensitive(root, &normalized)
+        self.find_disk_case_insensitive_with_root(root, &normalized, root_listing)
     }
 
     /// Resolves a disk-relative name that must name a directory.
@@ -3366,34 +3505,41 @@ impl Storage {
             .and_then(|(path, is_dir)| is_dir.then_some(path)))
     }
 
-    /// Bounded component-wise case-insensitive disk walk.
+    /// Bounded component-wise case-insensitive disk walk reusing an already
+    /// fetched root listing.
     ///
     /// Directories are entered only when their name matches the target's next
     /// component, so cost is bounded by the path depth rather than the size of
     /// the tree. A file directly at the current level wins over descending;
     /// a directory at the final level is returned as `is_dir` so callers can
     /// distinguish it from a file.
-    fn find_disk_case_insensitive(
+    fn find_disk_case_insensitive_with_root(
         &self,
         root: &Path,
         relative: &str,
+        root_listing: Rc<DirectoryListing>,
     ) -> Result<Option<(PathBuf, bool)>, StorageReadError> {
         fn descend(
             storage: &Storage,
             dir: &Path,
             parts: &[&str],
+            preloaded: Option<Rc<DirectoryListing>>,
         ) -> Result<Option<(PathBuf, bool)>, StorageReadError> {
             let want = parts[0];
-            let listing = storage.directory_listing(dir)?;
+            let listing = match preloaded {
+                Some(listing) => listing,
+                None => storage.directory_listing(dir)?,
+            };
+            let Some(indices) = listing.by_lower.get(want) else {
+                return Ok(None);
+            };
             // Directories matching this component are collected and only
             // entered after every file at this level has been checked, so a
             // file directly at this level wins.
             let mut subdirs = Vec::new();
             let mut dir_match = None;
-            for (name, is_dir) in listing.entries.iter() {
-                if !name.eq_ignore_ascii_case(want) {
-                    continue;
-                }
+            for &index in indices {
+                let (name, is_dir) = &listing.entries[index];
                 let path = dir.join(name.as_str());
                 if parts.len() == 1 {
                     if !is_dir {
@@ -3415,7 +3561,7 @@ impl Storage {
                 return Ok(Some((path, true)));
             }
             for subdir in subdirs {
-                if let Some(found) = descend(storage, &subdir, &parts[1..])? {
+                if let Some(found) = descend(storage, &subdir, &parts[1..], None)? {
                     return Ok(Some(found));
                 }
             }
@@ -3426,7 +3572,7 @@ impl Storage {
         if parts.is_empty() {
             return Ok(None);
         }
-        descend(self, root, &parts)
+        descend(self, root, &parts, Some(root_listing))
     }
 
     /// Runs `f` against the parsed index of the archive at `arc_path`: the
@@ -3978,6 +4124,37 @@ fn discover_archives_inner(
         }
     }
     Ok(())
+}
+
+/// Opens and parses one archive from `path`, starting background preloading
+/// when `preload_archives` is set.
+fn open_mounted_archive(
+    fs: &FileSystem,
+    path: PathBuf,
+    preload_archives: bool,
+) -> Result<MountedArchive, MountError> {
+    let file = fs::open(fs, &FsPath::host(&path), OpenMode::Read)?;
+    let archive = Arc::new(Xp3Archive::open(fs, &file)?);
+    let backing = if preload_archives {
+        let size = fs::file_size(fs, &file)?;
+        let len = usize::try_from(size).map_err(|_| MountError::ArchiveTooLarge {
+            path: path.display().to_string(),
+            size,
+        })?;
+        ArchiveBacking::Image(ArchiveImage::start(fs, &Arc::new(file), &path, len))
+    } else {
+        ArchiveBacking::Stream(Arc::new(file))
+    };
+    let file_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(MountedArchive {
+        path,
+        file_name,
+        backing,
+        archive,
+    })
 }
 
 /// The lowercased file name of an archive: the discovery sort key and the
