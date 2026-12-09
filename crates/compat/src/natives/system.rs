@@ -1793,59 +1793,135 @@ extern "C" fn native_clear_graphic_cache(
 // System properties
 // ---------------------------------------------------------------------------
 
-extern "C" fn prop_exe_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.exePath: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // `System.exePath` is `TVPGetAppPath()`
-    // (`reference/cpp/core/base/impl/SystemImpl.cpp:798-807`), which is
-    // `TVPExtractStoragePath(TVPProjectDir)`
-    // (`reference/cpp/core/base/impl/StorageImpl.cpp:504-507`).
-    match project_dir(&ctx) {
-        Some(dir) => {
-            set_string_out(&ctx, out, &normalized_app_path(&dir));
-            0
+/// Expands a static `System` property getter that binds the compat context
+/// and invokes `$body(resolved, ctx, out, out_error)`.
+macro_rules! system_prop_get {
+    ($name:ident, $member:literal, |$resolved:ident, $ctx:ident, $out:ident, $out_error:ident| $body:block) => {
+        extern "C" fn $name(
+            engine: *mut c_void,
+            $out: *mut Value,
+            $out_error: *mut *mut c_char,
+        ) -> c_int {
+            let Some($resolved) = resolve(engine) else {
+                return report_error(
+                    $out_error,
+                    concat!("System.", $member, ": compat context is not bound"),
+                );
+            };
+            let $ctx = $resolved.ctx();
+            $body
         }
-        None => report_error(out_error, "System.exePath: storage is not attached"),
-    }
+    };
 }
 
-extern "C" fn prop_data_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.dataPath: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // `System.dataPath` is `TVPDataPath`
-    // (`reference/cpp/core/base/impl/SystemImpl.cpp:828-836`), the application
-    // directory plus `savedata/`
-    // (`reference/cpp/core/environ/impl/ApplicationSpecialPath.h:13-19`).
-    match project_dir(&ctx) {
-        Some(dir) => {
-            set_string_out(
-                &ctx,
-                out,
-                &format!("{}savedata/", normalized_app_path(&dir)),
-            );
+/// Expands a read/write static `System` boolean or integer property stored on
+/// [`SystemState`], with optional strict integer parsing on writes.
+macro_rules! system_state_prop {
+    (bool_loose $get:ident, $set:ident, $field:ident, $member:literal) => {
+        system_prop_get!($get, $member, |_resolved, ctx, out, _out_error| {
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+            set_bool(out, unsafe { ctx.services() }.state::<SystemState>().$field);
+            0
+        });
+        extern "C" fn $set(
+            engine: *mut c_void,
+            value: *const Value,
+            out_error: *mut *mut c_char,
+        ) -> c_int {
+            let Some(resolved) = resolve(engine) else {
+                return report_error(
+                    out_error,
+                    concat!("System.", $member, ": compat context is not bound"),
+                );
+            };
+            if value.is_null() {
+                return report_error(out_error, concat!("System.", $member, ": missing value"));
+            }
+            // SAFETY: the trampoline passes a valid value slot for the call.
+            let flag = value_as_bool(unsafe { &*value });
+            let ctx = resolved.ctx();
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+            unsafe { ctx.services() }.state::<SystemState>().$field = flag;
             0
         }
-        None => report_error(out_error, "System.dataPath: storage is not attached"),
-    }
+    };
+    (bool_strict $get:ident, $set:ident, $field:ident, $member:literal) => {
+        system_prop_get!($get, $member, |_resolved, ctx, out, _out_error| {
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+            set_bool(out, unsafe { ctx.services() }.state::<SystemState>().$field);
+            0
+        });
+        extern "C" fn $set(
+            engine: *mut c_void,
+            value: *const Value,
+            out_error: *mut *mut c_char,
+        ) -> c_int {
+            let Some(resolved) = resolve(engine) else {
+                return report_error(
+                    out_error,
+                    concat!("System.", $member, ": compat context is not bound"),
+                );
+            };
+            if value.is_null() {
+                return report_error(out_error, concat!("System.", $member, ": missing value"));
+            }
+            // SAFETY: the trampoline passes a valid value slot for the call.
+            let flag = match try_value_as_i64(unsafe { &*value }) {
+                Ok(v) => v != 0,
+                Err(error) => return report_error(out_error, &error),
+            };
+            let ctx = resolved.ctx();
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+            unsafe { ctx.services() }.state::<SystemState>().$field = flag;
+            0
+        }
+    };
+    (int_strict $get:ident, $set:ident, $field:ident, $member:literal) => {
+        system_prop_get!($get, $member, |_resolved, ctx, out, _out_error| {
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+            set_int(out, unsafe { ctx.services() }.state::<SystemState>().$field);
+            0
+        });
+        extern "C" fn $set(
+            engine: *mut c_void,
+            value: *const Value,
+            out_error: *mut *mut c_char,
+        ) -> c_int {
+            let Some(resolved) = resolve(engine) else {
+                return report_error(
+                    out_error,
+                    concat!("System.", $member, ": compat context is not bound"),
+                );
+            };
+            if value.is_null() {
+                return report_error(out_error, concat!("System.", $member, ": missing value"));
+            }
+            // SAFETY: the trampoline passes a valid value slot for the call.
+            let n = match try_value_as_i64(unsafe { &*value }) {
+                Ok(n) => n,
+                Err(error) => return report_error(out_error, &error),
+            };
+            let ctx = resolved.ctx();
+            // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+            unsafe { ctx.services() }.state::<SystemState>().$field = n;
+            0
+        }
+    };
 }
 
-/// `System.personalPath` / `System.savedGamesPath`: the application directory
-/// (the game folder), not its `savedata/` subfolder. The reference's
-/// `TVPGetPersonalPath()` and `TVPGetSavedGamesPath()` both return
-/// `TVPGetAppPath()` (`reference/cpp/core/base/impl/SystemImpl.cpp:341-359`,
-/// `:387-397`); only `TVPDataPath` names `savedata/`.
+/// Expands a static `System.desktop*` host-rectangle property getter.
+macro_rules! system_desktop_prop {
+    ($name:ident, $member:literal, $pick:expr) => {
+        extern "C" fn $name(
+            engine: *mut c_void,
+            out: *mut Value,
+            out_error: *mut *mut c_char,
+        ) -> c_int {
+            host_desktop_property(engine, out, out_error, $member, $pick)
+        }
+    };
+}
+
 fn app_path_prop(
     engine: *mut c_void,
     out: *mut Value,
@@ -1871,77 +1947,80 @@ fn app_path_prop(
     }
 }
 
-extern "C" fn prop_personal_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    app_path_prop(engine, out, out_error, "personalPath")
+/// Expands a static `System.*Path` getter that returns the normalized project
+/// directory.
+macro_rules! system_app_path_prop {
+    ($name:ident, $member:literal) => {
+        extern "C" fn $name(
+            engine: *mut c_void,
+            out: *mut Value,
+            out_error: *mut *mut c_char,
+        ) -> c_int {
+            app_path_prop(engine, out, out_error, $member)
+        }
+    };
 }
 
-extern "C" fn prop_saved_games_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    app_path_prop(engine, out, out_error, "savedGamesPath")
-}
+system_app_path_prop!(prop_exe_path, "exePath");
+system_app_path_prop!(prop_personal_path, "personalPath");
+system_app_path_prop!(prop_saved_games_path, "savedGamesPath");
+system_app_path_prop!(prop_app_data_path, "appDataPath");
 
-/// The synthetic app directory reported when no L2 storage is attached.
+system_prop_get!(
+    prop_data_path,
+    "dataPath",
+    |_resolved, ctx, out, out_error| {
+        match project_dir(&ctx) {
+            Some(dir) => {
+                set_string_out(
+                    &ctx,
+                    out,
+                    &format!("{}savedata/", normalized_app_path(&dir)),
+                );
+                0
+            }
+            None => report_error(out_error, "System.dataPath: storage is not attached"),
+        }
+    }
+);
+
+/// The synthetic app directory reported when no storage is attached.
 const FALLBACK_EXE_NAME: &str = "krkr-rs/";
 
-/// `System.exeName` — the emulated `ExePath()` in normalized storage form.
-///
-/// The reference returns `TVPNormalizeStorageName(ExePath())`
-/// (`reference/cpp/core/base/impl/SystemImpl.cpp:838-847`), where `ExePath()`
-/// is the application path (`reference/cpp/core/environ/Application.cpp:92`).
-/// The application path here is the L2 storage's project directory
-/// ([`project_dir`], the folder the project archive lives in). When no
-/// storage is attached the app path is unknown, so the getter reports the
-/// normalized working directory instead of raising: a Windows application
-/// always has an executable path.
-extern "C" fn prop_exe_name(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.exeName: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    let name = match project_dir(&ctx) {
-        Some(dir) => normalized_app_path(&dir),
-        None => match std::env::current_dir() {
-            Ok(dir) => normalized_app_path(&dir),
-            Err(_) => FALLBACK_EXE_NAME.to_string(),
-        },
-    };
-    set_string_out(&ctx, out, &name);
-    0
-}
+system_prop_get!(
+    prop_exe_name,
+    "exeName",
+    |_resolved, ctx, out, _out_error| {
+        let name = match project_dir(&ctx) {
+            Some(dir) => normalized_app_path(&dir),
+            None => match std::env::current_dir() {
+                Ok(dir) => normalized_app_path(&dir),
+                Err(_) => FALLBACK_EXE_NAME.to_string(),
+            },
+        };
+        set_string_out(&ctx, out, &name);
+        0
+    }
+);
 
-extern "C" fn prop_title_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.title: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let title = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .title
-        .clone();
-    let title = if title.is_empty() {
-        "krkr-rs".to_string()
-    } else {
-        title
-    };
-    set_string_out(&ctx, out, &title);
-    0
-}
+system_prop_get!(
+    prop_title_get,
+    "title",
+    |_resolved, ctx, out, _out_error| {
+        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+        let title = unsafe { ctx.services() }
+            .state::<SystemState>()
+            .title
+            .clone();
+        let title = if title.is_empty() {
+            "krkr-rs".to_string()
+        } else {
+            title
+        };
+        set_string_out(&ctx, out, &title);
+        0
+    }
+);
 
 extern "C" fn prop_title_set(
     engine: *mut c_void,
@@ -1962,136 +2041,82 @@ extern "C" fn prop_title_set(
     0
 }
 
-extern "C" fn prop_event_disabled_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.eventDisabled: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let flag = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .event_disabled;
-    set_bool(out, flag);
-    0
-}
+system_state_prop!(
+    bool_loose prop_event_disabled_get,
+    prop_event_disabled_set,
+    event_disabled,
+    "eventDisabled"
+);
+system_state_prop!(
+    bool_strict prop_exit_on_window_close_get,
+    prop_exit_on_window_close_set,
+    exit_on_window_close,
+    "exitOnWindowClose"
+);
+system_state_prop!(
+    bool_strict prop_exit_on_no_window_startup_get,
+    prop_exit_on_no_window_startup_set,
+    exit_on_no_window_startup,
+    "exitOnNoWindowStartup"
+);
+system_state_prop!(
+    int_strict prop_draw_thread_num_get,
+    prop_draw_thread_num_set,
+    draw_thread_num,
+    "drawThreadNum"
+);
 
-extern "C" fn prop_event_disabled_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.eventDisabled: compat context is not bound",
-        );
-    };
-    if value.is_null() {
-        return report_error(out_error, "System.eventDisabled: missing value");
+system_prop_get!(
+    prop_screen_width,
+    "screenWidth",
+    |_resolved, ctx, out, _out_error| {
+        set_int(out, i64::from(screen_size(&ctx).0));
+        0
     }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    let flag = value_as_bool(unsafe { &*value });
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .event_disabled = flag;
-    0
-}
+);
 
-extern "C" fn prop_screen_width(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "System.screenWidth: compat context is not bound");
-    };
-    let ctx = resolved.ctx();
-    let (width, _) = screen_size(&ctx);
-    set_int(out, i64::from(width));
-    0
-}
+system_prop_get!(
+    prop_screen_height,
+    "screenHeight",
+    |_resolved, ctx, out, _out_error| {
+        set_int(out, i64::from(screen_size(&ctx).1));
+        0
+    }
+);
 
-extern "C" fn prop_screen_height(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.screenHeight: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    let (_, height) = screen_size(&ctx);
-    set_int(out, i64::from(height));
-    0
-}
+/// The static four-part engine version tuple: major, minor, release and build.
+const ENGINE_VERSION: (i64, i64, i64, i64) = (2, 32, 2, 426);
 
-/// The four components `TVPGetVersion` sets statically: major, minor,
-/// release and build (`reference/cpp/core/base/impl/MsgImpl.cpp:20-30`).
-const KIRIKIRI_VERSION: (i64, i64, i64, i64) = (2, 32, 2, 426);
-
-/// `TVPGetVersionString`: `"{major}.{minor}.{release}.{build}"`
-/// (`reference/cpp/core/base/MsgIntf.cpp:173-177`).
-fn kirikiri_version_string() -> String {
-    let (major, minor, release, build) = KIRIKIRI_VERSION;
+fn engine_version_string() -> String {
+    let (major, minor, release, build) = ENGINE_VERSION;
     format!("{major}.{minor}.{release}.{build}")
 }
 
-extern "C" fn prop_version_string(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.versionString: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    set_string_out(&ctx, out, &kirikiri_version_string());
-    0
-}
+system_prop_get!(
+    prop_version_string,
+    "versionString",
+    |_resolved, ctx, out, _out_error| {
+        set_string_out(&ctx, out, &engine_version_string());
+        0
+    }
+);
 
-extern "C" fn prop_version_information(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.versionInformation: compat context is not bound",
+system_prop_get!(
+    prop_version_information,
+    "versionInformation",
+    |resolved, ctx, out, _out_error| {
+        let (date, time) = resolved.engine().compile_date_time();
+        let tjs_version = resolved.engine().tjs_version_string();
+        let version = engine_version_string();
+        let information = format!(
+            "Kirikiri 2 Executable core /{version} (Compiled on {date} {time}) \
+             TJS2/{tjs_version} Copyright (C) 1997-2013 W.Dee and contributors All rights reserved."
         );
-    };
-    let ctx = resolved.ctx();
-    // Reference `TVPGetVersionInformation` (`base/MsgIntf.cpp:158-171`) with
-    // the default `TVPVersionInformation` template (`base/MsgIntfInc.h:5-9`):
-    // `%1` is the KiriKiri version, `%2` the TJS2 version, and `%DATE%`/
-    // `%TIME%` the build macros (`base/MsgIntf.cpp:136-137`, `166-168`).
-    let (date, time) = resolved.engine().compile_date_time();
-    let tjs_version = resolved.engine().tjs_version_string();
-    let version = kirikiri_version_string();
-    let information = format!(
-        "Kirikiri 2 Executable core /{version} (Compiled on {date} {time}) \
-         TJS2/{tjs_version} Copyright (C) 1997-2013 W.Dee and contributors All rights reserved."
-    );
-    set_string_out(&ctx, out, &information);
-    0
-}
+        set_string_out(&ctx, out, &information);
+        0
+    }
+);
 
-/// The reference `TVPGetPlatformName` / `TVPGetOSName` value for this host.
 fn platform_name() -> &'static str {
     match std::env::consts::OS {
         "windows" => "Win32",
@@ -2102,106 +2127,69 @@ fn platform_name() -> &'static str {
     }
 }
 
-extern "C" fn prop_platform_name(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.platformName: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    set_string_out(&ctx, out, platform_name());
-    0
-}
+system_prop_get!(
+    prop_platform_name,
+    "platformName",
+    |_resolved, ctx, out, _out_error| {
+        set_string_out(&ctx, out, platform_name());
+        0
+    }
+);
 
 extern "C" fn prop_os_name(
     engine: *mut c_void,
     out: *mut Value,
     out_error: *mut *mut c_char,
 ) -> c_int {
-    // In this fork `TVPGetOSName` returns `TVPGetPlatformName`.
     prop_platform_name(engine, out, out_error)
 }
 
-extern "C" fn prop_processor_num(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.processorNum: compat context is not bound",
-        );
-    };
-    let _ = resolved;
-    let n = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    set_int(out, n as i64);
-    0
-}
+system_prop_get!(
+    prop_processor_num,
+    "processorNum",
+    |_resolved, _ctx, out, _out_error| {
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        set_int(out, n as i64);
+        0
+    }
+);
 
-/// `System.exeBits` answers the bitness of the engine this surface emulates,
-/// and that engine is a 32-bit build: the titles it runs are 32-bit and ship
-/// 32-bit plugin modules, and a game reads the bitness to pick the plugin
-/// directory it searches. The host process width is `System.osBits`.
-extern "C" fn prop_exe_bits(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(_resolved) = resolve(engine) else {
-        return report_error(out_error, "System.exeBits: compat context is not bound");
-    };
-    set_int(out, 32);
-    0
-}
+system_prop_get!(
+    prop_exe_bits,
+    "exeBits",
+    |_resolved, _ctx, out, _out_error| {
+        set_int(out, 32);
+        0
+    }
+);
 
-/// `System.osBits` answers the bitness of the host operating system the
-/// engine runs on, not the width of the emulated engine.
-extern "C" fn prop_os_bits(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(_resolved) = resolve(engine) else {
-        return report_error(out_error, "System.osBits: compat context is not bound");
-    };
-    set_int(out, (std::mem::size_of::<usize>() * 8) as i64);
-    0
-}
+system_prop_get!(
+    prop_os_bits,
+    "osBits",
+    |_resolved, _ctx, out, _out_error| {
+        set_int(out, (std::mem::size_of::<usize>() * 8) as i64);
+        0
+    }
+);
 
-extern "C" fn prop_graphic_cache_limit_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.graphicCacheLimit: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let limit = match services.scene() {
-        // SAFETY: the host keeps the attached scene alive for the binding's
-        // lifetime and the VM is single-threaded.
-        // The getter returns `(tjs_int)TVPGetGraphicCacheLimit()`
-        // (`reference/cpp/core/base/SystemIntf.cpp:358-361`), so the stored
-        // `tjs_uint64` narrows to 32 bits on the way out.
-        Some(ptr) => i64::from(unsafe { &*ptr }.graphic_cache_limit() as i32),
-        None => 0,
-    };
-    set_int(out, limit);
-    0
-}
+system_prop_get!(
+    prop_graphic_cache_limit_get,
+    "graphicCacheLimit",
+    |_resolved, ctx, out, _out_error| {
+        // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+        let services = unsafe { ctx.services() };
+        let limit = match services.scene() {
+            // SAFETY: the host keeps the attached scene alive for the binding's
+            // lifetime and the VM is single-threaded.
+            Some(ptr) => i64::from(unsafe { &*ptr }.graphic_cache_limit() as i32),
+            None => 0,
+        };
+        set_int(out, limit);
+        0
+    }
+);
 
 extern "C" fn prop_graphic_cache_limit_set(
     engine: *mut c_void,
@@ -2218,172 +2206,17 @@ extern "C" fn prop_graphic_cache_limit_set(
         return report_error(out_error, "System.graphicCacheLimit: missing value");
     }
     // SAFETY: the trampoline passes a valid value slot for the call.
-    // The strict conversion raises on objects, and the write immediately
-    // evicts the decoded-image cache down to the new limit
-    // (`reference/cpp/core/visual/GraphicsLoaderIntf.cpp:2423-2441`).
     let limit = match try_value_as_i64(unsafe { &*value }) {
-        Ok(limit) => limit,
+        Ok(limit) => i64::from(limit as i32),
         Err(error) => return report_error(out_error, &error),
     };
-    // The reference passes `(tjs_int)*param` to `TVPSetGraphicCacheLimit`
-    // (`reference/cpp/core/base/SystemIntf.cpp:365`), i.e. the variant cast
-    // `(tjs_int)AsInteger()` (`reference/cpp/core/tjs2/tjsVariant.h:933-935`):
-    // a value outside the 32-bit range truncates to its low 32 bits instead
-    // of raising.
-    let limit = i64::from(limit as i32);
     let ctx = resolved.ctx();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    if let Some(ptr) = services.scene() {
+    if let Some(ptr) = unsafe { ctx.services() }.scene() {
         // SAFETY: the host keeps the attached scene alive for the binding's
         // lifetime and the VM is single-threaded.
         unsafe { &mut *ptr }.set_graphic_cache_limit(limit);
     }
-    0
-}
-
-extern "C" fn prop_exit_on_window_close_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.exitOnWindowClose: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let flag = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .exit_on_window_close;
-    set_bool(out, flag);
-    0
-}
-
-extern "C" fn prop_exit_on_window_close_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.exitOnWindowClose: compat context is not bound",
-        );
-    };
-    if value.is_null() {
-        return report_error(out_error, "System.exitOnWindowClose: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    // `0 != (tjs_int)*param` (`SystemIntf.cpp:399-402`) — the strict
-    // conversion raises on objects.
-    let flag = match try_value_as_i64(unsafe { &*value }) {
-        Ok(value) => value != 0,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .exit_on_window_close = flag;
-    0
-}
-
-extern "C" fn prop_exit_on_no_window_startup_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.exitOnNoWindowStartup: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let flag = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .exit_on_no_window_startup;
-    set_bool(out, flag);
-    0
-}
-
-extern "C" fn prop_exit_on_no_window_startup_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.exitOnNoWindowStartup: compat context is not bound",
-        );
-    };
-    if value.is_null() {
-        return report_error(out_error, "System.exitOnNoWindowStartup: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    // `0 != (tjs_int)*param` (`SystemIntf.cpp:457-460`).
-    let flag = match try_value_as_i64(unsafe { &*value }) {
-        Ok(value) => value != 0,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .exit_on_no_window_startup = flag;
-    0
-}
-
-extern "C" fn prop_draw_thread_num_get(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.drawThreadNum: compat context is not bound",
-        );
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let value = unsafe { ctx.services() }
-        .state::<SystemState>()
-        .draw_thread_num;
-    set_int(out, value);
-    0
-}
-
-extern "C" fn prop_draw_thread_num_set(
-    engine: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "System.drawThreadNum: compat context is not bound",
-        );
-    };
-    if value.is_null() {
-        return report_error(out_error, "System.drawThreadNum: missing value");
-    }
-    // SAFETY: the trampoline passes a valid value slot for the call.
-    // `TVPDrawThreadNum = (tjs_int)*param` (`SystemIntf.cpp:413-416`).
-    let n = match try_value_as_i64(unsafe { &*value }) {
-        Ok(n) => n,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    unsafe { ctx.services() }
-        .state::<SystemState>()
-        .draw_thread_num = n;
     0
 }
 
@@ -2417,63 +2250,13 @@ fn host_desktop_property(
     }
 }
 
-extern "C" fn prop_app_data_path(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // `System.appDataPath` is `TVPGetAppDataPath()`, which returns
-    // `TVPGetAppPath()` unconditionally — the OS-specific branch is disabled
-    // (`reference/cpp/core/base/impl/SystemImpl.cpp:366-380`, getter at
-    // `:819`) — so it equals `System.exePath`.
-    app_path_prop(engine, out, out_error, "appDataPath")
-}
+system_desktop_prop!(prop_desktop_left, "desktopLeft", |rect| i64::from(rect.0));
+system_desktop_prop!(prop_desktop_top, "desktopTop", |rect| i64::from(rect.1));
+system_desktop_prop!(prop_desktop_width, "desktopWidth", |rect| i64::from(rect.2));
+system_desktop_prop!(prop_desktop_height, "desktopHeight", |rect| i64::from(
+    rect.3
+));
 
-extern "C" fn prop_desktop_left(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopLeft", |rect| {
-        i64::from(rect.0)
-    })
-}
-
-extern "C" fn prop_desktop_top(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopTop", |rect| {
-        i64::from(rect.1)
-    })
-}
-
-extern "C" fn prop_desktop_width(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopWidth", |rect| {
-        i64::from(rect.2)
-    })
-}
-
-extern "C" fn prop_desktop_height(
-    engine: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    host_desktop_property(engine, out, out_error, "desktopHeight", |rect| {
-        i64::from(rect.3)
-    })
-}
-
-/// `System.touchDevice` → the reference `tTVPTouchDevice` bitfield.
-///
-/// The reference `TVPGetSupportTouchDevice` returns `tdMouse | tdMouseWheel`
-/// unconditionally: the `GetSystemMetrics` probes are disabled, so the field
-/// never varies (`SystemImpl.cpp:439-456`, `938-945`).
 extern "C" fn prop_touch_device(
     _engine: *mut c_void,
     out: *mut Value,

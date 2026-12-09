@@ -992,101 +992,68 @@ fn dispatch_click_action(host: &Tjs2Engine, owner: &DetachedValue, objthis: *mut
 // Item properties
 // ---------------------------------------------------------------------------
 
-extern "C" fn menu_caption_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.caption: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_caption_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.caption: this item is not constructed");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let caption = with_node(services, id, |node| node.caption.clone()).unwrap_or_default();
-    set_string_out(&ctx, out, &caption);
-    0
+/// Resolves the bound compat context, `MenuItemInst` id and service table for
+/// a `MenuItem` member callback, returning early through `out_error` on error.
+macro_rules! resolve_menu_item {
+    ($engine:expr, $instance:expr, $out_error:expr, $member:literal) => {{
+        let Ok((resolved, ctx)) = bound($engine) else {
+            return report_error(
+                $out_error,
+                concat!("MenuItem.", $member, ": compat context is not bound"),
+            );
+        };
+        // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated
+        // for this script object; no `&mut` to it is live during this callback.
+        let inst = unsafe { &*($instance as *const MenuItemInst) };
+        let Some(id) = inst.id else {
+            return report_error(
+                $out_error,
+                concat!("MenuItem.", $member, ": this item is not constructed"),
+            );
+        };
+        (resolved, ctx, id)
+    }};
 }
 
-extern "C" fn menu_caption_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.caption: compat context is not bound");
+/// Expands a string `MenuNode` field into a getter/setter pair.
+macro_rules! string_property {
+    ($get:ident, $set:ident, $field:ident, $member:literal) => {
+        extern "C" fn $get(
+            engine: *mut c_void,
+            instance: *mut c_void,
+            out: *mut Value,
+            out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, $member);
+            // SAFETY: the caller resolved `ctx` from the installed binding.
+            let services = unsafe { ctx.services() };
+            let text = with_node(services, id, |node| node.$field.clone()).unwrap_or_default();
+            set_string_out(&ctx, out, &text);
+            0
+        }
+
+        extern "C" fn $set(
+            engine: *mut c_void,
+            instance: *mut c_void,
+            value: *const Value,
+            out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, $member);
+            // SAFETY: `value` is the valid `Value` the trampoline passes to this callback.
+            let text = value_as_string(unsafe { &*value });
+            // SAFETY: the caller resolved `ctx` from the installed binding.
+            let mut state = unsafe { ctx.services() }.state::<MenuState>();
+            if let Some(node) = state.nodes.get_mut(&id) {
+                node.$field = text;
+            }
+            0
+        }
     };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_caption_set`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.caption: this item is not constructed");
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let caption = value_as_string(unsafe { &*value });
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut state = unsafe { ctx.services() }.state::<MenuState>();
-    if let Some(node) = state.nodes.get_mut(&id) {
-        node.caption = caption;
-    }
-    0
 }
 
-extern "C" fn menu_shortcut_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.shortcut: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_shortcut_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.shortcut: this item is not constructed");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let shortcut = with_node(services, id, |node| node.shortcut.clone()).unwrap_or_default();
-    set_string_out(&ctx, out, &shortcut);
-    0
-}
-
-extern "C" fn menu_shortcut_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.shortcut: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_shortcut_set`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.shortcut: this item is not constructed");
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
-    let shortcut = value_as_string(unsafe { &*value });
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let mut state = unsafe { ctx.services() }.state::<MenuState>();
-    if let Some(node) = state.nodes.get_mut(&id) {
-        node.shortcut = shortcut;
-    }
-    0
-}
-
-/// Expand a boolean item flag into a getter/setter pair.
+/// Expands a boolean `MenuNode` flag into a getter/setter pair.
 macro_rules! bool_property {
     ($get:ident, $set:ident, $field:ident, $member:literal) => {
         extern "C" fn $get(
@@ -1096,20 +1063,7 @@ macro_rules! bool_property {
             out_error: *mut *mut c_char,
             _objthis: *mut c_void,
         ) -> c_int {
-            let Ok((_resolved, ctx)) = bound(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("MenuItem.", $member, ": compat context is not bound"),
-                );
-            };
-            // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live during this callback.
-            let inst = unsafe { &*(instance as *const MenuItemInst) };
-            let Some(id) = inst.id else {
-                return report_error(
-                    out_error,
-                    concat!("MenuItem.", $member, ": this item is not constructed"),
-                );
-            };
+            let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, $member);
             // SAFETY: the caller resolved `ctx` from the installed binding.
             let services = unsafe { ctx.services() };
             let value = with_node(services, id, |node| node.$field).unwrap_or(false);
@@ -1124,21 +1078,8 @@ macro_rules! bool_property {
             out_error: *mut *mut c_char,
             _objthis: *mut c_void,
         ) -> c_int {
-            let Ok((_resolved, ctx)) = bound(engine) else {
-                return report_error(
-                    out_error,
-                    concat!("MenuItem.", $member, ": compat context is not bound"),
-                );
-            };
-            // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live during this callback.
-            let inst = unsafe { &*(instance as *const MenuItemInst) };
-            let Some(id) = inst.id else {
-                return report_error(
-                    out_error,
-                    concat!("MenuItem.", $member, ": this item is not constructed"),
-                );
-            };
-            // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
+            let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, $member);
+            // SAFETY: `value` is the valid `Value` the trampoline passes to this callback.
             let value = value_as_bool(unsafe { &*value });
             // SAFETY: the caller resolved `ctx` from the installed binding.
             let mut state = unsafe { ctx.services() }.state::<MenuState>();
@@ -1150,12 +1091,12 @@ macro_rules! bool_property {
     };
 }
 
+string_property!(menu_caption_get, menu_caption_set, caption, "caption");
+string_property!(menu_shortcut_get, menu_shortcut_set, shortcut, "shortcut");
 bool_property!(menu_enabled_get, menu_enabled_set, enabled, "enabled");
 bool_property!(menu_radio_get, menu_radio_set, radio, "radio");
 bool_property!(menu_visible_get, menu_visible_set, visible, "visible");
 
-/// `checked`: reading is plain state; writing one radio sibling clears the
-/// other members of the same group (reference `SetChecked`).
 extern "C" fn menu_checked_get(
     engine: *mut c_void,
     instance: *mut c_void,
@@ -1163,17 +1104,9 @@ extern "C" fn menu_checked_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.checked: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_checked_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.checked: this item is not constructed");
-    };
+    let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "checked");
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let checked = with_node(services, id, |node| node.checked).unwrap_or(false);
+    let checked = with_node(unsafe { ctx.services() }, id, |node| node.checked).unwrap_or(false);
     set_bool(out, checked);
     0
 }
@@ -1185,15 +1118,8 @@ extern "C" fn menu_checked_set(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.checked: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_checked_set`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.checked: this item is not constructed");
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
+    let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "checked");
+    // SAFETY: `value` is the valid `Value` the trampoline passes to this callback.
     let checked = value_as_bool(unsafe { &*value });
     // SAFETY: the caller resolved `ctx` from the installed binding.
     let mut state = unsafe { ctx.services() }.state::<MenuState>();
@@ -1235,17 +1161,9 @@ extern "C" fn menu_group_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.group: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_group_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.group: this item is not constructed");
-    };
+    let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "group");
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let group = with_node(services, id, |node| node.group).unwrap_or(0);
+    let group = with_node(unsafe { ctx.services() }, id, |node| node.group).unwrap_or(0);
     set_int(out, group);
     0
 }
@@ -1257,17 +1175,9 @@ extern "C" fn menu_group_set(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.group: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_group_set`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.group: this item is not constructed");
-    };
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
+    let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "group");
+    // SAFETY: `value` is the valid `Value` the trampoline passes to this callback.
     let group = match try_value_as_i64(unsafe { &*value }) {
-        // `SetGroup((tjs_int)*param)` (`MenuItemIntf.cpp:399`).
         Ok(group) => group,
         Err(error) => return report_error(out_error, &error),
     };
@@ -1279,8 +1189,6 @@ extern "C" fn menu_group_set(
     0
 }
 
-/// `index`: the position within the parent's child list (`GetIndex`,
-/// `impl/MenuItemImpl.cpp:198-206`).
 extern "C" fn menu_index_get(
     engine: *mut c_void,
     instance: *mut c_void,
@@ -1288,28 +1196,13 @@ extern "C" fn menu_index_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.index: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_index_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.index: this item is not constructed");
-    };
+    let (_resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "index");
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let index = {
-        let state = services.state::<MenuState>();
-        index_of(&state, id)
-    };
+    let index = index_of(&unsafe { ctx.services() }.state::<MenuState>(), id);
     set_int(out, index as i64);
     0
 }
 
-/// `index = n` — the reference `SetIndex` is a platform no-op
-/// (`impl/MenuItemImpl.cpp:209-214`): the write is accepted and does not move
-/// the item; `(tjs_int)(*param)` still raises on an object argument
-/// (`MenuItemIntf.cpp:546`).
 extern "C" fn menu_index_set(
     engine: *mut c_void,
     instance: *mut c_void,
@@ -1317,15 +1210,8 @@ extern "C" fn menu_index_set(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((_resolved, _ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.index: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_index_set`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    if inst.id.is_none() {
-        return report_error(out_error, "MenuItem.index: this item is not constructed");
-    }
-    // SAFETY: `value` is the valid `Value` the C++ trampoline passes to this callback.
+    let (_resolved, _ctx, _id) = resolve_menu_item!(engine, instance, out_error, "index");
+    // SAFETY: `value` is the valid `Value` the trampoline passes to this callback.
     if let Err(error) = try_value_as_i64(unsafe { &*value }) {
         return report_error(out_error, &error);
     }
@@ -1343,18 +1229,10 @@ extern "C" fn menu_parent_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.parent: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_parent_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.parent: this item is not constructed");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
+    let (resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "parent");
     let handle = {
-        let state = services.state::<MenuState>();
+        // SAFETY: the caller resolved `ctx` from the installed binding.
+        let state = unsafe { ctx.services() }.state::<MenuState>();
         state
             .nodes
             .get(&id)
@@ -1379,18 +1257,10 @@ extern "C" fn menu_root_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.root: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_root_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.root: this item is not constructed");
-    };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
+    let (resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "root");
     let handle = {
-        let state = services.state::<MenuState>();
+        // SAFETY: the caller resolved `ctx` from the installed binding.
+        let state = unsafe { ctx.services() }.state::<MenuState>();
         let mut current = Some(id);
         let mut root = id;
         while let Some(node_id) = current {
@@ -1412,7 +1282,6 @@ extern "C" fn menu_root_get(
     0
 }
 
-/// `window` — the window passed to the constructor, or `null`.
 extern "C" fn menu_window_get(
     engine: *mut c_void,
     instance: *mut c_void,
@@ -1420,17 +1289,9 @@ extern "C" fn menu_window_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.window: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_window_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.window: this item is not constructed");
-    };
+    let (resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "window");
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    let raw = with_node(services, id, |node| {
+    let raw = with_node(unsafe { ctx.services() }, id, |node| {
         node.window.as_ref().map(|window| window.raw_id())
     })
     .flatten();
@@ -1438,9 +1299,6 @@ extern "C" fn menu_window_get(
     0
 }
 
-/// `children` — a live TJS array of the item's children. The array object is
-/// cached per item and rebuilt from the logical list when it changed
-/// (reference `GetChildrenArrayNoAddRef`, `MenuItemIntf.cpp`).
 extern "C" fn menu_children_get(
     engine: *mut c_void,
     instance: *mut c_void,
@@ -1448,17 +1306,9 @@ extern "C" fn menu_children_get(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    let Ok((resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "MenuItem.children: compat context is not bound");
-    };
-    // SAFETY: `instance` is the live `MenuItemInst` payload the VM allocated for this script object; no `&mut` to it is live in `menu_children_get`.
-    let inst = unsafe { &*(instance as *const MenuItemInst) };
-    let Some(id) = inst.id else {
-        return report_error(out_error, "MenuItem.children: this item is not constructed");
-    };
+    let (resolved, ctx, id) = resolve_menu_item!(engine, instance, out_error, "children");
     // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
-    match children_array(resolved.engine(), services, id) {
+    match children_array(resolved.engine(), unsafe { ctx.services() }, id) {
         Ok(array) => {
             set_retained_out(out, array.raw_id());
             std::mem::forget(array);

@@ -280,14 +280,11 @@ pub(super) fn layer_payload_id(payload: *mut c_void) -> Option<u32> {
 /// lowest active contact id wins when any contact exists, otherwise the
 /// pointer is used.
 fn pointer_or_touch(input: &InputState) -> (f32, f32) {
-    if input.touch_point_count() > 0 {
-        let mut ids: Vec<u64> = input.touch_contacts().map(|c| c.point.id).collect();
-        ids.sort_unstable();
-        if let Some(id) = ids.first().copied()
-            && let Some(point) = input.touch_point(id)
-        {
-            return point.pos;
-        }
+    if input.touch_point_count() > 0
+        && let Some(id) = input.touch_contacts().map(|c| c.point.id).min()
+        && let Some(point) = input.touch_point(id)
+    {
+        return point.pos;
     }
     input.pointer()
 }
@@ -313,13 +310,12 @@ fn register_layer(ctx: &CompatCtx, id: u32, objthis: *mut c_void) {
 /// Build a TJS array of retained Layer objects (used by `Layer.children`).
 fn layer_array(host: &Tjs2Engine, ctx: &CompatCtx, ids: &[u32]) -> Result<DetachedValue, String> {
     let array = construct::array(host)?;
-    for (index, id) in ids.iter().enumerate() {
+    for id in ids {
         let Some(object) = duplicate_object(ctx, host, ObjectKind::Layer, *id) else {
             continue;
         };
-        host.set_member(
+        host.array_add(
             array.raw_id(),
-            &index.to_string(),
             &TjsValue::Retained(object.raw_id().as_ptr() as u64),
         )?;
         std::mem::forget(object);
@@ -2596,63 +2592,92 @@ extern "C" fn layer_image_height_get(
     )
 }
 
-/// `Layer.imageWidth = width` — the reference `SetImageWidth`
-/// (`LayerIntf.cpp:2565-2585`): raise on an imageless layer, treat an
-/// unchanged width as a no-op, shrink the layer rect and clamp the image
-/// offset, then resize the MainImage to the new width keeping its height.
-extern "C" fn layer_image_width_set(
+/// Resizes one axis of a layer's main image, shrinking the layer rect and
+/// clamping the image offset along that axis before resizing the bitmap.
+fn set_layer_image_axis(
     engine: *mut c_void,
     instance: *mut c_void,
     value: *const Value,
     out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
+    member: &str,
+    horizontal: bool,
 ) -> c_int {
     // SAFETY: the trampoline passes a valid value slot.
     let value = unsafe { &*value };
     match with_layer_scene(engine, instance, value, |scene, id, v| {
-        let width = value_as_i64(v) as u32;
-        let Some((has_image, image_width)) = scene
-            .layer(id)
-            .map(|layer| (layer.bitmap.is_some(), layer.image_width))
-        else {
+        let extent = value_as_i64(v) as u32;
+        let Some((has_image, current)) = scene.layer(id).map(|layer| {
+            (
+                layer.bitmap.is_some(),
+                if horizontal {
+                    layer.image_width
+                } else {
+                    layer.image_height
+                },
+            )
+        }) else {
             return Err("Layer: layer no longer exists".to_string());
         };
         if !has_image {
-            return Err("Layer.imageWidth: Not drawable layer type".to_string());
+            return Err(format!("{member}: Not drawable layer type"));
         }
-        if width == image_width {
+        if extent == current {
             return Ok(());
         }
-        // `SetWidth` shrinks the rect and clears the offset, then
-        // `ImageLayerSizeChanged` grows the image back to cover the rect.
         let mut rect_changed = false;
-        if let Some(layer) = scene.layer_mut(id)
-            && (width as i32) < layer.rect.w as i32
-        {
-            layer.image_left = 0;
-            layer.rect.w = width;
-            rect_changed = true;
+        if let Some(layer) = scene.layer_mut(id) {
+            let (rect_extent, offset) = if horizontal {
+                (&mut layer.rect.w, &mut layer.image_left)
+            } else {
+                (&mut layer.rect.h, &mut layer.image_top)
+            };
+            if (extent as i32) < *rect_extent as i32 {
+                *offset = 0;
+                *rect_extent = extent;
+                rect_changed = true;
+            }
         }
         if rect_changed {
             scene.layer_size_changed(id);
         }
-        // The clamp reads the rect width the shrink above left behind.
-        let Some(rect_w) = scene.layer(id).map(|layer| layer.rect.w) else {
+        let Some(rect_extent) = scene.layer(id).map(|layer| {
+            if horizontal {
+                layer.rect.w
+            } else {
+                layer.rect.h
+            }
+        }) else {
             return Err("Layer: layer no longer exists".to_string());
         };
-        if let Some(layer) = scene.layer_mut(id)
-            && (width.wrapping_add(layer.image_left as u32) as i32) < rect_w as i32
-        {
-            layer.image_left = rect_w.wrapping_sub(width) as i32;
+        if let Some(layer) = scene.layer_mut(id) {
+            let offset = if horizontal {
+                &mut layer.image_left
+            } else {
+                &mut layer.image_top
+            };
+            if (extent.wrapping_add(*offset as u32) as i32) < rect_extent as i32 {
+                *offset = rect_extent.wrapping_sub(extent) as i32;
+            }
         }
-        let Some(image_height) = scene.layer(id).map(|layer| layer.image_height) else {
+        let Some(other_extent) = scene.layer(id).map(|layer| {
+            if horizontal {
+                layer.image_height
+            } else {
+                layer.image_width
+            }
+        }) else {
             return Err("Layer: layer no longer exists".to_string());
         };
-        if width == 0 {
-            return Err("Layer.imageWidth: Cannot create empty layer image".to_string());
+        if extent == 0 {
+            return Err(format!("{member}: Cannot create empty layer image"));
         }
-        if !scene.set_layer_image_size(id, width, image_height) {
-            return Err("Layer.imageWidth: could not resize the layer image".to_string());
+        let (width, height) = if horizontal {
+            (extent, other_extent)
+        } else {
+            (other_extent, extent)
+        };
+        if !scene.set_layer_image_size(id, width, height) {
+            return Err(format!("{member}: could not resize the layer image"));
         }
         Ok(())
     }) {
@@ -2661,10 +2686,16 @@ extern "C" fn layer_image_width_set(
     }
 }
 
-/// `Layer.imageHeight = height` — the reference `SetImageHeight`
-/// (`LayerIntf.cpp:2594-2614`): raise on an imageless layer, treat an
-/// unchanged height as a no-op, shrink the layer rect and clamp the image
-/// offset, then resize the MainImage to the new height keeping its width.
+extern "C" fn layer_image_width_set(
+    engine: *mut c_void,
+    instance: *mut c_void,
+    value: *const Value,
+    out_error: *mut *mut c_char,
+    _objthis: *mut c_void,
+) -> c_int {
+    set_layer_image_axis(engine, instance, value, out_error, "Layer.imageWidth", true)
+}
+
 extern "C" fn layer_image_height_set(
     engine: *mut c_void,
     instance: *mut c_void,
@@ -2672,58 +2703,14 @@ extern "C" fn layer_image_height_set(
     out_error: *mut *mut c_char,
     _objthis: *mut c_void,
 ) -> c_int {
-    // SAFETY: the trampoline passes a valid value slot.
-    let value = unsafe { &*value };
-    match with_layer_scene(engine, instance, value, |scene, id, v| {
-        let height = value_as_i64(v) as u32;
-        let Some((has_image, image_height)) = scene
-            .layer(id)
-            .map(|layer| (layer.bitmap.is_some(), layer.image_height))
-        else {
-            return Err("Layer: layer no longer exists".to_string());
-        };
-        if !has_image {
-            return Err("Layer.imageHeight: Not drawable layer type".to_string());
-        }
-        if height == image_height {
-            return Ok(());
-        }
-        // `SetHeight` shrinks the rect and clears the offset, then
-        // `ImageLayerSizeChanged` grows the image back to cover the rect.
-        let mut rect_changed = false;
-        if let Some(layer) = scene.layer_mut(id)
-            && (height as i32) < layer.rect.h as i32
-        {
-            layer.image_top = 0;
-            layer.rect.h = height;
-            rect_changed = true;
-        }
-        if rect_changed {
-            scene.layer_size_changed(id);
-        }
-        // The clamp reads the rect height the shrink above left behind.
-        let Some(rect_h) = scene.layer(id).map(|layer| layer.rect.h) else {
-            return Err("Layer: layer no longer exists".to_string());
-        };
-        if let Some(layer) = scene.layer_mut(id)
-            && (height.wrapping_add(layer.image_top as u32) as i32) < rect_h as i32
-        {
-            layer.image_top = rect_h.wrapping_sub(height) as i32;
-        }
-        let Some(image_width) = scene.layer(id).map(|layer| layer.image_width) else {
-            return Err("Layer: layer no longer exists".to_string());
-        };
-        if height == 0 {
-            return Err("Layer.imageHeight: Cannot create empty layer image".to_string());
-        }
-        if !scene.set_layer_image_size(id, image_width, height) {
-            return Err("Layer.imageHeight: could not resize the layer image".to_string());
-        }
-        Ok(())
-    }) {
-        Ok(()) => 0,
-        Err(error) => report_error(out_error, &error),
-    }
+    set_layer_image_axis(
+        engine,
+        instance,
+        value,
+        out_error,
+        "Layer.imageHeight",
+        false,
+    )
 }
 layer_blur_off_prop!(
     layer_focusable_get,

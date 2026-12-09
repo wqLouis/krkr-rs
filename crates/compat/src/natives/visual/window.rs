@@ -636,34 +636,44 @@ extern "C" fn window_set_inner_size_method(
     window_set_size(engine, instance, argc, argv, out, out_error, _objthis)
 }
 
-/// `Window.setPos(left, top)`.
-extern "C" fn window_set_pos(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setPos requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.left = value_as_i64(&a[0]) as i32;
-    inst.top = value_as_i64(&a[1]) as i32;
-    set_void(out);
-    0
+/// Expands a two-argument full-screen-guarded `Window` setter writing two
+/// `i32` fields on [`WindowInst`].
+macro_rules! window_i32_pair_method {
+    ($name:ident, $member:literal, $first:ident, $second:ident) => {
+        extern "C" fn $name(
+            _engine: *mut c_void,
+            instance: *mut c_void,
+            argc: c_int,
+            argv: *const Value,
+            out: *mut Value,
+            out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            if argc < 2 {
+                return report_error(
+                    out_error,
+                    concat!("Window.", $member, " requires 2 arguments"),
+                );
+            }
+            if let Err(error) = full_screen_guard(instance) {
+                return report_error(out_error, &error);
+            }
+            // SAFETY: the trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
+            let a = unsafe { args(argv, argc) };
+            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it.
+            let inst = unsafe { &mut *(instance as *mut WindowInst) };
+            inst.$first = value_as_i64(&a[0]) as i32;
+            inst.$second = value_as_i64(&a[1]) as i32;
+            set_void(out);
+            0
+        }
+    };
 }
 
-/// `Window.setLayerPos(left, top)` — the reference form's base body does
-/// nothing; two arguments are required (`reference/cpp/core/visual/WindowIntf.cpp:872-882`).
+window_i32_pair_method!(window_set_pos, "setPos", left, top);
+window_i32_pair_method!(window_set_min_size, "setMinSize", min_width, min_height);
+window_i32_pair_method!(window_set_max_size, "setMaxSize", max_width, max_height);
+
 extern "C" fn window_set_layer_pos(
     _engine: *mut c_void,
     _instance: *mut c_void,
@@ -680,7 +690,6 @@ extern "C" fn window_set_layer_pos(
     0
 }
 
-/// `Window.beginMove()` — the reference form's base body does nothing.
 extern "C" fn window_begin_move(
     _engine: *mut c_void,
     instance: *mut c_void,
@@ -693,58 +702,6 @@ extern "C" fn window_begin_move(
     if let Err(error) = full_screen_guard(instance) {
         return report_error(out_error, &error);
     }
-    set_void(out);
-    0
-}
-
-/// `Window.setMinSize(width, height)`.
-extern "C" fn window_set_min_size(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setMinSize requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.min_width = value_as_i64(&a[0]) as i32;
-    inst.min_height = value_as_i64(&a[1]) as i32;
-    set_void(out);
-    0
-}
-
-/// `Window.setMaxSize(width, height)`.
-extern "C" fn window_set_max_size(
-    _engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    if argc < 2 {
-        return report_error(out_error, "Window.setMaxSize requires 2 arguments");
-    }
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: the C++ trampoline passes `argc` live `Value`s in `argv` for the duration of this callback.
-    let a = unsafe { args(argv, argc) };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM dispatches one callback at a time on it, and this borrow ends before any call that could re-enter the VM.
-    let inst = unsafe { &mut *(instance as *mut WindowInst) };
-    inst.max_width = value_as_i64(&a[0]) as i32;
-    inst.max_height = value_as_i64(&a[1]) as i32;
     set_void(out);
     0
 }
@@ -1162,117 +1119,75 @@ extern "C" fn window_caption_set(
     0
 }
 
-extern "C" fn window_width_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.width: compat context is not bound");
+/// Expands a client-size axis property (`Window.width` / `Window.height`).
+macro_rules! window_size_axis_prop {
+    ($get:ident, $set:ident, $member:literal, $axis:tt) => {
+        extern "C" fn $get(
+            engine: *mut c_void,
+            instance: *mut c_void,
+            out: *mut Value,
+            out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            let Ok((_resolved, ctx)) = bound(engine) else {
+                return report_error(
+                    out_error,
+                    concat!("Window.", $member, ": compat context is not bound"),
+                );
+            };
+            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it for the duration of this callback.
+            let inst = unsafe { &*(instance as *const WindowInst) };
+            let Some(id) = inst.id else {
+                return 0;
+            };
+            let scene = match scene_ref(&ctx) {
+                Ok(scene) => scene,
+                Err(error) => return report_error(out_error, &error),
+            };
+            set_int(
+                out,
+                i64::from(scene.window(id).map_or(0, |w| w.inner_size.$axis)),
+            );
+            0
+        }
+
+        extern "C" fn $set(
+            engine: *mut c_void,
+            instance: *mut c_void,
+            value: *const Value,
+            out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            let Ok((_resolved, ctx)) = bound(engine) else {
+                return report_error(
+                    out_error,
+                    concat!("Window.", $member, ": compat context is not bound"),
+                );
+            };
+            if let Err(error) = full_screen_guard(instance) {
+                return report_error(out_error, &error);
+            }
+            // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it for the duration of this callback.
+            let inst = unsafe { &*(instance as *const WindowInst) };
+            let Some(id) = inst.id else {
+                return 0;
+            };
+            // SAFETY: the property dispatcher passes a live `Value` for the duration of this call.
+            let extent = value_as_i64(unsafe { &*value }).max(0) as u32;
+            let scene = match scene_mut(&ctx) {
+                Ok(scene) => scene,
+                Err(error) => return report_error(out_error, &error),
+            };
+            if let Some(window) = scene.window_mut(id) {
+                window.inner_size.$axis = extent;
+            }
+            0
+        }
     };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let width = scene.window(id).map_or(0, |w| w.inner_size.0);
-    set_int(out, i64::from(width));
-    0
 }
 
-extern "C" fn window_width_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.width: compat context is not bound");
-    };
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let width = value_as_i64(unsafe { &*value }).max(0) as u32;
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The width setters write the client size, which is not the logical
-    // screen: the primary layer's rect is.
-    if let Some(window) = scene.window_mut(id) {
-        window.inner_size.0 = width;
-    }
-    0
-}
-
-extern "C" fn window_height_get(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.height: compat context is not bound");
-    };
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    let scene = match scene_ref(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    let height = scene.window(id).map_or(0, |w| w.inner_size.1);
-    set_int(out, i64::from(height));
-    0
-}
-
-extern "C" fn window_height_set(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    value: *const Value,
-    out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return report_error(out_error, "Window.height: compat context is not bound");
-    };
-    if let Err(error) = full_screen_guard(instance) {
-        return report_error(out_error, &error);
-    }
-    // SAFETY: `instance` is the `WindowInst` boxed by `window_create`; the VM owns it and keeps it alive and unaliased for the duration of this callback.
-    let inst = unsafe { &*(instance as *const WindowInst) };
-    let Some(id) = inst.id else {
-        return 0;
-    };
-    // SAFETY: the C++ property dispatcher passes a live `Value` for the duration of this call.
-    let height = value_as_i64(unsafe { &*value }).max(0) as u32;
-    let scene = match scene_mut(&ctx) {
-        Ok(scene) => scene,
-        Err(error) => return report_error(out_error, &error),
-    };
-    // The height setters write the client size, which is not the logical
-    // screen: the primary layer's rect is.
-    if let Some(window) = scene.window_mut(id) {
-        window.inner_size.1 = height;
-    }
-    0
-}
+window_size_axis_prop!(window_width_get, window_width_set, "width", 0);
+window_size_axis_prop!(window_height_get, window_height_set, "height", 1);
 
 /// Shared accessor for the `WindowInst`-held integer/bool properties.
 macro_rules! window_i64_prop {
@@ -1465,59 +1380,38 @@ window_bool_prop!(
 );
 window_bool_prop!(window_trap_key_get, window_trap_key_set, trap_key);
 
-/// `Window.innerSunken` — the reference window forwards to its form
-/// (`reference/cpp/core/visual/impl/WindowImpl.cpp:1687-1697`), whose getter
-/// returns a fixed `false` and ignores writes
-/// (`reference/cpp/core/environ/impl/TVPWindow.h:143-144`).
-extern "C" fn window_inner_sunken_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_bool(out, false);
-    0
+/// Expands a constant `Window` property getter returning an integer or boolean.
+macro_rules! window_const_prop {
+    (bool $get:ident, $val:expr) => {
+        extern "C" fn $get(
+            _engine: *mut c_void,
+            _instance: *mut c_void,
+            out: *mut Value,
+            _out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            set_bool(out, $val);
+            0
+        }
+    };
+    (int $get:ident, $val:expr) => {
+        extern "C" fn $get(
+            _engine: *mut c_void,
+            _instance: *mut c_void,
+            out: *mut Value,
+            _out_error: *mut *mut c_char,
+            _objthis: *mut c_void,
+        ) -> c_int {
+            set_int(out, $val);
+            0
+        }
+    };
 }
 
-/// `Window.layerLeft` — the reference form reports a fixed `0` and ignores
-/// writes (`reference/cpp/core/environ/impl/TVPWindow.h:178-179`).
-extern "C" fn window_layer_left_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, 0);
-    0
-}
-
-/// `Window.layerTop` — the reference form reports a fixed `0` and ignores
-/// writes (`reference/cpp/core/environ/impl/TVPWindow.h:180-181`).
-extern "C" fn window_layer_top_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_int(out, 0);
-    0
-}
-
-/// `Window.showScrollBars` — the reference form reports `true` and ignores
-/// writes (`reference/cpp/core/environ/impl/TVPWindow.h:183-184`).
-extern "C" fn window_show_scroll_bars_get(
-    _engine: *mut c_void,
-    _instance: *mut c_void,
-    out: *mut Value,
-    _out_error: *mut *mut c_char,
-    _objthis: *mut c_void,
-) -> c_int {
-    set_bool(out, true);
-    0
-}
+window_const_prop!(bool window_inner_sunken_get, false);
+window_const_prop!(int window_layer_left_get, 0);
+window_const_prop!(int window_layer_top_get, 0);
+window_const_prop!(bool window_show_scroll_bars_get, true);
 
 /// `Window.innerSunken` — a full-screen window rejects the write; the
 /// window itself ignores it.

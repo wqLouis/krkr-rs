@@ -2198,92 +2198,46 @@ fn forward_action(call: CallArgs, spec: ActionSpec) -> c_int {
     0
 }
 
-extern "C" fn sound_on_status_changed(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // `TVP_ACTION_INVOKE_BEGIN(1, "onStatusChanged", objthis)` +
-    // `TVP_ACTION_INVOKE_MEMBER("status")` (`WaveIntf.cpp:1195-1208`).
-    forward_action(
-        CallArgs {
-            engine,
-            instance,
-            argc,
-            argv,
-            out,
-            out_error,
-            objthis,
-        },
-        ActionSpec {
-            what: "onStatusChanged",
-            arg_member: Some("status"),
-            required_args: 1,
-        },
-    )
+/// Expands one `WaveSoundBuffer` event action forwarder callback.
+macro_rules! sound_action_method {
+    ($name:ident, $what:literal, $arg_member:expr, $required_args:expr) => {
+        extern "C" fn $name(
+            engine: *mut c_void,
+            instance: *mut c_void,
+            argc: c_int,
+            argv: *const Value,
+            out: *mut Value,
+            out_error: *mut *mut c_char,
+            objthis: *mut c_void,
+        ) -> c_int {
+            forward_action(
+                CallArgs {
+                    engine,
+                    instance,
+                    argc,
+                    argv,
+                    out,
+                    out_error,
+                    objthis,
+                },
+                ActionSpec {
+                    what: $what,
+                    arg_member: $arg_member,
+                    required_args: $required_args,
+                },
+            )
+        }
+    };
 }
 
-extern "C" fn sound_on_fade_completed(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // `TVP_ACTION_INVOKE_BEGIN(0, "onFadeCompleted", objthis)` — no
-    // argument, no count requirement (`WaveIntf.cpp:1210-1222`).
-    forward_action(
-        CallArgs {
-            engine,
-            instance,
-            argc,
-            argv,
-            out,
-            out_error,
-            objthis,
-        },
-        ActionSpec {
-            what: "onFadeCompleted",
-            arg_member: None,
-            required_args: 0,
-        },
-    )
-}
-
-extern "C" fn sound_on_label(
-    engine: *mut c_void,
-    instance: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-    objthis: *mut c_void,
-) -> c_int {
-    // `TVP_ACTION_INVOKE_BEGIN(1, "onLabel", objthis)` +
-    // `TVP_ACTION_INVOKE_MEMBER("name")` (`WaveIntf.cpp:1224-1241`).
-    forward_action(
-        CallArgs {
-            engine,
-            instance,
-            argc,
-            argv,
-            out,
-            out_error,
-            objthis,
-        },
-        ActionSpec {
-            what: "onLabel",
-            arg_member: Some("name"),
-            required_args: 1,
-        },
-    )
-}
+sound_action_method!(
+    sound_on_status_changed,
+    "onStatusChanged",
+    Some("status"),
+    1
+);
+sound_action_method!(sound_on_fade_completed, "onFadeCompleted", None, 0);
+sound_action_method!(sound_on_label, "onLabel", Some("name"), 1);
 
 // ---------------------------------------------------------------------------
 // Properties
