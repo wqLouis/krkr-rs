@@ -291,20 +291,16 @@ extern "C" fn text_render_get_characters(
     };
     // The reference only populates the array for `end < start` or `(0, 0)`.
     if end < start || (start == 0 && end == 0) {
-        for (index, character) in inst.characters.iter().enumerate() {
+        for character in &inst.characters {
             let dict = match character.serialize(host) {
                 Ok(dict) => dict,
                 Err(error) => return report_error(out_error, &error),
             };
             let dict_id = dict.raw_id().as_ptr() as u64;
-            // The retention is consumed by `set_member`; forget the RAII
+            // The retention is consumed by `array_add`; forget the RAII
             // wrapper so it is not released a second time.
             std::mem::forget(dict);
-            if let Err(error) = host.set_member(
-                array.raw_id(),
-                &index.to_string(),
-                &TjsValue::Retained(dict_id),
-            ) {
+            if let Err(error) = host.array_add(array.raw_id(), &TjsValue::Retained(dict_id)) {
                 return report_error(out_error, &format!("TextRenderBase.getCharacters: {error}"));
             }
         }

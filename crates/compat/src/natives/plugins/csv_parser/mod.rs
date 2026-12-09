@@ -273,7 +273,7 @@ impl CsvParserInst {
                 (self.line[i..jj].iter().collect(), jj)
             };
 
-            host.set_member(fields, &count.to_string(), &TjsValue::String(field))
+            host.array_add(fields, &TjsValue::String(field))
                 .map_err(|error| format!("could not set field {count}: {error}"))?;
             count += 1;
 

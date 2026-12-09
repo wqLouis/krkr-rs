@@ -1097,14 +1097,13 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
     drop(macros);
     // `macroArgs`: an array of dictionaries (`KAGParser.cpp:521-544`).
     let levels = host.new_array()?;
-    for (index, level) in state.macro_args_entries().iter().enumerate() {
+    for level in state.macro_args_entries() {
         let level_dict = retain_dict(host, level)?;
-        host.set_member(
+        host.array_add(
             levels.raw_id(),
-            &index.to_string(),
             &TjsValue::Retained(level_dict.raw_id().as_ptr() as u64),
         )?;
-        drop(level_dict);
+        std::mem::forget(level_dict);
     }
     host.set_member(
         raw,
@@ -1114,7 +1113,7 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
     drop(levels);
     // `callStack`: an array of dictionaries (`KAGParser.cpp:546-634`).
     let stack = host.new_array()?;
-    for (index, entry) in state.call_stack_snapshots().iter().enumerate() {
+    for entry in state.call_stack_snapshots() {
         let entry_dict = event_dictionary(host)?;
         let entry_raw = entry_dict.raw_id();
         for (key, value) in [
@@ -1152,12 +1151,11 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
         ] {
             host.set_member(entry_raw, key, &value)?;
         }
-        host.set_member(
+        host.array_add(
             stack.raw_id(),
-            &index.to_string(),
             &TjsValue::Retained(entry_raw.as_ptr() as u64),
         )?;
-        drop(entry_dict);
+        std::mem::forget(entry_dict);
     }
     host.set_member(
         raw,

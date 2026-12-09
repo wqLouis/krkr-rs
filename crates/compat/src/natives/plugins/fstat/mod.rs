@@ -932,11 +932,8 @@ extern "C" fn storages_dirlist(
         Ok(array) => array,
         Err(error) => return report_error(out_error, &format!("Storages.dirlist: {error}")),
     };
-    for (index, entry) in entries.iter().enumerate() {
-        let name = entry.name.clone();
-        if let Err(error) =
-            host.set_member(array.raw_id(), &index.to_string(), &TjsValue::String(name))
-        {
+    for entry in &entries {
+        if let Err(error) = host.array_add(array.raw_id(), &TjsValue::String(entry.name.clone())) {
             return report_error(out_error, &format!("Storages.dirlist: {error}"));
         }
     }
@@ -980,7 +977,7 @@ extern "C" fn storages_dirlist_ex(
         Ok(array) => array,
         Err(error) => return report_error(out_error, &format!("Storages.dirlistEx: {error}")),
     };
-    for (index, entry) in entries.iter().enumerate() {
+    for entry in &entries {
         let name = entry.name.clone();
         let entry_path = path.join(&entry.name);
         let meta = match fs::metadata(&file_system, &FsPath::host(&entry_path)) {
@@ -1030,9 +1027,8 @@ extern "C" fn storages_dirlist_ex(
                 return report_error(out_error, &format!("Storages.dirlistEx: {error}"));
             }
         }
-        if let Err(error) = host.set_member(
+        if let Err(error) = host.array_add(
             array.raw_id(),
-            &index.to_string(),
             &TjsValue::Retained(dict.raw_id().as_ptr() as usize as u64),
         ) {
             return report_error(out_error, &format!("Storages.dirlistEx: {error}"));
@@ -1076,8 +1072,7 @@ extern "C" fn storages_dirtree(
         Ok(array) => array,
         Err(error) => return report_error(out_error, &format!("Storages.dirtree: {error}")),
     };
-    let mut count = 0i64;
-    if let Err(error) = walk_tree(host, array.raw_id(), &path, "", &mut count, dironly) {
+    if let Err(error) = walk_tree(host, array.raw_id(), &path, "", dironly) {
         return report_error(out_error, &format!("Storages.dirtree: {error}"));
     }
     set_retained_out(out, array);
@@ -1090,7 +1085,6 @@ fn walk_tree(
     array: Tjs2ValueId,
     dir: &Path,
     subdir: &str,
-    count: &mut i64,
     dironly: bool,
 ) -> Result<(), String> {
     let file_system = host_file_system();
@@ -1105,16 +1099,10 @@ fn walk_tree(
         }
         if entry.is_dir {
             let full = format!("{subdir}{name}/");
-            engine.set_member(array, &count.to_string(), &TjsValue::String(full.clone()))?;
-            *count += 1;
-            walk_tree(engine, array, &dir.join(&name), &full, count, dironly)?;
+            engine.array_add(array, &TjsValue::String(full.clone()))?;
+            walk_tree(engine, array, &dir.join(&name), &full, dironly)?;
         } else if !dironly {
-            engine.set_member(
-                array,
-                &count.to_string(),
-                &TjsValue::String(format!("{subdir}{name}")),
-            )?;
-            *count += 1;
+            engine.array_add(array, &TjsValue::String(format!("{subdir}{name}")))?;
         }
     }
     Ok(())

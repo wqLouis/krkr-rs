@@ -33,13 +33,9 @@ fn string_list(ctx: &CompatCtx, items: &[String]) -> Result<RetainedValue, Strin
     let array = new_array(ctx)?;
     // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `string_list`.
     let engine = unsafe { ctx.engine() };
-    for (index, item) in items.iter().enumerate() {
+    for item in items {
         engine
-            .set_member(
-                array.raw_id(),
-                &index.to_string(),
-                &TjsValue::String(item.clone()),
-            )
+            .array_add(array.raw_id(), &TjsValue::String(item.clone()))
             .map_err(|error| error.to_string())?;
     }
     Ok(RetainedValue::Object(array))
@@ -50,10 +46,10 @@ fn number_pair(ctx: &CompatCtx, first: f64, second: f64) -> Result<RetainedValue
     // SAFETY: `ctx` is only created for a bound, live engine, so its VM pointer is valid for `number_pair`.
     let engine = unsafe { ctx.engine() };
     engine
-        .set_member(array.raw_id(), "0", &TjsValue::Real(first))
+        .array_add(array.raw_id(), &TjsValue::Real(first))
         .map_err(|error| error.to_string())?;
     engine
-        .set_member(array.raw_id(), "1", &TjsValue::Real(second))
+        .array_add(array.raw_id(), &TjsValue::Real(second))
         .map_err(|error| error.to_string())?;
     Ok(RetainedValue::Object(array))
 }

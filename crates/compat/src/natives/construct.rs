@@ -49,7 +49,7 @@ pub(crate) fn dictionary(host: &Tjs2Engine) -> Result<DetachedValue, String> {
 pub(crate) fn array_of(host: &Tjs2Engine, values: &[TjsValue]) -> Result<DetachedValue, String> {
     let array = array(host)?;
     for (index, value) in values.iter().enumerate() {
-        host.set_member(array.raw_id(), &index.to_string(), value)
+        host.array_add(array.raw_id(), value)
             .map_err(|error| format!("array item {index}: {error}"))?;
     }
     Ok(array)

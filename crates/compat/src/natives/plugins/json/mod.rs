@@ -545,11 +545,9 @@ fn json_to_owned(engine: &Tjs2Engine, json: &Json) -> Result<TjsOwned, JsonError
         Json::String(value) => TjsOwned::String(value.clone()),
         Json::Array(items) => {
             let array = construct::array(engine)?;
-            for (index, item) in items.iter().enumerate() {
-                // `PropSetByNum(TJS_MEMBERENSURE)` in the reference: a void
-                // element (JSON null) is stored, it does not shift later ones.
+            for item in items {
                 let argument = json_to_owned(engine, item)?.to_argument(engine)?;
-                engine.set_member(array.raw_id(), &index.to_string(), &argument)?;
+                engine.array_add(array.raw_id(), &argument)?;
             }
             TjsOwned::Object(array)
         }
