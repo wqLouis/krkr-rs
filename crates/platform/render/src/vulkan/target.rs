@@ -735,7 +735,7 @@ pub(crate) fn read(
         vk::BufferUsageFlags::TRANSFER_DST,
     )?;
     let buffer = readback.buffer;
-    let memory = readback.memory;
+    let mapped = readback.mapped();
 
     record_and_submit(submit, |command_buffer| {
         barrier_to_transfer_src(device, command_buffer, target);
@@ -786,16 +786,8 @@ pub(crate) fn read(
         Ok(())
     })?;
 
-    // SAFETY: the fence has been waited on, so the mapped memory is no
-    // longer written by the GPU and `size` bytes are valid.
-    let mapped = unsafe { device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }
-        .map_err(|error| RenderError::Framebuffer {
-            message: format!("failed to map the readback buffer: {error}"),
-        })?;
     let expected = region.area() as usize * target.desc.format.bytes_per_pixel() as usize;
     if out.len() != expected {
-        // SAFETY: `mapped` was mapped above with `size`.
-        unsafe { device.unmap_memory(memory) };
         return Err(RenderError::Framebuffer {
             message: format!(
                 "readback buffer is {} bytes, expected {expected}",
@@ -803,11 +795,11 @@ pub(crate) fn read(
             ),
         });
     }
-    // SAFETY: `mapped` points at `size` readable bytes and `out` is
-    // `expected <= size` bytes long.
+    // SAFETY: the fence has been waited on, so the persistently mapped
+    // coherent memory is no longer written by the GPU and holds at least
+    // `expected <= size` readable bytes.
     unsafe {
-        std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), out.len());
-        device.unmap_memory(memory);
+        std::ptr::copy_nonoverlapping(mapped, out.as_mut_ptr(), out.len());
     }
     Ok(())
 }

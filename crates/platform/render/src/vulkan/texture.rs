@@ -68,14 +68,17 @@ impl VulkanTexture {
 
 /// Persistent host-visible staging buffer reused by one upload slot.
 ///
-/// The buffer grows geometrically and is only recreated when an upload needs
-/// more space. The owning [`UploadSlot`] waits its fence before the buffer is
-/// touched, so the old buffer is destroyed without a further wait.
+/// The buffer grows geometrically, stays persistently mapped across reuses and
+/// is only recreated when an upload needs more space. The owning
+/// [`UploadSlot`] waits its fence before the buffer is touched, so the old
+/// buffer is destroyed without a further wait.
 pub(crate) struct StagingBuffer {
     /// The host-visible buffer; null until the first reserve.
     pub(crate) buffer: vk::Buffer,
     /// Memory backing [`Self::buffer`]; null until the first reserve.
     pub(crate) memory: vk::DeviceMemory,
+    /// Persistent host pointer into [`Self::memory`]; null until the first reserve.
+    mapped: *mut u8,
     capacity: vk::DeviceSize,
 }
 
@@ -84,6 +87,7 @@ impl Default for StagingBuffer {
         Self {
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
+            mapped: std::ptr::null_mut(),
             capacity: 0,
         }
     }
@@ -95,12 +99,21 @@ impl StagingBuffer {
         if self.buffer == vk::Buffer::null() {
             return;
         }
-        // SAFETY: both handles were created by `device` and the caller
-        // guarantees no in-flight work still references them.
+        // SAFETY: both handles were created by `device`, `mapped` was mapped
+        // for `memory` on allocation, and the caller guarantees no in-flight
+        // work still references them.
         unsafe {
+            if !self.mapped.is_null() {
+                device.unmap_memory(self.memory);
+            }
             device.destroy_buffer(self.buffer, None);
             device.free_memory(self.memory, None);
         }
+    }
+
+    /// Persistent host pointer into the mapped staging memory.
+    pub(crate) fn mapped(&self) -> *const u8 {
+        self.mapped.cast_const()
     }
 
     /// Grows the buffer to hold at least `size` bytes.
@@ -122,43 +135,42 @@ impl StagingBuffer {
         }
         let capacity = staging_capacity(size)?;
         let (buffer, memory) = create_staging_buffer(device, memory_properties, capacity, usage)?;
+        let flags = vk::MemoryMapFlags::empty();
+        // SAFETY: `memory` is `HOST_VISIBLE | HOST_COHERENT` with at least
+        // `capacity` bytes and has not been mapped yet.
+        let mapped_result = unsafe { device.map_memory(memory, 0, capacity, flags) };
+        let mapped = match mapped_result {
+            Ok(ptr) => ptr.cast::<u8>(),
+            Err(error) => {
+                // SAFETY: both handles were just created above and are unused.
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(RenderError::Upload {
+                    message: format!("failed to map the staging buffer: {error}"),
+                });
+            }
+        };
         self.destroy(device);
         self.buffer = buffer;
         self.memory = memory;
+        self.mapped = mapped;
         self.capacity = capacity;
         Ok(())
     }
 
-    /// Maps the whole reserved range once and copies each upload's pixels at
-    /// its precomputed offset.
+    /// Copies each upload's pixels into the persistently mapped buffer at its
+    /// precomputed offset.
     ///
     /// `offsets` must be the layout returned by [`staging_layout`] for
     /// `uploads`.
-    fn write(
-        &self,
-        device: &ash::Device,
-        total: usize,
-        uploads: &[TextureUpload<'_>],
-        offsets: &[usize],
-    ) -> Result<(), RenderError> {
-        // SAFETY: `reserve` guarantees the host-visible buffer holds at least
-        // `total` bytes and no GPU work is reading it while it is mapped.
-        let mapped = unsafe {
-            device.map_memory(
-                self.memory,
-                0,
-                total as vk::DeviceSize,
-                vk::MemoryMapFlags::empty(),
-            )
-        }
-        .map_err(|error| RenderError::Upload {
-            message: format!("failed to map the staging buffer: {error}"),
-        })?;
-        let base = mapped.cast::<u8>();
+    fn write(&self, uploads: &[TextureUpload<'_>], offsets: &[usize]) {
+        let base = self.mapped;
         for (upload, &offset) in uploads.iter().zip(offsets) {
-            // SAFETY: the offsets are the consecutive pixel lengths summed by
-            // `staging_layout`, so `base + offset .. + pixels.len()` lies
-            // inside the `total` mapped bytes.
+            // SAFETY: `reserve` mapped at least `total` bytes into `base`, no
+            // GPU work is reading this slot while it is written, and the
+            // offsets lie inside the reserved capacity.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     upload.pixels.as_ptr(),
@@ -167,9 +179,6 @@ impl StagingBuffer {
                 );
             }
         }
-        // SAFETY: the mapping was created above and is not used afterwards.
-        unsafe { device.unmap_memory(self.memory) };
-        Ok(())
     }
 }
 
@@ -781,7 +790,7 @@ where
         total as vk::DeviceSize,
         vk::BufferUsageFlags::TRANSFER_SRC,
     )?;
-    slot.staging.write(device, total, uploads, offsets)?;
+    slot.staging.write(uploads, offsets);
     let stage_ms = stage_started.elapsed().as_secs_f64() * 1000.0;
     let staging_buffer = slot.staging.buffer;
 
