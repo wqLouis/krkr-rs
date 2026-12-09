@@ -4972,8 +4972,15 @@ impl Scene {
         source: u32,
         dest: u32,
     ) -> Result<bool, RenderError> {
-        let Some(source_surface) = self.pose_surfaces.get(&source).cloned() else {
-            // The source shows no pose: the destination shows none either.
+        if source == dest {
+            return Ok(true);
+        }
+        let Some(source_surface) = self
+            .surface_drawn(source)
+            .then(|| self.pose_surfaces.get(&source).cloned())
+            .flatten()
+        else {
+            // The source shows no drawn pose: the destination shows none either.
             self.drop_pose_surface(pipeline, state, dest);
             return Ok(true);
         };
