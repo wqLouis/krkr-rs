@@ -92,8 +92,8 @@ pub(crate) struct ResourceResolver {
     pending_saves: Map<String, PendingSave>,
     /// Loaded pre-rendered fonts, keyed by the resolved placed path.
     prerendered_storage: Map<String, Rc<PrerenderedFont>>,
-    /// Font-value → pre-rendered font mappings, in registration order.
-    prerendered: Vec<(PrerenderedKey, Rc<PrerenderedFont>)>,
+    /// Font-value → pre-rendered font mappings.
+    prerendered: Map<PrerenderedKey, Rc<PrerenderedFont>>,
     /// The font files the script has looked for, in the order it looked for
     /// them.
     ///
@@ -415,15 +415,7 @@ impl ResourceResolver {
         storage: &str,
     ) -> Result<(), String> {
         let font = self.load_prerendered(ctx, storage)?;
-        if let Some(index) = self
-            .prerendered
-            .iter()
-            .position(|(mapped, _)| *mapped == key)
-        {
-            self.prerendered[index].1 = font;
-        } else {
-            self.prerendered.push((key, font));
-        }
+        self.prerendered.insert(key, font);
         Ok(())
     }
 
@@ -431,14 +423,13 @@ impl ResourceResolver {
     /// mapping uses it. Loaded fonts are shared by storage, so the storage
     /// entry is dropped only when the last mapping goes.
     pub(crate) fn unmap_prerendered(&mut self, key: &PrerenderedKey) {
-        let Some(index) = self.prerendered.iter().position(|(k, _)| k == key) else {
+        let Some(font) = self.prerendered.remove(key) else {
             return;
         };
-        let (_, font) = self.prerendered.remove(index);
         if self
             .prerendered
-            .iter()
-            .any(|(_, other)| Rc::ptr_eq(other, &font))
+            .values()
+            .any(|other| Rc::ptr_eq(other, &font))
         {
             return;
         }
@@ -448,10 +439,7 @@ impl ResourceResolver {
 
     /// The pre-rendered font mapped to `key`, if any.
     pub(crate) fn prerendered_for(&self, key: &PrerenderedKey) -> Option<Rc<PrerenderedFont>> {
-        self.prerendered
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, font)| Rc::clone(font))
+        self.prerendered.get(key).map(Rc::clone)
     }
 
     /// Loads (or reuses) the pre-rendered font for `storage`, shared by
@@ -1629,10 +1617,10 @@ mod prerendered_tests {
             height: 16,
             ..first.clone()
         };
-        resolver.prerendered.push((first.clone(), Rc::clone(&font)));
+        resolver.prerendered.insert(first.clone(), Rc::clone(&font));
         resolver
             .prerendered
-            .push((second.clone(), Rc::clone(&font)));
+            .insert(second.clone(), Rc::clone(&font));
 
         // One of two mappings going away keeps the shared storage resident.
         resolver.unmap_prerendered(&first);
