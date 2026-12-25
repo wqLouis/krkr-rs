@@ -61,13 +61,17 @@ fn a_member_added_after_registration_is_published_and_callable() {
     let globals = global_members();
     answer(&engine, &globals, "0");
 
-    // reference/krkr2/cpp/plugins/saveStruct.cpp:311-313 — a plugin adds
-    // members to an existing builtin class at link time.
+    // reference/krkr2/cpp/plugins/saveStruct.cpp:310-313 — `ArrayAdd` attaches
+    // its members to the existing `Array` class without `TJS_STATICMEMBER`.
+    // reference/krkr2/cpp/core/plugin/ncbind.hpp:2031-2032 — a non-static member
+    // is written on the class object.
+    // reference/krkr2/cpp/core/tjs2/tjsNative.cpp:346-362 — instance creation
+    // copies every non-static class member onto the instance.
     registry::add_member(
         &globals,
         "Array",
         "addedByPlugin",
-        native_seam::static_member(|_class, _arguments, _objthis| Ok(Variant::Integer(7))),
+        native_seam::hidden_member(|_class, _arguments, _objthis| Ok(Variant::Integer(7))),
     )
     .expect("add the member to the registered class");
 
@@ -77,7 +81,7 @@ fn a_member_added_after_registration_is_published_and_callable() {
             .any(|name| name == "addedByPlugin")
     );
     assert_eq!(
-        answer(&engine, &globals, "return (new Array()).addedByPlugin();"),
+        answer(&engine, &globals, "(new Array()).addedByPlugin()"),
         "7"
     );
 }

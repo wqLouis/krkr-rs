@@ -152,21 +152,74 @@ impl Machine {
         let objthis = receiver.map(|handle| &**handle);
         match object.prop_get_with(site, name, flags, objthis) {
             Ok(value) => {
-                if !flags.contains(MemberFlags::IGNORE_PROPERTY)
-                    && let Variant::Object(closure) = &value
-                    && let Some(property) = closure
-                        .object()
-                        .and_then(|held| property_context(held.as_ref()))
-                {
-                    let reached = closure.objthis().cloned().or_else(|| receiver.cloned());
-                    return self.property_read(property, reached.as_ref());
+                if flags.contains(MemberFlags::IGNORE_PROPERTY) {
+                    return Ok(Answer {
+                        value,
+                        objthis: None,
+                    });
                 }
-                Ok(Answer {
-                    value,
-                    objthis: None,
-                })
+                self.value_answer(value, receiver)
             }
             Err(error) => self.member_get_miss(object, name, flags, receiver, site, error),
+        }
+    }
+
+    /// Reads the value a member store answered, serving a property object when
+    /// the store left one as the member value.
+    ///
+    /// A script property member is stored as its property object, and the store
+    /// answers that object rather than running the getter. A native property
+    /// object's default member answers its getter, and the getter's own result
+    /// is the value: only the object the store or native property answered is
+    /// served, never a property object the getter deliberately returned.
+    fn value_answer(
+        &self,
+        mut value: Variant,
+        receiver: Option<&Rc<dyn Dispatch>>,
+    ) -> Result<Answer, MemberFault> {
+        let mut reached = receiver.cloned();
+        let mut last_id = None;
+        loop {
+            let (held, own_receiver) = match &value {
+                Variant::Object(closure) => match closure.object() {
+                    Some(held) => (Rc::clone(held), closure.objthis().cloned()),
+                    None => {
+                        return Ok(Answer {
+                            value,
+                            objthis: None,
+                        });
+                    }
+                },
+                _ => {
+                    return Ok(Answer {
+                        value,
+                        objthis: None,
+                    });
+                }
+            };
+            let receiver = own_receiver.or(reached);
+            if let Some(property) = property_context(held.as_ref()) {
+                return self.property_read(property, receiver.as_ref());
+            }
+            if held.is_property_object() {
+                let id = held.object_id();
+                if id.is_some() && id == last_id {
+                    return Ok(Answer {
+                        value,
+                        objthis: None,
+                    });
+                }
+                last_id = id;
+                value = held
+                    .prop_get_default(receiver.as_ref().map(|handle| handle.as_ref()))
+                    .map_err(MemberFault::Surface)?;
+                reached = receiver;
+                continue;
+            }
+            return Ok(Answer {
+                value,
+                objthis: None,
+            });
         }
     }
 
@@ -370,13 +423,16 @@ impl Machine {
             return self.property_read(property, receiver);
         }
         let objthis = receiver.map(|handle| &**handle);
-        object
+        let value = object
             .prop_get_default(objthis)
-            .map(|value| Answer {
-                value,
-                objthis: None,
-            })
-            .map_err(MemberFault::Surface)
+            .map_err(MemberFault::Surface)?;
+        if object.is_property_object() {
+            return self.value_answer(value, receiver);
+        }
+        Ok(Answer {
+            value,
+            objthis: None,
+        })
     }
 
     /// Writes the null member name on `object`: the value's default member; see
@@ -551,7 +607,7 @@ mod tests {
     /// as the only object the script can name.
     fn run(script: &str) -> Result<Variant, Unwind> {
         let block = compile(&TjsString::from(script), false, true).expect("the script compiles");
-        let global: Rc<dyn Dispatch> = Rc::new(GlobalObject::new());
+        let global: Rc<dyn Dispatch> = GlobalObject::new_rc();
         let mut machine = Machine::with_global(global);
         let top = block.top_level().expect("the block has a top level");
         machine.run_context(top.object(), None, &[])

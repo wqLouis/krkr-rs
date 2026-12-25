@@ -1,10 +1,9 @@
 [package]
 name = "tjs"
-description = "C ABI bindings to the C++ TJS2 scripting VM, compiled via build.rs + zig (no cmake)"
+description = "TJS2 scripting runtime: front end, interpreter, object model and native classes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-links = "tjs2"
 
 [dependencies]
 thiserror = "2"

@@ -759,7 +759,7 @@ function fill() {
         use std::rc::Rc;
 
         use crate::Tjs2Engine;
-        use crate::vm::runtime::bridge::{global_members, global_object};
+        use crate::vm::runtime::bridge::{CHandle, global_members};
         use crate::vm::runtime::exec::op;
 
         let engine = Rc::new(Tjs2Engine::new().expect("the engine starts"));
@@ -767,7 +767,8 @@ function fill() {
             .global_object()
             .expect("the engine has a global object");
         let scope = global_members();
-        let global = global_object(&engine, &scope, detached).expect("the global has a handle");
+        let global = CHandle::with_members(Rc::clone(&engine), detached, scope)
+            .expect("the global has a handle");
         let site = MemberSite::default();
         global
             .prop_set(

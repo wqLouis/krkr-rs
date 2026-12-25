@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    # The C++ TJS2 VM — the compatibility anchor and the only legacy crate
-    # the new architecture still links.
+    # The TJS2 scripting runtime: front end, interpreter, object model,
+    # native classes and the VM host.
     "crates/tjs",
     # new architecture (D9/D10)
     "crates/platform/api",

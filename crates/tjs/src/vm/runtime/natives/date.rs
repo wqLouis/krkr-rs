@@ -140,6 +140,24 @@ fn fields_at(seconds: i64) -> Result<Fields, DateError> {
     utc_fields(shifted)
 }
 
+/// The fields of an instant on the local clock and its daylight-saving flag.
+fn fields_and_isdst_at(seconds: i64) -> Result<(Fields, i32), DateError> {
+    let (local, isdst) =
+        local_time::fields_and_isdst_at(seconds).map_err(|_| DateError::InvalidTimestamp)?;
+    Ok((
+        Fields {
+            year: i64::from(local.year),
+            month: i64::from(local.month),
+            day: i64::from(local.day),
+            hour: i64::from(local.hour),
+            minute: i64::from(local.minute),
+            second: i64::from(local.second),
+            weekday: 0,
+        },
+        isdst,
+    ))
+}
+
 /// The instant a local field set names, before the invalid-instant check.
 ///
 /// The platform reports a -1 field result as a refusal, but -1 is also the
@@ -151,6 +169,11 @@ fn fields_at(seconds: i64) -> Result<Fields, DateError> {
 /// [`DateError::InvalidTimestamp`] when the platform cannot read the zone or
 /// the instant does not fit the epoch's 64 bits.
 fn field_seconds(fields: &Fields) -> Result<i64, DateError> {
+    field_seconds_with_isdst(fields, 0)
+}
+
+/// The instant a local field set names with the daylight-saving flag it keeps.
+fn field_seconds_with_isdst(fields: &Fields, isdst: i32) -> Result<i64, DateError> {
     let local = LocalFields {
         year: field32(fields.year),
         month: field32(fields.month),
@@ -159,7 +182,12 @@ fn field_seconds(fields: &Fields) -> Result<i64, DateError> {
         minute: field32(fields.minute),
         second: field32(fields.second),
     };
-    match local_time::standard_epoch(&local) {
+    let answer = if isdst == 0 {
+        local_time::standard_epoch(&local)
+    } else {
+        local_time::epoch_with_isdst(&local, isdst)
+    };
+    match answer {
         Ok(seconds) => Ok(seconds),
         Err(local_time::LocalTimeError::Fields) => Ok(-1),
         Err(
@@ -613,9 +641,9 @@ fn set_field(
     let value = parameters[0]
         .to_integer()
         .map_err(|error| DateMemberError::Convert { error })?;
-    let mut fields = fields_at(date.seconds)?;
+    let (mut fields, isdst) = fields_and_isdst_at(date.seconds)?;
     *select(&mut fields) = value;
-    let seconds = field_seconds(&fields)?;
+    let seconds = field_seconds_with_isdst(&fields, isdst)?;
     date.seconds = seconds;
     if seconds == -1 {
         return Err(DateMemberError::Date(DateError::InvalidTimestamp));
@@ -709,6 +737,18 @@ pub(crate) fn class(zone: Result<i64, ObjectError>) -> Rc<NativeClass> {
             Ok(object_value(instance))
         })),
     );
+    class.set_default_constructor(|class, _arguments| {
+        let zone = class
+            .state::<Result<i64, ObjectError>>()
+            .clone()
+            .map_err(|_| ObjectError::CallNotServed)?;
+        let date = Date {
+            seconds: 0,
+            offset: zone,
+        };
+        let instance: Rc<dyn Dispatch> = NativeInstance::new(class, CLASS_NAME, date);
+        Ok(object_value(instance))
+    });
     class.set_base_constructor(|class, receiver| {
         let zone = class
             .state::<Result<i64, ObjectError>>()

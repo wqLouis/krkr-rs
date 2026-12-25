@@ -62,7 +62,7 @@
 //! through the value the call was made on and calls what it reaches. Every other
 //! value answers through its own surface.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -86,6 +86,135 @@ use super::member::{member_not_found, text_of};
 use super::super_class::MemberFault;
 use super::throw::Unwind;
 use super::{ContextObject, Fault, Machine, Raise, op, throw};
+
+/// One caller frame currently dispatching a call on this thread.
+///
+/// A native member reads its caller's result flag and writes the caller's
+/// argument slots through this entry; the call sites push it around the
+/// callee's dispatch and append the recorded writes when the call returns.
+struct ActiveCall {
+    result_needed: bool,
+    slots: Vec<Option<Slot>>,
+    writes: Vec<(Slot, Variant)>,
+}
+
+thread_local! {
+    static ACTIVE_CALLS: RefCell<Vec<ActiveCall>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_MACHINE: Cell<*const Machine> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Makes one machine current for the duration of a call on this thread.
+pub(super) struct ActiveMachine {
+    previous: *const Machine,
+}
+
+impl ActiveMachine {
+    fn enter(machine: &Machine) -> Self {
+        let previous = ACTIVE_MACHINE.with(|cell| cell.replace(machine as *const Machine));
+        Self { previous }
+    }
+}
+
+/// Makes the machine current for the lifetime of the returned guard.
+pub(super) fn enter_active_machine(machine: &Machine) -> ActiveMachine {
+    ActiveMachine::enter(machine)
+}
+
+impl Drop for ActiveMachine {
+    fn drop(&mut self) {
+        ACTIVE_MACHINE.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Runs `answer` with the machine whose call is dispatching on this thread.
+pub(crate) fn with_active_machine<T>(answer: impl FnOnce(&Machine) -> T) -> Option<T> {
+    let pointer = ACTIVE_MACHINE.with(|cell| cell.get());
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer was taken from a live `&Machine` whose guard stays
+    // on this thread's stack until its call returns, and the cell is restored
+    // when that guard drops.
+    Some(answer(unsafe { &*pointer }))
+}
+
+/// Pushes one caller frame around a call on this thread, and answers the writes
+/// it recorded when the guard drops.
+struct ActiveGuard;
+
+impl ActiveGuard {
+    fn enter(caller: &Caller<'_, '_, '_>) -> Self {
+        let slots: Vec<Option<Slot>> = (0..caller.argv.len())
+            .map(|index| caller.argv.origin(index))
+            .collect();
+        ACTIVE_CALLS.with(|stack| {
+            stack.borrow_mut().push(ActiveCall {
+                result_needed: caller.result_needed,
+                slots,
+                writes: Vec::new(),
+            });
+        });
+        Self
+    }
+
+    fn finish(self, caller: &mut Caller<'_, '_, '_>) {
+        let recorded = ACTIVE_CALLS.with(|stack| stack.borrow_mut().pop());
+        if let Some(active) = recorded {
+            caller.writes.extend(active.writes);
+        }
+    }
+}
+
+/// Runs one call with its caller frame visible to native members.
+fn with_caller<R>(
+    machine: &Machine,
+    caller: &mut Caller<'_, '_, '_>,
+    call: impl FnOnce(&mut Caller<'_, '_, '_>) -> R,
+) -> R {
+    let machine_guard = ActiveMachine::enter(machine);
+    let guard = ActiveGuard::enter(caller);
+    let answer = call(caller);
+    guard.finish(caller);
+    drop(machine_guard);
+    answer
+}
+
+/// The result flag of the call currently dispatching on this thread.
+pub(crate) fn active_result_needed() -> Option<bool> {
+    ACTIVE_CALLS.with(|stack| stack.borrow().last().map(|active| active.result_needed))
+}
+
+/// Makes a call's result flag visible while a cached direct call runs.
+fn with_result_needed<R>(result_needed: bool, run: impl FnOnce() -> R) -> R {
+    ACTIVE_CALLS.with(|stack| {
+        stack.borrow_mut().push(ActiveCall {
+            result_needed,
+            slots: Vec::new(),
+            writes: Vec::new(),
+        });
+    });
+    let answer = run();
+    ACTIVE_CALLS.with(|stack| {
+        stack.borrow_mut().pop();
+    });
+    answer
+}
+
+/// Writes a value into the active caller's argument slot at index.
+pub(crate) fn active_set_arg(index: usize, value: &Variant) -> Result<(), ObjectError> {
+    ACTIVE_CALLS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        let active = stack.last_mut().ok_or(ObjectError::ArgumentOutOfRange)?;
+        let slot = active
+            .slots
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or(ObjectError::ArgumentOutOfRange)?;
+        active.writes.push((slot, value.clone()));
+        Ok(())
+    })
+}
 
 /// The member an array answers its length with.
 const ARRAY_COUNT: &str = "count";
@@ -319,13 +448,21 @@ pub(super) fn execute_at(
                                     .objthis()
                                     .or_else(|| frame.receiver_ref())
                                     .map(|handle| &**handle);
-                                let answer = gather_with(machine, listed, |arguments| {
-                                    func(&class, arguments, objthis).map_err(|error| {
-                                        let named = match code.value(name_idx) {
-                                            Variant::String(text) => text,
-                                            _ => machine.empty_name(),
-                                        };
-                                        named_call_fault(owner_obj.as_ref(), named, objthis, error)
+                                let result_needed = call.result != Slot::DISCARD;
+                                let answer = with_result_needed(result_needed, || {
+                                    gather_with(machine, listed, |arguments| {
+                                        func(&class, arguments, objthis).map_err(|error| {
+                                            let named = match code.value(name_idx) {
+                                                Variant::String(text) => text,
+                                                _ => machine.empty_name(),
+                                            };
+                                            named_call_fault(
+                                                owner_obj.as_ref(),
+                                                named,
+                                                objthis,
+                                                error,
+                                            )
+                                        })
                                     })
                                 })?;
                                 store_answer(frame, call.result, answer);
@@ -379,9 +516,12 @@ pub(super) fn execute_at(
                                 .objthis()
                                 .or_else(|| frame.receiver_ref())
                                 .map(|handle| &**handle);
-                            let answer = gather_with(machine, listed, |arguments| {
-                                func(&class, arguments, objthis).map_err(|error| {
-                                    named_call_fault(owner_obj.as_ref(), named, objthis, error)
+                            let result_needed = call.result != Slot::DISCARD;
+                            let answer = with_result_needed(result_needed, || {
+                                gather_with(machine, listed, |arguments| {
+                                    func(&class, arguments, objthis).map_err(|error| {
+                                        named_call_fault(owner_obj.as_ref(), named, objthis, error)
+                                    })
                                 })
                             })?;
                             store_answer(frame, call.result, answer);
@@ -520,19 +660,22 @@ fn dispatch(
         argv,
         result_needed: call.result != Slot::DISCARD,
         receiver,
+        global: machine.global.as_ref(),
         writes,
     };
     match diverted {
         Some(answer) => Ok(answer),
-        None => call_value(
-            machine,
-            value,
-            named,
-            argv,
-            receiver,
-            call.construct,
-            &mut caller,
-        ),
+        None => with_caller(machine, &mut caller, |caller| {
+            call_value(
+                machine,
+                value,
+                named,
+                argv,
+                receiver,
+                call.construct,
+                caller,
+            )
+        }),
     }
 }
 
@@ -549,7 +692,7 @@ fn call_member_value(
     argv: Argv<'_>,
     receiver: Option<&Rc<dyn Dispatch>>,
     construct: bool,
-    caller: &mut Caller<'_, '_>,
+    caller: &mut Caller<'_, '_, '_>,
 ) -> Result<Variant, Unwind> {
     let none = machine.empty_name();
     if !construct && let Variant::Object(closure) = member {
@@ -582,7 +725,7 @@ fn call_member_value(
 /// instruction itself is changing, and not one the member is handed. So the
 /// writes are gathered here and laid down when the call returns; a member cannot
 /// read back its own write, which is what makes the two orderings the same.
-struct Caller<'a, 'w> {
+struct Caller<'a, 'w, 'g> {
     /// The arguments the call handed over, which is also where each one's
     /// register is.
     argv: Argv<'a>,
@@ -590,17 +733,23 @@ struct Caller<'a, 'w> {
     result_needed: bool,
     /// The receiver the call handed over, when it handed one.
     receiver: Option<&'a Rc<dyn Dispatch>>,
+    /// The global object of the machine that made the call.
+    global: Option<&'g Rc<dyn Dispatch>>,
     /// The writes the callee made, in the order it made them.
     writes: &'w mut Vec<(Slot, Variant)>,
 }
 
-impl CallerFrame for Caller<'_, '_> {
+impl CallerFrame for Caller<'_, '_, '_> {
     fn result_needed(&self) -> bool {
         self.result_needed
     }
 
     fn receiver(&self) -> Option<&Rc<dyn Dispatch>> {
         self.receiver
+    }
+
+    fn global(&self) -> Option<&Rc<dyn Dispatch>> {
+        self.global
     }
 
     fn set_arg(&mut self, index: usize, value: &Variant) -> Result<(), ObjectError> {
@@ -622,7 +771,7 @@ fn call_value<'a>(
     argv: Argv<'_>,
     receiver: Option<&'a Rc<dyn Dispatch>>,
     construct: bool,
-    caller: &mut Caller<'_, '_>,
+    caller: &mut Caller<'_, '_, '_>,
 ) -> Result<Variant, Unwind> {
     let callee = as_callee(value)?;
     // the receiver the callee is handed: the value's own, else the one the call
@@ -743,6 +892,74 @@ fn call_value<'a>(
     })
 }
 
+/// Runs the object's `finalize` member when it has a callable one.
+///
+/// An absent or non-callable finalizer is ignored, as the base object's
+/// `FuncCall` does; a raise the finalizer makes travels to the caller.
+pub(crate) fn call_finalizer(machine: &Machine, receiver: &Rc<dyn Dispatch>) -> Result<(), Unwind> {
+    let name = TjsString::from("finalize");
+    let member = match receiver.func_member(&name, Some(&**receiver)) {
+        Some(Ok(member)) => member,
+        _ => return Ok(()),
+    };
+    let Variant::Object(closure) = &member else {
+        return Ok(());
+    };
+    if closure.is_null() {
+        return Ok(());
+    }
+    let argv = Argv::values(&[]);
+    let mut writes = Vec::new();
+    let mut caller = Caller {
+        argv,
+        result_needed: false,
+        receiver: Some(receiver),
+        global: machine.global.as_ref(),
+        writes: &mut writes,
+    };
+    with_caller(machine, &mut caller, |caller| {
+        call_value(
+            machine,
+            &member,
+            &TjsString::new(),
+            argv,
+            Some(receiver),
+            false,
+            caller,
+        )
+    })?;
+    Ok(())
+}
+
+/// Invalidates `receiver`, running its finalizer first unless it is already
+/// invalidating. A nested invalidation of the same object reports success and
+/// leaves the object's state to the outer call.
+pub(crate) fn invalidate_object(
+    machine: &Machine,
+    receiver: &Rc<dyn Dispatch>,
+) -> Result<bool, Unwind> {
+    if !receiver.is_valid() {
+        return Ok(receiver.invalidate());
+    }
+    if !receiver.calls_finalizer() {
+        return Ok(receiver.invalidate());
+    }
+    if !receiver.begin_invalidation() {
+        return Ok(true);
+    }
+    struct InvalidationGuard<'a>(&'a dyn Dispatch);
+    impl Drop for InvalidationGuard<'_> {
+        fn drop(&mut self) {
+            self.0.finish_invalidation();
+        }
+    }
+    let guard = InvalidationGuard(receiver.as_ref());
+    call_finalizer(machine, receiver)?;
+    let answer = receiver.invalidate();
+    drop(guard);
+    Ok(answer)
+}
+
 /// Calls a named member of `value` with `arguments`.
 ///
 /// This is the call a member instruction makes when its callee and arguments
@@ -762,10 +979,86 @@ pub(crate) fn call_named(
         argv,
         result_needed,
         receiver,
+        global: machine.global.as_ref(),
         writes: &mut writes,
     };
-    call_value(machine, value, name, argv, receiver, false, &mut caller)
-        .map_err(|unwind| super::throw::boundary_message(&unwind))
+    with_caller(machine, &mut caller, |caller| {
+        call_value(machine, value, name, argv, receiver, false, caller)
+    })
+    .map_err(|unwind| super::throw::boundary_message(&unwind))
+}
+
+/// Calls a named member of `value`, reporting a script failure as the object
+/// error a native member returns to its caller.
+pub(crate) fn call_named_error(
+    machine: &Machine,
+    value: &Variant,
+    name: &TjsString,
+    arguments: &[Variant],
+    receiver: Option<&Rc<dyn Dispatch>>,
+    result_needed: bool,
+) -> Result<Variant, ObjectError> {
+    let argv = Argv::values(arguments);
+    let mut writes = Vec::new();
+    let mut caller = Caller {
+        argv,
+        result_needed,
+        receiver,
+        global: machine.global.as_ref(),
+        writes: &mut writes,
+    };
+    with_caller(machine, &mut caller, |caller| {
+        call_value(machine, value, name, argv, receiver, false, caller)
+    })
+    .map_err(|unwind| ObjectError::Engine(TjsString::from(super::throw::boundary_message(&unwind))))
+}
+
+/// Calls the missing handler of an object with the arguments a member
+/// lookup passes: the operation flag, the member name and the property
+/// wrapper. None means the object has no callable missing member; an error
+/// from running the handler travels as the call's failure.
+pub(crate) fn call_missing_handler(
+    machine: &Machine,
+    object: &Rc<dyn Dispatch>,
+    arguments: &[Variant],
+) -> Result<Option<Variant>, ObjectError> {
+    let missing = TjsString::from("missing");
+    let member = match object.func_member(&missing, Some(object.as_ref())) {
+        Some(Ok(member)) => member,
+        Some(Err(_)) | None => return Ok(None),
+    };
+    let Variant::Object(closure) = &member else {
+        return Ok(None);
+    };
+    if closure.is_null() {
+        return Ok(None);
+    }
+    let argv = Argv::values(arguments);
+    let mut writes = Vec::new();
+    let mut caller = Caller {
+        argv,
+        result_needed: true,
+        receiver: Some(object),
+        global: machine.global.as_ref(),
+        writes: &mut writes,
+    };
+    let answer = with_caller(machine, &mut caller, |caller| {
+        call_member_value(
+            machine,
+            &member,
+            &missing,
+            argv,
+            Some(object),
+            false,
+            caller,
+        )
+    });
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(unwind) => Err(ObjectError::Engine(TjsString::from(
+            super::throw::boundary_message(&unwind),
+        ))),
+    }
 }
 
 /// The answer a `sort` whose order is a comparator gives, when the call is
@@ -814,17 +1107,20 @@ fn call_scripted(
         argv: Argv::values(arguments),
         result_needed: true,
         receiver: None,
+        global: machine.global.as_ref(),
         writes: &mut writes,
     };
-    call_value(
-        machine,
-        value,
-        none,
-        Argv::values(arguments),
-        None,
-        false,
-        &mut caller,
-    )
+    with_caller(machine, &mut caller, |caller| {
+        call_value(
+            machine,
+            value,
+            none,
+            Argv::values(arguments),
+            None,
+            false,
+            caller,
+        )
+    })
 }
 
 /// The answer a value whose call is code gives.
@@ -840,7 +1136,7 @@ fn script_call<'a>(
     named: &TjsString,
     argv: Argv<'_>,
     receiver: Option<&'a Rc<dyn Dispatch>>,
-    caller: &mut Caller<'_, '_>,
+    caller: &mut Caller<'_, '_, '_>,
 ) -> Result<Variant, Unwind> {
     // a property's context is not callable: the engine answers the invalid type
     if context.kind() == ContextType::Property {
@@ -861,6 +1157,12 @@ fn script_call<'a>(
         .member_get(holder.as_ref(), named, MemberFlags::NONE, receiver, None)
         .map_err(|fault| member_lookup_fault(fault, named))?;
     let receiver = member.objthis.as_ref().or(receiver);
+    let Variant::Object(closure) = &member.value else {
+        return Err(not_callable());
+    };
+    if closure.is_null() {
+        return Err(not_callable());
+    }
     // the member is called with no name of its own, which is what the engine's
     // base object does once the lookup has answered
     let none = machine.empty_name();
@@ -916,17 +1218,20 @@ fn delegated_call(
         argv: Argv::values(arguments),
         result_needed: true,
         receiver: None,
+        global: machine.global.as_ref(),
         writes: &mut writes,
     };
-    match call_value(
-        machine,
-        value,
-        name,
-        Argv::values(arguments),
-        None,
-        false,
-        &mut caller,
-    ) {
+    match with_caller(machine, &mut caller, |caller| {
+        call_value(
+            machine,
+            value,
+            name,
+            Argv::values(arguments),
+            None,
+            false,
+            caller,
+        )
+    }) {
         Ok(answer) => Ok(answer),
         Err(fault) if member_refused(&fault) => fallback(),
         Err(fault) => Err(fault),
@@ -1216,7 +1521,7 @@ fn callable_member(
     named: &TjsString,
     receiver: Option<&Rc<dyn Dispatch>>,
     arguments: &[Variant],
-    caller: &mut Caller<'_, '_>,
+    caller: &mut Caller<'_, '_, '_>,
 ) -> Option<Result<Variant, Unwind>> {
     if let Ok(value) = holder.prop_get(
         named,

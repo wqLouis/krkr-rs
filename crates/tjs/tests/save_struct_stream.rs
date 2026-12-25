@@ -25,36 +25,23 @@
 //! without `c` and without `z` therefore writes plain UTF-16LE text, which
 //! is the form a game save takes.
 
-use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::PathBuf;
-use std::ptr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use tjs::{Tjs2Engine, TjsValue};
+use tjs::Tjs2Engine;
+use tjs::TjsValue;
+use tjs::vm::runtime::stream::{FileStreams, StreamHost};
+use tjs::vm::runtime::string::TjsString;
 
 /// The C++ TJS2 VM keeps process-global state; serialize the tests.
 static VM_LOCK: Mutex<()> = Mutex::new(());
 
 fn vm_lock() -> MutexGuard<'static, ()> {
+    static HOST: OnceLock<()> = OnceLock::new();
+    HOST.get_or_init(|| {
+        tjs::vm::runtime::stream::install(Arc::new(FileStreams::local("")));
+    });
     VM_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
-// The reader helper is implemented in cpp/streams.cpp — the same decoder the
-// VM's `loadStruct` uses.
-unsafe extern "C" {
-    fn tjs2_read_text_stream_all(
-        path_utf8: *const c_char,
-        mode_utf8: *const c_char,
-        out_utf8: *mut *mut c_char,
-    ) -> c_int;
-    /// Read only the first `size` units (0 = all of them).
-    fn tjs2_read_text_stream_n(
-        path_utf8: *const c_char,
-        mode_utf8: *const c_char,
-        size: u32,
-        out_utf8: *mut *mut c_char,
-    ) -> c_int;
-    fn tjs2_free_string(s: *mut c_char);
 }
 
 fn temp_path(name: &str) -> PathBuf {
@@ -68,41 +55,30 @@ fn temp_path(name: &str) -> PathBuf {
     ))
 }
 
+fn decode_stream_units(path: &std::path::Path, mode: &str) -> Vec<u16> {
+    let host = FileStreams::local("");
+    let name = TjsString::from(path.to_string_lossy().into_owned());
+    let mode = TjsString::from(mode);
+    let mut stream = host
+        .open_text_read(&name, &mode)
+        .unwrap_or_else(|error| panic!("text stream open failed for mode {mode:?}: {error}"));
+    let text = stream
+        .read_all()
+        .unwrap_or_else(|error| panic!("text stream read failed for mode {mode:?}: {error}"));
+    text.as_utf16().to_vec()
+}
+
 fn decode_stream(path: &std::path::Path, mode: &str) -> String {
-    let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-    let mode_c = CString::new(mode).unwrap();
-    let mut out: *mut c_char = ptr::null_mut();
-    // SAFETY: both C strings live for the call; the helper writes a malloc'd
-    // NUL-terminated UTF-8 string into `out`.
-    let rc = unsafe { tjs2_read_text_stream_all(path_c.as_ptr(), mode_c.as_ptr(), &mut out) };
-    assert_eq!(rc, 0, "tjs2_read_text_stream_all failed for mode {mode:?}");
-    assert!(!out.is_null(), "the reader returned a null string");
-    // SAFETY: out is a NUL-terminated malloc'd string owned by us.
-    let text = unsafe { CStr::from_ptr(out) }
-        .to_string_lossy()
-        .into_owned();
-    // SAFETY: the helper allocated it with malloc; free it exactly once.
-    unsafe { tjs2_free_string(out) };
-    text
+    let units = decode_stream_units(path, mode);
+    String::from_utf16(&units).unwrap_or_else(|error| panic!("decoded text is not UTF-16: {error}"))
 }
 
 /// Read only the first `size` units of a text stream.
 fn decode_stream_n(path: &std::path::Path, mode: &str, size: u32) -> String {
-    let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-    let mode_c = CString::new(mode).unwrap();
-    let mut out: *mut c_char = ptr::null_mut();
-    // SAFETY: both C strings live for the call; the helper writes a malloc'd
-    // NUL-terminated UTF-8 string into `out`.
-    let rc = unsafe { tjs2_read_text_stream_n(path_c.as_ptr(), mode_c.as_ptr(), size, &mut out) };
-    assert_eq!(rc, 0, "tjs2_read_text_stream_n failed for mode {mode:?}");
-    assert!(!out.is_null(), "the reader returned a null string");
-    // SAFETY: out is a NUL-terminated malloc'd string owned by us.
-    let text = unsafe { CStr::from_ptr(out) }
-        .to_string_lossy()
-        .into_owned();
-    // SAFETY: the helper allocated it with malloc; free it exactly once.
-    unsafe { tjs2_free_string(out) };
-    text
+    let units = decode_stream_units(path, mode);
+    let count = usize::try_from(size).unwrap_or(usize::MAX).min(units.len());
+    String::from_utf16(&units[..count])
+        .unwrap_or_else(|error| panic!("decoded text is not UTF-16: {error}"))
 }
 
 fn read_u64le(bytes: &[u8], at: usize) -> u64 {

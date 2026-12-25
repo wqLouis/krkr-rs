@@ -39,9 +39,8 @@ cargo build
 
 ```
 
-The build needs Rust stable, a C++17 compiler, Zig, bison and the system FFmpeg/ALSA/libc++
-development packages; [`AGENTS.md`](AGENTS.md) §1.2 lists the exact set and the environment
-variables the test suite uses.
+The build needs Rust stable and the system FFmpeg and ALSA development packages;
+[`AGENTS.md`](AGENTS.md) §1.2 lists the environment variables the test suite uses.
 
 **Documentation & License**
 

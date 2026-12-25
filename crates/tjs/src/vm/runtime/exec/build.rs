@@ -360,10 +360,12 @@ impl Block {
             if !positions.is_sorted_by(|left, right| left.code_pos <= right.code_pos) {
                 return Err(BuildError::UnsortedLabels { context: index });
             }
-            objects[index] = Some(Rc::new(
+            let object = Rc::new(
                 ContextObject::new(code, context.kind, name)
                     .with_source_positions(positions.to_vec()),
-            ));
+            );
+            object.set_self(&object);
+            objects[index] = Some(object);
         }
 
         // the members each context contributes to its parent object
@@ -726,7 +728,7 @@ fn constant_of(
             Ok(Variant::Object(Closure::bound(object)))
         }
         Value::ConstDictionary { entries, .. } => {
-            let dictionary = Dictionary::new();
+            let dictionary = Dictionary::new_rc();
             for (key, item) in entries {
                 let key = constant_of(key, built, context)?;
                 let name = key
@@ -735,7 +737,7 @@ fn constant_of(
                 let item = constant_of(item, built, context)?;
                 dictionary.prop_set(&name, MemberFlags::ENSURE, &item, None)?;
             }
-            let object: Rc<dyn Dispatch> = Rc::new(dictionary);
+            let object: Rc<dyn Dispatch> = dictionary;
             Ok(Variant::Object(Closure::bound(object)))
         }
     }

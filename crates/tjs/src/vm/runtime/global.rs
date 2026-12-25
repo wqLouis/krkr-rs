@@ -99,7 +99,7 @@
 
 use std::cell::{Cell, RefCell, RefMut};
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::bridge::CHandle;
 use super::cache::MemberSite;
@@ -190,6 +190,17 @@ pub struct GlobalObject {
     /// It is also the object's engine identity: the script-visible global is
     /// the engine's global, with these members in front of it.
     fallback: Option<Rc<CHandle>>,
+    /// The global member names in the order the global object files them.
+    ///
+    /// The global object starts with a larger bucket array than an ordinary
+    /// object, so this map records insertion and deletion in the same layout
+    /// the object enumeration walks.
+    order: RefCell<MemberMap<()>>,
+    /// The object's own handle, once the code that made the `Rc` sets it.
+    this: RefCell<Option<Weak<GlobalObject>>>,
+    /// Objects with a script finalizer that the global object no longer holds.
+    /// They wait for the GC pass to run their finalizer and release them.
+    graveyard: RefCell<Vec<Variant>>,
 }
 
 /// The names a set holds, in the order the text sorts by.
@@ -224,25 +235,24 @@ impl GlobalObject {
         self.natives.borrow_mut()
     }
 
-    /// Mirrors a registered class onto the engine global for the compiled
-    /// executor. This forwarding is the whole adapter: the engine holds a copy
-    /// of the registry's class object, and no member table is rebuilt here.
-    /// It goes away with the compiled executor.
-    pub(crate) fn publish_class(
-        &self,
-        name: &TjsString,
-        _value: &Variant,
-    ) -> Result<(), ObjectError> {
-        let Some(fallback) = self.fallback.as_ref() else {
-            return Ok(());
-        };
-        self.natives.borrow().publish(&name.to_string(), fallback)
-    }
-
     /// A global with the registry's classes, no declared member and nothing
     /// behind it.
     pub fn new() -> Self {
         Self::over(None)
+    }
+
+    /// A new global with its own handle installed.
+    pub fn new_rc() -> Rc<Self> {
+        let global = Rc::new(Self::new());
+        global.set_self(&global);
+        global
+    }
+
+    /// Gives the global its own handle.
+    pub(crate) fn set_self(&self, this: &Rc<GlobalObject>) {
+        *self.this.borrow_mut() = Some(Rc::downgrade(this));
+        let owner: Rc<dyn Dispatch> = this.clone();
+        self.members.set_owner_handle(&owner);
     }
 
     /// A global whose unheld names are asked of `fallback`.
@@ -262,10 +272,24 @@ impl GlobalObject {
     /// One registry serves every global that must expose the same classes, so
     /// a class object is the same object whichever global a script reads it
     /// through.
+    pub fn with_registry_rc(
+        natives: Rc<RefCell<NativeRegistry>>,
+        fallback: Option<Rc<CHandle>>,
+    ) -> Rc<Self> {
+        let global = Rc::new(Self::with_registry(natives, fallback));
+        global.set_self(&global);
+        global
+    }
+
+    /// A global that publishes the classes of a shared registry.
     pub fn with_registry(
         natives: Rc<RefCell<NativeRegistry>>,
         fallback: Option<Rc<CHandle>>,
     ) -> Self {
+        let mut order = MemberMap::with_hash_bits(7);
+        for name in ["Array", "Dictionary", "Date", "Math", "Exception", "RegExp"] {
+            order.insert(TjsString::from(name), ());
+        }
         Self {
             members: CustomObject::new(Vec::new()),
             natives,
@@ -273,8 +297,27 @@ impl GlobalObject {
             removed_empty: Cell::new(true),
             mirror: RefCell::new(MemberMap::new()),
             pending: RefCell::new(MemberMap::new()),
+            order: RefCell::new(order),
             fallback,
+            this: RefCell::new(None),
+            graveyard: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Files a name that a lookup reached.
+    ///
+    /// A lookup of an existing global member walks its bucket in the global
+    /// table, and a name this object had not filed yet joins the table here.
+    fn note_lookup(&self, name: &TjsString) {
+        let mut order = self.order.borrow_mut();
+        if order.get(name).is_none() {
+            order.insert(name.clone(), ());
+        }
+    }
+
+    /// Removes a name the global object no longer holds.
+    fn note_delete(&self, name: &TjsString) {
+        self.order.borrow_mut().remove(name);
     }
 
     /// Whether the registry publishes the name and the script has not deleted
@@ -399,6 +442,46 @@ impl GlobalObject {
         Some(Variant::Object(closure))
     }
 
+    /// Keeps an old member value whose object has a script finalizer until the
+    /// next GC pass, so its finalizer can run with the object still alive.
+    fn stash_old_value(&self, old: &Option<Variant>) {
+        let Some(old) = old.as_ref() else {
+            return;
+        };
+        let script_finalizer = match old {
+            Variant::Object(closure) => closure.object().is_some_and(|object| {
+                match object.prop_get(
+                    &TjsString::from("finalize"),
+                    MemberFlags::IGNORE_PROPERTY,
+                    Some(object.as_ref()),
+                ) {
+                    Ok(Variant::Object(finalizer)) => {
+                        finalizer.object().and_then(|f| f.context()).is_some()
+                    }
+                    _ => false,
+                }
+            }),
+            _ => false,
+        };
+        if script_finalizer {
+            self.graveyard.borrow_mut().push(old.clone());
+        }
+    }
+
+    /// Runs the script finalizer of each stashed global value and releases it.
+    pub(crate) fn drain_graveyard(&self, machine: &crate::vm::runtime::exec::Machine) {
+        let values: Vec<Variant> = std::mem::take(&mut *self.graveyard.borrow_mut());
+        for value in values {
+            if let Variant::Object(closure) = &value
+                && let Some(object) = closure.object()
+                && object.is_valid()
+            {
+                let _ = crate::vm::runtime::exec::call::call_finalizer(machine, object);
+            }
+            drop(value);
+        }
+    }
+
     fn write(
         &self,
         name: &TjsString,
@@ -408,6 +491,10 @@ impl GlobalObject {
         through: Through,
         site: Option<&MemberSite>,
     ) -> Result<Option<Closure>, ObjectError> {
+        let old = self
+            .members
+            .prop_get(name, MemberFlags::IGNORE_PROPERTY, None)
+            .ok();
         let wrapped = Self::identified(value);
         let value = wrapped.as_ref().unwrap_or(value);
         // A name in the store is the one this write changes. The ensuring flag
@@ -425,6 +512,7 @@ impl GlobalObject {
         }) {
             Ok(Some(held)) => Ok(Some(held)),
             Ok(None) => {
+                self.stash_old_value(&old);
                 if self.fallback.is_some() {
                     self.record_write(name);
                 }
@@ -451,6 +539,7 @@ impl GlobalObject {
                     }) {
                         Ok(Some(held)) => Ok(Some(held)),
                         Ok(None) => {
+                            self.stash_old_value(&old);
                             self.record_write(name);
                             Ok(None)
                         }
@@ -668,6 +757,7 @@ impl GlobalObject {
     fn drop_member(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.mirror.borrow_mut().remove(name);
         self.pending.borrow_mut().remove(name);
+        self.note_delete(name);
         match self.members.delete_member(name, MemberFlags::NONE, None) {
             Ok(()) | Err(ObjectError::MemberNotFound) => Ok(()),
             Err(error) => Err(error),
@@ -682,6 +772,11 @@ impl Default for GlobalObject {
 }
 
 impl Dispatch for GlobalObject {
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        let this = self.this.borrow().as_ref()?.upgrade()?;
+        Some(this as Rc<dyn Dispatch>)
+    }
+
     fn object_id(&self) -> Option<u64> {
         self.members.object_id()
     }
@@ -715,24 +810,29 @@ impl Dispatch for GlobalObject {
         if !flags.contains(MemberFlags::ENSURE) {
             if let Some(value) = self.members.read_own(name, flags, objthis, site)? {
                 if self.fallback.is_none() || !self.engine_copy_moved(name) {
+                    self.note_lookup(name);
                     return Ok(value);
                 }
                 self.flush()?;
                 if let Some(value) = self.reconfirm(name, flags, objthis)? {
+                    self.note_lookup(name);
                     return Ok(value);
                 }
             }
         } else {
             if let Some(value) = self.published(name) {
+                self.note_lookup(name);
                 return Ok(value);
             }
             match self.members.prop_get_with(None, name, flags, objthis) {
                 Ok(value) => {
                     if self.fallback.is_none() || !self.engine_copy_moved(name) {
+                        self.note_lookup(name);
                         return Ok(value);
                     }
                     self.flush()?;
                     if let Some(value) = self.reconfirm(name, flags, objthis)? {
+                        self.note_lookup(name);
                         return Ok(value);
                     }
                 }
@@ -741,11 +841,15 @@ impl Dispatch for GlobalObject {
             }
         }
         if let Some(value) = self.published(name) {
+            self.note_lookup(name);
             return Ok(value);
         }
         if let Some(fallback) = &self.fallback {
             match fallback.prop_get(name, flags, objthis) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.note_lookup(name);
+                    return Ok(value);
+                }
                 Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
                 Err(error) => return Err(error),
             }
@@ -770,8 +874,9 @@ impl Dispatch for GlobalObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         // a write of the member lands on the member, whatever it holds
-        self.write(name, flags, value, objthis, Through::Store, None)
-            .map(|_held| ())
+        self.write(name, flags, value, objthis, Through::Store, None)?;
+        self.note_lookup(name);
+        Ok(())
     }
 
     /// Writes a member, and answers the property object it holds when the write
@@ -783,7 +888,9 @@ impl Dispatch for GlobalObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Option<Closure>, ObjectError> {
-        self.write(name, flags, value, objthis, Through::Held, None)
+        let held = self.write(name, flags, value, objthis, Through::Held, None)?;
+        self.note_lookup(name);
+        Ok(held)
     }
 
     /// Writes through the member the instruction's site found, when it found
@@ -796,7 +903,9 @@ impl Dispatch for GlobalObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Option<Closure>, ObjectError> {
-        self.write(name, flags, value, objthis, Through::Held, site)
+        let held = self.write(name, flags, value, objthis, Through::Held, site)?;
+        self.note_lookup(name);
+        Ok(held)
     }
 
     fn delete_member(
@@ -827,6 +936,7 @@ impl Dispatch for GlobalObject {
             None => false,
         };
         if published || stored || engine {
+            self.note_delete(name);
             return Ok(());
         }
         Err(absent(flags))
@@ -837,38 +947,96 @@ impl Dispatch for GlobalObject {
         flags: MemberFlags,
         callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
     ) -> Result<(), ObjectError> {
-        let mut seen = NameSet::default();
-        let mut stopped = false;
+        if !self.is_valid() {
+            return Err(ObjectError::InvalidObject);
+        }
+        let mut member_entries: Vec<(TjsString, u32, Variant)> = Vec::new();
         self.members
             .enum_members(flags, &mut |name, member_flags, value| {
-                seen.insert(name);
-                let keep = callback(name, member_flags, value);
-                stopped = !keep;
-                keep
+                member_entries.push((name.clone(), member_flags, value.clone()));
+                true
             })?;
-        if stopped {
-            return Ok(());
+        let mut published_entries: Vec<(TjsString, u32, Variant)> = self
+            .published_entries(flags)?
+            .into_iter()
+            .map(|(name, value)| (name, 0, value))
+            .collect();
+        let mut fallback_entries: Vec<(TjsString, u32, Variant)> = Vec::new();
+        if let Some(fallback) = &self.fallback {
+            fallback.enum_members(flags, &mut |name, member_flags, value| {
+                fallback_entries.push((name.clone(), member_flags, value.clone()));
+                true
+            })?;
         }
-        for (name, value) in self.published_entries(flags)? {
+        let ordered_names: Vec<TjsString> = self
+            .order
+            .borrow()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut seen: Vec<TjsString> = Vec::new();
+        for name in ordered_names {
+            if let Some((_, member_flags, value)) =
+                member_entries.iter().find(|(held, _, _)| held == &name)
+            {
+                seen.push(name.clone());
+                if !callback(&name, *member_flags, value) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if self.is_published(&name) {
+                let Some(value) = self.published(&name) else {
+                    continue;
+                };
+                let value = if flags.contains(MemberFlags::ENUM_NO_VALUE) {
+                    Variant::Void
+                } else {
+                    value
+                };
+                seen.push(name.clone());
+                if !callback(&name, 0, &value) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if let Some((_, member_flags, value)) =
+                fallback_entries.iter().find(|(held, _, _)| held == &name)
+            {
+                seen.push(name.clone());
+                if !callback(&name, *member_flags, value) {
+                    return Ok(());
+                }
+            }
+        }
+        for (name, member_flags, value) in member_entries.drain(..) {
             if seen.contains(&name) {
                 continue;
             }
-            if !callback(&name, 0, &value) {
+            self.note_lookup(&name);
+            if !callback(&name, member_flags, &value) {
                 return Ok(());
             }
         }
-        let Some(fallback) = &self.fallback else {
-            return Ok(());
-        };
-        // the engine's names, without the ones this object has already
-        // answered — this object's copies included — and without the class
-        // names a script deleted
-        fallback.enum_members(flags, &mut |name, member_flags, value| {
-            if seen.contains(name) || self.removed.borrow().contains(name) {
-                return true;
+        for (name, member_flags, value) in published_entries.drain(..) {
+            if seen.contains(&name) || self.removed.borrow().contains(&name) {
+                continue;
             }
-            callback(name, member_flags, value)
-        })
+            self.note_lookup(&name);
+            if !callback(&name, member_flags, &value) {
+                return Ok(());
+            }
+        }
+        for (name, member_flags, value) in fallback_entries.drain(..) {
+            if seen.contains(&name) || self.removed.borrow().contains(&name) {
+                continue;
+            }
+            self.note_lookup(&name);
+            if !callback(&name, member_flags, &value) {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     fn is_instance_of(
@@ -889,6 +1057,18 @@ impl Dispatch for GlobalObject {
 
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.members.add_class_name(name)
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.members.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.members.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.members.set_call_missing()
     }
 
     /// The engine's retained id for the global object, when there is one behind

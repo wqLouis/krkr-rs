@@ -44,18 +44,28 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::BitOr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::cache::MemberSite;
 #[cfg(test)]
 use super::cache::tally;
 use super::member::MemberMap;
+use super::message::{self, TJS_ACCESS_DENIED};
 use super::number::Number;
 use super::string::TjsString;
 use super::variant::{Closure, Variant};
 use crate::Tjs2ValueId;
 use crate::vm::codegen::context::ContextType;
 use crate::vm::runtime::exec::ContextObject;
+
+/// A native class's named constructor installed on an instance or a subclass
+/// receiver.
+pub type NamedConstructor = Rc<
+    dyn Fn(
+        &[Variant],
+        &Rc<dyn crate::vm::runtime::natives::seam::NativeObject>,
+    ) -> Result<Variant, ObjectError>,
+>;
 
 /// What a member surface call is asked to do.
 ///
@@ -185,6 +195,13 @@ pub fn invalid_object_context() -> ObjectError {
     ObjectError::Engine(TjsString::from("Invalid object context"))
 }
 
+/// The failure a write to a read-only property reports.
+pub(crate) fn read_only_property() -> ObjectError {
+    let text = message::format(TJS_ACCESS_DENIED, &[])
+        .unwrap_or_else(|| String::from("Invalid operation for Read-only or Write-only property"));
+    ObjectError::Engine(TjsString::from(text))
+}
+
 /// The caller's frame, as a native member call sees it.
 ///
 /// The two entries are the ones a native method uses to talk back to its
@@ -196,6 +213,11 @@ pub trait CallerFrame {
 
     /// The receiver the call handed over, when it handed one.
     fn receiver(&self) -> Option<&Rc<dyn Dispatch>> {
+        None
+    }
+
+    /// The global object the calling machine's frames resolve names through.
+    fn global(&self) -> Option<&Rc<dyn Dispatch>> {
         None
     }
 
@@ -264,7 +286,7 @@ impl Property {
     /// member's value takes it, and the setter's error otherwise.
     fn write(&self, value: &Variant, objthis: Option<&dyn Dispatch>) -> Result<bool, ObjectError> {
         let Some(setter) = &self.setter else {
-            return Ok(false);
+            return Err(read_only_property());
         };
         match setter.call(Some(value), objthis) {
             Ok(_) => Ok(true),
@@ -274,16 +296,97 @@ impl Property {
     }
 }
 
+/// Binds a native member callable read from an object to the receiver that
+/// read it, matching the receiver the engine gives class members when it
+/// copies them onto an instance.
+pub(crate) fn bind_member_receiver(value: Variant, receiver: Option<&dyn Dispatch>) -> Variant {
+    if let Variant::Object(closure) = &value
+        && closure.objthis().is_none()
+        && closure
+            .object()
+            .is_some_and(|object| object.binds_member_receiver())
+        && let Some(handle) = receiver.and_then(Dispatch::owned_handle)
+    {
+        return Variant::Object(closure.rebind(Some(handle)));
+    }
+    value
+}
+
 /// The member flags a member carries, in the bits an enumeration reports them
 /// in: the ones a write sets and a read never touches.
 const CARRIED_FLAGS: u32 = MemberFlags::HIDDEN.bits() | MemberFlags::STATIC.bits();
+
+/// The value a member holds.
+///
+/// A closure whose receiver is the object that holds it keeps that receiver
+/// weakly: the object's own member must not hold it strongly, or the object
+/// can never be released. Reading the member answers a strong receiver while
+/// the object is alive.
+#[derive(Clone)]
+struct StoredValue {
+    /// The member value, with a self receiver stripped when one was stored.
+    value: Variant,
+    /// The holder of a stripped self receiver.
+    weak_receiver: Option<Weak<dyn Dispatch>>,
+}
+
+impl StoredValue {
+    /// A stored value, holding a self-bound closure's receiver weakly.
+    fn new(object_id: u64, value: Variant) -> Self {
+        if let Variant::Object(closure) = &value
+            && let Some(receiver) = closure.objthis()
+            && receiver.object_id() == Some(object_id)
+        {
+            return Self {
+                value: Variant::Object(closure.rebind(None)),
+                weak_receiver: Some(Rc::downgrade(receiver)),
+            };
+        }
+        Self {
+            value,
+            weak_receiver: None,
+        }
+    }
+
+    /// The value a read answers, with the holder bound back as its receiver.
+    fn get(&self, object_id: u64) -> Variant {
+        if let Some(receiver) = self
+            .weak_receiver
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|receiver| receiver.object_id() == Some(object_id))
+            && let Variant::Object(closure) = &self.value
+        {
+            return Variant::Object(closure.rebind(Some(receiver)));
+        }
+        self.value.clone()
+    }
+
+    /// Stores a written value, keeping scalar replacements in place.
+    fn set(&mut self, object_id: u64, value: &Variant) {
+        if self.weak_receiver.is_none() {
+            match (&mut self.value, value) {
+                (Variant::Integer(dst), Variant::Integer(src)) => {
+                    *dst = *src;
+                    return;
+                }
+                (Variant::Real(dst), Variant::Real(src)) => {
+                    *dst = *src;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        *self = Self::new(object_id, value.clone());
+    }
+}
 
 /// One member of a [`CustomObject`].
 #[derive(Clone)]
 struct Member {
     /// The value the member holds, and what it reads as when its property is
     /// not invoked.
-    value: Variant,
+    value: StoredValue,
     /// The property's calls, when the member is a property.
     property: Option<Box<Property>>,
     /// The flags the member surface reports for the member, in the bits it
@@ -295,9 +398,9 @@ struct Member {
 
 impl Member {
     /// A member that holds a value and nothing else.
-    fn value(value: Variant) -> Self {
+    fn value(object_id: u64, value: Variant) -> Self {
         Self {
-            value,
+            value: StoredValue::new(object_id, value),
             property: None,
             flags: MemberFlags::NONE.bits(),
             changed: 0,
@@ -367,6 +470,12 @@ pub trait Dispatch {
             return Err(ObjectError::InvalidObject);
         }
         Err(ObjectError::InvalidType)
+    }
+
+    /// Whether this object is a property object whose default member serves
+    /// its accessors.
+    fn is_property_object(&self) -> bool {
+        false
     }
 
     /// Writes the object's default member; see [`Self::prop_get_default`].
@@ -513,6 +622,21 @@ pub trait Dispatch {
     /// the class question read that one list.
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError>;
 
+    /// Sets the object's type text verbatim; an empty text clears it.
+    fn set_object_type(&self, _text: Option<TjsString>) -> Result<(), ObjectError> {
+        Err(ObjectError::CallNotServed)
+    }
+
+    /// Sets the class name the object's text form names.
+    fn set_class_display(&self, _name: &TjsString) -> Result<(), ObjectError> {
+        Err(ObjectError::CallNotServed)
+    }
+
+    /// Enables the object's `missing` member handler.
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        Err(ObjectError::CallNotServed)
+    }
+
     /// The engine's retained id for the object, when the object stands for
     /// one.
     ///
@@ -640,12 +764,44 @@ pub trait Dispatch {
         Err(ObjectError::CallNotServed)
     }
 
+    /// The object holding deferred deliveries for this receiver, when one is
+    /// installed for the native member call in progress.
+    fn defer_target(&self) -> Option<Rc<dyn Dispatch>> {
+        None
+    }
+
+    /// Installs the object holding deferred deliveries for the native member
+    /// call in progress.
+    fn set_defer_target(&self, _target: Option<Rc<dyn Dispatch>>) {}
+
     /// An owned handle to this object, when the surface has one to share.
     ///
     /// A caller that must keep the object as a receiver past the call asks
     /// here. A borrowed surface with no handle of its own answers nothing.
     fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
         None
+    }
+
+    /// Installs the native class's named constructor on this receiver.
+    fn set_named_constructor(&self, _construct: NamedConstructor) -> Result<(), ObjectError> {
+        Ok(())
+    }
+
+    /// The native class's named constructor installed on this receiver.
+    fn named_constructor(&self) -> Option<NamedConstructor> {
+        None
+    }
+
+    /// Whether this object is a native dictionary instance.
+    fn is_native_dictionary(&self) -> bool {
+        false
+    }
+
+    /// Whether a callable value read from an object member is bound to the
+    /// object it is read from, as the engine does for a native class member
+    /// copied onto its instance.
+    fn binds_member_receiver(&self) -> bool {
+        false
     }
 
     /// Attaches a native base instance so it outlives `initialize_base` for as
@@ -689,6 +845,24 @@ pub trait Dispatch {
     /// Answers whether the call changed anything: an object that was already
     /// invalid stays as it is.
     fn invalidate(&self) -> bool;
+
+    /// Whether invalidation runs a `finalize` member before the members are
+    /// dropped.
+    ///
+    /// The default is `false`: a context, a native class, a native class
+    /// object, an array and a dictionary do not run a finalizer.
+    fn calls_finalizer(&self) -> bool {
+        false
+    }
+
+    /// Marks the object as running its finalizer when it is not already in
+    /// one. Answers whether this call took the mark.
+    fn begin_invalidation(&self) -> bool {
+        true
+    }
+
+    /// Releases the mark begin_invalidation took.
+    fn finish_invalidation(&self) {}
 
     /// The member a named call reaches, when the object answers a named call
     /// by looking the name up in its members.
@@ -830,6 +1004,15 @@ pub trait Dispatch {
     ) -> Result<(), ObjectError> {
         let name = TjsString::from(&Number::Integer(index));
         self.prop_set(&name, flags, value, objthis)
+    }
+
+    /// The items a dense sequence owns, independent of its validity and count
+    /// member.
+    ///
+    /// `None` means the object does not own a dense sequence; the caller reads
+    /// its index space through [`Self::prop_get_by_num`].
+    fn dense_items(&self) -> Option<Vec<Variant>> {
+        None
     }
 }
 
@@ -980,6 +1163,22 @@ impl Dispatch for Identified {
         self.inner.add_class_name(name)
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        self.inner.text_type()
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.inner.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.inner.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.inner.set_call_missing()
+    }
+
     fn engine_id(&self) -> Option<Tjs2ValueId> {
         self.inner.engine_id()
     }
@@ -1030,6 +1229,18 @@ impl Dispatch for Identified {
 
     fn invalidate(&self) -> bool {
         self.inner.invalidate()
+    }
+
+    fn calls_finalizer(&self) -> bool {
+        self.inner.calls_finalizer()
+    }
+
+    fn begin_invalidation(&self) -> bool {
+        self.inner.begin_invalidation()
+    }
+
+    fn finish_invalidation(&self) {
+        self.inner.finish_invalidation();
     }
 
     fn func_member(
@@ -1111,6 +1322,120 @@ impl Dispatch for Identified {
     ) -> Result<(), ObjectError> {
         self.inner.prop_set_by_num(index, flags, value, objthis)
     }
+
+    fn dense_items(&self) -> Option<Vec<Variant>> {
+        self.inner.dense_items()
+    }
+}
+
+/// The property wrapper a missing handler receives.
+///
+/// Its default member reads and writes the value the handler passes back or
+/// takes, and every named member is absent, matching the engine's simple
+/// get/set property object.
+struct MissingProperty {
+    value: RefCell<Variant>,
+    id: u64,
+}
+
+impl MissingProperty {
+    fn new(value: Variant) -> Self {
+        Self {
+            value: RefCell::new(value),
+            id: next_object_id(),
+        }
+    }
+}
+
+impl Dispatch for MissingProperty {
+    fn object_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
+    fn prop_get_default(&self, _objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        Ok(self.value.borrow().clone())
+    }
+
+    fn prop_set_default(
+        &self,
+        value: &Variant,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        *self.value.borrow_mut() = value.clone();
+        Ok(())
+    }
+
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        _flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        if name.is_empty() {
+            self.prop_get_default(objthis)
+        } else {
+            Err(ObjectError::MemberNotFound)
+        }
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        _flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        if name.is_empty() {
+            self.prop_set_default(value, objthis)
+        } else {
+            Err(ObjectError::MemberNotFound)
+        }
+    }
+
+    fn delete_member(
+        &self,
+        _name: &TjsString,
+        _flags: MemberFlags,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        Err(ObjectError::MemberNotFound)
+    }
+
+    fn enum_members(
+        &self,
+        _flags: MemberFlags,
+        _callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        Ok(())
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        Ok(class.eq_str("Object"))
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        Vec::new()
+    }
+
+    fn add_class_name(&self, _name: &TjsString) -> Result<(), ObjectError> {
+        Err(ObjectError::CallNotServed)
+    }
+
+    fn is_valid(&self) -> bool {
+        true
+    }
+
+    fn invalidate(&self) -> bool {
+        false
+    }
+
+    fn is_property_object(&self) -> bool {
+        true
+    }
 }
 
 /// The object a script dictionary and a plain script object both are.
@@ -1125,6 +1450,15 @@ pub struct CustomObject {
     members: RefCell<MemberMap<Member>>,
     /// The class names the object answers to, `"Object"` aside.
     class_names: RefCell<Vec<TjsString>>,
+    /// A type text set verbatim, when one was set.
+    type_text: RefCell<Option<TjsString>>,
+    /// The class name the text form names, when it differs from the first
+    /// registered class name.
+    display_class: RefCell<Option<TjsString>>,
+    /// Whether an absent member reaches the object's `missing` member.
+    call_missing: Cell<bool>,
+    /// Whether the missing handler is already running on this object.
+    processing_missing: Cell<bool>,
     /// The engine object this one falls through to for a name it does not
     /// hold.
     fallback: RefCell<Option<Rc<dyn Dispatch>>>,
@@ -1132,6 +1466,8 @@ pub struct CustomObject {
     has_fallback: Cell<bool>,
     /// Whether the object has been invalidated.
     invalid: Cell<bool>,
+    /// Whether the object is currently running its finalizer.
+    invalidating: Cell<bool>,
     /// The id a member site remembers this object by, and a bridge names it by.
     id: u64,
     /// The generation of the member changes the bridge mirrors.
@@ -1141,8 +1477,16 @@ pub struct CustomObject {
     /// A caller that only borrowed the object can name it by this; it is the
     /// same `Rc` that made the object, never a second one.
     this: RefCell<Option<std::rc::Weak<CustomObject>>>,
+    /// The handle of the enclosing wrapper object, when this store is embedded
+    /// in one.
+    owner: RefCell<Option<Box<dyn Fn() -> Option<Rc<dyn Dispatch>>>>>,
     /// Native base instances attached during subclass initialization.
     bases: RefCell<Vec<Rc<dyn Dispatch>>>,
+    /// The object that queues deferred deliveries during a native member call
+    /// on this receiver.
+    defer_target: RefCell<Option<Rc<dyn Dispatch>>>,
+    /// The native class's named constructor installed on this receiver.
+    named_constructor: RefCell<Option<NamedConstructor>>,
 }
 
 // The counter the next id comes from. An id is not a value any script sees: it
@@ -1232,12 +1576,20 @@ impl CustomObject {
         Self {
             members: RefCell::new(MemberMap::new()),
             class_names: RefCell::new(class_names.into_iter().collect()),
+            type_text: RefCell::new(None),
+            display_class: RefCell::new(None),
+            call_missing: Cell::new(false),
+            processing_missing: Cell::new(false),
             fallback: RefCell::new(None),
             has_fallback: Cell::new(false),
             invalid: Cell::new(false),
+            invalidating: Cell::new(false),
             id: next_object_id(),
             this: RefCell::new(None),
+            owner: RefCell::new(None),
             bases: RefCell::new(Vec::new()),
+            defer_target: RefCell::new(None),
+            named_constructor: RefCell::new(None),
             mirror_generation: Cell::new(0),
         }
     }
@@ -1271,7 +1623,7 @@ impl CustomObject {
     ) -> Result<(), ObjectError> {
         self.check_valid()?;
         let member = Member {
-            value,
+            value: StoredValue::new(self.id, value),
             property: Some(Box::new(Property::new(getter, setter))),
             flags: MemberFlags::NONE.bits(),
             changed: 0,
@@ -1300,6 +1652,94 @@ impl CustomObject {
             return Err(ObjectError::InvalidObject);
         }
         Ok(())
+    }
+
+    /// Runs the object's missing handler for one member access.
+    ///
+    /// Answers the property wrapper's value when the handler reports the
+    /// member handled, and None when the member stays absent. The flag keeps
+    /// a handler that reaches an absent member of its own object from
+    /// recursing into itself.
+    fn call_missing_handler(
+        &self,
+        set: bool,
+        name: &TjsString,
+        value: Variant,
+    ) -> Result<Option<Variant>, ObjectError> {
+        if !self.call_missing.get() || self.processing_missing.get() {
+            return Ok(None);
+        }
+        let Some(handle) = self.owned_handle() else {
+            return Ok(None);
+        };
+        struct Processing<'a>(&'a Cell<bool>);
+        impl Drop for Processing<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.processing_missing.set(true);
+        let _processing = Processing(&self.processing_missing);
+        let property = Rc::new(MissingProperty::new(value));
+        let property_dispatch: Rc<dyn Dispatch> = Rc::clone(&property) as Rc<dyn Dispatch>;
+        let arguments = [
+            Variant::Integer(i64::from(set)),
+            Variant::String(name.clone()),
+            Variant::Object(Closure::bound(property_dispatch)),
+        ];
+        let outcome = crate::vm::runtime::exec::call::with_active_machine(|machine| {
+            crate::vm::runtime::exec::call::call_missing_handler(machine, &handle, &arguments)
+        });
+        let Some(outcome) = outcome else {
+            return Ok(None);
+        };
+        let Some(returned) = outcome? else {
+            return Ok(None);
+        };
+        let handled = returned
+            .to_integer()
+            .map_err(|error| ObjectError::Engine(TjsString::from(error.to_string())))?
+            != 0;
+        if !handled {
+            return Ok(None);
+        }
+        Ok(Some(property.value.borrow().clone()))
+    }
+
+    /// The value an absent member read answers through the missing handler.
+    fn missing_get(&self, name: &TjsString) -> Result<Option<Variant>, ObjectError> {
+        self.call_missing_handler(false, name, Variant::Void)
+    }
+
+    /// Whether the missing handler handled an absent member write.
+    fn missing_set(&self, name: &TjsString, value: &Variant) -> Result<bool, ObjectError> {
+        Ok(self
+            .call_missing_handler(true, name, value.clone())?
+            .is_some())
+    }
+
+    /// Applies the default-member read after a missing handler answers.
+    fn missing_value_read(
+        value: Variant,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        if !flags.contains(MemberFlags::IGNORE_PROPERTY)
+            && let Variant::Object(closure) = &value
+            && let Some(object) = closure.object()
+        {
+            let receiver = closure.objthis().map(|handle| handle.as_ref()).or(objthis);
+            match object.prop_get_default(receiver) {
+                Ok(value) => return Ok(value),
+                Err(
+                    ObjectError::NotImplemented
+                    | ObjectError::InvalidType
+                    | ObjectError::InvalidObject,
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(value)
     }
 
     /// Reads `name`, and remembers where the read found the member in `site`
@@ -1349,16 +1789,21 @@ impl CustomObject {
             }
         };
         // Fast path for plain value members: clone the value and return without
-        // cloning or dropping an `Option<Property>`.
+        // cloning or dropping an Option<Property>.
         if let Some(property) = &member.property
             && !flags.contains(MemberFlags::IGNORE_PROPERTY)
         {
             let property = property.clone();
-            let value = member.value.clone();
+            let value = member.value.get(self.id);
             drop(members);
-            return property.read(value, objthis).map(Some);
+            return property
+                .read(value, objthis)
+                .map(|value| Some(bind_member_receiver(value, objthis)));
         }
-        Ok(Some(member.value.clone()))
+        Ok(Some(bind_member_receiver(
+            member.value.get(self.id),
+            objthis,
+        )))
     }
 
     #[inline(always)]
@@ -1399,11 +1844,18 @@ impl CustomObject {
     ) -> Result<Variant, ObjectError> {
         let fallback = self.fallback.borrow().clone();
         if let Some(fallback) = fallback {
-            return fallback.prop_get(name, flags, objthis);
+            match fallback.prop_get(name, flags, objthis) {
+                Ok(value) => return Ok(value),
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(value) = self.missing_get(name)? {
+            return Self::missing_value_read(value, flags, objthis);
         }
         Self::may_create(flags)?;
         let mut members = self.members.borrow_mut();
-        members.insert(name.clone(), Member::value(Variant::Void));
+        members.insert(name.clone(), Member::value(self.id, Variant::Void));
         if let Some(member) = members.get_mut(name) {
             self.record_change(member);
         }
@@ -1452,9 +1904,12 @@ impl CustomObject {
                     Err(error) => return Err(error),
                 }
             }
+            if self.missing_set(name, value)? {
+                return Ok(None);
+            }
             Self::may_create(flags)?;
         }
-        let mut member = Member::value(value.clone());
+        let mut member = Member::value(self.id, value.clone());
         member.flags = flags.bits() & CARRIED_FLAGS;
         let mut members = self.members.borrow_mut();
         members.insert(name.clone(), member);
@@ -1512,15 +1967,18 @@ impl CustomObject {
             }
         };
         member.flags = flags.bits() & CARRIED_FLAGS;
+        if flags.contains(MemberFlags::IGNORE_PROPERTY) {
+            member.property = None;
+        }
         // a member whose value is a property object takes the write through it
-        if let Some(property) = through.takes(&member.value, flags) {
+        let held = member.value.get(self.id);
+        if let Some(property) = through.takes(&held, flags) {
             return Ok(Some(property));
         }
-        // Only a setter takes the write off this guard; a property with no
-        // setter stores the value like a plain member.
+        // A declared property takes the write first; a write that ignores
+        // properties has already dropped it and lands on the member itself.
         if let Some(property) = &member.property
             && !flags.contains(MemberFlags::IGNORE_PROPERTY)
-            && property.setter.is_some()
         {
             let property = property.clone();
             // The setter runs with the map borrow gone: it may reach this object
@@ -1533,15 +1991,12 @@ impl CustomObject {
             // the member is looked up again to take the value.
             let mut members = self.members.borrow_mut();
             let member = members.get_mut(name).ok_or(ObjectError::MemberNotFound)?;
-            member.value.replace(value.clone());
+            member.property = None;
+            member.value.set(self.id, value);
             self.record_change(member);
             return Ok(None);
         }
-        match (&mut member.value, value) {
-            (Variant::Integer(dst), Variant::Integer(src)) => *dst = *src,
-            (Variant::Real(dst), Variant::Real(src)) => *dst = *src,
-            _ => member.value.replace(value.clone()),
-        }
+        member.value.set(self.id, value);
         self.record_change(member);
         Ok(None)
     }
@@ -1557,13 +2012,58 @@ impl CustomObject {
     pub(crate) fn set_self(&self, this: &std::rc::Rc<CustomObject>) {
         *self.this.borrow_mut() = Some(std::rc::Rc::downgrade(this));
     }
+
+    /// Gives the embedded store the handle of the wrapper that owns it.
+    pub(crate) fn set_owner_handle(&self, this: &Rc<dyn Dispatch>) {
+        let owner = Rc::downgrade(this);
+        *self.owner.borrow_mut() = Some(Box::new(move || owner.upgrade()));
+    }
+
+    /// Gives the embedded store a way to make its owner's handle.
+    pub(crate) fn set_owner_provider(
+        &self,
+        provider: impl Fn() -> Option<Rc<dyn Dispatch>> + 'static,
+    ) {
+        *self.owner.borrow_mut() = Some(Box::new(provider));
+    }
 }
 
 impl Dispatch for CustomObject {
     /// The object's own handle, when the code that made it gave one.
     fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        if let Some(handle) = self.owner.borrow().as_ref().and_then(|owner| owner()) {
+            return Some(handle);
+        }
         let this = self.this.borrow().as_ref()?.upgrade()?;
         Some(this as Rc<dyn Dispatch>)
+    }
+
+    fn defer(
+        &self,
+        call: Box<dyn FnOnce() -> Result<Variant, ObjectError>>,
+    ) -> Result<(), ObjectError> {
+        let target = self.defer_target.borrow().clone();
+        match target {
+            Some(target) => target.defer(call),
+            None => Err(ObjectError::CallNotServed),
+        }
+    }
+
+    fn defer_target(&self) -> Option<Rc<dyn Dispatch>> {
+        self.defer_target.borrow().clone()
+    }
+
+    fn set_defer_target(&self, target: Option<Rc<dyn Dispatch>>) {
+        *self.defer_target.borrow_mut() = target;
+    }
+
+    fn set_named_constructor(&self, construct: NamedConstructor) -> Result<(), ObjectError> {
+        *self.named_constructor.borrow_mut() = Some(construct);
+        Ok(())
+    }
+
+    fn named_constructor(&self) -> Option<NamedConstructor> {
+        self.named_constructor.borrow().clone()
     }
 
     fn retain_base(&self, base: Rc<dyn Dispatch>) {
@@ -1691,9 +2191,9 @@ impl Dispatch for CustomObject {
             } else {
                 match member.property {
                     Some(property) if !flags.contains(MemberFlags::IGNORE_PROPERTY) => {
-                        property.read(member.value, None)?
+                        property.read(member.value.get(self.id), None)?
                     }
-                    _ => member.value,
+                    _ => member.value.get(self.id),
                 }
             };
             if !callback(&name, member_flags, &value) {
@@ -1746,8 +2246,8 @@ impl Dispatch for CustomObject {
         let mut values = Vec::with_capacity(stored.len());
         for (name, member) in stored {
             let value = match member.property {
-                Some(property) => property.read(member.value, None)?,
-                None => member.value,
+                Some(property) => property.read(member.value.get(self.id), None)?,
+                None => member.value.get(self.id),
             };
             values.push((name, value));
         }
@@ -1777,12 +2277,13 @@ impl Dispatch for CustomObject {
             let mut members = self.members.borrow_mut();
             match members.get_mut(name) {
                 Some(member) => {
-                    member.value = value.clone();
+                    member.value.set(self.id, value);
+                    member.property = None;
                     member.flags = MemberFlags::NONE.bits();
                     self.record_change(member);
                 }
                 None => {
-                    members.insert(name.clone(), Member::value(value.clone()));
+                    members.insert(name.clone(), Member::value(self.id, value.clone()));
                     if let Some(member) = members.get_mut(name) {
                         self.record_change(member);
                     }
@@ -1801,13 +2302,14 @@ impl Dispatch for CustomObject {
         if member.property.is_some() {
             return None;
         }
-        match &member.value {
+        let value = member.value.get(self.id);
+        match &value {
             Variant::Object(closure)
                 if closure
                     .object()
                     .is_some_and(|object| object.context().is_some()) =>
             {
-                Some(member.value.clone())
+                Some(value)
             }
             _ => None,
         }
@@ -1818,6 +2320,16 @@ impl Dispatch for CustomObject {
     }
 
     fn text_type(&self) -> Option<TjsString> {
+        if let Some(text) = self.type_text.borrow().as_ref() {
+            return if text.is_empty() {
+                None
+            } else {
+                Some(text.clone())
+            };
+        }
+        if let Some(class) = self.display_class.borrow().as_ref() {
+            return Some(TjsString::from(format!("instance of class {class}")));
+        }
         let names = self.class_names.borrow();
         Some(match names.first() {
             Some(class) => TjsString::from(format!("instance of class {class}")),
@@ -1831,6 +2343,24 @@ impl Dispatch for CustomObject {
         Ok(())
     }
 
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.check_valid()?;
+        *self.type_text.borrow_mut() = text;
+        Ok(())
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.check_valid()?;
+        *self.display_class.borrow_mut() = Some(name.clone());
+        Ok(())
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.check_valid()?;
+        self.call_missing.set(true);
+        Ok(())
+    }
+
     fn is_valid(&self) -> bool {
         !self.invalid.get()
     }
@@ -1841,11 +2371,31 @@ impl Dispatch for CustomObject {
         }
         self.invalid.set(true);
         self.members.borrow_mut().clear();
-        for base in self.bases.borrow_mut().drain(..) {
+        for base in self.bases.borrow().iter() {
             base.invalidate();
         }
         self.bump_generation();
         true
+    }
+
+    fn calls_finalizer(&self) -> bool {
+        !self
+            .class_names
+            .borrow()
+            .iter()
+            .any(|name| name.eq_str("Array") || name.eq_str("Dictionary"))
+    }
+
+    fn begin_invalidation(&self) -> bool {
+        if self.invalidating.get() {
+            return false;
+        }
+        self.invalidating.set(true);
+        true
+    }
+
+    fn finish_invalidation(&self) {
+        self.invalidating.set(false);
     }
 
     fn func_member(
@@ -1860,14 +2410,24 @@ impl Dispatch for CustomObject {
             let members = self.members.borrow();
             members.get(name).map(|member| match &member.property {
                 Some(_) => Err(ObjectError::NotImplemented),
-                None => Ok(member.value.clone()),
+                None => Ok(member.value.get(self.id)),
             })
         };
         if let Some(answer) = reached {
             return Some(answer);
         }
-        let fallback = self.fallback.borrow().clone()?;
-        Some(fallback.prop_get(name, MemberFlags::MUST_EXIST, objthis))
+        if let Some(fallback) = self.fallback.borrow().clone() {
+            match fallback.prop_get(name, MemberFlags::MUST_EXIST, objthis) {
+                Ok(value) => return Some(Ok(value)),
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        match self.missing_get(name) {
+            Ok(Some(value)) => Some(Ok(value)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
     }
 
     /// A named call looks the name up and calls the value it reached with no
@@ -1894,6 +2454,32 @@ impl Dispatch for CustomObject {
         let Some(object) = closure.object() else {
             return Err(ObjectError::CallNotServed);
         };
+        if object.context().is_some() {
+            let owned_receiver = match objthis {
+                Some(receiver) => receiver.owned_handle(),
+                None => None,
+            };
+            let can_call_on_machine = objthis.is_none() || owned_receiver.is_some();
+            if can_call_on_machine {
+                if let Some(handle) = self.owned_handle() {
+                    let value = Variant::Object(Closure::new(handle));
+                    if let Some(answer) =
+                        crate::vm::runtime::exec::call::with_active_machine(|machine| {
+                            crate::vm::runtime::exec::call::call_named_error(
+                                machine,
+                                &value,
+                                name,
+                                argv.unwrap_or(&[]),
+                                owned_receiver.as_ref(),
+                                true,
+                            )
+                        })
+                    {
+                        return answer;
+                    }
+                }
+            }
+        }
         let receiver = match closure.objthis() {
             Some(receiver) => Some(receiver.as_ref()),
             None => objthis,
@@ -2370,12 +2956,12 @@ mod tests {
                 .map(|value| integer(&value)),
             Ok(Some(5))
         );
-        // the getter still answers
+        // the write replaced the property object with the stored value
         assert_eq!(
             object
                 .prop_get(&name("p"), MemberFlags::NONE, None)
                 .map(|value| integer(&value)),
-            Ok(Some(41))
+            Ok(Some(5))
         );
     }
 
@@ -2404,6 +2990,12 @@ mod tests {
         assert_eq!(
             object
                 .prop_get(&name("p"), MemberFlags::IGNORE_PROPERTY, None)
+                .map(|value| integer(&value)),
+            Ok(Some(8))
+        );
+        assert_eq!(
+            object
+                .prop_get(&name("p"), MemberFlags::NONE, None)
                 .map(|value| integer(&value)),
             Ok(Some(8))
         );

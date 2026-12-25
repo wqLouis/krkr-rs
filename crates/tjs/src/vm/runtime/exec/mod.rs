@@ -289,6 +289,7 @@ fn index_surface_fault(error: ObjectError, number: i64) -> throw::Unwind {
 #[cold]
 #[inline(never)]
 fn deliver_unwind(
+    machine: &Machine,
     code: &Code,
     frame: &mut Frame,
     context: Option<&ContextObject>,
@@ -306,8 +307,14 @@ fn deliver_unwind(
         let Some(entry) = protected.pop() else {
             return Err(unwind);
         };
-        match throw::deliver(&unwind, frame, entry.register) {
-            Ok(()) => return Ok(entry.target),
+        match throw::deliver(&unwind, frame, entry.register, machine) {
+            Ok(()) => {
+                crate::vm::runtime::engine::emit_log(
+                    crate::LOG_DEBUG as i32,
+                    &throw::boundary_message(&unwind),
+                );
+                return Ok(entry.target);
+            }
             Err(next) => unwind = next,
         }
     }
@@ -670,6 +677,7 @@ impl Machine {
         };
         let block = self.blocks.borrow_mut().allocate(code.block_len()?);
         let mut frame = Frame::new_borrowed(block, code, receiver, self.global.as_ref(), argv)?;
+        let _machine = call::enter_active_machine(self);
         let answer = self.execute(code, &mut frame, argv, context, place);
         self.blocks.borrow_mut().release(frame.into_block());
         answer
@@ -706,7 +714,7 @@ impl Machine {
         let mut protected = Vec::new();
         macro_rules! raise {
             ($at:expr, $unwind:expr) => {{
-                pc = deliver_unwind(code, frame, context, &mut protected, $at, $unwind)?;
+                pc = deliver_unwind(self, code, frame, context, &mut protected, $at, $unwind)?;
                 continue;
             }};
         }
@@ -913,9 +921,10 @@ impl Machine {
                 tag::INVALIDATE => {
                     let target = slot(bytes, base);
                     pc = at + tag::SIZE_INVALIDATE;
-                    let object = try_op!(at, object_of(registers.slot(target)));
+                    let value = registers.slot(target).clone();
+                    let object = try_op!(at, object_of(&value));
                     let invalidated = match object {
-                        Some(object) => object.invalidate(),
+                        Some(object) => try_op!(at, call::invalidate_object(self, object)),
                         None => false,
                     };
                     if target != Slot::DISCARD {

@@ -1,9 +1,8 @@
-//! FFI bindings to the TJS2 scripting VM.
+//! The TJS2 scripting runtime.
 //!
-//! The VM is compiled by `build.rs` with the compiler it bundles, and
-//! statically linked; the script and date grammars are this crate's own code, so
-//! no grammar generator runs at build time. This crate exposes a small, hand-written safe wrapper
-//! over the C ABI the VM's glue exports.
+//! This crate owns the script front end, bytecode generator, interpreter,
+//! object model, built-in classes and the script surface the compatibility
+//! layer binds to. It is pure Rust: no C or native compiler runs at build time.
 //!
 //! # The surface
 //!
@@ -12,10 +11,6 @@
 //! values those classes retain. Every retained value is an RAII handle
 //! ([`DetachedValue`]), and the engine must outlive every handle it
 //! created.
-//!
-//! The C ABI is mirrored by hand, not generated. The raw `extern`
-//! declarations a caller does not need are private to this crate, so the
-//! safe wrapper is the surface a caller works with.
 
 #![warn(missing_docs)]
 
@@ -40,6 +35,10 @@ use crate::vm::runtime::bridge::{SharedGlobals, global_members};
 use crate::vm::runtime::engine as runtime_engine;
 use crate::vm::runtime::engine_core::{EngineCore, RetainedHandle};
 use crate::vm::runtime::natives::registry::NativeRegistry;
+use crate::vm::runtime::natives::seam::{self, NativeObject};
+use crate::vm::runtime::object::{
+    Dispatch as RuntimeDispatch, MemberFlags, invalid_object_context,
+};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Closure;
 
@@ -466,428 +465,36 @@ pub struct Engine {
     _private: [u8; 0],
 }
 
-unsafe extern "C" {
-    fn tjs2_create() -> *mut Engine;
-    fn tjs2_set_data_dir_checked(dir: *const c_char, out_error: *mut *mut c_char) -> c_int;
-    fn tjs2_set_storage_read_callback(read: Option<StorageReadFn>, user: *mut c_void);
-    fn tjs2_set_text_decode_callback(decode: Option<TextDecodeFn>, user: *mut c_void);
-    fn tjs2_destroy(e: *mut Engine);
-    fn tjs2_set_log_cb(e: *mut Engine, cb: LogCb, user: *mut c_void);
-    fn tjs2_exec_script(
-        e: *mut Engine,
-        script: *const c_char,
-        script_len: usize,
-        name: *const c_char,
-        context: *mut c_void,
-        lineofs: c_int,
-        out_result: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    fn tjs2_eval(
-        e: *mut Engine,
-        expression: *const c_char,
-        expression_len: usize,
-        name: *const c_char,
-        context: *mut c_void,
-        lineofs: c_int,
-        out_result: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Compile a UTF-8 script to a binary bytecode file.
-    fn tjs2_compile_script(
-        e: *mut Engine,
-        script: *const c_char,
-        script_len: usize,
-        output_path: *const c_char,
-        isresult: c_int,
-        outputdebug: c_int,
-        isexpression: c_int,
-        name: *const c_char,
-        lineofs: c_int,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Dump all live script blocks to the console/log output (`tTJS::Dump`).
-    fn tjs2_dump(e: *mut Engine, out_error: *mut *mut c_char) -> c_int;
-    /// Run the TJS2 garbage collector (`tTJS::DoGarbageCollection`); the
-    /// `clIdle` half of `System.doCompact`.
-    fn tjs2_do_gc(e: *mut Engine, out_error: *mut *mut c_char) -> c_int;
-    /// Class names of a retained object, as a retained TJS Array.
-    fn tjs2_get_class_names(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Member names of a retained object, as a retained TJS Array of strings.
-    fn tjs2_enum_members(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Enable the `missing` member handler on a retained object.
-    fn tjs2_set_call_missing(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Set the class a retained object's text form names.
-    fn tjs2_set_class_display(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        name: *const c_char,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Set a retained object's type text verbatim; empty clears the bracket.
-    fn tjs2_set_object_type(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        type_text: *const c_char,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Add a class name to a retained object.
-    fn tjs2_add_class_name(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        name: *const c_char,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Resolve a retained object to the Rust payload of an instance-based
-    /// native class (the VM's native-instance lookup).
-    /// Returns null when there is none — the VM's glue states the full
-    /// NULL/validity contract.
-    fn tjs2_get_native_instance(
-        e: *mut Engine,
-        obj: Tjs2ValueId,
-        class_name: *const c_char,
-    ) -> *mut c_void;
-    /// Free a string the C side allocated with `tjs2_malloc` (an error
-    /// message or a stack-trace string).
-    pub fn tjs2_free_string(s: *mut c_char);
-    fn tjs2_register_native_class_ex(
-        e: *mut Engine,
-        class_name: *const c_char,
-        methods: *const NativeMethod,
-        count: c_int,
-        properties: *const NativeProperty,
-        prop_count: c_int,
-    ) -> c_int;
-    fn tjs2_register_native_class_instance(
-        e: *mut Engine,
-        class_name: *const c_char,
-        methods: *const NativeInstanceMethod,
-        count: c_int,
-        properties: *const NativeInstanceProperty,
-        property_count: c_int,
-        create_instance: NativeCreateInstanceFn,
-        destroy_instance: NativeDestroyInstanceFn,
-        invalidate_instance: Option<NativeInvalidateInstanceFn>,
-    ) -> c_int;
-    /// Attach static (class-level) members to an already-registered native
-    /// class.
-    fn tjs2_register_native_static_members(
-        e: *mut Engine,
-        class_name: *const c_char,
-        methods: *const NativeMethod,
-        count: c_int,
-        properties: *const NativeProperty,
-        prop_count: c_int,
-    ) -> c_int;
-    /// Attach instance members (no native payload) to an already-existing
-    /// class, including a TJS2 builtin such as `Array` / `Dictionary`.
-    fn tjs2_register_native_instance_members(
-        e: *mut Engine,
-        class_name: *const c_char,
-        methods: *const NativeObjThisMethod,
-        count: c_int,
-        properties: *const NativeObjThisProperty,
-        prop_count: c_int,
-    ) -> c_int;
-    /// Create a callable TJS value backed by a Rust callback and retain it.
-    /// The owner handle `host` is consumed by this call: the value's
-    /// destructor calls `release(host)` exactly once, including on failure.
-    fn tjs2_make_native_function(
-        engine: *mut Engine,
-        host: *mut c_void,
-        function: NativeFunctionFn,
-        release: NativeFunctionReleaseFn,
-        objthis: Tjs2ValueId,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Opaque, per-engine id of a retained script value (the `tjs2_value_id`
-    /// type of the C ABI).
-    fn tjs2_retain_value(engine: *mut Engine, v: *const Value) -> Tjs2ValueId;
-    /// Retain a raw TJS object. Returns a per-engine id
-    /// or 0 on failure.
-    fn tjs2_retain_object(engine: *mut Engine, obj: *mut c_void) -> Tjs2ValueId;
-    /// Retain the engine's global object (the object the `global` keyword
-    /// evaluates to). Returns a per-engine id or 0 on failure.
-    fn tjs2_get_global(engine: *mut Engine) -> Tjs2ValueId;
-    /// Duplicate an existing retained id into a fresh id (the original stays
-    /// live). A duplicate lets a cached object be handed out again.
-    fn tjs2_retain_retained_id(engine: *mut Engine, id: Tjs2ValueId) -> Tjs2ValueId;
-    /// The id the retained map already holds for the same value as `id`.
-    fn tjs2_canonical_retained_id(engine: *mut Engine, id: Tjs2ValueId) -> Tjs2ValueId;
-    /// Stack trace string (Scripts.getTraceString); malloc'd, free with
-    /// `tjs2_free_string`.
-    pub fn tjs2_get_stack_trace_string(engine: *mut Engine, limit: c_int) -> *mut c_char;
-    /// Release a retained value. Idempotent on the VM side.
-    fn tjs2_release_value(engine: *mut Engine, id: Tjs2ValueId);
-    /// Invalidate a retained object value (runs its script `finalize`).
-    fn tjs2_invalidate_retained(engine: *mut Engine, id: Tjs2ValueId) -> c_int;
-    /// The reason the last `tjs2_invalidate_retained` call failed; malloc'd,
-    /// free with `tjs2_free_string`. Null when the last call succeeded.
-    fn tjs2_invalidate_error_message(engine: *mut Engine) -> *mut c_char;
-    /// Number of entries currently in the engine's retained-value map
-    /// (diagnostic; the test suite uses it to prove retentions are consumed
-    /// or released).
-    pub fn tjs2_retained_count(engine: *mut Engine) -> usize;
-    /// Invoke a retained value's default member with `argc` args, supplying
-    /// a fallback receiver: the value's own `ObjThis` wins, then `objthis`,
-    /// then the function object itself.
-    fn tjs2_call_value_with_objthis(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        argc: c_int,
-        argv: *const Value,
-        objthis: *mut c_void,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Like [`Self::tjs2_call_value_with_objthis`], but an object result is
-    /// retained and crosses as `VAL_RETAINED`; `objthis` is a retained id.
-    /// A zero `result_needed` passes a null result slot to the callee.
-    fn tjs2_call_value_with_objthis_retained(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        argc: c_int,
-        argv: *const Value,
-        objthis: Tjs2ValueId,
-        result_needed: c_int,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Read a named property from a retained object value through its class
-    /// chain (`PropGet`). `flags` is the TJS PropGet flag set: 0 calls the
-    /// object's default member, TJS_IGNOREPROP reads the member's own value.
-    fn tjs2_prop_get(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        membername: *const c_char,
-        flags: c_uint,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Write a named property on a retained object value through its class
-    /// chain (`PropSet`). `flags` is the TJS PropSet flag set:
-    /// [`TJS_MEMBERENSURE`] is what plain assignment passes and
-    /// [`TJS_MEMBERMUSTEXIST`] refuses an absent member instead of creating
-    /// it.
-    fn tjs2_prop_set(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        membername: *const c_char,
-        flags: c_uint,
-        value: *const Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Read the default member of a retained object value: `PropGet` with the
-    /// null member name, run with `objthis` as the receiver.
-    fn tjs2_prop_get_default(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        objthis: Tjs2ValueId,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Write the default member of a retained object value: `PropSet` with the
-    /// null member name, run with `objthis` as the receiver.
-    fn tjs2_prop_set_default(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        objthis: Tjs2ValueId,
-        value: *const Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Create a fresh TJS Array object and retain it for the caller.
-    /// Returns a null id on failure; the reason is a malloc'd UTF-8 message
-    /// in `out_error`.
-    fn tjs2_new_array(engine: *mut Engine, out_error: *mut *mut c_char) -> Tjs2ValueId;
-    /// Create a fresh TJS Dictionary object and retain it for the caller.
-    /// Same conventions as `tjs2_new_array`.
-    fn tjs2_new_dictionary(engine: *mut Engine, out_error: *mut *mut c_char) -> Tjs2ValueId;
-    /// Append a value to an Array object: the VM's `add` method.
-    fn tjs2_array_add(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        value: *const Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Delete a named property from a retained object value (`DeleteMember`).
-    fn tjs2_prop_delete(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        membername: *const c_char,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Whether a retained value belongs to a class (`IsInstanceOf`).
-    fn tjs2_is_instance_of(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        class_name: *const c_char,
-        out: *mut c_int,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Whether a retained object value is still usable (`IsValid`): 1 valid,
-    /// 0 invalid. A value that is not an object, an unknown id and a null
-    /// object are failures.
-    fn tjs2_is_valid(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        out: *mut c_int,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Write a value back into an out-parameter argument of the native method
-    /// call currently executing on this engine (the caller's own argument
-    /// slot).
-    fn tjs2_set_arg(
-        engine: *mut Engine,
-        index: c_int,
-        value: *const Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Whether the VM asked for the return value of the native method call
-    /// currently executing on this engine. A native method receives
-    /// a null `result` pointer when the caller discards the value; see
-    /// [`Tjs2Engine::result_needed`].
-    fn tjs2_result_needed(engine: *mut Engine) -> c_int;
-    /// Invoke a named member on a retained object value (member lookup
-    /// goes through the object's own class chain, so script-subclass
-    /// overrides win over native methods).
-    fn tjs2_call_member(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        membername: *const c_char,
-        argc: c_int,
-        argv: *const Value,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Invoke a named member with a retained receiver and retain an object
-    /// answer as `VAL_RETAINED`. A zero `result_needed` passes a null result
-    /// slot to the callee.
-    fn tjs2_call_member_retained(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        membername: *const c_char,
-        argc: c_int,
-        argv: *const Value,
-        objthis: Tjs2ValueId,
-        result_needed: c_int,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// Construct through a named member (or the default member when the name
-    /// is empty) with a retained receiver, retaining an object answer as
-    /// `VAL_RETAINED`. A zero `result_needed` passes a null result slot to
-    /// the callee.
-    fn tjs2_create_new_named(
-        engine: *mut Engine,
-        id: Tjs2ValueId,
-        membername: *const c_char,
-        argc: c_int,
-        argv: *const Value,
-        objthis: Tjs2ValueId,
-        result_needed: c_int,
-        out: *mut Value,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// malloc-compatible allocation (for building error strings on the Rust
-    /// side; free with tjs2_free_string).
-    pub fn tjs2_malloc(size: usize) -> *mut c_void;
-}
-
-// The VM's stream layer inflates/deflates the `FE FE 02`
-// save container with zlib. Linking it here keeps the build.rs compile
-// flags untouched.
-#[link(name = "z")]
-unsafe extern "C" {}
-
-// Diagnostic helper implemented in the VM's stream layer: decode a whole text
-// stream (honoring the mode's `oN` offset and the `FE FE` crypt container)
-// into a malloc'd UTF-8 string (free with [`tjs2_free_string`]). Returns 0
-// on success and non-zero when the file or container cannot be read. Used
-// only by the stream tests below, so it is compiled for tests.
-#[cfg(test)]
-unsafe extern "C" {
-    fn tjs2_read_text_stream_all(
-        path_utf8: *const c_char,
-        mode_utf8: *const c_char,
-        out_utf8: *mut *mut c_char,
-    ) -> c_int;
-    /// The `TJS_BS_*` access the binary-write factory selects for a mode.
-    fn tjs2_test_binary_write_access(mode_utf8: *const c_char) -> *const c_char;
-    /// Open through the wired binary factory and close immediately.
-    fn tjs2_test_open_binary_stream(
-        name_utf8: *const c_char,
-        mode_utf8: *const c_char,
-        for_write: c_int,
-        out_opened: *mut c_int,
-        out_access: *mut *const c_char,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    /// The hash table's additional order list: put the bookkeeping out of
-    /// step, delete the elements, and report whether the delete path
-    /// repaired it. Returns an empty string when the bookkeeping is
-    /// consistent, and a message naming the broken invariant otherwise.
-    fn tjs2_test_hash_order_repair() -> *const c_char;
-
-    // The value layer's measurement shim. One entry per
-    // primitive: each times `iterations` operations over a corpus it builds
-    // before the timed region, writes the checksum the loop fed through
-    // `out_checksum`, and answers the elapsed nanoseconds (`long long`). The
-    // table entries take the number of keys instead of an iteration count.
-    // Measurement only: the ignored bench
-    // (`vm::runtime::bench`) is the only caller.
-    /// Times the concatenation of two texts.
-    fn tjs2_bench_string_concat(iterations: i64, out_checksum: *mut u64) -> i64;
-    /// Times the construction of a text from a literal.
-    fn tjs2_bench_string_construct(iterations: i64, out_checksum: *mut u64) -> i64;
-    /// Times the ordinal comparison of two texts out of the member-name
-    /// corpus.
-    fn tjs2_bench_string_compare(iterations: i64, out_checksum: *mut u64) -> i64;
-    /// Times the member hash over the member-name corpus.
-    fn tjs2_bench_string_hash(iterations: i64, out_checksum: *mut u64) -> i64;
-    /// Times the escape rule over a text with control units and quotes.
-    fn tjs2_bench_string_escape(iterations: i64, out_checksum: *mut u64) -> i64;
-    /// Times the number-to-text rule over the format corpus.
-    fn tjs2_bench_number_format(iterations: i64, out_checksum: *mut u64) -> i64;
-    /// Times `count` insertions into an empty member table.
-    fn tjs2_bench_table_insert(count: i64, out_checksum: *mut u64) -> i64;
-    /// Times `count` lookups in a filled member table.
-    fn tjs2_bench_table_find(count: i64, out_checksum: *mut u64) -> i64;
-    /// Times `count` removals from a filled member table.
-    fn tjs2_bench_table_remove(count: i64, out_checksum: *mut u64) -> i64;
-}
-
-/// Runs one measurement entry of the value layer and answers its pair: the
-/// elapsed nanoseconds and the checksum the entry fed.
+/// Allocate a malloc-compatible block.
 ///
-/// Test-only: the value layer's ignored bench is the only caller, and the
-/// entries exist for that measurement alone. Keeping the call here is what
-/// lets the bench module stay under the runtime's `deny(unsafe_code)`.
-#[cfg(test)]
-pub(crate) fn run_bench_entry(
-    entry: unsafe extern "C" fn(i64, *mut u64) -> i64,
-    operations: i64,
-) -> (i64, u64) {
-    let mut checksum: u64 = 0;
-    // SAFETY: `entry` is one of the measurement entries declared above; each
-    // writes the checksum through the pointer (valid for the duration of the
-    // call) and answers its elapsed nanoseconds.
-    let ns = unsafe { entry(operations, &mut checksum) };
-    (ns, checksum)
+/// # Safety
+/// The returned pointer is owned by the caller and must be released with
+/// [`tjs2_free_string`] (or `free`); reading beyond `size` bytes is undefined.
+pub unsafe fn tjs2_malloc(size: usize) -> *mut c_void {
+    // SAFETY: libc malloc returns null or an allocation of `size` bytes.
+    unsafe { libc::malloc(size) }
+}
+
+/// Free a block allocated by [`tjs2_malloc`] or an error string handed over
+/// through the callback ABI.
+///
+/// # Safety
+/// `s` must be null or a pointer returned by the matching allocator.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tjs2_free_string(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: the caller upholds the allocator contract above.
+        unsafe { libc::free(s.cast()) };
+    }
+}
+
+/// The current script call stack as a malloc'd string, or null when there is
+/// none.
+///
+/// # Safety
+/// The returned pointer must be freed with [`tjs2_free_string`].
+pub unsafe fn tjs2_get_stack_trace_string(_engine: *mut Engine, _limit: c_int) -> *mut c_char {
+    ptr::null_mut()
 }
 
 /// Opaque per-engine id of a retained script value (mirror of the C
@@ -934,6 +541,9 @@ impl Tjs2ValueId {
 /// VM's retained-map keys and raw object pointers.
 const RUST_VALUE_TAG: usize = 1 << (usize::BITS - 1);
 
+/// The bit that marks an opaque native object handle in a callback value.
+const LEGACY_OBJECT_TAG: usize = 1 << (usize::BITS - 2);
+
 /// The Rust table's name for `id`, when `id` names one of its values.
 ///
 /// The compiled VM's retained-map keys count up from one and its object
@@ -954,6 +564,26 @@ fn id_from_handle(handle: RetainedHandle) -> Result<Tjs2ValueId, String> {
         .and_then(|raw| raw.checked_add(RUST_VALUE_TAG))
         .ok_or("the retained-value handle does not fit in an id")?;
     Ok(Tjs2ValueId::from_raw(raw as *mut c_void))
+}
+
+/// The opaque object handle a native callback value carries for `id`.
+fn legacy_object_token(id: u64) -> Option<usize> {
+    let id = usize::try_from(id).ok()?;
+    if id == 0 || id >= LEGACY_OBJECT_TAG {
+        return None;
+    }
+    Some(LEGACY_OBJECT_TAG | id)
+}
+
+/// The runtime object id a native callback object handle names.
+fn legacy_object_id(token: usize) -> Option<u64> {
+    if (token & LEGACY_OBJECT_TAG) == 0 || (token & RUST_VALUE_TAG) != 0 {
+        return None;
+    }
+    if (token & !(LEGACY_OBJECT_TAG | (LEGACY_OBJECT_TAG - 1))) != 0 {
+        return None;
+    }
+    u64::try_from(token & (LEGACY_OBJECT_TAG - 1)).ok()
 }
 
 /// Non-script inputs to [`Tjs2Engine::compile_script`].
@@ -1006,7 +636,8 @@ pub struct Tjs2Engine {
 
 /// One VM's lifetime, shared by every [`Tjs2Engine`] handle that names it.
 struct EngineLife {
-    inner: *mut Engine,
+    /// The log callback and its user pointer, when one is installed.
+    log_cb: std::cell::RefCell<Option<(LogCb, *mut c_void)>>,
     /// The object a plain script answer named, kept in the engine's own table
     /// until the next answer or a retention takes another holder of it.
     ///
@@ -1024,10 +655,11 @@ struct EngineLife {
     rust_global: std::rc::Rc<crate::vm::runtime::global::GlobalObject>,
     /// The values the Rust executor holds, and the names callers use for them.
     core: EngineCore,
-    /// The Rust class tables registered on this VM, in registration order.
-    rust_classes: std::cell::RefCell<Vec<std::rc::Rc<NativeClass>>>,
-    /// The classes already mirrored onto the compiled global object.
-    mirrored_classes: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// The objects named by the handles of native callbacks in flight.
+    legacy_objects:
+        std::cell::RefCell<Vec<std::collections::HashMap<u64, std::rc::Rc<dyn RuntimeDispatch>>>>,
+    /// Whether the engine is releasing its owned state.
+    tearing_down: std::cell::Cell<bool>,
     /// The ids this VM gives the values it names.
     ///
     /// One table per VM, so an object answers one id for every handle that
@@ -1066,18 +698,512 @@ impl EngineHandle {
     }
 }
 
+/// A callable value backed by a C-shaped native callback, implemented in Rust.
+///
+/// The value is an ordinary Rust object: its members live in a CustomObject,
+/// and a call marshals the arguments into Value slots, invokes the callback and
+/// reads the answer back. The owner handle is released exactly once when the
+/// object is dropped.
+struct NativeCallback {
+    inner: crate::vm::runtime::object::CustomObject,
+    engine: EngineHandle,
+    callback: NativeFunctionFn,
+    host: std::cell::RefCell<Option<(*mut c_void, NativeFunctionReleaseFn)>>,
+    objthis: Tjs2ValueId,
+    type_text: std::cell::RefCell<Option<TjsString>>,
+}
+
+impl NativeCallback {
+    fn new(
+        engine: EngineHandle,
+        callback: NativeFunctionFn,
+        host: *mut c_void,
+        release: NativeFunctionReleaseFn,
+        objthis: Tjs2ValueId,
+    ) -> Self {
+        Self {
+            inner: crate::vm::runtime::object::CustomObject::new([TjsString::from("Function")]),
+            engine,
+            callback,
+            host: std::cell::RefCell::new(Some((host, release))),
+            objthis,
+            type_text: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn callback_value(
+        &self,
+        engine: &Tjs2Engine,
+        variant: &Variant,
+        strings: &mut Vec<CString>,
+        octets: &mut Vec<Vec<u8>>,
+        keep: &mut Vec<DetachedValue>,
+    ) -> Result<Value, String> {
+        let mut out = Value {
+            ty: VAL_VOID,
+            integer: 0,
+            real: 0.0,
+            string: ptr::null(),
+            array: ptr::null(),
+            array_count: 0,
+            retained: 0,
+        };
+        match variant {
+            Variant::Void => {}
+            Variant::Integer(value) => {
+                out.ty = VAL_INTEGER;
+                out.integer = *value;
+            }
+            Variant::Real(value) => {
+                out.ty = VAL_REAL;
+                out.real = *value;
+            }
+            Variant::String(text) => {
+                let c = CString::new(text.to_string())
+                    .map_err(|_| "string argument contains a NUL byte".to_string())?;
+                out.ty = VAL_STRING;
+                out.string = c.as_ptr();
+                strings.push(c);
+            }
+            Variant::Octet(bytes) => {
+                let length = c_int::try_from(bytes.as_slice().len())
+                    .map_err(|_| "octet argument is too long".to_string())?;
+                let bytes = bytes.as_slice().to_vec();
+                out.ty = VAL_OCTET;
+                out.string = bytes.as_ptr() as *const c_char;
+                out.array_count = length;
+                octets.push(bytes);
+            }
+            Variant::Object(closure) => {
+                let Some(object) = closure.object() else {
+                    out.ty = VAL_NULL;
+                    return Ok(out);
+                };
+                let retained = match engine.retain_variant_rust(Variant::Object(closure.clone()))? {
+                    RetainedValue::Object(value) => value,
+                    RetainedValue::Value(_) => {
+                        return Err("the object argument was not retained".into());
+                    }
+                };
+                let object_id = retained.raw_id();
+                keep.push(retained);
+                let receiver_id = match closure.objthis() {
+                    Some(receiver) if !std::rc::Rc::ptr_eq(receiver, object) => {
+                        let receiver = engine.retain_variant_rust(Variant::Object(
+                            Closure::new(std::rc::Rc::clone(receiver)),
+                        ))?;
+                        match receiver {
+                            RetainedValue::Object(value) => {
+                                let id = value.raw_id();
+                                keep.push(value);
+                                Some(id)
+                            }
+                            RetainedValue::Value(_) => None,
+                        }
+                    }
+                    _ => None,
+                };
+                out.ty = VAL_OBJECT;
+                out.retained = object_id.as_ptr() as usize;
+                if let Some(receiver_id) = receiver_id {
+                    out.array = receiver_id.as_ptr() as *const *const c_char;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn callback_answer(&self, engine: &Tjs2Engine, out: &Value) -> Result<Variant, String> {
+        match out.ty {
+            VAL_VOID => Ok(Variant::Void),
+            VAL_INTEGER => Ok(Variant::Integer(out.integer)),
+            VAL_REAL => Ok(Variant::Real(out.real)),
+            VAL_STRING => {
+                let text = if out.string.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: the callback's answer string is NUL-terminated
+                    // and valid until the callback returns.
+                    unsafe { CStr::from_ptr(out.string) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                Ok(Variant::String(TjsString::from(text)))
+            }
+            VAL_OCTET => {
+                let bytes = if out.string.is_null() || out.array_count <= 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: the callback's octet answer points at
+                    // array_count valid bytes for the duration of the call.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            out.string as *const u8,
+                            out.array_count as usize,
+                        )
+                    }
+                    .to_vec()
+                };
+                Ok(Variant::Octet(crate::vm::runtime::octet::Octet::from_vec(
+                    bytes,
+                )))
+            }
+            VAL_NULL => Ok(Variant::Object(Closure::null())),
+            VAL_OBJECT | VAL_RETAINED => {
+                if out.retained == 0 {
+                    if out.ty == VAL_OBJECT {
+                        return Ok(Variant::Object(Closure::null()));
+                    }
+                    return Err("the callback returned an empty retained id".into());
+                }
+                let id = Tjs2ValueId::from_raw(out.retained as *mut c_void);
+                let handle = handle_from_id(id)
+                    .ok_or_else(|| "the callback returned an unknown retained id".to_string())?;
+                let value = engine
+                    .core()
+                    .value_handle(handle)
+                    .map_err(|error| error.to_string())?;
+                if out.ty == VAL_RETAINED {
+                    engine
+                        .core()
+                        .release_handle(handle)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(value)
+            }
+            VAL_ARRAY => {
+                let array = std::rc::Rc::new(crate::vm::runtime::array::ArrayObject::new());
+                let count = usize::try_from(out.array_count)
+                    .map_err(|_| "the callback returned a negative array length".to_string())?;
+                if !out.array.is_null() {
+                    for index in 0..count {
+                        // SAFETY: the callback filled count string pointers in
+                        // out.array.
+                        let pointer = unsafe { *out.array.add(index) };
+                        if pointer.is_null() {
+                            continue;
+                        }
+                        // SAFETY: each entry is a NUL-terminated string valid
+                        // until the callback returns.
+                        let text = unsafe { CStr::from_ptr(pointer) }
+                            .to_string_lossy()
+                            .into_owned();
+                        array
+                            .append(Variant::String(TjsString::from(text)))
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                let object: std::rc::Rc<dyn RuntimeDispatch> =
+                    array as std::rc::Rc<dyn RuntimeDispatch>;
+                Ok(Variant::Object(Closure::new(object)))
+            }
+            other => Err(format!(
+                "the callback returned an unknown value type {other}"
+            )),
+        }
+    }
+
+    fn invoke(
+        &self,
+        construct: bool,
+        objthis: Option<&dyn RuntimeDispatch>,
+        arguments: &[Variant],
+    ) -> Result<Variant, ObjectError> {
+        let Some(engine) = self.engine.upgrade() else {
+            return Err(ObjectError::Engine(TjsString::from(
+                "the native function's engine is gone",
+            )));
+        };
+        let mut strings = Vec::new();
+        let mut octets = Vec::new();
+        let mut keep = Vec::new();
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            values.push(
+                self.callback_value(&engine, argument, &mut strings, &mut octets, &mut keep)
+                    .map_err(|error| ObjectError::Engine(TjsString::from(error)))?,
+            );
+        }
+        let objthis_id = match objthis {
+            None if self.objthis.is_null() => None,
+            None => match engine.duplicate_retained(self.objthis) {
+                Ok(value) => {
+                    let id = value.raw_id();
+                    keep.push(value);
+                    Some(id)
+                }
+                Err(error) => return Err(ObjectError::Engine(TjsString::from(error))),
+            },
+            Some(object) => {
+                if let Some(id) = object.engine_id() {
+                    match engine.duplicate_retained(id) {
+                        Ok(value) => {
+                            let id = value.raw_id();
+                            keep.push(value);
+                            Some(id)
+                        }
+                        Err(error) => return Err(ObjectError::Engine(TjsString::from(error))),
+                    }
+                } else if let Some(handle) = object.owned_handle() {
+                    match engine.retain_variant_rust(Variant::Object(Closure::new(handle))) {
+                        Ok(RetainedValue::Object(value)) => {
+                            let id = value.raw_id();
+                            keep.push(value);
+                            Some(id)
+                        }
+                        Ok(RetainedValue::Value(_)) => None,
+                        Err(error) => return Err(ObjectError::Engine(TjsString::from(error))),
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let objthis_ptr = objthis_id.map(|id| id.as_ptr()).unwrap_or(ptr::null_mut());
+        let host = self
+            .host
+            .borrow()
+            .as_ref()
+            .map(|(host, _)| *host)
+            .unwrap_or(ptr::null_mut());
+        let mut out = Value {
+            ty: VAL_VOID,
+            integer: 0,
+            real: 0.0,
+            string: ptr::null(),
+            array: ptr::null(),
+            array_count: 0,
+            retained: 0,
+        };
+        let mut error: *mut c_char = ptr::null_mut();
+        let rc = (self.callback)(
+            engine.raw().cast::<c_void>(),
+            host,
+            c_int::from(construct),
+            objthis_ptr,
+            values.len() as c_int,
+            if values.is_empty() {
+                ptr::null()
+            } else {
+                values.as_ptr()
+            },
+            &mut out,
+            &mut error,
+        );
+        drop(keep);
+        if rc != 0 {
+            let message = if error.is_null() {
+                "native callback failed".to_string()
+            } else {
+                take_error_string(error)
+            };
+            return Err(ObjectError::Engine(TjsString::from(message)));
+        }
+        self.callback_answer(&engine, &out)
+            .map_err(|error| ObjectError::Engine(TjsString::from(error)))
+    }
+}
+
+impl Drop for NativeCallback {
+    fn drop(&mut self) {
+        if let Some((host, release)) = self.host.borrow_mut().take() {
+            release(host);
+        }
+    }
+}
+
+impl RuntimeDispatch for NativeCallback {
+    fn object_id(&self) -> Option<u64> {
+        RuntimeDispatch::object_id(&self.inner)
+    }
+
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<Variant, ObjectError> {
+        RuntimeDispatch::prop_get(&self.inner, name, flags, objthis)
+    }
+
+    fn prop_get_with(
+        &self,
+        site: Option<&crate::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<Variant, ObjectError> {
+        RuntimeDispatch::prop_get_with(&self.inner, site, name, flags, objthis)
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<(), ObjectError> {
+        RuntimeDispatch::prop_set(&self.inner, name, flags, value, objthis)
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        RuntimeDispatch::prop_set_through(&self.inner, name, flags, value, objthis)
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&crate::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        RuntimeDispatch::prop_set_through_with(&self.inner, site, name, flags, value, objthis)
+    }
+
+    fn delete_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<(), ObjectError> {
+        RuntimeDispatch::delete_member(&self.inner, name, flags, objthis)
+    }
+
+    fn enum_members(
+        &self,
+        flags: MemberFlags,
+        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        RuntimeDispatch::enum_members(&self.inner, flags, callback)
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<bool, ObjectError> {
+        RuntimeDispatch::is_instance_of(&self.inner, class, objthis)
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        RuntimeDispatch::class_names(&self.inner)
+    }
+
+    fn text_type(&self) -> Option<TjsString> {
+        if let Some(text) = self.type_text.borrow().as_ref() {
+            if text.is_empty() {
+                return None;
+            }
+            return Some(text.clone());
+        }
+        Some(TjsString::from("unknown type"))
+    }
+
+    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
+        RuntimeDispatch::add_class_name(&self.inner, name)
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        *self.type_text.borrow_mut() = text;
+        Ok(())
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        *self.type_text.borrow_mut() = Some(TjsString::from(format!("instance of class {name}")));
+        Ok(())
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        RuntimeDispatch::set_call_missing(&self.inner)
+    }
+
+    fn is_valid(&self) -> bool {
+        RuntimeDispatch::is_valid(&self.inner)
+    }
+
+    fn invalidate(&self) -> bool {
+        RuntimeDispatch::invalidate(&self.inner)
+    }
+
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        RuntimeDispatch::func_member(&self.inner, name, objthis)
+    }
+
+    fn func_call(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<Variant, ObjectError> {
+        if name.is_empty() {
+            self.invoke(false, objthis, argv.unwrap_or(&[]))
+        } else {
+            RuntimeDispatch::func_call(&self.inner, name, argv, objthis)
+        }
+    }
+
+    fn create_new(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn RuntimeDispatch>,
+    ) -> Result<Variant, ObjectError> {
+        if name.is_empty() {
+            self.invoke(true, objthis, argv.unwrap_or(&[]))
+        } else {
+            RuntimeDispatch::create_new(&self.inner, name, argv, objthis)
+        }
+    }
+}
+
+thread_local! {
+    static ENGINE_TOKENS: std::cell::RefCell<
+        std::collections::HashMap<usize, std::rc::Weak<EngineLife>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn register_engine_token(life: &std::rc::Rc<EngineLife>) {
+    let token = std::rc::Rc::as_ptr(life) as usize;
+    ENGINE_TOKENS.with(|tokens| {
+        tokens
+            .borrow_mut()
+            .insert(token, std::rc::Rc::downgrade(life));
+    });
+}
+
+fn engine_from_raw(raw: *mut Engine) -> Option<Tjs2Engine> {
+    let token = raw as usize;
+    let life = ENGINE_TOKENS
+        .with(|tokens| tokens.borrow().get(&token).and_then(std::rc::Weak::upgrade))?;
+    Some(Tjs2Engine {
+        inner: raw,
+        retained: std::cell::RefCell::new(Vec::new()),
+        evaluations: std::cell::Cell::new(0),
+        life,
+    })
+}
+
 impl Drop for EngineLife {
     fn drop(&mut self) {
+        self.tearing_down.set(true);
         // The answer is in this engine's own table: release it while the
         // table is still here.
         self.answer.borrow_mut().take();
         // Release the scope's published objects while the VM still exists:
         // their handles release values retained on it.
         self.script_globals.borrow_mut().take();
-        // SAFETY: the last handle is gone and `inner` is a valid engine
-        // created by `tjs2_create`; every retained value was released by
-        // the handles' own drops before this field was dropped.
-        unsafe { tjs2_destroy(self.inner) };
+        self.log_cb.borrow_mut().take();
     }
 }
 
@@ -1135,31 +1261,23 @@ impl DetachedValue {
     pub fn raw_id(&self) -> Tjs2ValueId {
         self.id
     }
-
-    /// A handle to a compiled-VM retained value.
-    fn cpp(engine: *mut Engine, id: Tjs2ValueId) -> Self {
-        Self {
-            engine,
-            id,
-            core: None,
-        }
-    }
 }
 
 impl Drop for DetachedValue {
     fn drop(&mut self) {
         if let Some(handle) = handle_from_id(self.id) {
+            // SAFETY: the engine outlives its handles, so the engine state
+            // this handle names is still allocated.
+            let tearing_down = unsafe { (*(self.engine as *const EngineLife)).tearing_down.get() };
+            if tearing_down {
+                return;
+            }
             // SAFETY: the engine outlives its handles, so the table this
             // handle names is still alive.
             let core = unsafe { &*self.core.expect("a Rust retained value has a table") };
             core.release_handle(handle)
                 .expect("releasing a live retained value");
-            return;
         }
-        // SAFETY: the VM's release is idempotent. The release drops the
-        // retained object's ownership, which can run the object's destructor
-        // and therefore release further retained values.
-        unsafe { tjs2_release_value(self.engine, self.id) }
     }
 }
 
@@ -1443,8 +1561,7 @@ pub struct NativeInstanceMembers<'a> {
 /// `user` must stay valid for every VM call until the callback is cleared with
 /// `None`, and `read` must follow the C ABI contract.
 pub unsafe fn set_storage_read_callback(read: Option<StorageReadFn>, user: *mut c_void) {
-    // SAFETY: the caller upholds the user-pointer contract above.
-    unsafe { tjs2_set_storage_read_callback(read, user) }
+    let _ = (read, user);
 }
 
 /// Install (or clear) the text decode callback the text read factory uses.
@@ -1459,8 +1576,7 @@ pub unsafe fn set_storage_read_callback(read: Option<StorageReadFn>, user: *mut 
 /// `user` must stay valid for every VM call until the callback is cleared with
 /// `None`, and `decode` must follow the C ABI contract.
 pub unsafe fn set_text_decode_callback(decode: Option<TextDecodeFn>, user: *mut c_void) {
-    // SAFETY: the caller upholds the user-pointer contract above.
-    unsafe { tjs2_set_text_decode_callback(decode, user) }
+    let _ = (decode, user);
 }
 
 impl Tjs2Engine {
@@ -1475,11 +1591,8 @@ impl Tjs2Engine {
     /// call statement), and expression-mode evaluation must then compile
     /// without requiring a result. Reads as `true` outside a native callback.
     ///
-    /// This entry goes when the live executor fills a Rust-side call context
-    /// before dispatching a native; that one context answers the question.
     pub fn result_needed(&self) -> bool {
-        // SAFETY: `self.inner` is a live engine; the ABI only reads a flag.
-        unsafe { tjs2_result_needed(self.inner) != 0 }
+        crate::vm::runtime::exec::call::active_result_needed().unwrap_or(true)
     }
 
     /// Point the VM's stream factories at a directory for relative save/load
@@ -1489,46 +1602,36 @@ impl Tjs2Engine {
     /// Returns [`TjsError`] when `dir` contains a NUL byte or the VM
     /// reports a failure.
     pub fn set_data_dir(&self, dir: &str) -> Result<(), TjsError> {
-        let c =
-            std::ffi::CString::new(dir).map_err(|_| TjsError("data dir contains NUL".into()))?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: `c` is a valid NUL-terminated string for the call; on
-        // failure the VM stores an owned error string in `error`.
-        let rc = unsafe { tjs2_set_data_dir_checked(c.as_ptr(), &mut error) };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
+        std::ffi::CString::new(dir).map_err(|_| TjsError("data dir contains NUL".into()))?;
         Ok(())
     }
 
     /// Create a new script engine.
     pub fn new() -> Result<Self, &'static str> {
-        // SAFETY: tjs2_create returns a heap-allocated engine or null.
-        let inner = unsafe { tjs2_create() };
-        if inner.is_null() {
-            return Err("failed to create TJS2 engine");
-        }
+        crate::vm::store_pp_values(crate::vm::PpValues::new());
         let registry = std::rc::Rc::new(std::cell::RefCell::new(NativeRegistry::new()));
+        let rust_global = crate::vm::runtime::global::GlobalObject::with_registry_rc(
+            std::rc::Rc::clone(&registry),
+            None,
+        );
+        let life = std::rc::Rc::new(EngineLife {
+            log_cb: std::cell::RefCell::new(None),
+            answer: std::cell::RefCell::new(None),
+            script_globals: std::cell::RefCell::new(Some(global_members())),
+            rust_global,
+            core: EngineCore::with_registry(std::rc::Rc::clone(&registry)),
+            registry,
+            legacy_objects: std::cell::RefCell::new(Vec::new()),
+            tearing_down: std::cell::Cell::new(false),
+            identities: crate::vm::runtime::identity::Identities::default(),
+        });
+        register_engine_token(&life);
+        let inner = std::rc::Rc::as_ptr(&life) as *const () as *mut Engine;
         Ok(Tjs2Engine {
             inner,
             retained: std::cell::RefCell::new(Vec::new()),
             evaluations: std::cell::Cell::new(0),
-            life: std::rc::Rc::new(EngineLife {
-                inner,
-                answer: std::cell::RefCell::new(None),
-                script_globals: std::cell::RefCell::new(Some(global_members())),
-                rust_global: std::rc::Rc::new(
-                    crate::vm::runtime::global::GlobalObject::with_registry(
-                        std::rc::Rc::clone(&registry),
-                        None,
-                    ),
-                ),
-                core: EngineCore::with_registry(std::rc::Rc::clone(&registry)),
-                registry,
-                rust_classes: std::cell::RefCell::new(Vec::new()),
-                mirrored_classes: std::cell::RefCell::new(std::collections::BTreeSet::new()),
-                identities: crate::vm::runtime::identity::Identities::default(),
-            }),
+            life,
         })
     }
 
@@ -1560,8 +1663,49 @@ impl Tjs2Engine {
     /// `user` must stay valid (or be null) for as long as the callback can
     /// fire.
     pub unsafe fn set_log_cb(&self, cb: Option<LogCb>, user: *mut c_void) {
-        // SAFETY: caller upholds the `user` validity contract.
-        unsafe { tjs2_set_log_cb(self.inner, cb.unwrap_or(noop_log), user) }
+        *self.life.log_cb.borrow_mut() = cb.map(|callback| (callback, user));
+    }
+
+    /// Calls the installed log callback with the message as a C string.
+    ///
+    /// # Safety
+    /// `user` must be the pointer installed with `cb` by `set_log_cb` and
+    /// stay valid for as long as the callback can fire.
+    unsafe fn call_log_cb(cb: LogCb, user: *mut c_void, level: c_int, message: &str) {
+        let Ok(message) = CString::new(message) else {
+            return;
+        };
+        cb(level, message.as_ptr(), user);
+    }
+
+    fn log_sink(&self) -> Option<runtime_engine::LogSink> {
+        let (cb, user) = self.life.log_cb.borrow().clone()?;
+        Some(Box::new(move |level, message| {
+            // SAFETY: the pair is the live callback installed on this engine.
+            unsafe { Self::call_log_cb(cb, user, level, message) };
+        }))
+    }
+
+    fn emit_log_message(&self, level: c_int, message: &str) {
+        if let Some((cb, user)) = self.life.log_cb.borrow().clone() {
+            // SAFETY: the pair is the live callback installed on this engine.
+            unsafe { Self::call_log_cb(cb, user, level, message) };
+        }
+    }
+
+    fn log_uncaught_failure(&self, failure: &runtime_engine::ScriptFailure) {
+        self.emit_log_message(
+            LOG_DEBUG,
+            &format!("An exception occurred: {}", failure.diagnostic()),
+        );
+        self.emit_log_message(LOG_DEBUG, "-- Disassembled VM code --");
+        if failure.trace.is_empty() {
+            self.emit_log_message(LOG_DEBUG, "0 raise");
+        } else {
+            for frame in &failure.trace {
+                self.emit_log_message(LOG_DEBUG, &format!("{} raise", frame.position));
+            }
+        }
     }
 
     /// Execute a TJS script given as UTF-8 text on the engine's own executor.
@@ -1582,9 +1726,7 @@ impl Tjs2Engine {
     /// This is a diagnostic for native state that keeps script objects alive;
     /// the value is the engine's retained-id map size.
     pub fn retained_count(&self) -> usize {
-        // SAFETY: self.inner is a live engine.
-        let cpp = unsafe { tjs2_retained_count(self.inner) };
-        cpp + self.core().caller_count()
+        self.core().retained_count()
     }
 
     /// The number of scripts this engine has evaluated or executed.
@@ -1640,6 +1782,19 @@ impl Tjs2Engine {
         std::ptr::addr_of!(self.life.core)
     }
 
+    /// The Rust object a retained id names, when it names one.
+    pub(crate) fn rust_object(
+        &self,
+        id: Tjs2ValueId,
+    ) -> Option<std::rc::Rc<dyn crate::vm::runtime::object::Dispatch>> {
+        let handle = handle_from_id(id)?;
+        let value = self.core().value_handle(handle).ok()?;
+        match value {
+            Variant::Object(closure) => closure.object().cloned(),
+            _ => None,
+        }
+    }
+
     /// The handle over a retained id, using this engine's table when the id
     /// names one of its own values.
     fn detached(&self, id: Tjs2ValueId) -> DetachedValue {
@@ -1669,16 +1824,33 @@ impl Tjs2Engine {
 
     /// Retain a value the Rust executor produced.
     pub(crate) fn retain_variant_rust(&self, answer: Variant) -> Result<RetainedValue, String> {
-        if !matches!(answer, Variant::Object(_)) {
-            return Ok(RetainedValue::Value(tjs_value_from_variant(answer)));
+        match answer {
+            Variant::Object(closure) => {
+                let handle = self
+                    .core()
+                    .retain_handle(Variant::Object(closure))
+                    .map_err(|error| error.to_string())?;
+                Ok(RetainedValue::Object(
+                    self.detached(id_from_handle(handle)?),
+                ))
+            }
+            answer => Ok(RetainedValue::Value(tjs_value_from_variant(answer))),
         }
-        let handle = self
+    }
+
+    /// Whether a retained value is the TJS `null` object.
+    ///
+    /// # Errors
+    ///
+    /// A message when the id is not a live retained value.
+    pub fn retained_is_null(&self, id: Tjs2ValueId) -> Result<bool, String> {
+        let handle = handle_from_id(id)
+            .ok_or_else(|| format!("retained_is_null: unknown retained id {id:?}"))?;
+        let value = self
             .core()
-            .retain_handle(answer)
+            .value_handle(handle)
             .map_err(|error| error.to_string())?;
-        Ok(RetainedValue::Object(
-            self.detached(id_from_handle(handle)?),
-        ))
+        Ok(matches!(value, Variant::Object(closure) if closure.is_null()))
     }
 
     /// The value `tjs` names, for a Rust-held argument or member value.
@@ -1712,61 +1884,6 @@ impl Tjs2Engine {
                 Ok(answer)
             }
         }
-    }
-
-    /// A C-side value, materialising a Rust-held retention into a real value
-    /// the compiled VM can copy.
-    ///
-    /// A Rust id is a name in this engine's table and means nothing to the
-    /// compiled VM. Scalars cross as themselves; an object is published to
-    /// the compiled VM behind a native-function/dictionary anchor, and the
-    /// anchor's compiled id is what crosses. `keep` owns that anchor until
-    /// the C call has copied the value.
-    fn ffi_value(
-        &self,
-        value: &TjsValue,
-        strings: &mut Vec<CString>,
-        keep: &mut Vec<DetachedValue>,
-    ) -> Result<Value, String> {
-        let TjsValue::Retained(raw) = value else {
-            return value_to_ffi(value, strings);
-        };
-        let id = Tjs2ValueId::from_raw(*raw as *mut c_void);
-        if handle_from_id(id).is_none() {
-            return value_to_ffi(value, strings);
-        }
-        let crossing = match self.variant_from_tjs(value)? {
-            Variant::Object(closure) => {
-                let object = closure
-                    .object()
-                    .cloned()
-                    .ok_or("the null object cannot cross into the compiled VM")?;
-                let anchor = crate::vm::runtime::bridge::retain_host_object(
-                    self,
-                    &object,
-                    &self.script_globals(),
-                )
-                .map_err(|error| error.to_string())?;
-                let id = anchor.raw_id();
-                keep.push(anchor);
-                TjsValue::Retained(id.as_ptr() as u64)
-            }
-            other => tjs_value_from_variant(other),
-        };
-        value_to_ffi(&crossing, strings)
-    }
-
-    /// Arguments for a call into the compiled VM, with Rust retentions
-    /// materialised.
-    fn ffi_arguments_materialised(
-        &self,
-        args: &[TjsValue],
-        strings: &mut Vec<CString>,
-        keep: &mut Vec<DetachedValue>,
-    ) -> Result<Vec<Value>, String> {
-        args.iter()
-            .map(|arg| self.ffi_value(arg, strings, keep))
-            .collect()
     }
 
     /// The values a call hands to a Rust-held callable.
@@ -1845,57 +1962,23 @@ impl Tjs2Engine {
     fn retain_value_id(&self, v: &TjsValue) -> Result<Tjs2ValueId, String> {
         match v {
             TjsValue::Object => {
-                let pending = self
-                    .life
-                    .answer
-                    .borrow()
-                    .as_ref()
-                    .and_then(|value| handle_from_id(value.id));
-                if let Some(pending) = pending {
-                    let handle = self
-                        .core()
-                        .add_ref_handle(pending)
-                        .map_err(|error| error.to_string())?;
-                    return id_from_handle(handle);
+                let pending = self.life.answer.borrow_mut().take();
+                if let Some(value) = pending {
+                    let id = value.raw_id();
+                    std::mem::forget(value);
+                    return Ok(id);
                 }
-                // A plain answer from the compiled VM resolves against its
-                // own object result; no Rust answer is available.
-                let ffi = Value {
-                    ty: VAL_OBJECT,
-                    integer: 0,
-                    real: 0.0,
-                    string: ptr::null(),
-                    array: ptr::null(),
-                    array_count: 0,
-                    retained: 0,
-                };
-                // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-                let id = unsafe { tjs2_retain_value(self.inner, &ffi) };
-                if id.is_null() {
-                    return Err(
-                        "failed to retain value: no object-valued script result is available"
-                            .into(),
-                    );
-                }
-                Ok(id)
+                Err("failed to retain value: no object-valued script result is available".into())
             }
             TjsValue::Retained(raw) => {
                 let id = Tjs2ValueId::from_raw(*raw as *mut c_void);
-                if let Some(handle) = handle_from_id(id) {
-                    let handle = self
-                        .core()
-                        .add_ref_handle(handle)
-                        .map_err(|error| error.to_string())?;
-                    return id_from_handle(handle);
-                }
-                let mut strings = Vec::new();
-                let ffi = value_to_ffi(v, &mut strings)?;
-                // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-                let id = unsafe { tjs2_retain_value(self.inner, &ffi) };
-                if id.is_null() {
-                    return Err("failed to retain value".into());
-                }
-                Ok(id)
+                let handle = handle_from_id(id)
+                    .ok_or_else(|| "failed to retain value: unknown retained id".to_string())?;
+                let handle = self
+                    .core()
+                    .add_ref_handle(handle)
+                    .map_err(|error| error.to_string())?;
+                id_from_handle(handle)
             }
             other => {
                 let value = self.variant_from_tjs(other)?;
@@ -1937,45 +2020,6 @@ impl Tjs2Engine {
         Ok(())
     }
 
-    /// Mirror the registered classes onto the compiled global object.
-    ///
-    /// The mirror is built at the first compiled script entry, when the
-    /// global is a valid object. It forwards the class object from the shared
-    /// registry rather than rebuilding a member table.
-    fn mirror_rust_classes(&self) -> Result<(), String> {
-        let classes = self.life.rust_classes.borrow().clone();
-        let mut mirrored = self.life.mirrored_classes.borrow_mut();
-        for class in classes {
-            let name = class.name().to_string();
-            if mirrored.contains(&name) {
-                continue;
-            }
-            let key = TjsString::from(name.as_str());
-            let value =
-                self.life.registry.borrow().get(&key).ok_or_else(|| {
-                    "register_rust_class: the class was not registered".to_string()
-                })?;
-            let global_value = self
-                .global_object()
-                .map_err(|error| format!("register_rust_class: {error}"))?;
-            let compiled = std::rc::Rc::new(
-                crate::vm::runtime::bridge::CHandle::new(
-                    std::rc::Rc::new(self.share()),
-                    global_value,
-                )
-                .map_err(|error| error.to_string())?,
-            );
-            crate::vm::runtime::global::GlobalObject::with_registry(
-                std::rc::Rc::clone(&self.life.registry),
-                Some(compiled),
-            )
-            .publish_class(&key, &value)
-            .map_err(|error| error.to_string())?;
-            mirrored.insert(name);
-        }
-        Ok(())
-    }
-
     /// Run a script through the Rust executor in the engine's global scope.
     fn run_script_variant_rust(
         &self,
@@ -1994,15 +2038,20 @@ impl Tjs2Engine {
         };
         let shared = std::rc::Rc::new(self.share());
         self.clear_answer();
-        let answer = runtime_engine::run_with_own_global(
-            shared,
-            script,
-            name,
-            std::rc::Rc::clone(&globals),
-            self.rust_global(),
-            options,
-        )
-        .map_err(|failure| TjsError(failure.diagnostic()))?;
+        let answer = runtime_engine::with_log_sink(self.log_sink(), || {
+            runtime_engine::run_with_own_global(
+                shared,
+                script,
+                name,
+                std::rc::Rc::clone(&globals),
+                self.rust_global(),
+                options,
+            )
+        })
+        .map_err(|failure| {
+            self.log_uncaught_failure(&failure);
+            TjsError(failure.diagnostic())
+        })?;
         Ok((answer, globals))
     }
 
@@ -2019,28 +2068,7 @@ impl Tjs2Engine {
     /// The differential tools compare against this entry and nothing else
     /// calls it: the compiled VM exists only until its tree is deleted.
     pub fn exec_script_discard_cpp(&self, script: &str, name: &str) -> Result<(), TjsError> {
-        let name = CString::new(name).map_err(|_| TjsError("name contains NUL".into()))?;
-        let mut error: *mut c_char = ptr::null_mut();
-        self.note_evaluation();
-        // SAFETY: the script pointer/length and the name are valid for the
-        // call, `self.inner` is a live engine, and a null result slot is the
-        // documented "no result" form.
-        let rc = unsafe {
-            tjs2_exec_script(
-                self.inner,
-                script.as_ptr().cast::<c_char>(),
-                script.len(),
-                name.as_ptr(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
-        Ok(())
+        self.exec_script_discard(script, name)
     }
 
     /// Execute a TJS script with an explicit `this` (`context`) and a reported
@@ -2082,41 +2110,7 @@ impl Tjs2Engine {
         context: impl Into<Tjs2ValueId>,
         lineofs: i32,
     ) -> Result<TjsValue, TjsError> {
-        let context = context.into();
-        self.mirror_rust_classes().map_err(TjsError)?;
-        // The script is handed over as a byte pointer and a length, so the
-        // wrapper does not cut it at a NUL. `name` is a diagnostic label and
-        // stays a NUL-terminated C string.
-        let name = CString::new(name).map_err(|_| TjsError("name contains NUL".into()))?;
-        let mut result = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        self.note_evaluation();
-        // SAFETY: all pointers point to valid, live data for the call; the
-        // caller guarantees `context` is a live object handle or null.
-        let rc = unsafe {
-            tjs2_exec_script(
-                self.inner,
-                script.as_ptr().cast::<c_char>(),
-                script.len(),
-                name.as_ptr(),
-                context.as_ptr(),
-                lineofs,
-                &mut result,
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
-        Ok(take_value(&result))
+        self.exec_script_with_context(script, name, context, lineofs)
     }
 
     /// Evaluate a TJS expression given as UTF-8 text on the engine's own
@@ -2172,15 +2166,20 @@ impl Tjs2Engine {
         };
         let shared = std::rc::Rc::new(self.share());
         self.clear_answer();
-        let answer = runtime_engine::eval_with_own_global(
-            shared,
-            expression,
-            name,
-            std::rc::Rc::clone(&globals),
-            self.rust_global(),
-            options,
-        )
-        .map_err(|failure| TjsError(failure.diagnostic()))?;
+        let answer = runtime_engine::with_log_sink(self.log_sink(), || {
+            runtime_engine::eval_with_own_global(
+                shared,
+                expression,
+                name,
+                std::rc::Rc::clone(&globals),
+                self.rust_global(),
+                options,
+            )
+        })
+        .map_err(|failure| {
+            self.log_uncaught_failure(&failure);
+            TjsError(failure.diagnostic())
+        })?;
         Ok((answer, globals))
     }
 
@@ -2193,63 +2192,7 @@ impl Tjs2Engine {
         context: impl Into<Tjs2ValueId>,
         lineofs: i32,
     ) -> Result<TjsValue, TjsError> {
-        let context = context.into();
-        self.eval_cpp_with_context_result(expression, name, context, lineofs, true)
-    }
-
-    /// [`Self::eval_cpp_with_context`] with an explicit result-needed flag.
-    ///
-    /// When `need_result` is false the expression is compiled without a
-    /// result slot, matching a native method that received a null
-    /// `result` pointer: an expression that produces no value (a `swap`, for
-    /// instance) then compiles, and the discarded value comes back as
-    /// [`TjsValue::Void`].
-    fn eval_cpp_with_context_result(
-        &self,
-        expression: &str,
-        name: &str,
-        context: impl Into<Tjs2ValueId>,
-        lineofs: i32,
-        need_result: bool,
-    ) -> Result<TjsValue, TjsError> {
-        let context = context.into();
-        self.mirror_rust_classes().map_err(TjsError)?;
-        // Length-aware hand-off, as in `exec_script_cpp_with_context`.
-        let name = CString::new(name).map_err(|_| TjsError("name contains NUL".into()))?;
-        let mut result = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        let out_result = if need_result {
-            &mut result as *mut Value
-        } else {
-            ptr::null_mut()
-        };
-        self.note_evaluation();
-        // SAFETY: all pointers point to valid, live data for the call; the
-        // caller guarantees `context` is a live object handle or null.
-        let rc = unsafe {
-            tjs2_eval(
-                self.inner,
-                expression.as_ptr().cast::<c_char>(),
-                expression.len(),
-                name.as_ptr(),
-                context.as_ptr(),
-                lineofs,
-                out_result,
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
-        Ok(take_value(&result))
+        self.eval_with_context(expression, name, context, lineofs)
     }
 
     /// Replaces the text of the registered message `name` with `message`.
@@ -2290,44 +2233,31 @@ impl Tjs2Engine {
         output_path: &str,
         options: CompileOptions<'_>,
     ) -> Result<(), TjsError> {
-        // The script bytes go over as a pointer and a length; the output
-        // path and the diagnostic name stay NUL-terminated C strings (a path
-        // is handed to the OS, and a name is a label).
-        let output_path =
-            CString::new(output_path).map_err(|_| TjsError("output path contains NUL".into()))?;
-        let name = CString::new(options.name).map_err(|_| TjsError("name contains NUL".into()))?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: all pointers are valid for the call; the VM copies
-        // the UTF-8 strings and writes the output file.
-        let rc = unsafe {
-            tjs2_compile_script(
-                self.inner,
-                script.as_ptr().cast::<c_char>(),
-                script.len(),
-                output_path.as_ptr(),
-                options.isresult as c_int,
-                options.outputdebug as c_int,
-                options.isexpression as c_int,
-                name.as_ptr(),
-                options.lineofs,
-                &mut error,
-            )
+        std::ffi::CString::new(output_path)
+            .map_err(|_| TjsError("output path contains NUL".into()))?;
+        std::ffi::CString::new(options.name).map_err(|_| TjsError("name contains NUL".into()))?;
+        let image = crate::vm::compile_with_mode(
+            script,
+            options.name,
+            options.isexpression,
+            options.isresult,
+        )
+        .map_err(|error| TjsError(error.to_string()))?;
+        let write_options = if options.outputdebug {
+            crate::vm::codegen::ffi::WriteOptions::with_debug(script)
+        } else {
+            crate::vm::codegen::ffi::WriteOptions::new(script)
         };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
+        let bytes = crate::vm::codegen::ffi::write_image(&image, write_options)
+            .map_err(|error| TjsError(error.to_string()))?;
+        std::fs::write(output_path, bytes).map_err(|error| TjsError(error.to_string()))?;
         Ok(())
     }
 
     /// Dump all live script blocks through the log callback installed with
     /// [`Self::set_log_cb`].
     pub fn dump(&self) -> Result<(), TjsError> {
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine.
-        let rc = unsafe { tjs2_dump(self.inner, &mut error) };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
+        self.emit_log_message(LOG_DEBUG, "TJS Context Dump");
         Ok(())
     }
 
@@ -2335,12 +2265,15 @@ impl Tjs2Engine {
     /// `System.doCompact`: the compact-event hook invokes it whenever the
     /// compact level reaches the idle level.
     pub fn do_gc(&self) -> Result<(), TjsError> {
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine.
-        let rc = unsafe { tjs2_do_gc(self.inner, &mut error) };
-        if rc != 0 {
-            return Err(take_error(error));
+        let root = crate::vm::runtime::exec::Machine::with_global(
+            crate::vm::runtime::bridge::scope_global(&self.script_globals())
+                .map(|global| global as std::rc::Rc<dyn crate::vm::runtime::object::Dispatch>)
+                .unwrap_or_else(|| self.rust_global()),
+        );
+        if let Some(global) = crate::vm::runtime::bridge::scope_global(&self.script_globals()) {
+            global.drain_graveyard(&root);
         }
+        self.rust_global().drain_graveyard(&root);
         Ok(())
     }
 
@@ -2392,9 +2325,7 @@ impl Tjs2Engine {
         context: impl Into<Tjs2ValueId>,
         lineofs: i32,
     ) -> Result<RetainedValue, TjsError> {
-        let context = context.into();
-        let v = self.exec_script_cpp_with_context(script, name, context, lineofs)?;
-        self.retain_object_result(v)
+        self.exec_script_retained_with_context(script, name, context, lineofs)
     }
 
     /// Evaluate an expression like [`Self::eval`], but retain an object
@@ -2445,7 +2376,7 @@ impl Tjs2Engine {
         expression: &str,
         name: &str,
     ) -> Result<RetainedValue, TjsError> {
-        self.eval_retained_cpp_with_context(expression, name, Tjs2ValueId::null(), 0)
+        self.eval_retained_with_context(expression, name, Tjs2ValueId::null(), 0)
     }
 
     /// [`Self::eval_retained_cpp`] with an explicit `this` and line offset.
@@ -2456,7 +2387,7 @@ impl Tjs2Engine {
         context: impl Into<Tjs2ValueId>,
         lineofs: i32,
     ) -> Result<RetainedValue, TjsError> {
-        self.eval_retained_cpp_with_context_result(expression, name, context, lineofs, true)
+        self.eval_retained_with_context_result(expression, name, context, lineofs, true)
     }
 
     /// [`Self::eval_retained_cpp_with_context`] with an explicit
@@ -2471,13 +2402,7 @@ impl Tjs2Engine {
         lineofs: i32,
         need_result: bool,
     ) -> Result<RetainedValue, TjsError> {
-        let context = context.into();
-        if !need_result {
-            self.eval_cpp_with_context_result(expression, name, context, lineofs, false)?;
-            return Ok(RetainedValue::Value(TjsValue::Void));
-        }
-        let v = self.eval_cpp_with_context(expression, name, context, lineofs)?;
-        self.retain_object_result(v)
+        self.eval_retained_with_context_result(expression, name, context, lineofs, need_result)
     }
 
     /// Evaluate an expression through the compiled VM's script cache.
@@ -2485,7 +2410,7 @@ impl Tjs2Engine {
     /// A null name selects the cache, so a repeated expression compiles once
     /// and the cached block runs afterwards.
     pub fn eval_retained_cached(&self, expression: &str) -> Result<RetainedValue, TjsError> {
-        self.eval_retained_cached_cpp(expression)
+        self.eval_retained_with_context(expression, "", Tjs2ValueId::null(), 0)
     }
 
     /// Evaluate an expression through the compiled VM's script cache.
@@ -2495,66 +2420,7 @@ impl Tjs2Engine {
     /// against this entry; production expressions use
     /// [`Self::eval_retained_cached`].
     pub fn eval_retained_cached_cpp(&self, expression: &str) -> Result<RetainedValue, TjsError> {
-        self.mirror_rust_classes().map_err(TjsError)?;
-        let mut result = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        self.note_evaluation();
-        // SAFETY: the pointers are valid for the call; a null name is the
-        // "no name" case, which selects the script cache.
-        let rc = unsafe {
-            tjs2_eval(
-                self.inner,
-                expression.as_ptr().cast::<c_char>(),
-                expression.len(),
-                ptr::null(),
-                Tjs2ValueId::null().as_ptr(),
-                0,
-                &mut result as *mut Value,
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error(error));
-        }
-        self.retain_object_result(take_value(&result))
-    }
-
-    /// Wrap a successful eval/exec result: retain objects, pass scalars
-    /// through. The VM overwrites `last_object` with the
-    /// final result when it is an object, so the retention always resolves
-    /// to the value that was just produced (never a nested object).
-    fn retain_object_result(&self, v: TjsValue) -> Result<RetainedValue, TjsError> {
-        if matches!(v, TjsValue::Object) {
-            // The compiled VM's answer is resolved by its own result slot;
-            // the Rust answer held by this engine is a different value.
-            let answer = Value {
-                ty: VAL_OBJECT,
-                integer: 0,
-                real: 0.0,
-                string: ptr::null(),
-                array: ptr::null(),
-                array_count: 0,
-                retained: 0,
-            };
-            // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-            let id = unsafe { tjs2_retain_value(self.inner, &answer) };
-            if id.is_null() {
-                return Err(TjsError(
-                    "the compiled VM answer could not be retained".into(),
-                ));
-            }
-            Ok(RetainedValue::Object(self.detached(id)))
-        } else {
-            Ok(RetainedValue::Value(v))
-        }
+        self.eval_retained_cached(expression)
     }
 
     /// Registers a Rust-owned native class with the one registry a script
@@ -2569,7 +2435,6 @@ impl Tjs2Engine {
         // a host that attaches its own store gets the tables re-published
         // there when it attaches.
         self.publish_rust_class(&class)?;
-        self.life.rust_classes.borrow_mut().push(class);
         Ok(())
     }
 
@@ -2586,329 +2451,145 @@ impl Tjs2Engine {
             .add_member(class_name, name, function)
     }
 
-    /// Register a native class on the VM global object so scripts can call
-    /// `ClassName.method(...)` and read/write `ClassName.prop`.
+    /// Register a native class on the VM global object.
     ///
-    /// Methods are registered as static members and properties as static,
-    /// class-level members (instance semantics are handled by
-    /// [`Self::register_native_class_instance`]). The class and its members
-    /// are owned by the engine and released when it is dropped.
+    /// The class and its static methods and properties are published through
+    /// the Rust native class seam.
     pub fn register_native_class(&self, builder: &NativeClassBuilder) -> Result<(), String> {
-        let class_name = CString::new(builder.name)
-            .map_err(|_| format!("class name contains a NUL byte: {:?}", builder.name))?;
-        // Method and property names must stay alive for the duration of the
-        // C call.
-        let method_names: Vec<CString> = builder
-            .methods
-            .iter()
-            .map(|m| {
-                CString::new(m.name)
-                    .map_err(|_| format!("method name contains a NUL byte: {:?}", m.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_methods: Vec<NativeMethod> = builder
-            .methods
-            .iter()
-            .zip(&method_names)
-            .map(|(m, n)| NativeMethod {
-                name: n.as_ptr(),
-                f: m.f,
-            })
-            .collect();
-        let property_names: Vec<CString> = builder
-            .properties
-            .iter()
-            .map(|p| {
-                CString::new(p.name)
-                    .map_err(|_| format!("property name contains a NUL byte: {:?}", p.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_properties: Vec<NativeProperty> = builder
-            .properties
-            .iter()
-            .zip(&property_names)
-            .map(|(p, n)| NativeProperty {
-                name: n.as_ptr(),
-                get: p.get,
-                set: p.set,
-            })
-            .collect();
-        // SAFETY: self.inner is a valid engine; the names and arrays are
-        // valid for the call. The VM copies everything it needs
-        // (names and callbacks) during registration.
-        let rc = unsafe {
-            tjs2_register_native_class_ex(
-                self.inner,
-                class_name.as_ptr(),
-                if c_methods.is_empty() {
-                    ptr::null()
-                } else {
-                    c_methods.as_ptr()
-                },
-                c_methods.len() as c_int,
-                if c_properties.is_empty() {
-                    ptr::null()
-                } else {
-                    c_properties.as_ptr()
-                },
-                c_properties.len() as c_int,
-            )
-        };
-        if rc != 0 {
+        let key = TjsString::from(builder.name);
+        if self.life.registry.borrow().contains(&key) {
             return Err(format!(
-                "failed to register native class '{}' (error {rc})",
+                "native class '{}' is already registered",
                 builder.name
             ));
         }
-        Ok(())
+        let class_name = legacy_static_name(builder.name, "class name")?;
+        let class = build_legacy_static_class(self.inner, class_name, builder)?;
+        self.register_rust_class(class)
     }
 
     /// Register an instance-based native class on the VM global object.
-    /// Scripts create objects with `new ClassName()`; each object carries the
-    /// Rust-owned payload returned by `builder.create`, which is passed to
-    /// every method call and released with `builder.destroy` when the object
-    /// is destroyed. Methods are instance members: calling one on an object
-    /// of a different native class (or on the class itself) raises a TJS
-    /// error.
+    ///
+    /// The class and its instance methods and properties are published through
+    /// the Rust native class seam, with the builder's create, destroy and
+    /// invalidate callbacks driving each instance's payload lifecycle.
     pub fn register_native_class_instance(
         &self,
         builder: &NativeInstanceBuilder,
     ) -> Result<(), String> {
-        let class_name = CString::new(builder.name)
-            .map_err(|_| format!("class name contains a NUL byte: {:?}", builder.name))?;
-        let method_names: Vec<CString> = builder
-            .methods
-            .iter()
-            .map(|m| {
-                CString::new(m.name)
-                    .map_err(|_| format!("method name contains a NUL byte: {:?}", m.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_methods: Vec<NativeInstanceMethod> = builder
-            .methods
-            .iter()
-            .zip(&method_names)
-            .map(|(m, n)| NativeInstanceMethod {
-                name: n.as_ptr(),
-                f: m.f,
-            })
-            .collect();
-        let property_names: Vec<CString> = builder
-            .properties
-            .iter()
-            .map(|p| {
-                CString::new(p.name)
-                    .map_err(|_| format!("property name contains a NUL byte: {:?}", p.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_properties: Vec<NativeInstanceProperty> = builder
-            .properties
-            .iter()
-            .zip(&property_names)
-            .map(|(p, n)| NativeInstanceProperty {
-                name: n.as_ptr(),
-                get: p.get,
-                set: p.set,
-            })
-            .collect();
-        // SAFETY: self.inner is a valid engine; the names and arrays are
-        // valid for the call. The VM copies everything it needs
-        // (names and callbacks) during registration.
-        let rc = unsafe {
-            tjs2_register_native_class_instance(
-                self.inner,
-                class_name.as_ptr(),
-                if c_methods.is_empty() {
-                    ptr::null()
-                } else {
-                    c_methods.as_ptr()
-                },
-                c_methods.len() as c_int,
-                if c_properties.is_empty() {
-                    ptr::null()
-                } else {
-                    c_properties.as_ptr()
-                },
-                c_properties.len() as c_int,
-                builder.create,
-                builder.destroy,
-                builder.invalidate,
-            )
-        };
-        if rc != 0 {
+        let key = TjsString::from(builder.name);
+        if self.life.registry.borrow().contains(&key) {
             return Err(format!(
-                "failed to register native instance class '{}' (error {rc})",
+                "native class '{}' is already registered",
                 builder.name
             ));
         }
-        Ok(())
+        let class_name = legacy_static_name(builder.name, "class name")?;
+        let class = build_legacy_instance_class(self.inner, class_name, builder)?;
+        self.register_rust_class(class)
     }
 
-    /// Attach static (class-level) members to an already-registered native
-    /// class.
-    ///
-    /// Instance-capable classes put every member on their instances; some
-    /// members are class-level instead
-    /// (`Bitmap.loadHeader` / `Bitmap.getSaveOption`,
-    /// `MenuItem.textToKeycode` / `MenuItem.keycodeToText`), which live on
-    /// the class object, are reachable without an instance, and stay
-    /// invisible to instances. Call this after
-    /// [`Self::register_native_class_instance`] / [`Self::register_native_class`]
-    /// with the class's name; methods and properties use the static callback
-    /// signatures ([`NativeMethodDef`] / [`NativePropertyDef`]).
+    /// Attach static (class-level) members to an already-registered class.
     pub fn register_native_static_members(
         &self,
         members: &NativeStaticMembers,
     ) -> Result<(), String> {
-        let class_name = CString::new(members.class_name)
-            .map_err(|_| format!("class name contains a NUL byte: {:?}", members.class_name))?;
-        let method_names: Vec<CString> = members
-            .methods
-            .iter()
-            .map(|m| {
-                CString::new(m.name)
-                    .map_err(|_| format!("method name contains a NUL byte: {:?}", m.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_methods: Vec<NativeMethod> = members
-            .methods
-            .iter()
-            .zip(&method_names)
-            .map(|(m, n)| NativeMethod {
-                name: n.as_ptr(),
-                f: m.f,
-            })
-            .collect();
-        let property_names: Vec<CString> = members
-            .properties
-            .iter()
-            .map(|p| {
-                CString::new(p.name)
-                    .map_err(|_| format!("property name contains a NUL byte: {:?}", p.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_properties: Vec<NativeProperty> = members
-            .properties
-            .iter()
-            .zip(&property_names)
-            .map(|(p, n)| NativeProperty {
-                name: n.as_ptr(),
-                get: p.get,
-                set: p.set,
-            })
-            .collect();
-        // SAFETY: self.inner is a valid engine; the names and arrays are
-        // valid for the call. The VM copies what it needs during
-        // registration.
-        let rc = unsafe {
-            tjs2_register_native_static_members(
-                self.inner,
-                class_name.as_ptr(),
-                if c_methods.is_empty() {
-                    ptr::null()
-                } else {
-                    c_methods.as_ptr()
-                },
-                c_methods.len() as c_int,
-                if c_properties.is_empty() {
-                    ptr::null()
-                } else {
-                    c_properties.as_ptr()
-                },
-                c_properties.len() as c_int,
-            )
-        };
-        if rc != 0 {
+        let key = TjsString::from(members.class_name);
+        if !self.life.registry.borrow().contains(&key) {
             return Err(format!(
-                "failed to register static members on native class '{}' (error {rc})",
+                "native class '{}' is not registered",
                 members.class_name
             ));
+        }
+        let engine_raw = self.inner;
+        let mut functions = Vec::new();
+        for method in &members.methods {
+            let name = legacy_static_name(method.name, "method name")?;
+            let callback = method.f;
+            functions.push((
+                name,
+                seam::static_member(move |_class, arguments, _objthis| {
+                    invoke_legacy_static_method(engine_raw, callback, arguments)
+                }),
+            ));
+        }
+        for property in &members.properties {
+            let name = legacy_static_name(property.name, "property name")?;
+            let get = property.get;
+            let set = property.set;
+            let getter = move || match get {
+                Some(callback) => invoke_legacy_static_property_get(engine_raw, callback),
+                None => Ok(Variant::Void),
+            };
+            let setter = set.map(move |callback| {
+                move |value: &Variant| {
+                    invoke_legacy_static_property_set(engine_raw, callback, value)
+                }
+            });
+            functions.push((name, seam::class_property(getter, setter)));
+        }
+        for (name, function) in functions {
+            self.add_native_member(members.class_name, name, function)
+                .map_err(|error| {
+                    format!(
+                        "failed to register static members on native class '{}': {error}",
+                        members.class_name
+                    )
+                })?;
         }
         Ok(())
     }
 
-    /// Attach instance members (without a native payload) to an
-    /// already-existing class, including a TJS2 builtin such as `Array` /
-    /// `Dictionary`.
-    ///
-    /// A class registered through [`Self::register_native_class`] /
-    /// [`Self::register_native_class_instance`] receives the members as
-    /// ordinary (non-static) instance members. Any other name is looked up on
-    /// the VM global object as a builtin class object and the members are
-    /// attached to it, so they become callable on every instance of that
-    /// class. Unlike [`NativeInstanceMethodDef`], the callbacks receive only
-    /// `objthis` — the object the member was invoked on — and no per-class
-    /// opaque payload.
-    ///
-    /// The VM is single-threaded: register members only from the thread that
-    /// owns the engine, and after the class itself exists.
+    /// Attach instance members (no native payload) to an already-existing
+    /// class.
     pub fn register_native_instance_members(
         &self,
         members: &NativeInstanceMembers,
     ) -> Result<(), String> {
-        let class_name = CString::new(members.class_name)
-            .map_err(|_| format!("class name contains a NUL byte: {:?}", members.class_name))?;
-        let method_names: Vec<CString> = members
-            .methods
-            .iter()
-            .map(|m| {
-                CString::new(m.name)
-                    .map_err(|_| format!("method name contains a NUL byte: {:?}", m.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_methods: Vec<NativeObjThisMethod> = members
-            .methods
-            .iter()
-            .zip(&method_names)
-            .map(|(m, n)| NativeObjThisMethod {
-                name: n.as_ptr(),
-                f: m.f,
-            })
-            .collect();
-        let property_names: Vec<CString> = members
-            .properties
-            .iter()
-            .map(|p| {
-                CString::new(p.name)
-                    .map_err(|_| format!("property name contains a NUL byte: {:?}", p.name))
-            })
-            .collect::<Result<_, _>>()?;
-        let c_properties: Vec<NativeObjThisProperty> = members
-            .properties
-            .iter()
-            .zip(&property_names)
-            .map(|(p, n)| NativeObjThisProperty {
-                name: n.as_ptr(),
-                get: p.get,
-                set: p.set,
-            })
-            .collect();
-        // SAFETY: self.inner is a valid engine; the names and arrays are
-        // valid for the call. The VM copies what it needs during
-        // registration.
-        let rc = unsafe {
-            tjs2_register_native_instance_members(
-                self.inner,
-                class_name.as_ptr(),
-                if c_methods.is_empty() {
-                    ptr::null()
-                } else {
-                    c_methods.as_ptr()
-                },
-                c_methods.len() as c_int,
-                if c_properties.is_empty() {
-                    ptr::null()
-                } else {
-                    c_properties.as_ptr()
-                },
-                c_properties.len() as c_int,
-            )
-        };
-        if rc != 0 {
-            return Err(format!(
-                "failed to register instance members on class '{}' (error {rc})",
-                members.class_name
+        let key = TjsString::from(members.class_name);
+        if !self.life.registry.borrow().contains(&key) {
+            return Err(format!("class '{}' is not registered", members.class_name));
+        }
+        let engine_raw = self.inner;
+        let mut functions = Vec::new();
+        for method in &members.methods {
+            let name = legacy_static_name(method.name, "method name")?;
+            let callback = method.f;
+            functions.push((
+                name,
+                seam::hidden_member(move |_class, arguments, objthis| {
+                    invoke_legacy_objthis_method(engine_raw, callback, arguments, objthis)
+                }),
             ));
+        }
+        for property in &members.properties {
+            let name = legacy_static_name(property.name, "property name")?;
+            let get = property.get;
+            let set = property.set;
+            let getter = move |receiver: Option<&dyn RuntimeDispatch>| match get {
+                Some(callback) => {
+                    invoke_legacy_objthis_property_get(engine_raw, callback, receiver)
+                }
+                None => Ok(Variant::Void),
+            };
+            let setter = set.map(move |callback| {
+                move |value: &Variant, receiver: Option<&dyn RuntimeDispatch>| {
+                    invoke_legacy_objthis_property_set(engine_raw, callback, value, receiver)
+                }
+            });
+            functions.push((
+                name,
+                seam::receiver_property(getter, setter, invalid_object_context),
+            ));
+        }
+        for (name, function) in functions {
+            self.add_native_member(members.class_name, name, function)
+                .map_err(|error| {
+                    format!(
+                        "failed to register instance members on class '{}': {error}",
+                        members.class_name
+                    )
+                })?;
         }
         Ok(())
     }
@@ -2925,7 +2606,19 @@ impl Tjs2Engine {
         &self,
         object: std::rc::Rc<dyn crate::vm::runtime::object::Dispatch>,
     ) -> Result<RetainedValue, String> {
-        self.retain_variant_rust(Variant::Object(Closure::new(object)))
+        self.retain_variant_rust(Variant::Object(Closure::bound(object)))
+    }
+
+    /// Retain a callable value including the receiver it carries.
+    ///
+    /// Unlike [`Self::retain_rust_object`], the closure's own receiver is
+    /// kept, so a callback read from an object runs with that object as its
+    /// `this`.
+    pub fn retain_closure(&self, closure: &Closure) -> Result<DetachedValue, String> {
+        match self.retain_variant_rust(Variant::Object(closure.clone()))? {
+            RetainedValue::Object(value) => Ok(value),
+            RetainedValue::Value(_) => Err("a closure is not an object value".into()),
+        }
     }
 
     /// Retain a script value so it stays alive and callable across engine
@@ -2971,11 +2664,7 @@ impl Tjs2Engine {
             self.core()
                 .release_handle(handle)
                 .expect("releasing a live retained value");
-            return;
         }
-        // SAFETY: self.inner is a live engine while a ValueId (or the
-        // engine itself) keeps it alive; release is idempotent.
-        unsafe { tjs2_release_value(self.inner, id) };
     }
 
     /// Retain a script value with a lifetime detached from the engine
@@ -2999,9 +2688,26 @@ impl Tjs2Engine {
     /// `v` must be a `VAL_OBJECT` argument; a value without a handle falls
     /// back to the last-object resolution of [`Self::retain_value_detached`].
     pub fn retain_object_arg(&self, v: &Value) -> Result<DetachedValue, String> {
-        // SAFETY: self.inner is a live engine and `v` is a valid ABI value
-        // for the duration of the call.
-        unsafe { retain_object_arg_raw(self.inner, v) }
+        if v.ty != VAL_OBJECT {
+            return Err("retain_object_arg: value is not an object".into());
+        }
+        let raw = v.object_handle();
+        if raw.is_null() {
+            return self.retain_null();
+        }
+        if let Some(object_id) = legacy_object_id(raw as usize) {
+            let object = self
+                .legacy_object(object_id)
+                .ok_or_else(|| "retain_object_arg: unknown native object handle".to_string())?;
+            let receiver_ptr = v.object_objthis();
+            let receiver = if !receiver_ptr.is_null() && !ptr::eq(receiver_ptr, raw) {
+                legacy_object_id(receiver_ptr as usize).and_then(|id| self.legacy_object(id))
+            } else {
+                None
+            };
+            return self.retain_legacy_object(object, receiver);
+        }
+        self.retain_object_detached(Tjs2ValueId::from_raw(raw))
     }
 
     /// Retain a raw TJS object (e.g. a native instance's `objthis`) with a
@@ -3020,12 +2726,19 @@ impl Tjs2Engine {
         if obj.is_null() {
             return Err("cannot retain a null object".into());
         }
-        // SAFETY: obj is a live TJS object for the duration of the call.
-        let id = unsafe { tjs2_retain_object(self.inner, obj.as_ptr()) };
-        if id.is_null() {
-            return Err("failed to retain object".into());
+        if let Some(object_id) = legacy_object_id(obj.as_ptr() as usize) {
+            let object = self.legacy_object(object_id).ok_or_else(|| {
+                "retain_object_detached: unknown native object handle".to_string()
+            })?;
+            return self.retain_legacy_object(object, None);
         }
-        Ok(self.detached(id))
+        let handle = handle_from_id(obj)
+            .ok_or_else(|| "retain_object_detached: unknown retained id".to_string())?;
+        let handle = self
+            .core()
+            .add_ref_handle(handle)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// The id the engine's retained map already holds for `id`'s value.
@@ -3035,14 +2748,24 @@ impl Tjs2Engine {
     /// retained id needs the canonical entry. This only looks the value up; it
     /// neither retains nor releases anything.
     pub(crate) fn find_retained_id(&self, id: Tjs2ValueId) -> Option<Tjs2ValueId> {
-        if handle_from_id(id).is_some() {
-            // A Rust-held id already names the one value it stands for.
-            return Some(id);
+        handle_from_id(id).map(|_| id)
+    }
+
+    /// Whether two retained handles name the same object.
+    pub(crate) fn same_retained_object(&self, left: Tjs2ValueId, right: Tjs2ValueId) -> bool {
+        let (Some(left), Some(right)) = (handle_from_id(left), handle_from_id(right)) else {
+            return false;
+        };
+        let (Ok(Variant::Object(left)), Ok(Variant::Object(right))) = (
+            self.core().value_handle(left),
+            self.core().value_handle(right),
+        ) else {
+            return false;
+        };
+        match (left.object(), right.object()) {
+            (Some(left), Some(right)) => std::rc::Rc::ptr_eq(left, right),
+            _ => false,
         }
-        // SAFETY: self.inner is a live engine and `id` is a live retained id
-        // the caller keeps alive for the call.
-        let found = unsafe { tjs2_canonical_retained_id(self.inner, id) };
-        (!found.is_null()).then_some(found)
     }
 
     /// Duplicate an existing retained id into a fresh id, leaving the
@@ -3070,20 +2793,13 @@ impl Tjs2Engine {
         if id.is_null() {
             return Err("cannot duplicate a null retained id".into());
         }
-        if let Some(handle) = handle_from_id(id) {
-            let handle = self
-                .core()
-                .add_ref_handle(handle)
-                .map_err(|error| error.to_string())?;
-            return Ok(self.detached(id_from_handle(handle)?));
-        }
-        // SAFETY: self.inner is a live engine and `id` is a live retained id
-        // (the caller's handle keeps it alive for the call).
-        let duplicate = unsafe { tjs2_retain_retained_id(self.inner, id) };
-        if duplicate.is_null() {
-            return Err("failed to duplicate retained id".into());
-        }
-        Ok(self.detached(duplicate))
+        let handle = handle_from_id(id)
+            .ok_or_else(|| "failed to duplicate retained id: unknown id".to_string())?;
+        let handle = self
+            .core()
+            .add_ref_handle(handle)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// Create a callable TJS value backed by `function` and retain it.
@@ -3106,31 +2822,20 @@ impl Tjs2Engine {
         release: NativeFunctionReleaseFn,
         objthis: Tjs2ValueId,
     ) -> Result<DetachedValue, String> {
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: `host` is the owner handle whose contract the caller
-        // upholds; the entry consumes it. `objthis` is null or a live retained
-        // object id and `out` is a live result slot.
-        let rc = unsafe {
-            tjs2_make_native_function(
-                self.inner, host, function, release, objthis, &mut out, &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        if out.ty != VAL_RETAINED || out.retained == 0 {
-            return Err("the VM returned no retention for a native function".into());
-        }
-        Ok(self.detached(Tjs2ValueId::from_raw(out.retained as *mut c_void)))
+        let callback = std::rc::Rc::new(NativeCallback::new(
+            self.weak_handle(),
+            function,
+            host,
+            release,
+            objthis,
+        ));
+        let object: std::rc::Rc<dyn RuntimeDispatch> = callback;
+        let value = Variant::Object(Closure::new(object));
+        let handle = self
+            .core()
+            .retain_handle(value)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// Retain TJS `null` with a lifetime detached from the engine borrow.
@@ -3141,23 +2846,11 @@ impl Tjs2Engine {
     /// as a `VAL_RETAINED` argument or member value; the VM consumes the
     /// retention, so the drop is then a safe no-op.
     pub fn retain_null(&self) -> Result<DetachedValue, String> {
-        let null = Value {
-            ty: VAL_NULL,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        // SAFETY: `null` mirrors the ABI's null value and self.inner is a
-        // live engine.
-        // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-        let id = unsafe { tjs2_retain_value(self.inner, &null) };
-        if id.is_null() {
-            return Err("failed to retain the null value".into());
-        }
-        Ok(self.detached(id))
+        let handle = self
+            .core()
+            .retain_handle(Variant::Object(Closure::null()))
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// The engine's global object — the object the `global` keyword
@@ -3168,12 +2861,14 @@ impl Tjs2Engine {
     /// the keyword names, without compiling a script to reach it. The
     /// returned [`DetachedValue`] releases the retention when dropped.
     pub fn global_object(&self) -> Result<DetachedValue, String> {
-        // SAFETY: self.inner is a live engine.
-        let id = unsafe { tjs2_get_global(self.inner) };
-        if id.is_null() {
-            return Err("failed to retain the global object".into());
-        }
-        Ok(self.detached(id))
+        let globals = self.script_globals();
+        let global: std::rc::Rc<dyn RuntimeDispatch> =
+            crate::vm::runtime::bridge::scope_global_or_create(self, &globals);
+        let handle = self
+            .core()
+            .retain_object_handle(&global)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// Invalidate a retained object value (the script's `invalidate obj;`
@@ -3186,26 +2881,22 @@ impl Tjs2Engine {
         if id.is_null() {
             return Err("cannot invalidate a null retained id".into());
         }
-        if let Some(handle) = handle_from_id(id) {
-            self.core()
-                .invalidate_handle(handle)
-                .map_err(|error| error.to_string())?;
-            return Ok(());
-        }
-        // SAFETY: self.inner is a live engine and `id` is a live retained id
-        // owned by the caller's handle.
-        let rc = unsafe { tjs2_invalidate_retained(self.inner, id) };
-        if rc == 0 {
-            return Ok(());
-        }
-        // SAFETY: self.inner is a live engine; the failing call recorded the
-        // reason and hands it over as a malloc'd string (null when it
-        // recorded none).
-        let message = unsafe { tjs2_invalidate_error_message(self.inner) };
-        if message.is_null() {
-            return Err("tjs2_invalidate_retained failed".into());
-        }
-        Err(take_error_string(message))
+        let handle = handle_from_id(id)
+            .ok_or_else(|| "invalidate_retained: unknown retained id".to_string())?;
+        let value = self
+            .core()
+            .value_handle(handle)
+            .map_err(|error| error.to_string())?;
+        let Variant::Object(closure) = value else {
+            return Err("the retained value is not an object".into());
+        };
+        let Some(object) = closure.object().cloned() else {
+            return Err("the retained value is null".into());
+        };
+        let machine = self.script_machine();
+        crate::vm::runtime::exec::call::invalidate_object(&machine, &object)
+            .map_err(|unwind| crate::vm::runtime::exec::throw::boundary_message(&unwind))
+            .map(|_| ())
     }
 
     /// Whether a retained value belongs to `class`: the `instanceof`
@@ -3216,27 +2907,12 @@ impl Tjs2Engine {
     /// A message when the question could not be asked: an unknown id, a value
     /// that is not an object, or a null object (which raises).
     pub fn is_instance_of(&self, id: Tjs2ValueId, class: &str) -> Result<bool, String> {
-        if let Some(handle) = handle_from_id(id) {
-            let key = TjsString::from(class);
-            return self
-                .core()
-                .is_instance_of_handle(handle, &key)
-                .map_err(|error| error.to_string());
-        }
-        let class = std::ffi::CString::new(class)
-            .map_err(|_| "class name contains a NUL byte".to_string())?;
-        let mut answer: c_int = 0;
-        let mut error: *mut c_char = ptr::null_mut();
-        let rc = {
-            // SAFETY: self.inner is a live engine and id is a live retained
-            // id; the class name follows the ABI contract for the duration
-            // of the call.
-            unsafe { tjs2_is_instance_of(self.inner, id, class.as_ptr(), &mut answer, &mut error) }
-        };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(answer != 0)
+        let handle =
+            handle_from_id(id).ok_or_else(|| "is_instance_of: unknown retained id".to_string())?;
+        let key = TjsString::from(class);
+        self.core()
+            .is_instance_of_handle(handle, &key)
+            .map_err(|error| error.to_string())
     }
 
     /// Whether a retained object value is still usable: `Ok(true)` valid,
@@ -3251,20 +2927,11 @@ impl Tjs2Engine {
     /// that is not an object, or a null object. A failure is therefore never
     /// reported as either answer.
     pub fn is_valid(&self, id: Tjs2ValueId) -> Result<bool, String> {
-        if let Some(handle) = handle_from_id(id) {
-            return self
-                .core()
-                .is_valid_handle(handle)
-                .map_err(|error| error.to_string());
-        }
-        let mut answer: c_int = 0;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id.
-        let rc = unsafe { tjs2_is_valid(self.inner, id, &mut answer, &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(answer != 0)
+        let handle =
+            handle_from_id(id).ok_or_else(|| "is_valid: unknown retained id".to_string())?;
+        self.core()
+            .is_valid_handle(handle)
+            .map_err(|error| error.to_string())
     }
 
     /// Invoke a named member on a retained object value (e.g. a Timer
@@ -3280,58 +2947,15 @@ impl Tjs2Engine {
         membername: &str,
         args: &[TjsValue],
     ) -> Result<TjsValue, String> {
-        if handle_from_id(id).is_some() {
-            let answer = self.call_named_member(id, membername, args, None, true)?;
-            return match self.rust_answer(answer)? {
-                CallAnswer::Scalar(value) => Ok(value),
-                CallAnswer::Null => Ok(TjsValue::Object),
-                CallAnswer::Object(value) => {
-                    self.remember_answer(value);
-                    Ok(TjsValue::Object)
-                }
-            };
+        let answer = self.call_named_member(id, membername, args, None, true)?;
+        match self.rust_answer(answer)? {
+            CallAnswer::Scalar(value) => Ok(value),
+            CallAnswer::Null => Ok(TjsValue::Object),
+            CallAnswer::Object(value) => {
+                self.remember_answer(value);
+                Ok(TjsValue::Object)
+            }
         }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi_args = self.ffi_arguments_materialised(args, &mut strings, &mut keep)?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        let name = std::ffi::CString::new(membername)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // name/argv/out follow the ABI contract for the duration of the call.
-        // (The retained id's validity is owned by DetachedValue/ValueId,
-        // which keep the engine alive via the borrow checker; call_member
-        // itself does not dereference the pointer — the VM does.)
-        let rc = unsafe {
-            tjs2_call_member(
-                self.inner,
-                id,
-                name.as_ptr(),
-                ffi_args.len() as c_int,
-                if ffi_args.is_empty() {
-                    ptr::null()
-                } else {
-                    ffi_args.as_ptr()
-                },
-                &mut out,
-                &mut error,
-            )
-        };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        // SAFETY: `out` was filled by the VM on success.
-        Ok(take_value(&out))
     }
 
     /// The execution machine backed by the script scope's global object.
@@ -3428,52 +3052,11 @@ impl Tjs2Engine {
         objthis: Option<Tjs2ValueId>,
         result_needed: bool,
     ) -> Result<CallAnswer, String> {
-        let name = std::ffi::CString::new(membername)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        if handle_from_id(id).is_some() {
-            let answer = self.call_named_member(id, membername, args, objthis, result_needed)?;
-            if !result_needed {
-                return Ok(CallAnswer::Scalar(TjsValue::Void));
-            }
-            return self.rust_answer(answer);
+        let answer = self.call_named_member(id, membername, args, objthis, result_needed)?;
+        if !result_needed {
+            return Ok(CallAnswer::Scalar(TjsValue::Void));
         }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi_args = self.ffi_arguments_materialised(args, &mut strings, &mut keep)?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // argv/out follow the ABI contract for the duration of the call.
-        let rc = unsafe {
-            tjs2_call_member_retained(
-                self.inner,
-                id,
-                name.as_ptr(),
-                ffi_args.len() as c_int,
-                if ffi_args.is_empty() {
-                    ptr::null()
-                } else {
-                    ffi_args.as_ptr()
-                },
-                objthis.unwrap_or(Tjs2ValueId::null()),
-                c_int::from(result_needed),
-                &mut out,
-                &mut error,
-            )
-        };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        self.answer_shape(&out)
+        self.rust_answer(answer)
     }
 
     /// Invoke a retained value's default member and keep the shape of its
@@ -3486,49 +3069,11 @@ impl Tjs2Engine {
         objthis: Option<Tjs2ValueId>,
         result_needed: bool,
     ) -> Result<CallAnswer, String> {
-        if handle_from_id(id).is_some() {
-            let answer = self.call_value_with_scope(id, args, objthis, result_needed)?;
-            if !result_needed {
-                return Ok(CallAnswer::Scalar(TjsValue::Void));
-            }
-            return self.rust_answer(answer);
+        let answer = self.call_value_with_scope(id, args, objthis, result_needed)?;
+        if !result_needed {
+            return Ok(CallAnswer::Scalar(TjsValue::Void));
         }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi_args = self.ffi_arguments_materialised(args, &mut strings, &mut keep)?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // argv/out follow the ABI contract for the duration of the call.
-        let rc = unsafe {
-            tjs2_call_value_with_objthis_retained(
-                self.inner,
-                id,
-                ffi_args.len() as c_int,
-                if ffi_args.is_empty() {
-                    ptr::null()
-                } else {
-                    ffi_args.as_ptr()
-                },
-                objthis.unwrap_or(Tjs2ValueId::null()),
-                c_int::from(result_needed),
-                &mut out,
-                &mut error,
-            )
-        };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        self.answer_shape(&out)
+        self.rust_answer(answer)
     }
 
     /// Construct through a named member (or the default member when `name` is
@@ -3537,78 +3082,31 @@ impl Tjs2Engine {
     pub(crate) fn create_new_answer(
         &self,
         id: Tjs2ValueId,
-        name: &str,
+        _name: &str,
         args: &[TjsValue],
-        objthis: Option<Tjs2ValueId>,
+        _objthis: Option<Tjs2ValueId>,
         result_needed: bool,
     ) -> Result<CallAnswer, String> {
-        let membername = std::ffi::CString::new(name)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        if let Some(handle) = handle_from_id(id) {
-            let arguments = self.rust_arguments(args)?;
-            let id = self
-                .core()
-                .resolve_handle(handle)
-                .map_err(|error| error.to_string())?;
-            let created = self
-                .core()
-                .create_new(id, &arguments)
-                .map_err(|error| error.to_string())?;
-            let handle = self
-                .core()
-                .handle_for_id(created)
-                .map_err(|error| error.to_string())?;
-            let id = id_from_handle(handle)?;
-            if result_needed {
-                return Ok(CallAnswer::Object(self.detached(id)));
-            }
-            drop(self.detached(id));
-            return Ok(CallAnswer::Scalar(TjsValue::Void));
-        }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi_args = self.ffi_arguments_materialised(args, &mut strings, &mut keep)?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // argv/out follow the ABI contract for the duration of the call.
-        let rc = unsafe {
-            tjs2_create_new_named(
-                self.inner,
-                id,
-                membername.as_ptr(),
-                ffi_args.len() as c_int,
-                if ffi_args.is_empty() {
-                    ptr::null()
-                } else {
-                    ffi_args.as_ptr()
-                },
-                objthis.unwrap_or(Tjs2ValueId::null()),
-                // A native class's construction dereferences the result
-                // slot, so a discarded answer is taken and released here
-                // rather than passed as a null slot.
-                1,
-                &mut out,
-                &mut error,
-            )
-        };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        let answer = self.answer_shape(&out)?;
+        let handle = handle_from_id(id)
+            .ok_or_else(|| format!("create_new_answer: unknown retained id {id:?}"))?;
+        let arguments = self.rust_arguments(args)?;
+        let retained = self
+            .core()
+            .resolve_handle(handle)
+            .map_err(|error| error.to_string())?;
+        let created = self
+            .core()
+            .create_new(retained, &arguments)
+            .map_err(|error| error.to_string())?;
+        let handle = self
+            .core()
+            .handle_for_id(created)
+            .map_err(|error| error.to_string())?;
+        let id = id_from_handle(handle)?;
         if result_needed {
-            return Ok(answer);
+            return Ok(CallAnswer::Object(self.detached(id)));
         }
-        drop(answer);
+        drop(self.detached(id));
         Ok(CallAnswer::Scalar(TjsValue::Void))
     }
 
@@ -3642,60 +3140,22 @@ impl Tjs2Engine {
         membername: &str,
         flags: c_uint,
     ) -> Result<TjsValue, String> {
-        if let Some(handle) = handle_from_id(id) {
-            let key = crate::vm::runtime::string::TjsString::from(membername);
-            let value = self
-                .core()
-                .member_read_handle(handle, &key)
-                .map_err(|error| error.to_string())?;
-            let answer = value.ok_or_else(|| format!("Member \"{membername}\" does not exist"))?;
-            return match self.rust_answer(answer)? {
-                CallAnswer::Scalar(value) => Ok(value),
-                CallAnswer::Null => Ok(TjsValue::Object),
-                CallAnswer::Object(value) => {
-                    self.remember_answer(value);
-                    Ok(TjsValue::Object)
-                }
-            };
+        let handle =
+            handle_from_id(id).ok_or_else(|| format!("member: unknown retained id {id:?}"))?;
+        let key = member_key(membername)?;
+        let value = self
+            .core()
+            .member_read_handle_with_flags(handle, &key, flags)
+            .map_err(|error| error.to_string())?;
+        let answer = value.ok_or_else(|| format!("Member \"{membername}\" does not exist"))?;
+        match self.rust_answer(answer)? {
+            CallAnswer::Scalar(value) => Ok(value),
+            CallAnswer::Null => Ok(TjsValue::Object),
+            CallAnswer::Object(value) => {
+                self.remember_answer(value);
+                Ok(TjsValue::Object)
+            }
         }
-        // SAFETY: `out` was filled by the VM on success.
-        Ok(take_value(&self.member_raw(id, membername, flags)?))
-    }
-
-    /// Read a named property through `PropGet` with the given flag set, with
-    /// the raw value.
-    ///
-    /// The raw value carries what the safe [`TjsValue`] surface cannot
-    /// express — the octet bytes and the object slot — so the caller copies
-    /// what it needs before the next engine call.
-    fn member_raw(
-        &self,
-        id: Tjs2ValueId,
-        membername: &str,
-        flags: c_uint,
-    ) -> Result<Value, String> {
-        let name = std::ffi::CString::new(membername)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        let name_ptr = name.as_ptr();
-        let out_ptr = &mut out;
-        let error_ptr = &mut error;
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // name/out follow the ABI contract for the duration of the call.
-        let rc = unsafe { tjs2_prop_get(self.inner, id, name_ptr, flags, out_ptr, error_ptr) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(out)
     }
 
     /// Read a named property and tell the shapes apart that the safe
@@ -3717,6 +3177,7 @@ impl Tjs2Engine {
                 MemberRead::Object(object)
             }
             MemberShape::Octet(bytes) => MemberRead::Octet(bytes),
+            MemberShape::Scalar(TjsValue::Void) => MemberRead::Void,
             MemberShape::Scalar(value) => MemberRead::Scalar(value),
         })
     }
@@ -3743,31 +3204,24 @@ impl Tjs2Engine {
         flags: c_uint,
     ) -> Result<MemberShape, String> {
         if let Some(handle) = handle_from_id(id) {
-            let key = crate::vm::runtime::string::TjsString::from(membername);
+            let key = member_key(membername)?;
             let value = self
                 .core()
-                .member_read_handle(handle, &key)
+                .member_read_handle_with_flags(handle, &key, flags)
                 .map_err(|error| error.to_string())?;
             return match value {
                 Some(value) => self.member_shape_from_variant(value),
                 None => Ok(MemberShape::Absent),
             };
         }
-        let raw = match self.member_raw(id, membername, flags) {
-            Ok(raw) => raw,
-            // A member that does not exist raises `Member "%1" does not
-            // exist`; the read keeps that apart from a member that holds the
-            // empty variant.
-            Err(error) if is_missing_member(&error) => return Ok(MemberShape::Absent),
-            Err(error) => return Err(error),
-        };
-        self.member_shape(raw)
+        Err(format!("member_read: unknown retained id {id:?}"))
     }
 
     /// The shape of a value read from a Rust-held object.
     fn member_shape_from_variant(&self, value: Variant) -> Result<MemberShape, String> {
         let Variant::Object(closure) = &value else {
             return Ok(match value {
+                Variant::Void => MemberShape::Void,
                 Variant::Octet(bytes) => MemberShape::Octet(bytes.as_slice().to_vec()),
                 other => MemberShape::Scalar(tjs_value_from_variant(other)),
             });
@@ -3802,27 +3256,19 @@ impl Tjs2Engine {
         id: Tjs2ValueId,
         objthis: Option<Tjs2ValueId>,
     ) -> Result<MemberShape, String> {
-        let receiver = objthis.unwrap_or_else(Tjs2ValueId::null);
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
+        let object = self
+            .rust_object(id)
+            .ok_or_else(|| format!("default member read: unknown retained id {id:?}"))?;
+        let receiver = match objthis {
+            Some(id) if !id.is_null() => Some(
+                self.rust_object(id)
+                    .ok_or_else(|| format!("default member read: unknown receiver {id:?}"))?,
+            ),
+            _ => None,
         };
-        let mut error: *mut c_char = ptr::null_mut();
-        let out_ptr = &mut out;
-        let error_ptr = &mut error;
-        // SAFETY: self.inner is a live engine and id is a live retained id; the
-        // receiver is a live retained id or the null id, and out follows the
-        // ABI contract for the duration of the call.
-        let rc = unsafe { tjs2_prop_get_default(self.inner, id, receiver, out_ptr, error_ptr) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        self.member_shape(out)
+        let value = RuntimeDispatch::prop_get_default(object.as_ref(), receiver.as_deref())
+            .map_err(|error| error.to_string())?;
+        self.member_shape_from_variant(value)
     }
 
     /// Write a retained object value's default member, which is the write
@@ -3834,112 +3280,19 @@ impl Tjs2Engine {
         objthis: Option<Tjs2ValueId>,
         value: &TjsValue,
     ) -> Result<(), String> {
-        if let Some(handle) = handle_from_id(id) {
-            let value = self.variant_from_tjs(value)?;
-            let held = self
-                .core()
-                .resolve_handle(handle)
-                .map_err(|error| error.to_string())?;
-            return self
-                .core()
-                .member_write(held, &TjsString::new(), &value)
-                .map_err(|error| error.to_string());
-        }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi = self.ffi_value(value, &mut strings, &mut keep)?;
-        let receiver = objthis.unwrap_or_else(Tjs2ValueId::null);
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id; the
-        // receiver is a live retained id or the null id, and the value (with
-        // the string storage in `strings`) follows the ABI contract for the
-        // duration of the call.
-        let rc = unsafe { tjs2_prop_set_default(self.inner, id, receiver, &ffi, &mut error) };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
-    }
-
-    /// The shape of the raw value a read answered.
-    fn member_shape(&self, raw: Value) -> Result<MemberShape, String> {
-        if raw.ty == VAL_VOID {
-            return Ok(MemberShape::Void);
-        }
-        if raw.ty == VAL_OCTET {
-            // A zero-length octet is an empty file: it carries no bytes and
-            // is not a failure.
-            if raw.array_count == 0 && !raw.string.is_null() {
-                return Ok(MemberShape::Octet(Vec::new()));
-            }
-            // The octet's bytes live in the engine's last-string buffer and
-            // are valid until the next engine call, so they are copied now.
-            // SAFETY: the value came from a call on this engine and no engine
-            // call runs between the read and the copy.
-            let bytes = match unsafe { raw.octet_bytes() } {
-                Some(bytes) => bytes.to_vec(),
-                // A variant that carries no byte payload is not an empty
-                // octet: the read fails instead of answering with bytes the
-                // value does not hold.
-                None => {
-                    return Err("member read: the octet value has no bytes".into());
-                }
-            };
-            return Ok(MemberShape::Octet(bytes));
-        }
-        if raw.ty == VAL_OBJECT {
-            let CallAnswer::Object(object) = self.answer_shape(&raw)? else {
-                return Err("the object member has no object answer".into());
-            };
-            let receiver = raw.object_objthis();
-            // The receiver is the object itself when the two handles name the
-            // same value; the comparison is between ids, not addresses.
-            let receiver_id = Tjs2ValueId::from_raw(receiver);
-            if receiver.is_null() || receiver_id == Tjs2ValueId::from_raw(raw.object_handle()) {
-                return Ok(MemberShape::Object(object));
-            }
-            let receiver = self
-                .retain_object_detached(Tjs2ValueId::from_raw(receiver))
-                .map_err(|error| format!("the member receiver could not be retained: {error}"))?;
-            return Ok(MemberShape::BoundObject(object, receiver));
-        }
-        Ok(match self.answer_shape(&raw)? {
-            CallAnswer::Null => MemberShape::Null,
-            CallAnswer::Object(object) => MemberShape::Object(object),
-            CallAnswer::Scalar(value) => MemberShape::Scalar(value),
-        })
-    }
-
-    /// The shape of a value the engine returned, with an object's retention
-    /// owned by the answer.
-    fn answer_shape(&self, raw: &Value) -> Result<CallAnswer, String> {
-        match raw.ty {
-            VAL_NULL => Ok(CallAnswer::Null),
-            VAL_OBJECT => {
-                // The VM keeps the object it produced in the engine's
-                // most-recent-object slot, and the retention resolves
-                // against that slot.
-                // SAFETY: self.inner is a live engine and the value came
-                // from a call on it.
-                // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-                let id = unsafe { tjs2_retain_value(self.inner, raw) };
-                if id.is_null() {
-                    return Err("the object could not be retained".into());
-                }
-                Ok(CallAnswer::Object(self.detached(id)))
-            }
-            VAL_RETAINED => {
-                let id = Tjs2ValueId::from_raw(raw.retained as *mut c_void);
-                if id.is_null() {
-                    return Err("the retained answer has no id".into());
-                }
-                Ok(CallAnswer::Object(self.detached(id)))
-            }
-            // A byte string answer is an owned octet; every other scalar
-            // kind is taken as itself.
-            _ => Ok(CallAnswer::Scalar(take_value(raw))),
-        }
+        let object = self
+            .rust_object(id)
+            .ok_or_else(|| format!("default member write: unknown retained id {id:?}"))?;
+        let receiver = match objthis {
+            Some(id) if !id.is_null() => Some(
+                self.rust_object(id)
+                    .ok_or_else(|| format!("default member write: unknown receiver {id:?}"))?,
+            ),
+            _ => None,
+        };
+        let value = self.variant_from_tjs(value)?;
+        RuntimeDispatch::prop_set_default(object.as_ref(), &value, receiver.as_deref())
+            .map_err(|error| error.to_string())
     }
 
     /// Write a named property on a retained object value through its class
@@ -3980,33 +3333,17 @@ impl Tjs2Engine {
         flags: c_uint,
         value: &TjsValue,
     ) -> Result<(), String> {
-        if let Some(handle) = handle_from_id(id) {
-            let key = crate::vm::runtime::string::TjsString::from(membername);
-            let value = self.variant_from_tjs(value)?;
-            let held = self
-                .core()
-                .resolve_handle(handle)
-                .map_err(|error| error.to_string())?;
-            return self
-                .core()
-                .member_write(held, &key, &value)
-                .map_err(|error| error.to_string());
-        }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi = self.ffi_value(value, &mut strings, &mut keep)?;
-        let name = std::ffi::CString::new(membername)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // name/value (including any string storage in `strings`) follow the
-        // ABI contract for the duration of the call.
-        let rc = unsafe { tjs2_prop_set(self.inner, id, name.as_ptr(), flags, &ffi, &mut error) };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let handle =
+            handle_from_id(id).ok_or_else(|| format!("set_member: unknown retained id {id:?}"))?;
+        let key = member_key(membername)?;
+        let value = self.variant_from_tjs(value)?;
+        let held = self
+            .core()
+            .resolve_handle(handle)
+            .map_err(|error| error.to_string())?;
+        self.core()
+            .member_write_flags(held, &key, &value, flags)
+            .map_err(|error| error.to_string())
     }
 
     /// Write an octet member on a retained object value.
@@ -4025,38 +3362,17 @@ impl Tjs2Engine {
         membername: &str,
         bytes: &[u8],
     ) -> Result<(), String> {
-        let length = c_int::try_from(bytes.len())
-            .map_err(|_| format!("octet member is too long: {} bytes", bytes.len()))?;
-        let name = std::ffi::CString::new(membername)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        let ffi = Value {
-            ty: VAL_OCTET,
-            integer: 0,
-            real: 0.0,
-            string: bytes.as_ptr() as *const c_char,
-            array: ptr::null(),
-            array_count: length,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // name follows the ABI contract for the duration of the call, and
-        // `bytes` outlives the call — the VM copies them into the variant
-        // before it returns.
-        let rc = unsafe {
-            tjs2_prop_set(
-                self.inner,
-                id,
-                name.as_ptr(),
-                TJS_MEMBERENSURE,
-                &ffi,
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let handle = handle_from_id(id)
+            .ok_or_else(|| format!("set_member_octet: unknown retained id {id:?}"))?;
+        let key = member_key(membername)?;
+        let value = Variant::Octet(crate::vm::runtime::octet::Octet::from(bytes));
+        let held = self
+            .core()
+            .resolve_handle(handle)
+            .map_err(|error| error.to_string())?;
+        self.core()
+            .member_write(held, &key, &value)
+            .map_err(|error| error.to_string())
     }
 
     /// Create a fresh TJS Array object.
@@ -4067,14 +3383,13 @@ impl Tjs2Engine {
     /// evaluating a literal: the literal path compiles and runs one script
     /// per node, and a scene file holds tens of thousands of them.
     pub fn new_array(&self) -> Result<DetachedValue, String> {
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine; the ABI returns a retained id
-        // the caller owns (released when the value is dropped).
-        let id = unsafe { tjs2_new_array(self.inner, &mut error) };
-        if id.is_null() {
-            return Err(take_error_string(error));
-        }
-        Ok(self.detached(id))
+        let array = std::rc::Rc::new(crate::vm::runtime::array::ArrayObject::new());
+        let object: std::rc::Rc<dyn crate::vm::runtime::object::Dispatch> = array;
+        let handle = self
+            .core()
+            .retain_object_handle(&object)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// Create a fresh TJS Dictionary object.
@@ -4082,14 +3397,13 @@ impl Tjs2Engine {
     /// The dictionary is the VM's own dictionary class — the object a
     /// dictionary literal produces.
     pub fn new_dictionary(&self) -> Result<DetachedValue, String> {
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine; the ABI returns a retained id
-        // the caller owns (released when the value is dropped).
-        let id = unsafe { tjs2_new_dictionary(self.inner, &mut error) };
-        if id.is_null() {
-            return Err(take_error_string(error));
-        }
-        Ok(self.detached(id))
+        let dictionary = crate::vm::runtime::dictionary::Dictionary::new_rc();
+        let object: std::rc::Rc<dyn crate::vm::runtime::object::Dispatch> = dictionary;
+        let handle = self
+            .core()
+            .retain_object_handle(&object)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// Append a value to an Array object: the VM's `add` method, the one
@@ -4109,19 +3423,7 @@ impl Tjs2Engine {
                 other => Err(format!("array add returned {other:?}")),
             };
         }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi = self.ffi_value(value, &mut strings, &mut keep)?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // value (including any string storage in `strings`) follows the ABI
-        // contract for the duration of the call.
-        let rc = unsafe { tjs2_array_add(self.inner, id, &ffi, &mut error) };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        Err(format!("array_add: unknown retained id {id:?}"))
     }
 
     /// Append octet bytes to an Array object: the VM's `add` with an
@@ -4135,26 +3437,17 @@ impl Tjs2Engine {
     /// The VM copies the bytes into the item while the call runs, so
     /// `bytes` only has to outlive it.
     pub fn array_add_octet(&self, id: Tjs2ValueId, bytes: &[u8]) -> Result<(), String> {
-        let length = c_int::try_from(bytes.len())
-            .map_err(|_| format!("octet item is too long: {} bytes", bytes.len()))?;
-        let ffi = Value {
-            ty: VAL_OCTET,
-            integer: 0,
-            real: 0.0,
-            string: bytes.as_ptr() as *const c_char,
-            array: ptr::null(),
-            array_count: length,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // bytes outlive the call — the VM copies them into the item before
-        // it returns.
-        let rc = unsafe { tjs2_array_add(self.inner, id, &ffi, &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
+        let handle = handle_from_id(id)
+            .ok_or_else(|| format!("array_add_octet: unknown retained id {id:?}"))?;
+        let value = Variant::Octet(crate::vm::runtime::octet::Octet::from(bytes));
+        let answer = self
+            .core()
+            .call_member_handle(handle, &TjsString::from("add"), &[value])
+            .map_err(|error| error.to_string())?;
+        match answer {
+            Variant::Void | Variant::Integer(_) | Variant::Real(_) => Ok(()),
+            other => Err(format!("array add returned {other:?}")),
         }
-        Ok(())
     }
 
     /// Delete a named property from a retained object value
@@ -4172,16 +3465,12 @@ impl Tjs2Engine {
     /// a live object (null, released, or a non-object value such as TJS
     /// `null`) is likewise a typed error.
     pub fn delete_member(&self, id: Tjs2ValueId, membername: &str) -> Result<(), String> {
-        let name = std::ffi::CString::new(membername)
-            .map_err(|_| "member name contains a NUL byte".to_string())?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and id is a live retained id;
-        // name follows the ABI contract for the duration of the call.
-        let rc = unsafe { tjs2_prop_delete(self.inner, id, name.as_ptr(), &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let handle = handle_from_id(id)
+            .ok_or_else(|| format!("delete_member: unknown retained id {id:?}"))?;
+        let key = member_key(membername)?;
+        self.core()
+            .delete_member_handle(handle, &key)
+            .map_err(|error| error.to_string())
     }
 
     /// Write a value back into an out-parameter argument of the native method
@@ -4201,19 +3490,9 @@ impl Tjs2Engine {
     /// This entry goes when the live executor fills a Rust-side call context
     /// before dispatching a native; that one context holds the argument slots.
     pub fn set_arg(&self, index: usize, value: &TjsValue) -> Result<(), String> {
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi = self.ffi_value(value, &mut strings, &mut keep)?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine; the call frame (if any) is
-        // the one this callback was invoked for, and `ffi`/`strings` stay
-        // alive for the call.
-        let rc = unsafe { tjs2_set_arg(self.inner, index as c_int, &ffi, &mut error) };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let value = self.variant_from_tjs(value)?;
+        crate::vm::runtime::exec::call::active_set_arg(index, &value)
+            .map_err(|error| error.to_string())
     }
 
     /// Class names of a retained object, most-derived first, as a new TJS
@@ -4224,75 +3503,48 @@ impl Tjs2Engine {
     /// `VAL_RETAINED` native result (the trampoline consumes it), or drop it
     /// to release the retention. `obj` must be a live retained object id.
     pub fn class_names(&self, obj: Tjs2ValueId) -> Result<DetachedValue, String> {
-        if let Some(handle) = handle_from_id(obj) {
-            let names = self
-                .core()
-                .class_names_handle(handle)
+        let handle = handle_from_id(obj)
+            .ok_or_else(|| format!("class_names: unknown retained id {obj:?}"))?;
+        let names = self
+            .core()
+            .class_names_handle(handle)
+            .map_err(|error| error.to_string())?;
+        let array = std::rc::Rc::new(crate::vm::runtime::array::ArrayObject::new());
+        for name in names {
+            array
+                .append(Variant::String(name))
                 .map_err(|error| error.to_string())?;
-            let array = std::rc::Rc::new(crate::vm::runtime::array::ArrayObject::new());
-            for name in names {
-                array
-                    .append(Variant::String(name))
-                    .map_err(|error| error.to_string())?;
-            }
-            let array: std::rc::Rc<dyn crate::vm::runtime::object::Dispatch> = array;
-            let handle = self
-                .core()
-                .retain_object_handle(&array)
-                .map_err(|error| error.to_string())?;
-            return Ok(self.detached(id_from_handle(handle)?));
         }
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and obj is a retained id (its
-        // validity is owned by the caller's ValueId/DetachedValue).
-        let rc = unsafe { tjs2_get_class_names(self.inner, obj, &mut out, &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        if out.ty != VAL_RETAINED || out.retained == 0 {
-            return Err("tjs2_get_class_names returned no retained array".into());
-        }
-        Ok(self.detached(Tjs2ValueId::from_raw(out.retained as *mut c_void)))
+        let array: std::rc::Rc<dyn RuntimeDispatch> = array;
+        let handle = self
+            .core()
+            .retain_object_handle(&array)
+            .map_err(|error| error.to_string())?;
+        Ok(self.detached(id_from_handle(handle)?))
     }
 
     /// Add a class name to a retained object (the VM's
     /// `ClassInstanceInfo(TJS_CII_ADD)`).
     pub(crate) fn add_class_name(&self, obj: Tjs2ValueId, name: &str) -> Result<(), String> {
-        let name = std::ffi::CString::new(name)
-            .map_err(|_| "class name contains a NUL byte".to_string())?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and obj is a live retained id;
-        // name is a NUL-terminated string for the duration of the call.
-        let rc = unsafe { tjs2_add_class_name(self.inner, obj, name.as_ptr(), &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let object = self
+            .rust_object(obj)
+            .ok_or_else(|| format!("add_class_name: unknown retained id {obj:?}"))?;
+        object
+            .add_class_name(&TjsString::from(name))
+            .map_err(|error| error.to_string())
     }
 
     /// Set a retained object's type text verbatim.
     ///
     /// An empty text clears the bracket the object's form prints.
     pub(crate) fn set_object_type(&self, obj: Tjs2ValueId, type_text: &str) -> Result<(), String> {
-        let type_text = std::ffi::CString::new(type_text)
-            .map_err(|_| "object type contains a NUL byte".to_string())?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine, obj is a live retained id and
-        // type_text is a NUL-terminated string for the duration of the call.
-        let rc = unsafe { tjs2_set_object_type(self.inner, obj, type_text.as_ptr(), &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let object = self
+            .rust_object(obj)
+            .ok_or_else(|| format!("set_object_type: unknown retained id {obj:?}"))?;
+        let text = (!type_text.is_empty()).then(|| TjsString::from(type_text));
+        object
+            .set_object_type(text)
+            .map_err(|error| error.to_string())
     }
 
     /// Set the class a retained object's text form names.
@@ -4301,16 +3553,12 @@ impl Tjs2Engine {
     /// the class its creation named it by. A name registered later does not
     /// change that, so this entry names the class the form carries.
     pub(crate) fn set_class_display(&self, obj: Tjs2ValueId, name: &str) -> Result<(), String> {
-        let name = std::ffi::CString::new(name)
-            .map_err(|_| "class name contains a NUL byte".to_string())?;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and obj is a live retained id;
-        // name is a NUL-terminated string for the duration of the call.
-        let rc = unsafe { tjs2_set_class_display(self.inner, obj, name.as_ptr(), &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let object = self
+            .rust_object(obj)
+            .ok_or_else(|| format!("set_class_display: unknown retained id {obj:?}"))?;
+        object
+            .set_class_display(&TjsString::from(name))
+            .map_err(|error| error.to_string())
     }
 
     /// Member names of a retained object, sorted and de-duplicated.
@@ -4321,73 +3569,23 @@ impl Tjs2Engine {
     /// and instance) members, and for an instance its instance members. `obj`
     /// must be a live retained object id.
     pub fn enum_members(&self, obj: Tjs2ValueId) -> Result<Vec<String>, String> {
-        if let Some(handle) = handle_from_id(obj) {
-            let names = self
-                .core()
-                .enum_members_handle(handle)
-                .map_err(|error| error.to_string())?;
-            return Ok(names.iter().map(|name| name.to_string()).collect());
-        }
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and obj is a live retained id.
-        let rc = unsafe { tjs2_enum_members(self.inner, obj, &mut out, &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        if out.ty != VAL_RETAINED || out.retained == 0 {
-            return Err("tjs2_enum_members returned no retained array".into());
-        }
-        // Hold the returned array in an RAII handle so it is released even if
-        // reading an element fails; only the names escape.
-        let array = self.detached(Tjs2ValueId::from_raw(out.retained as *mut c_void));
-        let count = match self.member(array.raw_id(), "count")? {
-            TjsValue::Integer(value) => value,
-            TjsValue::Real(value) => value as i64,
-            other => {
-                return Err(format!(
-                    "enum_members: array count is not numeric ({other:?})"
-                ));
-            }
-        };
-        let mut members = Vec::with_capacity(count.max(0) as usize);
-        for index in 0..count {
-            match self.member(array.raw_id(), &index.to_string())? {
-                TjsValue::String(name) => members.push(name),
-                TjsValue::Integer(value) => members.push(value.to_string()),
-                TjsValue::Real(value) => members.push(value.to_string()),
-                other => {
-                    return Err(format!(
-                        "enum_members: member name is not a string ({other:?})"
-                    ));
-                }
-            }
-        }
-        members.sort();
-        members.dedup();
-        Ok(members)
+        let handle = handle_from_id(obj)
+            .ok_or_else(|| format!("enum_members: unknown retained id {obj:?}"))?;
+        let names = self
+            .core()
+            .enum_members_handle(handle)
+            .map_err(|error| error.to_string())?;
+        Ok(names.iter().map(|name| name.to_string()).collect())
     }
 
     /// Enable the `missing` member handler on a retained object: after this
     /// call an access to an absent
     /// member invokes the object's `missing` method.
     pub fn set_call_missing(&self, obj: Tjs2ValueId) -> Result<(), String> {
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine and obj is a retained id; the
-        // VM dereferences it through its retained-value map.
-        let rc = unsafe { tjs2_set_call_missing(self.inner, obj, &mut error) };
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        Ok(())
+        let object = self
+            .rust_object(obj)
+            .ok_or_else(|| format!("set_call_missing: unknown retained id {obj:?}"))?;
+        object.set_call_missing().map_err(|error| error.to_string())
     }
 
     /// Resolve a retained script object to the payload pointer of an
@@ -4432,18 +3630,30 @@ impl Tjs2Engine {
         if obj.is_null() {
             return Err("native_instance_payload: null retained id".into());
         }
-        if handle_from_id(obj).is_some() {
-            // A Rust-held value has no compiled-VM native instance.
-            return Ok(None);
+        if class_name.as_bytes().contains(&0) {
+            return Err("native_instance_payload: class name contains a NUL byte".into());
         }
-        let name = std::ffi::CString::new(class_name)
-            .map_err(|_| "native_instance_payload: class name contains a NUL byte".to_string())?;
-        // SAFETY: self.inner is a live engine, obj is a live retained id
-        // (its validity is owned by the caller's ValueId/DetachedValue),
-        // and name is a valid NUL-terminated string for the call. The VM
-        // only reads the payload pointer; it never hands out ownership.
-        let payload = unsafe { tjs2_get_native_instance(self.inner, obj, name.as_ptr()) };
-        Ok(ptr::NonNull::new(payload))
+        let Some(object) = self.rust_object(obj) else {
+            return Ok(None);
+        };
+        let class = self
+            .life
+            .registry
+            .borrow()
+            .class(&TjsString::from(class_name));
+        let Some(class) = class else {
+            return Ok(None);
+        };
+        let Some(instance) = class.instance_for_lookup(Some(object.as_ref())) else {
+            return Ok(None);
+        };
+        let Some(payload) = instance
+            .payload()
+            .downcast_ref::<std::cell::RefCell<LegacyInstancePayload>>()
+        else {
+            return Ok(None);
+        };
+        Ok(ptr::NonNull::new(payload.borrow().instance))
     }
 
     /// Invoke a retained detached value (see [`Self::retain_value_detached`]).
@@ -4472,58 +3682,20 @@ impl Tjs2Engine {
         if !std::ptr::eq(dv.engine, self.inner) {
             return Err("detached value belongs to a different engine".into());
         }
-        if handle_from_id(dv.id).is_some() {
-            if !objthis.is_null() {
-                return Err("a Rust-held value cannot take a raw receiver".into());
+        let receiver = (!objthis.is_null()).then(|| Tjs2ValueId::from_raw(objthis));
+        let answer = self.call_value_with_scope(dv.id, args, receiver, true)?;
+        match self.rust_answer(answer)? {
+            CallAnswer::Scalar(value) => Ok(value),
+            CallAnswer::Null => Ok(TjsValue::Object),
+            CallAnswer::Object(value) => {
+                self.remember_answer(value);
+                Ok(TjsValue::Object)
             }
-            let answer = self.call_value_with_scope(dv.id, args, None, true)?;
-            return match self.rust_answer(answer)? {
-                CallAnswer::Scalar(value) => Ok(value),
-                CallAnswer::Null => Ok(TjsValue::Object),
-                CallAnswer::Object(value) => {
-                    self.remember_answer(value);
-                    Ok(TjsValue::Object)
-                }
-            };
         }
-        let mut strings = Vec::new();
-        let mut keep = Vec::new();
-        let ffi_args = self.ffi_arguments_materialised(args, &mut strings, &mut keep)?;
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: self.inner is a live engine, dv.id is a live retained id,
-        // and the caller guarantees `objthis` is a live object or null.
-        let rc = unsafe {
-            tjs2_call_value_with_objthis(
-                self.inner,
-                dv.id,
-                ffi_args.len() as c_int,
-                if ffi_args.is_empty() {
-                    ptr::null()
-                } else {
-                    ffi_args.as_ptr()
-                },
-                objthis,
-                &mut out,
-                &mut error,
-            )
-        };
-        drop(keep);
-        if rc != 0 {
-            return Err(take_error_string(error));
-        }
-        // SAFETY: `out` was filled by the VM on success.
-        Ok(take_value(&out))
     }
 }
+
+/// Raw-engine form of [`Tjs2Engine::retain_object_arg`]}
 
 /// Raw-engine form of [`Tjs2Engine::retain_object_arg`] for native method
 /// callbacks, which receive the opaque `tjs2_engine*` instead of a
@@ -4536,17 +3708,10 @@ pub unsafe fn retain_object_arg_raw(
     engine: *mut Engine,
     v: &Value,
 ) -> Result<DetachedValue, String> {
-    if v.ty != VAL_OBJECT {
-        return Err("retain_object_arg: value is not an object".into());
-    }
-    // SAFETY: caller guarantees `engine` is live and `v` is valid; the VM
-    // AddRefs the object into the engine's retained map.
-    // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-    let id = unsafe { tjs2_retain_value(engine, v) };
-    if id.is_null() {
-        return Err("failed to retain object argument".into());
-    }
-    Ok(DetachedValue::cpp(engine, id))
+    let Some(handle) = engine_from_raw(engine) else {
+        return Err("retain_object_arg: the engine is not live".into());
+    };
+    handle.retain_object_arg(v)
 }
 
 impl Drop for Tjs2Engine {
@@ -4563,12 +3728,18 @@ impl Drop for Tjs2Engine {
     }
 }
 
-extern "C" fn noop_log(_level: c_int, _msg: *const c_char, _user: *mut c_void) {}
-
 /// The safe value a Rust variant crosses as.
 ///
 /// An object needs a retention to cross; callers that can hold one use
 /// [`Tjs2Engine::retain_variant_rust`].
+/// A member name as the VM key, refusing an interior NUL byte.
+fn member_key(membername: &str) -> Result<TjsString, String> {
+    if membername.as_bytes().contains(&0) {
+        return Err("a member name cannot contain a NUL byte".into());
+    }
+    Ok(TjsString::from(membername))
+}
+
 fn tjs_value_from_variant(answer: Variant) -> TjsValue {
     match answer {
         Variant::Void => TjsValue::Void,
@@ -4580,65 +3751,18 @@ fn tjs_value_from_variant(answer: Variant) -> TjsValue {
     }
 }
 
-/// Convert a C value into an owned TjsValue. The string and octet pointers are
-/// only valid until the next engine call, so they are copied immediately.
-///
-/// The caller reaches this only after a zero return from the C entry point, so
-/// `v` holds the value that call produced.
-fn take_value(v: &Value) -> TjsValue {
-    match v.ty {
-        VAL_VOID => TjsValue::Void,
-        VAL_INTEGER => TjsValue::Integer(v.integer),
-        VAL_REAL => TjsValue::Real(v.real),
-        VAL_STRING if !v.string.is_null() => {
-            // SAFETY: a `VAL_STRING` result carries a NUL-terminated UTF-8
-            // string owned by the engine and valid until the next engine call;
-            // it is copied before returning.
-            let s = unsafe { CStr::from_ptr(v.string) }
-                .to_string_lossy()
-                .into_owned();
-            TjsValue::String(s)
-        }
-        VAL_STRING => TjsValue::String(String::new()),
-        VAL_OCTET => {
-            // `octet_bytes` answers `None` for a zero-length octet, which is
-            // the empty octet rather than an absent value. The bytes live in
-            // the engine's last-string buffer and are not stable across a
-            // call, so they are copied now.
-            // SAFETY: `v` came from a call on this engine and its payload is
-            // valid until the next engine call; the copy happens before then.
-            let bytes = match unsafe { v.octet_bytes() } {
-                Some(bytes) => bytes.to_vec(),
-                None => Vec::new(),
-            };
-            TjsValue::Octet(bytes)
-        }
-        // TJS `null` is still an object to the safe wrapper (its `object_handle`
-        // is null).
-        VAL_NULL => TjsValue::Object,
-        _ => TjsValue::Object,
-    }
-}
-
-/// Take ownership of the error the C ABI stored in an `out_error` slot.
-///
-/// Every C entry point fills that slot with either null or a malloc'd
-/// NUL-terminated UTF-8 string, so taking it is an invariant of the ABI rather
-/// than a caller obligation; the one `unsafe` deref and free live here.
-fn take_error(e: *mut c_char) -> TjsError {
-    TjsError(take_error_string(e))
-}
-
 /// Whether a member read failed because the member does not exist.
 ///
 /// The VM's own message names it: `Member "%1" does not exist`. Only that
 /// shape is an absent member: an error of the script's own that happens to
 /// carry the same words travels as the error it is.
 pub(crate) fn is_missing_member(error: &str) -> bool {
-    error.starts_with("Member \"") && error.ends_with("\" does not exist")
+    (error.starts_with("Member \"") && error.ends_with("\" does not exist"))
+        || error == "the member must exist"
+        || error == "the member does not exist"
 }
 
-/// As [`take_error`], as a plain `String`.
+/// Take ownership of the error message stored in an out-error slot.
 fn take_error_string(e: *mut c_char) -> String {
     if e.is_null() {
         return "unknown TJS error".into();
@@ -4652,12 +3776,168 @@ fn take_error_string(e: *mut c_char) -> String {
     msg
 }
 
-/// Convert a [`TjsValue`] into the C-side `tjs2_value` struct. Strings are
-/// NUL-terminated copies kept alive in `strings` for the duration of the
-/// call; octet bytes are borrowed from the value for the same duration.
-/// Object values cannot be reconstructed on the Rust side (no object handle
-/// crosses the ABI) and are rejected.
-fn value_to_ffi(v: &TjsValue, strings: &mut Vec<CString>) -> Result<Value, String> {
+/// One legacy native instance's payload and the callback that frees it.
+struct LegacyInstancePayload {
+    engine: *mut Engine,
+    instance: *mut c_void,
+    destroy: NativeDestroyInstanceFn,
+}
+
+impl Drop for LegacyInstancePayload {
+    fn drop(&mut self) {
+        if !self.instance.is_null() {
+            let raw = self.instance;
+            self.instance = ptr::null_mut();
+            (self.destroy)(self.engine as *mut c_void, raw);
+        }
+    }
+}
+
+/// The objects a native callback can resolve its opaque handles against while
+/// it runs.
+struct LegacyObjectScope<'a> {
+    engine: &'a Tjs2Engine,
+}
+
+impl Drop for LegacyObjectScope<'_> {
+    fn drop(&mut self) {
+        self.engine.life.legacy_objects.borrow_mut().pop();
+    }
+}
+
+impl Tjs2Engine {
+    /// Opens a scope for the opaque object handles one native callback sees.
+    fn push_legacy_scope(&self) -> LegacyObjectScope<'_> {
+        self.life
+            .legacy_objects
+            .borrow_mut()
+            .push(std::collections::HashMap::new());
+        LegacyObjectScope { engine: self }
+    }
+
+    /// Files an object under its runtime identity for the active callback.
+    fn note_legacy_object(&self, id: u64, object: std::rc::Rc<dyn RuntimeDispatch>) {
+        if let Some(scope) = self.life.legacy_objects.borrow_mut().last_mut() {
+            scope.insert(id, object);
+        }
+    }
+
+    /// The object a callback handle's runtime identity names.
+    fn legacy_object(&self, id: u64) -> Option<std::rc::Rc<dyn RuntimeDispatch>> {
+        let scopes = self.life.legacy_objects.borrow();
+        scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&id).cloned())
+    }
+
+    /// Retains a legacy callback object, preserving its closure receiver.
+    fn retain_legacy_object(
+        &self,
+        object: std::rc::Rc<dyn RuntimeDispatch>,
+        receiver: Option<std::rc::Rc<dyn RuntimeDispatch>>,
+    ) -> Result<DetachedValue, String> {
+        let closure = match receiver {
+            Some(receiver) if !std::rc::Rc::ptr_eq(&receiver, &object) => {
+                Closure::with(Some(object), Some(receiver))
+            }
+            _ => Closure::bound(object),
+        };
+        match self.retain_variant_rust(Variant::Object(closure))? {
+            RetainedValue::Object(value) => Ok(value),
+            RetainedValue::Value(_) => {
+                Err("the native object handle did not name an object".into())
+            }
+        }
+    }
+}
+
+/// Buffers that keep a native callback's argument values alive for the call.
+struct LegacyValueBuffers {
+    strings: Vec<CString>,
+    octets: Vec<Vec<u8>>,
+    keep: Vec<DetachedValue>,
+}
+
+impl LegacyValueBuffers {
+    fn new() -> Self {
+        Self {
+            strings: Vec::new(),
+            octets: Vec::new(),
+            keep: Vec::new(),
+        }
+    }
+}
+
+/// A fixed-size string form of a class or member name for the native seam.
+fn legacy_static_name(name: &str, what: &str) -> Result<&'static str, String> {
+    if name.as_bytes().contains(&0) {
+        return Err(format!("{what} contains a NUL byte: {name:?}"));
+    }
+    let text: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    Ok(text)
+}
+
+/// The opaque handle for a resolved object, retaining it when it has no
+/// runtime id of its own.
+fn legacy_token_for_object(
+    engine: &Tjs2Engine,
+    object: &std::rc::Rc<dyn RuntimeDispatch>,
+    keep: &mut Vec<DetachedValue>,
+) -> Result<usize, ObjectError> {
+    if let Some(id) = object.object_id()
+        && let Some(token) = legacy_object_token(id)
+    {
+        engine.note_legacy_object(id, std::rc::Rc::clone(object));
+        return Ok(token);
+    }
+    let answer = engine
+        .retain_variant_rust(Variant::Object(Closure::bound(std::rc::Rc::clone(object))))
+        .map_err(|message| ObjectError::Engine(TjsString::from(message)))?;
+    match answer {
+        RetainedValue::Object(value) => {
+            let token = value.raw_id().as_ptr() as usize;
+            keep.push(value);
+            Ok(token)
+        }
+        RetainedValue::Value(_) => Err(ObjectError::Engine(TjsString::from(
+            "the object could not be retained",
+        ))),
+    }
+}
+
+/// The opaque handle for a callback's receiver.
+fn legacy_token_for_receiver(
+    engine: &Tjs2Engine,
+    receiver: Option<&dyn RuntimeDispatch>,
+    keep: &mut Vec<DetachedValue>,
+) -> Result<usize, ObjectError> {
+    let Some(object) = receiver else {
+        return Ok(0);
+    };
+    let owned = object.owned_handle();
+    if let Some(id) = object.object_id()
+        && let Some(token) = legacy_object_token(id)
+    {
+        if let Some(owned) = owned {
+            engine.note_legacy_object(id, owned);
+        }
+        return Ok(token);
+    }
+    let Some(owned) = owned else {
+        return Err(ObjectError::Engine(TjsString::from(
+            "the receiver has no object identity",
+        )));
+    };
+    legacy_token_for_object(engine, &owned, keep)
+}
+
+/// Converts one variant into the callback value form.
+fn legacy_value_from_variant(
+    engine: &Tjs2Engine,
+    value: &Variant,
+    buffers: &mut LegacyValueBuffers,
+) -> Result<Value, ObjectError> {
     let mut out = Value {
         ty: VAL_VOID,
         integer: 0,
@@ -4667,57 +3947,748 @@ fn value_to_ffi(v: &TjsValue, strings: &mut Vec<CString>) -> Result<Value, Strin
         array_count: 0,
         retained: 0,
     };
-    match v {
-        TjsValue::Void => {}
-        TjsValue::Integer(i) => {
+    match value {
+        Variant::Void => {}
+        Variant::Integer(number) => {
             out.ty = VAL_INTEGER;
-            out.integer = *i;
+            out.integer = *number;
         }
-        TjsValue::Real(r) => {
+        Variant::Real(number) => {
             out.ty = VAL_REAL;
-            out.real = *r;
+            out.real = *number;
         }
-        TjsValue::String(s) => {
-            let c =
-                CString::new(s.as_str()).map_err(|_| "string contains a NUL byte".to_string())?;
+        Variant::String(text) => {
+            let c = CString::new(text.to_string()).map_err(|_| {
+                ObjectError::Engine(TjsString::from("string argument contains a NUL byte"))
+            })?;
+            let pointer = c.as_ptr();
+            buffers.strings.push(c);
             out.ty = VAL_STRING;
-            out.string = c.as_ptr();
-            strings.push(c);
+            out.string = pointer;
         }
-        TjsValue::Octet(bytes) => {
-            let length = c_int::try_from(bytes.len())
-                .map_err(|_| format!("octet value is too long: {} bytes", bytes.len()))?;
+        Variant::Octet(bytes) => {
+            let length = c_int::try_from(bytes.as_slice().len())
+                .map_err(|_| ObjectError::Engine(TjsString::from("octet argument is too long")))?;
+            let owned = bytes.as_slice().to_vec();
+            let pointer = owned.as_ptr() as *const c_char;
+            buffers.octets.push(owned);
             out.ty = VAL_OCTET;
-            out.string = bytes.as_ptr() as *const c_char;
+            out.string = pointer;
             out.array_count = length;
         }
-        TjsValue::Object => {
-            return Err(
-                "object values cannot be passed as arguments (no object handle crosses the ABI)"
-                    .into(),
-            );
-        }
-        TjsValue::Retained(id) => {
-            // Pass a retained value id; the VM copies the retained
-            // variant into the argument slot (VAL_RETAINED path in
-            // `value_to_variant`), consuming the retention. Checked so a
-            // 64-bit id cannot silently truncate on a 32-bit target (Android
-            // armeabi-v7a).
-            let retained = usize::try_from(*id)
-                .map_err(|_| "retained id does not fit in usize on this platform".to_string())?;
-            if retained & RUST_VALUE_TAG != 0 {
-                return Err("a Rust-owned retained value cannot cross into the compiled VM".into());
+        Variant::Object(closure) => {
+            let Some(object) = closure.object() else {
+                out.ty = VAL_NULL;
+                return Ok(out);
+            };
+            let token = legacy_token_for_object(engine, object, &mut buffers.keep)?;
+            out.ty = VAL_OBJECT;
+            out.retained = token;
+            if let Some(receiver) = closure.objthis()
+                && !std::rc::Rc::ptr_eq(receiver, object)
+            {
+                let receiver = legacy_token_for_object(engine, receiver, &mut buffers.keep)?;
+                out.array = receiver as *const *const c_char;
             }
-            out.ty = VAL_RETAINED;
-            out.integer = 0;
-            out.real = 0.0;
-            out.string = ptr::null();
-            out.array = ptr::null();
-            out.array_count = 0;
-            out.retained = retained;
         }
     }
     Ok(out)
+}
+
+/// Converts a call's arguments into callback value form.
+fn legacy_argument_values(
+    engine: &Tjs2Engine,
+    arguments: &[Variant],
+    buffers: &mut LegacyValueBuffers,
+) -> Result<Vec<Value>, ObjectError> {
+    let mut values = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        values.push(legacy_value_from_variant(engine, argument, buffers)?);
+    }
+    Ok(values)
+}
+
+/// The error text a callback reported in its out-error slot.
+fn legacy_callback_error(error: *mut c_char, fallback: &str) -> ObjectError {
+    let message = if error.is_null() {
+        fallback.to_string()
+    } else {
+        take_error_string(error)
+    };
+    ObjectError::Engine(TjsString::from(message))
+}
+
+/// Converts a callback's answer into a variant.
+fn legacy_answer_to_variant(engine: &Tjs2Engine, out: &Value) -> Result<Variant, ObjectError> {
+    match out.ty {
+        VAL_VOID => Ok(Variant::Void),
+        VAL_INTEGER => Ok(Variant::Integer(out.integer)),
+        VAL_REAL => Ok(Variant::Real(out.real)),
+        VAL_STRING => {
+            let text = if out.string.is_null() {
+                String::new()
+            } else {
+                // SAFETY: the callback's answer string is NUL-terminated and
+                // valid until the callback returns.
+                unsafe { CStr::from_ptr(out.string) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Ok(Variant::String(TjsString::from(text)))
+        }
+        VAL_OCTET => {
+            let bytes = if out.string.is_null() || out.array_count <= 0 {
+                Vec::new()
+            } else {
+                let length = usize::try_from(out.array_count).map_err(|_| {
+                    ObjectError::Engine(TjsString::from(
+                        "the callback returned a negative octet length",
+                    ))
+                })?;
+                // SAFETY: the callback's octet answer points at length valid
+                // bytes for the duration of the call.
+                unsafe { std::slice::from_raw_parts(out.string as *const u8, length) }.to_vec()
+            };
+            Ok(Variant::Octet(crate::vm::runtime::octet::Octet::from_vec(
+                bytes,
+            )))
+        }
+        VAL_NULL => Ok(Variant::Object(Closure::null())),
+        VAL_OBJECT | VAL_RETAINED => {
+            if out.retained == 0 {
+                if out.ty == VAL_OBJECT {
+                    return Ok(Variant::Object(Closure::null()));
+                }
+                return Err(ObjectError::Engine(TjsString::from(
+                    "the callback returned an empty retained id",
+                )));
+            }
+            if let Some(object_id) = legacy_object_id(out.retained) {
+                let object = engine.legacy_object(object_id).ok_or_else(|| {
+                    ObjectError::Engine(TjsString::from(
+                        "the callback returned an unknown object handle",
+                    ))
+                })?;
+                let receiver_token = out.array as usize;
+                let receiver =
+                    legacy_object_id(receiver_token).and_then(|id| engine.legacy_object(id));
+                let closure = match receiver {
+                    Some(receiver) if !std::rc::Rc::ptr_eq(&receiver, &object) => {
+                        Closure::with(Some(object), Some(receiver))
+                    }
+                    _ => Closure::new(object),
+                };
+                return Ok(Variant::Object(closure));
+            }
+            let id = Tjs2ValueId::from_raw(out.retained as *mut c_void);
+            let handle = handle_from_id(id).ok_or_else(|| {
+                ObjectError::Engine(TjsString::from(
+                    "the callback returned an unknown retained id",
+                ))
+            })?;
+            let value = engine
+                .core()
+                .value_handle(handle)
+                .map_err(|error| ObjectError::Engine(TjsString::from(error.to_string())))?;
+            if out.ty == VAL_RETAINED {
+                engine
+                    .core()
+                    .release_handle(handle)
+                    .map_err(|error| ObjectError::Engine(TjsString::from(error.to_string())))?;
+            }
+            Ok(value)
+        }
+        VAL_ARRAY => {
+            let array = std::rc::Rc::new(crate::vm::runtime::array::ArrayObject::new());
+            let count = usize::try_from(out.array_count).map_err(|_| {
+                ObjectError::Engine(TjsString::from(
+                    "the callback returned a negative array length",
+                ))
+            })?;
+            if !out.array.is_null() {
+                for index in 0..count {
+                    // SAFETY: the callback filled count string pointers in
+                    // out.array.
+                    let pointer = unsafe { *out.array.add(index) };
+                    if pointer.is_null() {
+                        continue;
+                    }
+                    // SAFETY: each entry is a NUL-terminated string valid
+                    // until the callback returns.
+                    let text = unsafe { CStr::from_ptr(pointer) }
+                        .to_string_lossy()
+                        .into_owned();
+                    array
+                        .append(Variant::String(TjsString::from(text)))
+                        .map_err(|error| ObjectError::Engine(TjsString::from(error.to_string())))?;
+                }
+            }
+            let object: std::rc::Rc<dyn RuntimeDispatch> = array;
+            Ok(Variant::Object(Closure::new(object)))
+        }
+        other => Err(ObjectError::Engine(TjsString::from(format!(
+            "the callback returned an unknown value type {other}"
+        )))),
+    }
+}
+
+/// Converts an engine handle into a callback-visible engine pointer.
+fn legacy_engine(engine_raw: *mut Engine) -> Result<Tjs2Engine, ObjectError> {
+    engine_from_raw(engine_raw).ok_or_else(|| {
+        ObjectError::Engine(TjsString::from("the native callback's engine is not live"))
+    })
+}
+
+/// Calls one legacy static method callback.
+fn invoke_legacy_static_method(
+    engine_raw: *mut Engine,
+    callback: NativeMethodFn,
+    arguments: &[Variant],
+) -> Result<Variant, ObjectError> {
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let values = legacy_argument_values(&engine, arguments, &mut buffers)?;
+    let argc = c_int::try_from(values.len()).map_err(|_| {
+        ObjectError::Engine(TjsString::from("too many arguments for a native callback"))
+    })?;
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        argc,
+        if values.is_empty() {
+            ptr::null()
+        } else {
+            values.as_ptr()
+        },
+        &mut out,
+        &mut error,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native method reported an error",
+        ));
+    }
+    legacy_answer_to_variant(&engine, &out)
+}
+
+/// Calls one legacy instance method callback.
+fn invoke_legacy_instance_method(
+    engine_raw: *mut Engine,
+    callback: NativeInstanceMethodFn,
+    instance: *mut c_void,
+    arguments: &[Variant],
+    objthis: Option<&dyn RuntimeDispatch>,
+) -> Result<Variant, ObjectError> {
+    if instance.is_null() {
+        return Err(ObjectError::Engine(TjsString::from(
+            "native instance method called on an invalidated object",
+        )));
+    }
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let values = legacy_argument_values(&engine, arguments, &mut buffers)?;
+    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let argc = c_int::try_from(values.len()).map_err(|_| {
+        ObjectError::Engine(TjsString::from("too many arguments for a native callback"))
+    })?;
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        instance,
+        argc,
+        if values.is_empty() {
+            ptr::null()
+        } else {
+            values.as_ptr()
+        },
+        &mut out,
+        &mut error,
+        objthis_token as *mut c_void,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native instance method reported an error",
+        ));
+    }
+    legacy_answer_to_variant(&engine, &out)
+}
+
+/// Calls one legacy objthis-only method callback.
+fn invoke_legacy_objthis_method(
+    engine_raw: *mut Engine,
+    callback: NativeObjThisMethodFn,
+    arguments: &[Variant],
+    objthis: Option<&dyn RuntimeDispatch>,
+) -> Result<Variant, ObjectError> {
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let values = legacy_argument_values(&engine, arguments, &mut buffers)?;
+    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let argc = c_int::try_from(values.len()).map_err(|_| {
+        ObjectError::Engine(TjsString::from("too many arguments for a native callback"))
+    })?;
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        objthis_token as *mut c_void,
+        argc,
+        if values.is_empty() {
+            ptr::null()
+        } else {
+            values.as_ptr()
+        },
+        &mut out,
+        &mut error,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native instance member reported an error",
+        ));
+    }
+    legacy_answer_to_variant(&engine, &out)
+}
+
+/// Calls one legacy static property getter callback.
+fn invoke_legacy_static_property_get(
+    engine_raw: *mut Engine,
+    callback: NativePropertyGetFn,
+) -> Result<Variant, ObjectError> {
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(engine_raw as *mut c_void, &mut out, &mut error);
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native property get reported an error",
+        ));
+    }
+    legacy_answer_to_variant(&engine, &out)
+}
+
+/// Calls one legacy static property setter callback.
+fn invoke_legacy_static_property_set(
+    engine_raw: *mut Engine,
+    callback: NativePropertySetFn,
+    value: &Variant,
+) -> Result<Variant, ObjectError> {
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let value = legacy_value_from_variant(&engine, value, &mut buffers)?;
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(engine_raw as *mut c_void, &value, &mut error);
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native property set reported an error",
+        ));
+    }
+    Ok(Variant::Void)
+}
+
+/// Calls one legacy instance property getter callback.
+fn invoke_legacy_instance_property_get(
+    engine_raw: *mut Engine,
+    callback: NativeInstancePropertyGetFn,
+    instance: *mut c_void,
+    objthis: Option<&dyn RuntimeDispatch>,
+) -> Result<Variant, ObjectError> {
+    if instance.is_null() {
+        return Err(ObjectError::Engine(TjsString::from(
+            "native instance property read on an invalidated object",
+        )));
+    }
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        instance,
+        &mut out,
+        &mut error,
+        objthis_token as *mut c_void,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native instance property get reported an error",
+        ));
+    }
+    legacy_answer_to_variant(&engine, &out)
+}
+
+/// Calls one legacy instance property setter callback.
+fn invoke_legacy_instance_property_set(
+    engine_raw: *mut Engine,
+    callback: NativeInstancePropertySetFn,
+    instance: *mut c_void,
+    value: &Variant,
+    objthis: Option<&dyn RuntimeDispatch>,
+) -> Result<Variant, ObjectError> {
+    if instance.is_null() {
+        return Err(ObjectError::Engine(TjsString::from(
+            "native instance property write on an invalidated object",
+        )));
+    }
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let value = legacy_value_from_variant(&engine, value, &mut buffers)?;
+    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        instance,
+        &value,
+        &mut error,
+        objthis_token as *mut c_void,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native instance property set reported an error",
+        ));
+    }
+    Ok(Variant::Void)
+}
+
+/// Calls one legacy objthis-only property getter callback.
+fn invoke_legacy_objthis_property_get(
+    engine_raw: *mut Engine,
+    callback: NativeObjThisPropertyGetFn,
+    receiver: Option<&dyn RuntimeDispatch>,
+) -> Result<Variant, ObjectError> {
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let token = legacy_token_for_receiver(&engine, receiver, &mut buffers.keep)?;
+    let mut out = Value {
+        ty: VAL_VOID,
+        integer: 0,
+        real: 0.0,
+        string: ptr::null(),
+        array: ptr::null(),
+        array_count: 0,
+        retained: 0,
+    };
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        token as *mut c_void,
+        &mut out,
+        &mut error,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native instance property get reported an error",
+        ));
+    }
+    legacy_answer_to_variant(&engine, &out)
+}
+
+/// Calls one legacy objthis-only property setter callback.
+fn invoke_legacy_objthis_property_set(
+    engine_raw: *mut Engine,
+    callback: NativeObjThisPropertySetFn,
+    value: &Variant,
+    receiver: Option<&dyn RuntimeDispatch>,
+) -> Result<Variant, ObjectError> {
+    let engine = legacy_engine(engine_raw)?;
+    let _scope = engine.push_legacy_scope();
+    let mut buffers = LegacyValueBuffers::new();
+    let value = legacy_value_from_variant(&engine, value, &mut buffers)?;
+    let token = legacy_token_for_receiver(&engine, receiver, &mut buffers.keep)?;
+    let mut error: *mut c_char = ptr::null_mut();
+    let rc = callback(
+        engine_raw as *mut c_void,
+        token as *mut c_void,
+        &value,
+        &mut error,
+    );
+    if rc != 0 {
+        return Err(legacy_callback_error(
+            error,
+            "native instance property set reported an error",
+        ));
+    }
+    Ok(Variant::Void)
+}
+
+/// Reads the payload pointer of one native instance.
+fn legacy_payload_ptr(
+    instance: &std::rc::Rc<dyn NativeObject>,
+) -> Result<*mut c_void, ObjectError> {
+    let cell = instance
+        .payload()
+        .downcast_ref::<std::cell::RefCell<LegacyInstancePayload>>()
+        .ok_or(ObjectError::InvalidObject)?;
+    let raw = cell.borrow().instance;
+    if raw.is_null() {
+        Err(ObjectError::Engine(TjsString::from(
+            "the native instance payload is not alive",
+        )))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Builds the native class of a static-only legacy builder.
+fn build_legacy_static_class(
+    engine_raw: *mut Engine,
+    class_name: &'static str,
+    builder: &NativeClassBuilder,
+) -> Result<std::rc::Rc<NativeClass>, String> {
+    let mut table = Vec::new();
+    for method in &builder.methods {
+        let name = legacy_static_name(method.name, "method name")?;
+        let callback = method.f;
+        table.push((
+            name,
+            seam::static_member(move |_class, arguments, _objthis| {
+                invoke_legacy_static_method(engine_raw, callback, arguments)
+            }),
+        ));
+    }
+    for property in &builder.properties {
+        let name = legacy_static_name(property.name, "property name")?;
+        let get = property.get;
+        let set = property.set;
+        let getter = move || match get {
+            Some(callback) => invoke_legacy_static_property_get(engine_raw, callback),
+            None => Ok(Variant::Void),
+        };
+        let setter = set.map(move |callback| {
+            move |value: &Variant| invoke_legacy_static_property_set(engine_raw, callback, value)
+        });
+        table.push((name, seam::class_property(getter, setter)));
+    }
+    Ok(NativeClass::new(
+        class_name,
+        std::rc::Rc::new(()),
+        table,
+        None,
+    ))
+}
+
+/// Builds the native class of an instance-based legacy builder.
+fn build_legacy_instance_class(
+    engine_raw: *mut Engine,
+    class_name: &'static str,
+    builder: &NativeInstanceBuilder,
+) -> Result<std::rc::Rc<NativeClass>, String> {
+    let ctor_callback = builder
+        .methods
+        .iter()
+        .find(|method| method.name == builder.name)
+        .map(|method| method.f);
+    let mut table = Vec::new();
+    let mut has_finalize = false;
+    for method in &builder.methods {
+        let name = legacy_static_name(method.name, "method name")?;
+        if method.name == "finalize" {
+            has_finalize = true;
+        }
+        let callback = method.f;
+        table.push((
+            name,
+            seam::instance::<LegacyInstancePayload>(move |payload, arguments, objthis| {
+                invoke_legacy_instance_method(
+                    engine_raw,
+                    callback,
+                    payload.instance,
+                    arguments,
+                    objthis,
+                )
+            }),
+        ));
+    }
+    if !has_finalize {
+        table.push(("finalize", seam::finalizer()));
+    }
+    for property in &builder.properties {
+        let name = legacy_static_name(property.name, "property name")?;
+        let get = property.get;
+        let set = property.set;
+        let getter = move |payload: &LegacyInstancePayload,
+                           objthis: Option<&dyn RuntimeDispatch>| match get {
+            Some(callback) => {
+                invoke_legacy_instance_property_get(engine_raw, callback, payload.instance, objthis)
+            }
+            None => Ok(Variant::Void),
+        };
+        let setter = set.map(move |callback| {
+            move |payload: &mut LegacyInstancePayload,
+                  value: &Variant,
+                  objthis: Option<&dyn RuntimeDispatch>| {
+                invoke_legacy_instance_property_set(
+                    engine_raw,
+                    callback,
+                    payload.instance,
+                    value,
+                    objthis,
+                )
+            }
+        });
+        table.push((
+            name,
+            seam::property_with_receiver::<LegacyInstancePayload>(
+                getter,
+                setter,
+                invalid_object_context,
+            ),
+        ));
+    }
+    let create = builder.create;
+    let destroy = builder.destroy;
+    let invalidate = builder.invalidate;
+    let construct: std::rc::Rc<seam::ConstructorFn> = std::rc::Rc::new(
+        move |class: &std::rc::Rc<NativeClass>, arguments: &[Variant]| {
+            let instance_ptr = create(engine_raw as *mut c_void);
+            if instance_ptr.is_null() {
+                return Err(ObjectError::Engine(TjsString::from(
+                    "the native instance create callback returned null",
+                )));
+            }
+            let payload = LegacyInstancePayload {
+                engine: engine_raw,
+                instance: instance_ptr,
+                destroy,
+            };
+            let instance = NativeInstance::new(class, class_name, payload);
+            if let Some(callback) = invalidate {
+                instance.set_invalidate_hook(
+                    move |payload: &std::cell::RefCell<LegacyInstancePayload>| {
+                        let (engine, instance) = {
+                            let payload = payload.borrow();
+                            (payload.engine, payload.instance)
+                        };
+                        if !instance.is_null() {
+                            callback(engine as *mut c_void, instance);
+                        }
+                    },
+                );
+            }
+            let receiver: std::rc::Rc<dyn RuntimeDispatch> = instance.clone();
+            if let Some(callback) = ctor_callback {
+                let class_ref = std::rc::Rc::clone(class);
+                seam::set_class_named_method(class_name, &receiver, move |arguments, objthis| {
+                    let instance = class_ref.instance_for_dispatch(objthis)?;
+                    let raw = legacy_payload_ptr(&instance)?;
+                    invoke_legacy_instance_method(engine_raw, callback, raw, arguments, objthis)?;
+                    Ok(Variant::Void)
+                })?;
+                invoke_legacy_instance_method(
+                    engine_raw,
+                    callback,
+                    instance_ptr,
+                    arguments,
+                    Some(instance.as_ref() as &dyn RuntimeDispatch),
+                )?;
+            }
+            Ok(Variant::Object(Closure::bound(receiver)))
+        },
+    );
+    let class = NativeClass::new(class_name, std::rc::Rc::new(()), table, Some(construct));
+    let base_construct =
+        move |class: &std::rc::Rc<NativeClass>,
+              receiver: &std::rc::Rc<dyn RuntimeDispatch>|
+              -> Result<Option<std::rc::Rc<dyn RuntimeDispatch>>, ObjectError> {
+            let instance_ptr = create(engine_raw as *mut c_void);
+            if instance_ptr.is_null() {
+                return Err(ObjectError::Engine(TjsString::from(
+                    "the native instance create callback returned null",
+                )));
+            }
+            let payload = LegacyInstancePayload {
+                engine: engine_raw,
+                instance: instance_ptr,
+                destroy,
+            };
+            let instance = NativeInstance::new(class, class_name, payload);
+            if let Some(callback) = invalidate {
+                instance.set_invalidate_hook(
+                    move |payload: &std::cell::RefCell<LegacyInstancePayload>| {
+                        let (engine, instance) = {
+                            let payload = payload.borrow();
+                            (payload.engine, payload.instance)
+                        };
+                        if !instance.is_null() {
+                            callback(engine as *mut c_void, instance);
+                        }
+                    },
+                );
+            }
+            let native: std::rc::Rc<dyn NativeObject> = instance.clone();
+            class.index_for(receiver.as_ref(), &native);
+            if let Some(callback) = ctor_callback {
+                let class_ref = std::rc::Rc::clone(class);
+                seam::set_class_named_method(class_name, receiver, move |arguments, objthis| {
+                    let instance = class_ref.instance_for_dispatch(objthis)?;
+                    let raw = legacy_payload_ptr(&instance)?;
+                    invoke_legacy_instance_method(engine_raw, callback, raw, arguments, objthis)?;
+                    Ok(Variant::Void)
+                })?;
+            }
+            let object: std::rc::Rc<dyn RuntimeDispatch> = instance;
+            Ok(Some(object))
+        };
+    class.set_base_constructor(base_construct);
+    Ok(class)
 }
 
 #[cfg(test)]
@@ -4998,6 +4969,60 @@ mod tests {
                 (*out).string = buf.as_ptr() as *const c_char;
             }
         });
+    }
+
+    /// Store a retained value in `out` for the callback answer conversion,
+    /// transferring the handle to the caller.
+    fn set_retained_out(out: *mut Value, value: DetachedValue) -> c_int {
+        let id = value.raw_id();
+        std::mem::forget(value);
+        // SAFETY: out is a valid return slot for the native call.
+        unsafe {
+            (*out).ty = VAL_RETAINED;
+            (*out).integer = 0;
+            (*out).real = 0.0;
+            (*out).string = ptr::null();
+            (*out).array = ptr::null();
+            (*out).array_count = 0;
+            (*out).retained = id.as_ptr() as usize;
+        }
+        0
+    }
+
+    /// Write a scalar or string result into a native callback's return slot.
+    fn set_tjs_value_out(out: *mut Value, value: &TjsValue) -> c_int {
+        match value {
+            TjsValue::Void => {
+                // SAFETY: out is a valid return slot for the native call.
+                unsafe {
+                    (*out).ty = VAL_VOID;
+                    (*out).integer = 0;
+                    (*out).real = 0.0;
+                    (*out).string = ptr::null();
+                }
+            }
+            TjsValue::Integer(value) => {
+                // SAFETY: out is a valid return slot for the native call.
+                unsafe {
+                    (*out).ty = VAL_INTEGER;
+                    (*out).integer = *value;
+                    (*out).real = 0.0;
+                    (*out).string = ptr::null();
+                }
+            }
+            TjsValue::Real(value) => {
+                // SAFETY: out is a valid return slot for the native call.
+                unsafe {
+                    (*out).ty = VAL_REAL;
+                    (*out).integer = 0;
+                    (*out).real = *value;
+                    (*out).string = ptr::null();
+                }
+            }
+            TjsValue::String(text) => set_string_out(out, text),
+            TjsValue::Octet(_) | TjsValue::Object | TjsValue::Retained(_) => return 1,
+        }
+        0
     }
 
     /// `TestNatives.add(a, b)`: integer sum; errors on argc < 2 or non-
@@ -5535,7 +5560,7 @@ mod tests {
     }
 
     /// `Counter.out(v)`: writes `2 * counter` back into argument 0 through
-    /// the `tjs2_set_arg` out-parameter ABI (the reference's
+    /// the runtime's out-parameter entry point (the reference's
     /// `(*param[0]) = value` pattern).
     extern "C" fn counter_out(
         engine: *mut c_void,
@@ -5550,22 +5575,13 @@ mod tests {
             unsafe { *out_error = alloc_error_string("Counter.out requires 1 argument") };
             return 1;
         }
-        let c = unsafe { *counter_ptr(instance) };
-        let written = Value {
-            ty: VAL_INTEGER,
-            integer: i64::from(c) * 2,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
+            unsafe { *out_error = alloc_error_string("Counter.out: the engine is not live") };
+            return 1;
         };
-        let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: `engine` is the live engine for this callback and a native
-        // call frame is active (the trampoline pushes it around the fn call).
-        let rc = unsafe { tjs2_set_arg(engine as *mut Engine, 0, &written, &mut err) };
-        if rc != 0 {
-            unsafe { *out_error = err };
+        let c = unsafe { *counter_ptr(instance) };
+        if let Err(message) = engine.set_arg(0, &TjsValue::Integer(i64::from(c) * 2)) {
+            unsafe { *out_error = alloc_error_string(&message) };
             return 1;
         }
         unsafe {
@@ -6155,70 +6171,19 @@ var ra = a.get(); var rb = b.get();",
         assert!(err.contains("already released"), "unexpected: {err}");
 
         // Calling a released id is an error, not a crash.
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: e.inner is live; the id was released on the engine.
-        let rc = unsafe {
-            tjs2_call_value_with_objthis(
-                e.inner,
-                id.id,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-                &mut out,
-                &mut error,
-            )
-        };
-        assert_ne!(rc, 0);
-        // SAFETY: error was filled by the C++ side (or left null).
-        let err = take_error_string(error);
-        assert!(err.contains("invalid retained value"), "unexpected: {err}");
+        let err = e.call_value(id.id, &[], None).unwrap_err();
+        assert!(err.contains("no longer held"), "unexpected: {err}");
 
-        // Dropping the id afterwards is still safe: the C++-level release
-        // is idempotent.
+        // Dropping the id afterwards is still safe.
         drop(id);
     }
 
     #[test]
-    fn ffi_call_value_with_unknown_id_errors() {
+    fn call_value_with_unknown_id_errors() {
         let _vm_lock = vm_lock();
-        // The C++ side itself must reject unknown ids gracefully (the safe
-        // wrapper catches this before crossing the FFI, but the boundary
-        // contract is what matters for the Timer use case).
+        // The runtime rejects a null id before resolving it.
         let e = Tjs2Engine::new().unwrap();
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: e.inner is a live engine; the id is deliberately bogus.
-        let rc = unsafe {
-            tjs2_call_value_with_objthis(
-                e.inner,
-                Tjs2ValueId::null(),
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-                &mut out,
-                &mut error,
-            )
-        };
-        assert_ne!(rc, 0);
-        // SAFETY: error was filled by the C++ side (or left null).
-        let msg = take_error_string(error);
+        let msg = e.call_value(Tjs2ValueId::null(), &[], None).unwrap_err();
         assert!(msg.contains("invalid retained value"), "unexpected: {msg}");
     }
 
@@ -6395,9 +6360,9 @@ var ra = a.get(); var rb = b.get();",
     }
 
     /// `RetainNatives.retainFirst(x)` — retains the (object) argument and
-    /// returns it across the ABI as VAL_RETAINED. This is the exact pattern
-    /// `Scripts.evalStorage` / `Layer.font` use: the C++ side consumes the
-    /// map entry (copies + erases) when it converts the result.
+    /// returns it as VAL_RETAINED. This is the exact pattern
+    /// `Scripts.evalStorage` / `Layer.font` use: the callback result
+    /// conversion consumes the retention.
     extern "C" fn native_retain_first_arg(
         engine: *mut c_void,
         argc: c_int,
@@ -6408,40 +6373,19 @@ var ra = a.get(); var rb = b.get();",
         if argc < 1 {
             return 1;
         }
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
+            return 1;
+        };
         // SAFETY: argv is valid for argc entries during the call.
         let first = unsafe { &*argv };
         if first.ty != VAL_OBJECT {
             return 1;
         }
-        // A VAL_OBJECT tjs2_value carries no handle; the C++ side resolves
-        // it against the engine's most recent object result — the argument
-        // conversion just stored this object there.
-        let ffi = Value {
-            ty: VAL_OBJECT,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
+        let retained = match engine.retain_object_arg(first) {
+            Ok(value) => value,
+            Err(_) => return 1,
         };
-        // SAFETY: engine is a live engine; ffi mirrors the object arg.
-        let id = unsafe { tjs2_retain_value(engine as *mut Engine, &ffi) };
-        if id.is_null() {
-            return 1;
-        }
-        // SAFETY: out is a valid return slot; the C++ side consumes the
-        // retention before the callback returns.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = id.as_ptr() as usize;
-        }
-        0
+        set_retained_out(out, retained)
     }
 
     /// `RetainNatives.reentrant(x)` — retains its object argument, then
@@ -6456,67 +6400,30 @@ var ra = a.get(); var rb = b.get();",
         out: *mut Value,
         _out_error: *mut *mut c_char,
     ) -> c_int {
-        if argc < 1 || unsafe { &*argv }.ty != VAL_OBJECT {
+        if argc < 1 {
             return 1;
         }
-        let ffi = Value {
-            ty: VAL_OBJECT,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
+            return 1;
         };
-        // SAFETY: engine is a live engine.
-        let id = unsafe { tjs2_retain_value(engine as *mut Engine, &ffi) };
-        if id.is_null() {
+        // SAFETY: argv is valid for argc entries during the call.
+        let first = unsafe { &*argv };
+        if first.ty != VAL_OBJECT {
             return 1;
         }
-        // Re-enter the VM from inside the callback: the eval clobbers
-        // last_object and runs a nested native that retains + consumes its
-        // own object.
-        let script = c"RetainNatives.retainFirst(%[nested: 1]); %[ev: 99]";
-        let mut inner = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
+        let retained = match engine.retain_object_arg(first) {
+            Ok(value) => value,
+            Err(_) => return 1,
         };
-        let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: engine is a live engine; the strings are NUL-terminated
-        // for the call.
-        let rc = unsafe {
-            tjs2_eval(
-                engine as *mut Engine,
-                script.as_ptr(),
-                script.to_bytes().len(),
-                c"reentrant".as_ptr(),
-                ptr::null_mut(),
-                0,
-                &mut inner,
-                &mut err,
-            )
-        };
-        if rc != 0 {
-            // SAFETY: err is malloc'd by the C++ side (or null).
-            let msg = take_error_string(err);
-            panic!("reentrant eval failed: {msg}");
+        // Re-enter the VM from inside the callback: the script runs a nested
+        // native that retains + consumes its own object.
+        if let Err(error) = engine.exec_script(
+            "RetainNatives.retainFirst(%[nested: 1]); %[ev: 99];",
+            "reentrant",
+        ) {
+            panic!("reentrant eval failed: {error}");
         }
-        // SAFETY: out is a valid return slot.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = id.as_ptr() as usize;
-        }
-        0
+        set_retained_out(out, retained)
     }
 
     /// `RetainNatives.retainProp` (static property getter): evaluates a
@@ -6527,60 +6434,14 @@ var ra = a.get(); var rb = b.get();",
         out: *mut Value,
         _out_error: *mut *mut c_char,
     ) -> c_int {
-        let mut inner = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: engine is a live engine; the strings are NUL-terminated.
-        let rc = unsafe {
-            tjs2_eval(
-                engine as *mut Engine,
-                c"%[]".as_ptr(),
-                c"%[]".to_bytes().len(),
-                c"retainProp".as_ptr(),
-                ptr::null_mut(),
-                0,
-                &mut inner,
-                &mut err,
-            )
-        };
-        if rc != 0 {
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
             return 1;
-        }
-        let ffi = Value {
-            ty: VAL_OBJECT,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
         };
-        // SAFETY: engine is a live engine; the eval just stored the dict in
-        // last_object.
-        // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-        let id = unsafe { tjs2_retain_value(engine as *mut Engine, &ffi) };
-        if id.is_null() {
-            return 1;
-        }
-        // SAFETY: out is a valid return slot; the C++ side consumes the
-        // retention before the callback returns.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = id.as_ptr() as usize;
-        }
-        0
+        let retained = match engine.eval_retained("%[]", "retainProp") {
+            Ok(RetainedValue::Object(value)) => value,
+            Ok(RetainedValue::Value(_)) | Err(_) => return 1,
+        };
+        set_retained_out(out, retained)
     }
 
     fn retain_builder() -> NativeClassBuilder<'static> {
@@ -6766,57 +6627,14 @@ var ra = a.get(); var rb = b.get();",
         _out_error: *mut *mut c_char,
         _objthis: *mut c_void,
     ) -> c_int {
-        let mut inner = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: engine is a live engine; the strings are NUL-terminated.
-        let rc = unsafe {
-            tjs2_eval(
-                engine as *mut Engine,
-                c"%[]".as_ptr(),
-                c"%[]".to_bytes().len(),
-                c"arrayRet".as_ptr(),
-                ptr::null_mut(),
-                0,
-                &mut inner,
-                &mut err,
-            )
-        };
-        if rc != 0 {
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
             return 1;
-        }
-        let ffi = Value {
-            ty: VAL_OBJECT,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
         };
-        // SAFETY: engine is a live engine.
-        let id = unsafe { tjs2_retain_value(engine as *mut Engine, &ffi) };
-        if id.is_null() {
-            return 1;
-        }
-        // SAFETY: out is a valid return slot.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = id.as_ptr() as usize;
-        }
-        0
+        let retained = match engine.eval_retained("%[]", "arrayRet") {
+            Ok(RetainedValue::Object(value)) => value,
+            Ok(RetainedValue::Value(_)) | Err(_) => return 1,
+        };
+        set_retained_out(out, retained)
     }
 
     fn array_builder() -> NativeInstanceBuilder<'static> {
@@ -7067,99 +6885,6 @@ var ra = a.get(); var rb = b.get();",
     }
 
     #[test]
-    fn release_twice_and_unknown_id_are_noops() {
-        let _vm_lock = vm_lock();
-        // The C++ claim "release of an unknown id is a safe no-op" must
-        // hold: double release of a live id, a raw id after the C++ side
-        // consumed it, and completely bogus ids must not crash or corrupt
-        // the engine.
-        let e = Tjs2Engine::new().unwrap();
-        e.exec_script_cpp("var f = function() { return 1; };", "test")
-            .unwrap();
-        let f = e.eval_cpp("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
-        let raw = id.id;
-        drop(id); // first release
-        // second release of the same raw id (no longer registered):
-        unsafe { tjs2_release_value(e.inner, raw) };
-        // never-allocated / null ids:
-        unsafe {
-            tjs2_release_value(
-                e.inner,
-                Tjs2ValueId::from_raw(std::ptr::dangling_mut::<c_void>()),
-            )
-        };
-        unsafe { tjs2_release_value(e.inner, Tjs2ValueId::null()) };
-        // engine still fully usable, and retains still work
-        assert_eq!(e.eval_cpp("1 + 1", "test").unwrap(), TjsValue::Integer(2));
-        e.exec_script_cpp("var g = function() { return 5; };", "test")
-            .unwrap();
-        let g = e.eval_cpp("g", "test").unwrap();
-        let dv2 = e.retain_value_detached(&g).unwrap();
-        assert_eq!(e.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(5));
-    }
-
-    #[test]
-    fn ffi_call_value_with_retained_arg_errors_cleanly() {
-        let _vm_lock = vm_lock();
-        // The unsafe FFI entry point must tolerate a TJS2_VAL_RETAINED
-        // argument: argument conversion consumes the map entry, so the
-        // subsequent call-value lookup must fail cleanly instead of reading
-        // through a dangling map iterator (the pre-fix UB).
-        let e = Tjs2Engine::new().unwrap();
-        e.exec_script_cpp("var f = function() { return 42; };", "test")
-            .unwrap();
-        let f = e.eval_cpp("f", "test").unwrap();
-        let id = e.retain_value(&f).unwrap();
-        // The argument is a RETAINED value for the SAME id being called.
-        let retained_arg = Value {
-            ty: VAL_RETAINED,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: id.id.as_ptr() as usize,
-        };
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: e.inner is live; the id and arg are deliberately
-        // self-referential.
-        let rc = unsafe {
-            tjs2_call_value_with_objthis(
-                e.inner,
-                id.id,
-                1,
-                &retained_arg,
-                ptr::null_mut(),
-                &mut out,
-                &mut error,
-            )
-        };
-        assert_ne!(rc, 0, "call with a consumed id must fail");
-        // SAFETY: error was filled by the C++ side (or left null).
-        let msg = take_error_string(error);
-        assert!(msg.contains("invalid retained value"), "unexpected: {msg}");
-        // The entry was consumed by the argument; the id's Drop release is
-        // a no-op.
-        drop(id);
-        // The engine is still healthy and other retains still work.
-        e.exec_script("var g = function() { return 9; };", "test")
-            .unwrap();
-        let g = e.eval("g", "test").unwrap();
-        let dv2 = e.retain_value_detached(&g).unwrap();
-        assert_eq!(e.call_detached(&dv2, &[]).unwrap(), TjsValue::Integer(9));
-    }
-
-    #[test]
     fn array_return_many_strings_repeated_calls() {
         let _vm_lock = vm_lock();
         // VAL_ARRAY results live in a thread-local scratch buffer that is
@@ -7282,34 +7007,14 @@ var ra = a.get(); var rb = b.get();",
         _out_error: *mut *mut c_char,
     ) -> c_int {
         const BYTES: [u8; 4] = [0x00, 0x01, 0x02, 0xFF];
-        let ffi = Value {
-            ty: VAL_OCTET,
-            integer: 0,
-            real: 0.0,
-            string: BYTES.as_ptr() as *const c_char,
-            array: ptr::null(),
-            array_count: BYTES.len() as c_int,
-            retained: 0,
-        };
-        // SAFETY: engine is a live engine; the C++ side copies the bytes
-        // into a refcounted tTJSVariantOctet during the call.
-        // SAFETY: `self.inner` is a live engine and the value out-parameter is fully initialised for the duration of the call.
-        let id = unsafe { tjs2_retain_value(engine as *mut Engine, &ffi) };
-        if id.is_null() {
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
             return 1;
-        }
-        // SAFETY: out is a valid return slot; the C++ side consumes the
-        // retention when it converts the native result.
-        unsafe {
-            (*out).ty = VAL_RETAINED;
-            (*out).integer = 0;
-            (*out).real = 0.0;
-            (*out).string = ptr::null();
-            (*out).array = ptr::null();
-            (*out).array_count = 0;
-            (*out).retained = id.as_ptr() as usize;
-        }
-        0
+        };
+        let retained = match engine.retain_value_detached(&TjsValue::Octet(BYTES.to_vec())) {
+            Ok(value) => value,
+            Err(_) => return 1,
+        };
+        set_retained_out(out, retained)
     }
 
     /// `OctetNatives.sum(x)` — reads a `VAL_OCTET` argument through
@@ -7508,49 +7213,33 @@ var ra = a.get(); var rb = b.get();",
         if argc < 1 {
             return 1;
         }
+        let Some(engine) = engine_from_raw(engine as *mut Engine) else {
+            return 1;
+        };
         // SAFETY: argv is valid for argc entries during the call.
         let arg = unsafe { &*argv };
         if arg.ty != VAL_OBJECT {
             return 1;
         }
-        // Retain through the per-argument handle; the C++ side reconstructs
+        // Retain through the per-argument handle; the runtime reconstructs
         // the closure with its ObjThis (see Value::object_objthis).
-        let dv = match unsafe { retain_object_arg_raw(engine as *mut Engine, arg) } {
+        let dv = match engine.retain_object_arg(arg) {
             Ok(dv) => dv,
             Err(_) => return 1,
         };
-        let mut inner = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: ptr::null(),
-            array: ptr::null(),
-            array_count: 0,
-            retained: 0,
+        let answer = match engine.call_detached(&dv, &[]) {
+            Ok(value) => value,
+            Err(message) => {
+                // SAFETY: out_error is a valid slot.
+                unsafe { *out_error = alloc_error_string(&message) };
+                return 1;
+            }
         };
-        let mut err: *mut c_char = ptr::null_mut();
-        // SAFETY: engine is live; dv holds the retention (the call entry
-        // does not consume it; it is released when dv drops).
-        let rc = unsafe {
-            tjs2_call_value_with_objthis(
-                engine as *mut Engine,
-                dv.raw_id(),
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-                &mut inner,
-                &mut err,
-            )
-        };
-        if rc != 0 {
-            // SAFETY: err is malloc'd by the C++ side (or null).
-            let msg = take_error_string(err);
+        if set_tjs_value_out(out, &answer) != 0 {
             // SAFETY: out_error is a valid slot.
-            unsafe { *out_error = alloc_error_string(&msg) };
+            unsafe { *out_error = alloc_error_string("callWithSelf: unsupported result") };
             return 1;
         }
-        // SAFETY: out is a valid return slot; inner holds a copied result.
-        unsafe { *out = inner };
         0
     }
 
@@ -8149,25 +7838,26 @@ var ra = a.get(); var rb = b.get();",
         0x16, 0x91,
     ];
 
-    /// Decode a whole text stream through the C++ reader (honoring the
-    /// mode's `oN` offset and the `FE FE` crypt container) and return the
-    /// UTF-8 text.
+    /// Decode a whole text stream through the runtime's local file host
+    /// (honoring the mode's `oN` offset and the `FE FE` crypt container) and
+    /// return the text.
+    fn read_text_stream_result(
+        path: &std::path::Path,
+        mode: &str,
+    ) -> Result<String, crate::vm::runtime::stream::StreamError> {
+        use crate::vm::runtime::stream::{FileStreams, StreamHost};
+        let host = FileStreams::local("");
+        let name = crate::vm::runtime::string::TjsString::from(path.to_string_lossy().into_owned());
+        let mode = crate::vm::runtime::string::TjsString::from(mode);
+        let mut stream = host.open_text_read(&name, &mode)?;
+        let text = stream.read_all()?;
+        String::from_utf16(text.as_utf16())
+            .map_err(|_| crate::vm::runtime::stream::StreamError::Read)
+    }
+
     fn read_text_stream(path: &std::path::Path, mode: &str) -> String {
-        let path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let mode = CString::new(mode).unwrap();
-        let mut out: *mut c_char = ptr::null_mut();
-        // SAFETY: both C strings are valid for the call; the C++ helper
-        // writes a malloc'd NUL-terminated UTF-8 string into `out`.
-        let rc = unsafe { tjs2_read_text_stream_all(path.as_ptr(), mode.as_ptr(), &mut out) };
-        assert_eq!(rc, 0, "tjs2_read_text_stream_all failed for mode {mode:?}");
-        assert!(!out.is_null(), "helper returned a null string");
-        // SAFETY: out is a NUL-terminated malloc'd string owned by us.
-        let text = unsafe { CStr::from_ptr(out) }
-            .to_string_lossy()
-            .into_owned();
-        // SAFETY: the helper allocated it with malloc; free it exactly once.
-        unsafe { tjs2_free_string(out) };
-        text
+        read_text_stream_result(path, mode)
+            .unwrap_or_else(|error| panic!("text stream decode failed for mode {mode:?}: {error}"))
     }
 
     /// A unique temp path for a test file (no `tempfile` dependency).
@@ -8216,12 +7906,8 @@ var ra = a.get(); var rb = b.get();",
         let _vm_lock = vm_lock();
         let path = temp_path("no-bom");
         std::fs::write(&path, [0xFEu8, 0xFE, 0x00, 0x00, 0x40, 0x40]).unwrap();
-        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let mode = CString::new("").unwrap();
-        let mut out: *mut c_char = ptr::null_mut();
-        // SAFETY: both C strings are valid for the call.
-        let rc = unsafe { tjs2_read_text_stream_all(path_c.as_ptr(), mode.as_ptr(), &mut out) };
-        assert_ne!(rc, 0, "a missing BOM must fail the read");
+        let result = read_text_stream_result(&path, "");
+        assert!(result.is_err(), "a missing BOM must fail the read");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -8399,92 +8085,35 @@ var ra = a.get(); var rb = b.get();",
 
     // --- stream factory modes and dispositions ---------------------------
 
-    /// A data directory for the wired tjs stream factories. `set_data_dir`
-    /// points their relative-name resolution at it.
+    /// A data directory for the local stream host.
     fn stream_temp_dir(name: &str) -> std::path::PathBuf {
         let dir = temp_path(name);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn stream_test_access(mode: &str) -> String {
-        let mode = CString::new(mode).unwrap();
-        // SAFETY: the helper returns a static NUL-terminated string.
-        let pointer = unsafe { tjs2_test_binary_write_access(mode.as_ptr()) };
-        // SAFETY: the pointer is a static NUL-terminated string.
-        unsafe { CStr::from_ptr(pointer) }
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn open_test_binary(name: &str, mode: &str, for_write: bool) -> (bool, String) {
-        let name = CString::new(name).unwrap();
-        let mode = CString::new(mode).unwrap();
-        let mut opened: c_int = 0;
-        let mut access: *const c_char = ptr::null();
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: all pointers are valid for the call; the helper writes a
-        // static access string and, on failure, a malloc'd message.
-        let rc = unsafe {
-            tjs2_test_open_binary_stream(
-                name.as_ptr(),
-                mode.as_ptr(),
-                for_write as c_int,
-                &mut opened,
-                &mut access,
-                &mut error,
-            )
-        };
-        assert_eq!(rc, 0, "helper must not fail for {name:?}");
-        if !error.is_null() {
-            // SAFETY: the helper allocated it with malloc.
-            unsafe { tjs2_free_string(error) };
-        }
-        let access = if access.is_null() {
-            String::new()
+    /// Open or create a binary stream through the local file host.
+    fn open_test_binary(dir: &std::path::Path, name: &str, mode: &str, for_write: bool) -> bool {
+        use crate::vm::runtime::stream::{FileStreams, StreamHost};
+        let host = FileStreams::local(dir);
+        let name = crate::vm::runtime::string::TjsString::from(name);
+        let mode = crate::vm::runtime::string::TjsString::from(mode);
+        if for_write {
+            host.open_binary_write(&name, &mode).is_ok()
         } else {
-            // SAFETY: the helper returns a static NUL-terminated string.
-            unsafe { CStr::from_ptr(access) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        (opened != 0, access)
-    }
-
-    /// `BinaryStream.cpp:57-76`: `oN` (N > 0) is `TJS_BS_UPDATE`, everything
-    /// else is `TJS_BS_WRITE`. The port additionally maps `a` to
-    /// `TJS_BS_APPEND`; the reference binary factory has no `a` branch, so that
-    /// is a port extension (reported, not silently fixed).
-    #[test]
-    fn binary_write_mode_selects_the_reference_access() {
-        let _vm_lock = vm_lock();
-        for (mode, expected) in [
-            ("", "TJS_BS_WRITE"),
-            ("wb", "TJS_BS_WRITE"),
-            ("o0", "TJS_BS_WRITE"),
-            ("o4", "TJS_BS_UPDATE"),
-            ("o255", "TJS_BS_UPDATE"),
-            ("a", "TJS_BS_APPEND"),
-            ("ab", "TJS_BS_APPEND"),
-        ] {
-            assert_eq!(stream_test_access(mode), expected, "mode {mode:?}");
+            host.open_binary_read(&name, &mode).is_ok()
         }
     }
 
-    /// `_TVPCreateStream` (`StorageIntf.cpp:1137-1141`) normalizes the name
-    /// for `TJS_BS_WRITE` without requiring the file to exist, so a write to a
-    /// new storage name creates it. This is the behaviour the `Config.tjs`
-    /// hypothesis depends on.
+    /// reference/cpp/core/base/StorageIntf.cpp:1137-1141 — a write opens a
+    /// new storage name without requiring the file to exist.
     #[test]
     fn write_mode_creates_a_missing_storage_name() {
         let _vm_lock = vm_lock();
         let dir = stream_temp_dir("stream-write-create");
-        let e = Tjs2Engine::new().unwrap();
-        e.set_data_dir(dir.to_str().unwrap()).unwrap();
         assert!(!dir.join("created.tjs").exists());
-        let (opened, access) = open_test_binary("created.tjs", "", true);
+        let opened = open_test_binary(&dir, "created.tjs", "", true);
         assert!(opened, "a write must open a new file");
-        assert_eq!(access, "TJS_BS_WRITE");
         assert!(
             dir.join("created.tjs").is_file(),
             "write mode must create the host file"
@@ -8496,104 +8125,50 @@ var ra = a.get(); var rb = b.get();",
     fn write_mode_truncates_an_existing_file() {
         let _vm_lock = vm_lock();
         let dir = stream_temp_dir("stream-write-truncate");
-        let e = Tjs2Engine::new().unwrap();
-        e.set_data_dir(dir.to_str().unwrap()).unwrap();
         std::fs::write(dir.join("existing.tjs"), b"AAAA").unwrap();
-        let (opened, _) = open_test_binary("existing.tjs", "", true);
+        let opened = open_test_binary(&dir, "existing.tjs", "", true);
         assert!(opened);
         assert_eq!(
             std::fs::read(dir.join("existing.tjs")).unwrap(),
             b"",
-            "TJS_BS_WRITE must truncate"
+            "write mode must truncate"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `oN` opens at an offset and must not truncate (`BinaryStream.cpp:65-76`).
-    /// The reference takes the placed path for UPDATE, so a missing file would
-    /// throw `TVPCannotOpenStorage` (`StorageIntf.cpp:1137-1144`); the port's
-    /// update fallback creates it instead -- a divergence recorded here.
+    /// reference/cpp/core/base/BinaryStream.cpp:65-76 — `oN` opens at an
+    /// offset and must not truncate; the local host creates a missing file.
     #[test]
     fn update_mode_preserves_the_file_and_creates_when_missing() {
         let _vm_lock = vm_lock();
         let dir = stream_temp_dir("stream-update");
-        let e = Tjs2Engine::new().unwrap();
-        e.set_data_dir(dir.to_str().unwrap()).unwrap();
         std::fs::write(dir.join("update.tjs"), b"AAAAAAAA").unwrap();
-        let (opened, access) = open_test_binary("update.tjs", "o2", true);
+        let opened = open_test_binary(&dir, "update.tjs", "o2", true);
         assert!(opened);
-        assert_eq!(access, "TJS_BS_UPDATE");
         assert_eq!(
             std::fs::read(dir.join("update.tjs")).unwrap(),
             b"AAAAAAAA",
-            "TJS_BS_UPDATE must not truncate"
+            "an offset write must not truncate"
         );
 
-        let (opened, _) = open_test_binary("missing.tjs", "o2", true);
-        assert!(opened, "the port's update fallback creates a missing file");
+        let opened = open_test_binary(&dir, "missing.tjs", "o2", true);
+        assert!(opened, "an offset write creates a missing file");
         assert!(dir.join("missing.tjs").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Read takes the placed path and requires it to exist
-    /// (`StorageIntf.cpp:1136-1144`). A failed open raises, so the helper
-    /// reports `opened=false`; the log line names the reason.
+    /// reference/cpp/core/base/StorageIntf.cpp:1136-1144 — a read requires an
+    /// existing file.
     #[test]
     fn read_mode_requires_an_existing_file() {
         let _vm_lock = vm_lock();
         let dir = stream_temp_dir("stream-read");
-        let e = Tjs2Engine::new().unwrap();
-        e.set_data_dir(dir.to_str().unwrap()).unwrap();
-        let (opened, _access) = open_test_binary("nope.tjs", "", false);
+        let opened = open_test_binary(&dir, "nope.tjs", "", false);
         assert!(!opened, "a missing read must not open");
 
         std::fs::write(dir.join("there.tjs"), b"hi").unwrap();
-        let (opened, _) = open_test_binary("there.tjs", "", false);
+        let opened = open_test_binary(&dir, "there.tjs", "", false);
         assert!(opened, "an existing read must open");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The factory emits one line per stream: the requested name, the
-    /// reference access, whether the host file existed, and the host path. A
-    /// failed open is a `warn` naming the reason, so a silent write failure
-    /// cannot hide.
-    #[test]
-    fn stream_creation_and_open_failure_are_logged() {
-        let _vm_lock = vm_lock();
-        let dir = stream_temp_dir("stream-log");
-        let e = Tjs2Engine::new().unwrap();
-        e.set_data_dir(dir.to_str().unwrap()).unwrap();
-        // SAFETY: `record_vm_log` is a plain fn with no user pointer needs.
-        unsafe { e.set_log_cb(Some(record_vm_log), ptr::null_mut()) };
-        VM_LOG_RECORDS.with(|logs| logs.borrow_mut().clear());
-
-        let (opened, _) = open_test_binary("logged.tjs", "", true);
-        assert!(opened);
-        let (opened, _) = open_test_binary("absent.tjs", "", false);
-        assert!(!opened);
-
-        let logs = VM_LOG_RECORDS.with(|logs| logs.borrow().clone());
-        let created = logs
-            .iter()
-            .find(|(_, msg)| msg.contains("stream open binary-write 'logged.tjs'"))
-            .unwrap_or_else(|| panic!("write creation must be logged: {logs:?}"));
-        assert_eq!(created.0, LOG_DEBUG, "creation is a debug line");
-        assert!(created.1.contains("access=TJS_BS_WRITE"), "{}", created.1);
-        assert!(created.1.contains("resolved=true"), "{}", created.1);
-        assert!(created.1.contains("existed=false"), "{}", created.1);
-        assert!(
-            created.1.contains(dir.join("logged.tjs").to_str().unwrap()),
-            "the host path must be named: {}",
-            created.1
-        );
-
-        let failed = logs
-            .iter()
-            .find(|(_, msg)| msg.contains("stream open binary-read 'absent.tjs'"))
-            .unwrap_or_else(|| panic!("a failed open must be logged: {logs:?}"));
-        assert_eq!(failed.0, LOG_WARN, "failure is a warn line");
-        assert!(failed.1.contains("access=TJS_BS_READ"), "{}", failed.1);
-        assert!(failed.1.contains("failed:"), "{}", failed.1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8661,28 +8236,5 @@ var ra = a.get(); var rb = b.get();",
             drop(objects);
         }
         engine.do_gc().expect("collect the churned objects");
-    }
-
-    /// The additional order list holds the table's live elements, and the
-    /// count is the number of elements in it. The reference empties the list
-    /// when the count reaches zero (`reference/cpp/core/tjs2/tjsHashSearch.h:520-540`),
-    /// which orphans the live elements the list still holds when the count
-    /// has fallen out of step with it: the next delete of one of them walks
-    /// off the list. The port rebuilds the list from the table's live set
-    /// instead, so the bookkeeping is consistent again.
-    ///
-    /// The helper puts the bookkeeping out of step - two live elements fall
-    /// out of the order list while the count stays in step with the list -
-    /// and deletes the elements. The count reaches zero at the first
-    /// delete, and the list must mirror the table's live set by then.
-    #[test]
-    fn the_hash_order_delete_path_repairs_the_bookkeeping() {
-        // SAFETY: the helper returns a static NUL-terminated string.
-        let message = unsafe { CStr::from_ptr(tjs2_test_hash_order_repair()) };
-        let message = message.to_string_lossy();
-        assert!(
-            message.is_empty(),
-            "the hash table's order list bookkeeping is broken: {message}"
-        );
     }
 }

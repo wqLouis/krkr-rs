@@ -32,9 +32,9 @@
 //! A call's block is taken from a stack of pages and handed back when the call
 //! returns, so a call that repeats reuses one allocation. A block at least as
 //! large as a page is not pooled, because pooling it would hold the memory for
-//! one call that may never happen again. The values a call leaves behind are not
-//! cleared: a register the new call never writes holds the previous call's value,
-//! and the code clears what it needs.
+//! one call that may never happen again. A block's values are released when it
+//! returns to the stack, so a pooled page does not keep an object alive and a
+//! register the new call never writes holds the empty value.
 //!
 //! # The register access
 //!
@@ -246,24 +246,26 @@ impl BlockStack {
                 Vec::with_capacity(PAGE)
             }
         };
-        // The page keeps the values the previous call left in it: a slot holds
-        // its last value until an instruction writes it again. Only the length
-        // has to be the one this call declares, so a page of another size grows
-        // or is cut back, and a page of the same size costs nothing.
+        // A handed-back page holds only empty values. Only the length has to
+        // be the one this call declares, so a page of another size grows or is
+        // cut back, and a page of the same size costs nothing.
         if block.len() != len {
             block.resize(len, Variant::Void);
         }
         block
     }
 
-    /// Takes a block back, to be handed to the next call of a pooled size.
+    /// Releases the values a block held and takes it back, to be handed to the
+    /// next call of a pooled size.
     ///
-    /// The values stay: dropping them here would make every call pay for the
-    /// registers it wrote, and a slot the next call does not write is a slot no
-    /// instruction may read.
-    pub fn release(&mut self, block: Vec<Variant>) {
+    /// Clearing before the page is kept is what drops the objects a finished
+    /// call held, so a pooled page cannot keep a native instance alive.
+    pub fn release(&mut self, mut block: Vec<Variant>) {
         if block.len() >= PAGE || block.capacity() < PAGE {
             return;
+        }
+        for value in &mut block {
+            value.replace(Variant::Void);
         }
         self.pages.push(block);
     }
@@ -1407,11 +1409,23 @@ mod tests {
 
     /// A released block drops the values it held, so a page cannot keep an object
     /// alive.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:530-545 clears the
+    /// unused slots of the variant array stack, and
+    /// reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:566-610 is the
+    /// allocator whose page is reused.
     #[test]
     fn a_released_block_drops_its_values() {
         let mut stack = BlockStack::new();
-        let block = stack.allocate(3);
+        let mut block = stack.allocate(3);
+        let object: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let held = Rc::downgrade(&object);
+        block[1] = Variant::Object(Closure::bound(object));
         stack.release(block);
+        assert!(
+            held.upgrade().is_none(),
+            "a released block drops the values it held"
+        );
         let reused = stack.allocate(3);
         for value in &reused {
             assert!(matches!(value, Variant::Void));

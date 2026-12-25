@@ -486,10 +486,11 @@ impl Parser {
             self.set_year(year);
             return self.time();
         }
-        if !matches!(self.peek(), Some(Token::Number(_))) {
+        let starts_time = self.number_starts_time();
+        if !matches!(self.peek(), Some(Token::Number(_))) && !starts_time {
             return Err(DateError::CannotParse);
         }
-        if self.number_starts_time() {
+        if starts_time {
             self.time()?;
             let year = self.take_number()?;
             self.set_year(year);
@@ -635,10 +636,19 @@ impl Parser {
         }
     }
 
-    /// Whether the next token is a number and the one after it is a colon.
+    /// Whether the next tokens begin a time of day.
     fn number_starts_time(&self) -> bool {
-        matches!(self.peek(), Some(Token::Number(_)))
-            && self.peek_next() == Some(Token::Char(u16::from(b':')))
+        match self.peek() {
+            Some(Token::Number(_)) => self.peek_next() == Some(Token::Char(u16::from(b':'))),
+            Some(Token::Am | Token::Pm) => {
+                matches!(self.tokens.get(self.at + 1), Some(Token::Number(_)))
+                    && matches!(
+                        self.tokens.get(self.at + 2),
+                        Some(Token::Char(unit)) if *unit == u16::from(b':')
+                    )
+            }
+            _ => false,
+        }
     }
 
     /// Stores a year, applying the two-digit rule.

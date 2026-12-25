@@ -32,7 +32,7 @@
 //! class owns it, so it is not part of an instance's surface here.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use super::seam::NativeObject;
@@ -40,10 +40,10 @@ use crate::vm::regexp_engine;
 use crate::vm::runtime::array::{
     ArrayError, ArrayObject, SPLIT_INTERFACE, object_error as array_error,
 };
-use crate::vm::runtime::message::{self, TJS_ACCESS_DENIED};
+use crate::vm::runtime::message::{self, TJS_ACCESS_DENIED, TJS_NULL_ACCESS};
 use crate::vm::runtime::natives::string::Arity;
 use crate::vm::runtime::object::{
-    CustomObject, Dispatch, MemberFlags, ObjectError, next_object_id,
+    CustomObject, Dispatch, MemberFlags, ObjectError, PropertyCall, next_object_id,
 };
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant, VariantError};
@@ -550,7 +550,7 @@ impl RegExp {
         let target = text_of(target)?;
         let expression = self.expression.as_ref().ok_or(RegExpError::NotCompiled)?;
         let region = self.search(expression, &target, self.start)?;
-        result_array(&target, self.start, region.as_ref())
+        result_array(&target, 0, region.as_ref())
     }
 
     /// Searches and answers the match array, changing the state.
@@ -696,7 +696,7 @@ impl RegExp {
                     };
                     let array = result_array_units(units, cursor, Some(&region))?;
                     let Some(object) = closure.object() else {
-                        return Ok(Variant::String(TjsString::from(output)));
+                        return Err(RegExpError::NullAccess);
                     };
                     let arguments = [array];
                     let call_receiver = closure.objthis().map(|handle| &**handle).or(receiver);
@@ -862,6 +862,8 @@ pub struct RegExpObject {
     members: CustomObject,
     /// The class static the last match updates.
     last: Weak<LastMatch>,
+    /// Whether the instance's members were copied from its class object.
+    seeded: Cell<bool>,
 }
 
 impl RegExpObject {
@@ -889,6 +891,7 @@ impl RegExpObject {
             this: this.clone(),
             members: CustomObject::new([TjsString::from(CLASS_NAME)]),
             last,
+            seeded: Cell::new(false),
         }))
     }
 
@@ -899,7 +902,35 @@ impl RegExpObject {
             this: this.clone(),
             members: CustomObject::new([TjsString::from(CLASS_NAME)]),
             last: Weak::new(),
+            seeded: Cell::new(false),
         })
+    }
+
+    /// Marks the instance as carrying a copy of its class object's members.
+    pub(crate) fn mark_seeded(&self) {
+        self.seeded.set(true);
+    }
+
+    /// Calls one native member on the regexp's state.
+    pub(crate) fn execute_member(
+        &self,
+        member: RegExpMember,
+        arguments: &[Variant],
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        let this = self.this.upgrade();
+        let receiver = match objthis {
+            Some(receiver) => Some(receiver),
+            None => this.as_deref().map(|object| object as &dyn Dispatch),
+        };
+        let mut state = self.state.borrow_mut();
+        let answer = member
+            .call_with_receiver(&mut state, arguments, receiver)
+            .map_err(object_error);
+        if answer.is_ok() {
+            record_last(&self.last, &self.this, member);
+        }
+        answer
     }
 
     /// The state, borrowed.
@@ -929,12 +960,42 @@ impl Dispatch for RegExpObject {
         self.members.mirror_changes(generation)
     }
 
+    fn property_pair(
+        &self,
+        name: &TjsString,
+    ) -> Option<(Rc<dyn PropertyCall>, Rc<dyn PropertyCall>)> {
+        let member = RegExpMember::lookup(name)?;
+        if member.is_static() || member.arity().is_some() {
+            return None;
+        }
+        let call: Rc<dyn PropertyCall> = Rc::new(RegExpPropertyCall {
+            state: Rc::clone(&self.state),
+            member,
+        });
+        Some((Rc::clone(&call), call))
+    }
+
+    fn define_native_property(
+        &self,
+        name: &TjsString,
+        value: Variant,
+        getter: Rc<dyn PropertyCall>,
+        setter: Rc<dyn PropertyCall>,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.members
+            .define_property(name.clone(), value, Some(getter), Some(setter))
+    }
+
     fn prop_get(
         &self,
         name: &TjsString,
         flags: MemberFlags,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
+        if self.seeded.get() {
+            return self.members.prop_get(name, flags, objthis);
+        }
         match self.members.prop_get(name, flags, objthis) {
             Ok(value) => return Ok(value),
             Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
@@ -968,7 +1029,11 @@ impl Dispatch for RegExpObject {
         value: &Variant,
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
-        if let Some(member) = RegExpMember::lookup(name)
+        if self.seeded.get() {
+            return self.members.prop_set(name, flags, value, objthis);
+        }
+        if !flags.contains(MemberFlags::IGNORE_PROPERTY)
+            && let Some(member) = RegExpMember::lookup(name)
             && !member.is_static()
             && member.arity().is_none()
         {
@@ -992,6 +1057,9 @@ impl Dispatch for RegExpObject {
         flags: MemberFlags,
         callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
     ) -> Result<(), ObjectError> {
+        if self.seeded.get() {
+            return self.members.enum_members(flags, callback);
+        }
         let state = self.state.borrow();
         let without_value = flags.contains(MemberFlags::ENUM_NO_VALUE);
         for member in RegExpMember::ALL.iter().copied() {
@@ -1070,26 +1138,16 @@ impl Dispatch for RegExpObject {
             array.func_call(&TjsString::from("push"), Some(&fields), None)?;
             return Ok(Variant::Void);
         }
+        if self.seeded.get() {
+            return self.members.func_call(name, argv, objthis);
+        }
         let Some(member) = RegExpMember::lookup(name) else {
             return Err(ObjectError::CallNotServed);
         };
         if member.arity().is_none() {
             return Err(ObjectError::CallNotServed);
         }
-        let arguments = argv.unwrap_or(&[]);
-        let this = self.this.upgrade();
-        let receiver = match objthis {
-            Some(receiver) => Some(receiver),
-            None => this.as_deref().map(|object| object as &dyn Dispatch),
-        };
-        let mut state = self.state.borrow_mut();
-        let answer = member
-            .call_with_receiver(&mut state, arguments, receiver)
-            .map_err(object_error);
-        if answer.is_ok() {
-            record_last(&self.last, &self.this, member);
-        }
-        answer
+        self.execute_member(member, argv.unwrap_or(&[]), objthis)
     }
 
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
@@ -1099,6 +1157,36 @@ impl Dispatch for RegExpObject {
         let object = self.this.upgrade()?;
         let object: Rc<dyn Dispatch> = object;
         Some(Variant::Object(Closure::bound(object)))
+    }
+}
+
+/// A native property accessor of a regexp instance.
+struct RegExpPropertyCall {
+    /// The instance's state.
+    state: Rc<RefCell<RegExp>>,
+    /// The member the accessor reads or writes.
+    member: RegExpMember,
+}
+
+impl PropertyCall for RegExpPropertyCall {
+    fn call(
+        &self,
+        value: Option<&Variant>,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        match value {
+            None => {
+                let state = self.state.borrow();
+                self.member.get(&state).map_err(object_error)
+            }
+            Some(value) => {
+                let mut state = self.state.borrow_mut();
+                self.member
+                    .set(&mut state, value)
+                    .map(|()| Variant::Void)
+                    .map_err(object_error)
+            }
+        }
     }
 }
 
@@ -1242,7 +1330,7 @@ impl NativeObject for RegExpObject {
         let member = RegExpMember::ALL
             .get(member)
             .ok_or(ObjectError::CallNotServed)?;
-        self.func_call(&TjsString::from(member.name()), Some(arguments), objthis)
+        self.execute_member(*member, arguments, objthis)
     }
 }
 
@@ -1301,6 +1389,9 @@ pub enum RegExpError {
         /// The member.
         member: RegExpMember,
     },
+    /// A null object was used where a callable object is required.
+    #[error("Accessing to nullptr object")]
+    NullAccess,
     /// A position or a text does not fit.
     #[error("the match position is out of range")]
     Range,
@@ -1317,6 +1408,10 @@ pub(crate) fn object_error(error: RegExpError) -> ObjectError {
         RegExpError::Compile { message } => ObjectError::Engine(message),
         RegExpError::Array(error) => array_error(error),
         RegExpError::ReadOnly { .. } => access_denied(),
+        RegExpError::NullAccess => match message::text(TJS_NULL_ACCESS) {
+            Some(text) => ObjectError::Engine(TjsString::from(text)),
+            None => ObjectError::CallNotServed,
+        },
         RegExpError::InvalidFormat => unknown_failure(),
         RegExpError::NotCompiled
         | RegExpError::NotReadable { .. }

@@ -28,6 +28,7 @@
 //! that follows whether the object it was declared on is the global object or a
 //! context's.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::vm::runtime::bridge::CHandle;
@@ -45,6 +46,30 @@ use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
 use crate::vm::{ParseError, compile, compile_expression_result};
 use crate::{RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
+
+/// The log sink the current script entry reports through.
+pub(crate) type LogSink = Box<dyn Fn(i32, &str)>;
+
+thread_local! {
+    static LOG_SINK: RefCell<Option<LogSink>> = const { RefCell::new(None) };
+}
+
+/// Runs `run` with `sink` as the active script-entry log sink.
+pub(crate) fn with_log_sink<R>(sink: Option<LogSink>, run: impl FnOnce() -> R) -> R {
+    let previous = LOG_SINK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), sink));
+    let result = run();
+    LOG_SINK.with(|slot| *slot.borrow_mut() = previous);
+    result
+}
+
+/// Reports one message to the active script-entry log sink, when there is one.
+pub(crate) fn emit_log(level: i32, message: &str) {
+    LOG_SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink(level, message);
+        }
+    });
+}
 
 /// The reason a script did not run.
 ///
@@ -223,7 +248,7 @@ pub(crate) fn thrown_message(unwind: &Unwind) -> String {
 /// lines, and treat an expression's value as required. A caller that supplies
 /// a context makes that object the top-level receiver; a caller that does not
 /// need an expression's value compiles it in a statement context.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ScriptOptions {
     /// The script's `this`, or no context for the global object.
     pub context: Option<Tjs2ValueId>,
@@ -231,6 +256,16 @@ pub struct ScriptOptions {
     pub lineofs: i32,
     /// Whether an expression's value is required.
     pub result_needed: bool,
+}
+
+impl Default for ScriptOptions {
+    fn default() -> Self {
+        Self {
+            context: None,
+            lineofs: 0,
+            result_needed: true,
+        }
+    }
 }
 
 /// The host value a runtime answer crosses as.

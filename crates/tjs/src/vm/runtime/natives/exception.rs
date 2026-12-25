@@ -12,6 +12,7 @@
 //! message stays an integer. A trace is the text of the frames a failure
 //! passed, and the empty text for a construction that gives none.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::vm::runtime::object::{
@@ -22,6 +23,46 @@ use crate::vm::runtime::variant::{Closure, Variant};
 
 /// The name the class is registered under.
 pub const CLASS_NAME: &str = "Exception";
+
+thread_local! {
+    /// A value a class-name constructor override threw, carried past the
+    /// construction surface until the handler receives it.
+    static PENDING_THROWN: RefCell<Option<(TjsString, Variant)>> = const { RefCell::new(None) };
+}
+
+/// Records the value a failed construction's constructor threw.
+pub(crate) fn set_pending_thrown(message: &str, value: Variant) {
+    let message = TjsString::from(message);
+    PENDING_THROWN.with(|slot| {
+        *slot.borrow_mut() = Some((message, value));
+    });
+}
+
+/// Takes the thrown value recorded for `message`, when it matches.
+pub(crate) fn take_pending_thrown(message: &TjsString) -> Option<Variant> {
+    PENDING_THROWN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref() {
+            Some((key, value)) if key == message => {
+                let value = value.clone();
+                *slot = None;
+                Some(value)
+            }
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    })
+}
+
+/// Clears a thrown value no handler consumed.
+pub(crate) fn clear_pending_thrown() {
+    PENDING_THROWN.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
 
 /// A member of the `Exception` class.
 ///
@@ -102,6 +143,7 @@ impl Exception {
     /// argument that is absent or the empty value is the empty text, and
     /// arguments past the second are ignored.
     pub fn new(arguments: &[Variant]) -> Self {
+        clear_pending_thrown();
         let mut exception = Self {
             message: Variant::from(""),
             trace: Variant::from(""),
@@ -140,6 +182,11 @@ impl Exception {
     ///
     /// The object surface's failure while a member is set.
     pub fn object(&self) -> Result<Variant, ObjectError> {
+        if let Variant::String(message) = &self.message
+            && let Some(value) = take_pending_thrown(message)
+        {
+            return Ok(value);
+        }
         let members = Rc::new(CustomObject::new([TjsString::from(CLASS_NAME)]));
         let object: Rc<dyn Dispatch> = members.clone();
         for member in Self::members() {

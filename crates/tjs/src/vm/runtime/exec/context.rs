@@ -97,7 +97,7 @@ pub fn global(
         Some(global) => global.clone(),
         None => return Err(Fault::Broken("the machine has no global object to name").into()),
     };
-    let value = Variant::Object(Closure::bound(object));
+    let value = Variant::Object(Closure::new(object));
     frame.store(dst, value);
     Ok(())
 }
@@ -263,6 +263,8 @@ pub struct ContextObject {
     /// Only a property carries one. The block's relations name the getter and
     /// the setter as contexts, and the pair is made once every context exists.
     accessors: RefCell<Option<Rc<PropertyAccessors>>>,
+    /// The object's own handle, once the code that made the `Rc` sets it.
+    this: RefCell<Option<Weak<ContextObject>>>,
 }
 
 impl ContextObject {
@@ -279,6 +281,7 @@ impl ContextObject {
             script: RefCell::new(None),
             super_class: RefCell::new(None),
             accessors: RefCell::new(None),
+            this: RefCell::new(None),
         }
     }
 
@@ -302,6 +305,13 @@ impl ContextObject {
     pub(crate) fn frame_source(&self) -> Option<FrameSource> {
         let script = self.script.borrow().as_ref().cloned()?;
         Some(FrameSource::new(script, Rc::clone(&self.source_positions)))
+    }
+
+    /// Gives the context its own handle.
+    pub(crate) fn set_self(&self, this: &Rc<ContextObject>) {
+        *self.this.borrow_mut() = Some(Rc::downgrade(this));
+        let owner: Rc<dyn Dispatch> = this.clone();
+        self.members.set_owner_handle(&owner);
     }
 
     /// Makes `parent` the context that holds this one.
@@ -459,6 +469,11 @@ impl ContextObject {
 }
 
 impl Dispatch for ContextObject {
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        let this = self.this.borrow().as_ref()?.upgrade()?;
+        Some(this as Rc<dyn Dispatch>)
+    }
+
     fn object_id(&self) -> Option<u64> {
         self.members.object_id()
     }
@@ -579,6 +594,22 @@ impl Dispatch for ContextObject {
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.added.borrow_mut().push(name.clone());
         Ok(())
+    }
+
+    fn text_type(&self) -> Option<TjsString> {
+        self.members.text_type()
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.members.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.members.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.members.set_call_missing()
     }
 
     fn is_valid(&self) -> bool {
@@ -843,8 +874,9 @@ mod tests {
         assert_eq!(object.is_instance_of(&text("Object"), None), Ok(true));
     }
 
-    /// `GLOBAL` names the machine's global object, with itself as its receiver
-    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1283-1287`).
+    /// `GLOBAL` names the machine's global object with no receiver
+    /// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1279-1283` — the
+    /// instruction assigns the global object pointer to the register).
     #[test]
     fn global_names_the_machines_global_object() {
         let global: Rc<dyn Dispatch> = Rc::new(CustomObject::new([text("global")]));
@@ -859,8 +891,7 @@ mod tests {
         };
         let object = closure.object().cloned().expect("an object");
         assert!(Rc::ptr_eq(&object, &global));
-        let receiver = closure.objthis().cloned().expect("a receiver");
-        assert!(Rc::ptr_eq(&receiver, &global));
+        assert!(closure.objthis().is_none(), "the value carries no receiver");
     }
 
     /// A machine with no global object refuses `GLOBAL` rather than naming

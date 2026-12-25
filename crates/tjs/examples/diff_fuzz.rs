@@ -162,6 +162,8 @@ struct Options {
     shrink: bool,
     /// Stop after this many hangs; zero never stops.
     hang_budget: usize,
+    /// How many cases one matrix process runs.
+    batch: usize,
     /// The matrix example, beside this binary.
     matrix: PathBuf,
 }
@@ -187,6 +189,7 @@ impl Options {
             show: 2,
             shrink: true,
             hang_budget: 3,
+            batch: 1,
             matrix: matrix_binary()?,
         };
         let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -245,6 +248,16 @@ impl Options {
                         Err(_) => return Err(format!("--show {show} is out of range")),
                     };
                 }
+                "--batch" => {
+                    let batch: u64 = number(&mut arguments, "--batch")?;
+                    if batch == 0 {
+                        return Err(String::from("--batch needs a positive count"));
+                    }
+                    options.batch = match usize::try_from(batch) {
+                        Ok(batch) => batch,
+                        Err(_) => return Err(format!("--batch {batch} is out of range")),
+                    };
+                }
                 "--replay" => match arguments.next() {
                     Some(value) => {
                         let (seed, index, digest) = replay_spec(&value)?;
@@ -271,7 +284,7 @@ impl Options {
                 "--help" | "-h" => {
                     println!(
                         "diff_fuzz [--seed N] [--cases N] [--max-depth N] [--timeout-ms N] \
-                         [--hang-budget N] [--limit N] [--show N] [--no-shrink] \
+                         [--hang-budget N] [--limit N] [--show N] [--batch N] [--no-shrink] \
                          [--json [<path>]] [--show-script] [--summary-file <path>] \
                          [--replay <seed>:<index>:<generator-digest>] [--force-replay] \
                          [--verbatim]"
@@ -386,6 +399,20 @@ impl Corpus {
             .map_err(|error| format!("{} is not writable: {error}", path.display()))
     }
 
+    /// Writes several programs as the corpus's cases.
+    fn put_many(&self, cases: &[(u64, &'static str, String)]) -> Result<(), String> {
+        self.clear()?;
+        for (index, area, body) in cases {
+            let directory = self.dir.join(area);
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| format!("{} does not create: {error}", directory.display()))?;
+            let path = directory.join(format!("case-{index}.tjs"));
+            std::fs::write(&path, body)
+                .map_err(|error| format!("{} is not writable: {error}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// Empties the directory.
     fn clear(&self) -> Result<(), String> {
         match std::fs::remove_dir_all(&self.dir) {
@@ -422,12 +449,11 @@ impl Side {
 
 /// What one run of the matrix came to.
 enum MatrixRun {
-    /// The two answers, as the matrix words them.
+    /// The cases' names and their two answers, as the matrix words them.
     Answered {
-        /// The Rust executor's answer line.
-        rust: String,
-        /// The compiled engine's answer line.
-        engine: String,
+        /// The case name, the Rust executor's answer line and the compiled
+        /// engine's answer line.
+        cases: Vec<(String, String, String)>,
     },
     /// The matrix process ended without an answer.
     Died {
@@ -469,6 +495,32 @@ fn drive(matrix: &Path, corpus: &Path, side: Side, timeout: Duration) -> MatrixR
             };
         }
     };
+    let mut stdout_pipe = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            return MatrixRun::Unreadable {
+                detail: String::from("the matrix has no answers pipe"),
+            };
+        }
+    };
+    let mut stderr_pipe = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => {
+            return MatrixRun::Unreadable {
+                detail: String::from("the matrix has no diagnostics pipe"),
+            };
+        }
+    };
+    let stdout_reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let result = stdout_pipe.read_to_end(&mut out);
+        (result, out)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let result = stderr_pipe.read_to_end(&mut out);
+        (result, out)
+    });
     let deadline = Instant::now() + timeout;
     let mut hung = false;
     loop {
@@ -495,18 +547,58 @@ fn drive(matrix: &Path, corpus: &Path, side: Side, timeout: Duration) -> MatrixR
         std::thread::sleep(Duration::from_millis(2));
     }
     if hung {
+        if let Err(error) = child.wait() {
+            return MatrixRun::Unreadable {
+                detail: format!("cannot wait for the matrix: {error}"),
+            };
+        }
+        if stdout_reader.join().is_err() || stderr_reader.join().is_err() {
+            return MatrixRun::Unreadable {
+                detail: String::from("the matrix's reader stopped unexpectedly"),
+            };
+        }
         return MatrixRun::Hung {
             detail: format!("no answer within {} ms", timeout.as_millis()),
         };
     }
-    let (status, stdout, stderr) = match collect(&mut child) {
-        Ok(collected) => collected,
+    let status = match child.wait() {
+        Ok(status) => status,
         Err(error) => {
-            return MatrixRun::Unreadable { detail: error };
+            return MatrixRun::Unreadable {
+                detail: format!("cannot wait for the matrix: {error}"),
+            };
         }
     };
-    match read_answers(&stdout) {
-        Ok((rust, engine)) => MatrixRun::Answered { rust, engine },
+    let (out_result, out) = match stdout_reader.join() {
+        Ok(result) => result,
+        Err(error) => {
+            return MatrixRun::Unreadable {
+                detail: format!("the matrix's answers reader stopped unexpectedly: {error:?}"),
+            };
+        }
+    };
+    if let Err(error) = out_result {
+        return MatrixRun::Unreadable {
+            detail: format!("cannot read the matrix's answers: {error}"),
+        };
+    }
+    let (diagnostics_result, diagnostics) = match stderr_reader.join() {
+        Ok(result) => result,
+        Err(error) => {
+            return MatrixRun::Unreadable {
+                detail: format!("the matrix's diagnostics reader stopped unexpectedly: {error:?}"),
+            };
+        }
+    };
+    if let Err(error) = diagnostics_result {
+        return MatrixRun::Unreadable {
+            detail: format!("cannot read the matrix's diagnostics: {error}"),
+        };
+    }
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let stderr = String::from_utf8_lossy(&diagnostics).into_owned();
+    match read_answers_all(&stdout) {
+        Ok(cases) => MatrixRun::Answered { cases },
         Err(error) => {
             if !stdout.contains('{') {
                 let signal = signal_of(&status);
@@ -532,35 +624,6 @@ fn drive(matrix: &Path, corpus: &Path, side: Side, timeout: Duration) -> MatrixR
             }
         }
     }
-}
-
-/// Waits for the matrix and reads its two streams.
-///
-/// The wait comes first because a pipe is read to its end only after the child
-/// closed it. Both streams carry the report of one small case, well inside the
-/// pipe's buffer, so the child cannot block on a write the reader has not
-/// drained.
-fn collect(
-    child: &mut std::process::Child,
-) -> Result<(std::process::ExitStatus, String, String), String> {
-    let status = child
-        .wait()
-        .map_err(|error| format!("cannot wait for the matrix: {error}"))?;
-    let mut out = Vec::new();
-    let mut diagnostics = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_end(&mut out)
-            .map_err(|error| format!("cannot read the matrix's answers: {error}"))?;
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_end(&mut diagnostics)
-            .map_err(|error| format!("cannot read the matrix's diagnostics: {error}"))?;
-    }
-    Ok((
-        status,
-        String::from_utf8_lossy(&out).into_owned(),
-        String::from_utf8_lossy(&diagnostics).into_owned(),
-    ))
 }
 
 /// The signal a status carries, as text a report can read.
@@ -602,7 +665,7 @@ fn truncate(text: &str, limit: usize) -> String {
 }
 
 /// Reads the two answer lines out of a matrix report.
-fn read_answers(stdout: &str) -> Result<(String, String), String> {
+fn read_answers_all(stdout: &str) -> Result<Vec<(String, String, String)>, String> {
     let trimmed = stdout.trim();
     let report = match Json::parse(trimmed) {
         Ok(report) => report,
@@ -626,18 +689,27 @@ fn read_answers(stdout: &str) -> Result<(String, String), String> {
         .field("cases")
         .and_then(Json::list)
         .ok_or_else(|| String::from("the matrix's report has no cases"))?;
-    let case = cases
-        .first()
-        .ok_or_else(|| String::from("the matrix's report holds no case"))?;
-    let rust = case
-        .field("rust")
-        .and_then(answer_line)
-        .ok_or_else(|| String::from("the matrix's report has no Rust answer"))?;
-    let engine = case
-        .field("engine")
-        .and_then(answer_line)
-        .ok_or_else(|| String::from("the matrix's report has no engine answer"))?;
-    Ok((rust, engine))
+    if cases.is_empty() {
+        return Err(String::from("the matrix's report holds no case"));
+    }
+    let mut answers = Vec::with_capacity(cases.len());
+    for case in cases {
+        let name = case
+            .field("name")
+            .and_then(Json::text)
+            .ok_or_else(|| String::from("the matrix's report case has no name"))?
+            .to_owned();
+        let rust = case
+            .field("rust")
+            .and_then(answer_line)
+            .ok_or_else(|| String::from("the matrix's report has no Rust answer"))?;
+        let engine = case
+            .field("engine")
+            .and_then(answer_line)
+            .ok_or_else(|| String::from("the matrix's report has no engine answer"))?;
+        answers.push((name, rust, engine));
+    }
+    Ok(answers)
 }
 
 /// One answer of a matrix report, as the text the matrix words it by.
@@ -990,7 +1062,10 @@ impl CaseRun {
             return Self::harness(error);
         }
         match drive(matrix, &corpus.dir, Side::Both, options.timeout) {
-            MatrixRun::Answered { rust, engine } => classify(rust, engine),
+            MatrixRun::Answered { cases } => match cases.into_iter().next() {
+                Some((_, rust, engine)) => classify(rust, engine),
+                None => Self::harness(String::from("the matrix's report holds no case")),
+            },
             MatrixRun::Unreadable { detail } => Self::harness(detail),
             MatrixRun::Hung { detail } => Self::lost(Verdict::Timeout, detail),
             MatrixRun::Died { signal, detail } => {
@@ -1012,14 +1087,22 @@ impl CaseRun {
         let mut engine = format!("<not run: {detail}>");
         let mut died_side = None;
         match drive(matrix, &corpus.dir, Side::Rust, options.timeout) {
-            MatrixRun::Answered { rust: answer, .. } => rust = answer,
+            MatrixRun::Answered { cases } => {
+                if let Some((_, answer, _)) = cases.into_iter().next() {
+                    rust = answer;
+                }
+            }
             MatrixRun::Hung { detail } => return Self::lost(Verdict::Timeout, detail),
             MatrixRun::Unreadable { detail } => return Self::harness(detail),
             MatrixRun::Died { .. } => died_side = Some(Side::Rust),
         }
         if died_side.is_none() {
             match drive(matrix, &corpus.dir, Side::Compiled, options.timeout) {
-                MatrixRun::Answered { engine: answer, .. } => engine = answer,
+                MatrixRun::Answered { cases } => {
+                    if let Some((_, _, answer)) = cases.into_iter().next() {
+                        engine = answer;
+                    }
+                }
                 MatrixRun::Hung { detail } => return Self::lost(Verdict::Timeout, detail),
                 MatrixRun::Unreadable { detail } => return Self::harness(detail),
                 MatrixRun::Died { .. } => died_side = Some(Side::Compiled),
@@ -1297,6 +1380,58 @@ impl Counts {
     }
 }
 
+/// Runs one batch of cases through one matrix process.
+///
+/// A matrix that answers every named case serves the whole batch; a death, a
+/// hang or a report that misses a case falls back to running each case on its
+/// own, so one failing case does not take the rest of the batch with it.
+fn run_batch(
+    corpus: &Corpus,
+    matrix: &Path,
+    cases: &[(u64, &'static str, String)],
+    options: &Options,
+) -> Vec<CaseRun> {
+    if cases.len() <= 1 {
+        return cases
+            .iter()
+            .map(|(index, family, body)| CaseRun::of(corpus, matrix, body, family, *index, options))
+            .collect();
+    }
+    if let Err(error) = corpus.put_many(cases) {
+        return cases
+            .iter()
+            .map(|_| CaseRun::harness(error.clone()))
+            .collect();
+    }
+    if let MatrixRun::Answered { cases: answers } =
+        drive(matrix, &corpus.dir, Side::Both, options.timeout)
+    {
+        let mut by_name: BTreeMap<String, (String, String)> = answers
+            .into_iter()
+            .map(|(name, rust, engine)| (name, (rust, engine)))
+            .collect();
+        let mut runs = Vec::with_capacity(cases.len());
+        let mut complete = true;
+        for (index, area, _) in cases {
+            let name = format!("{area}/case-{index}");
+            match by_name.remove(&name) {
+                Some((rust, engine)) => runs.push(classify(rust, engine)),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete && runs.len() == cases.len() {
+            return runs;
+        }
+    }
+    cases
+        .iter()
+        .map(|(index, family, body)| CaseRun::of(corpus, matrix, body, family, *index, options))
+        .collect()
+}
+
 /// Generates and compares a campaign.
 fn campaign(options: &Options) -> ExitCode {
     let corpus = match Corpus::new() {
@@ -1312,7 +1447,8 @@ fn campaign(options: &Options) -> ExitCode {
     let mut refused: Vec<(u64, String)> = Vec::new();
     let mut scripts: Vec<(u64, &'static str, String)> = Vec::new();
     let mut halted_at: Option<u64> = None;
-    for index in 0..options.cases {
+    let mut pending: Vec<(u64, &'static str, String)> = Vec::new();
+    'campaign: for index in 0..options.cases {
         let program = generate(options.seed, index, options.max_depth);
         let body = program.text();
         if options.show_script {
@@ -1328,50 +1464,50 @@ fn campaign(options: &Options) -> ExitCode {
             );
             println!("{body}");
         }
-        let run = CaseRun::of(
-            &corpus,
-            &options.matrix,
-            &body,
-            program.family,
-            index,
-            options,
-        );
-        if options.show_script {
-            println!("// verdict: {}", verdict_word(run.verdict));
-            println!("// rust: {}", visible(&run.rust));
-            println!("// engine: {}", visible(&run.engine));
+        pending.push((index, program.family, body));
+        if pending.len() < options.batch && index + 1 < options.cases {
+            continue;
         }
-        let refused_here = run.rust.starts_with("noanswer|!failed:Syntax error")
-            || run.engine.starts_with("noanswer|!failed:Syntax error");
-        if refused_here && refused.len() < 8 {
-            refused.push((index, run.rust.clone()));
-        }
-        counts.add(program.family, &run, refused_here);
-        let hung = run.verdict == Verdict::Timeout;
-        let is_defect = run.verdict == Verdict::EngineCrash;
-        if is_finding(&run) || is_defect {
-            let minimal = if options.shrink {
-                shrink(&corpus, &body, &run, program.family, options)
-            } else {
-                body.clone()
-            };
-            let finding = Finding {
-                seed: options.seed,
-                index,
-                family: program.family,
-                program: body,
-                minimal,
-                run,
-            };
-            if is_defect {
-                defects.push(finding);
-            } else {
-                findings.push(finding);
+        let batch = std::mem::take(&mut pending);
+        let runs = run_batch(&corpus, &options.matrix, &batch, options);
+        for ((case_index, family, body), run) in batch.into_iter().zip(runs) {
+            if options.show_script {
+                println!("// verdict: {}", verdict_word(run.verdict));
+                println!("// rust: {}", visible(&run.rust));
+                println!("// engine: {}", visible(&run.engine));
             }
-        }
-        if hung && options.hang_budget > 0 && counts.hang >= options.hang_budget {
-            halted_at = Some(index);
-            break;
+            let refused_here = run.rust.starts_with("noanswer|!failed:Syntax error")
+                || run.engine.starts_with("noanswer|!failed:Syntax error");
+            if refused_here && refused.len() < 8 {
+                refused.push((case_index, run.rust.clone()));
+            }
+            counts.add(family, &run, refused_here);
+            let hung = run.verdict == Verdict::Timeout;
+            let is_defect = run.verdict == Verdict::EngineCrash;
+            if is_finding(&run) || is_defect {
+                let minimal = if options.shrink {
+                    shrink(&corpus, &body, &run, family, options)
+                } else {
+                    body.clone()
+                };
+                let finding = Finding {
+                    seed: options.seed,
+                    index: case_index,
+                    family,
+                    program: body,
+                    minimal,
+                    run,
+                };
+                if is_defect {
+                    defects.push(finding);
+                } else {
+                    findings.push(finding);
+                }
+            }
+            if hung && options.hang_budget > 0 && counts.hang >= options.hang_budget {
+                halted_at = Some(case_index);
+                break 'campaign;
+            }
         }
     }
     if let Err(error) = corpus.clear() {
@@ -2121,9 +2257,6 @@ const TEXTS: &[&str] = &[
     "w(\"あ\")",
 ];
 
-/// The byte-string leaves.
-const OCTETS: &[&str] = &["w(<%01 02%>)", "w(<% %>)"];
-
 /// The leaves that are a kind of their own.
 const BARE: &[&str] = &["void", "null", "w(true)", "w(false)"];
 
@@ -2136,16 +2269,7 @@ const OBJECTS: &[&str] = &[
 
 /// The keys an index is read or written with.
 const KEYS: &[&str] = &[
-    "w(0)",
-    "w(1)",
-    "w(-1)",
-    "w(2)",
-    "w(9)",
-    "w(\"k\")",
-    "w(\"a\")",
-    "w(1.5)",
-    "w(<%01%>)",
-    "void",
+    "w(0)", "w(1)", "w(-1)", "w(2)", "w(9)", "w(\"k\")", "w(\"a\")", "w(1.5)", "void",
 ];
 
 /// The operators a value is computed with.
@@ -2199,9 +2323,6 @@ impl Builder {
         }
         if draw < 62 {
             return (*self.rng.pick(TEXTS)).to_owned();
-        }
-        if draw < 70 {
-            return (*self.rng.pick(OCTETS)).to_owned();
         }
         if draw < 84 {
             return (*self.rng.pick(BARE)).to_owned();
@@ -2402,7 +2523,7 @@ const FAMILIES: &[(&str, Family)] = &[
 ];
 
 /// Bumped whenever a family, a table or the way they are combined changes.
-const GENERATOR_VERSION: &str = "2";
+const GENERATOR_VERSION: &str = "3";
 
 /// A stable fingerprint of everything that decides what a generated program
 /// is: the version marker, the family names and the scalar and member tables.
@@ -2433,7 +2554,6 @@ fn generator_digest() -> String {
         INTS,
         REALS,
         TEXTS,
-        OCTETS,
         BARE,
         OBJECTS,
         KEYS,
@@ -2685,13 +2805,12 @@ fn family_inherit(builder: &mut Builder) -> Vec<String> {
 /// A raise the reporter collects: the thrown value, the class it is reported
 /// by and the message it carries.
 fn family_throw(builder: &mut Builder) -> Vec<String> {
-    let thrown = match builder.rng.below(6) {
+    let thrown = match builder.rng.below(5) {
         0 => format!("new Exception({})", builder.text_argument()),
         1 => (*builder.rng.pick(INTS)).to_owned(),
         2 => (*builder.rng.pick(TEXTS)).to_owned(),
         3 => String::from("new Dictionary()"),
-        4 => String::from("void"),
-        _ => (*builder.rng.pick(OCTETS)).to_owned(),
+        _ => String::from("void"),
     };
     let mut lines = vec![String::from("var r0 = \"none\";")];
     if builder.rng.chance(40) {
@@ -2901,7 +3020,6 @@ const CONDITIONS: &[&str] = &[
     "w(1.5)",
     "w(\"\")",
     "w(\"x\")",
-    "w(<%01%>)",
     "w(new Dictionary())",
     "w(new Array())",
     "w(new Exception(\"m\"))",
@@ -2916,7 +3034,6 @@ const VALUE_KINDS: &[&str] = &[
     "w(7)",
     "w(1.5)",
     "w(\"s\")",
-    "w(<%01%>)",
     "void",
     "w(null)",
     "w(true)",
@@ -2935,7 +3052,6 @@ const MATH_CALLS: &[&str] = &[
     "Math.abs()",
     "Math.floor(w(\"x\"), w(2))",
     "Math.pow(w(2))",
-    "Math.max(w(<%01%>))",
     "Math.min()",
     "Math.round(w(\"a\"), w(1))",
     "Math.sqrt(w(-1), w(3))",
@@ -2960,7 +3076,6 @@ const STRING_CALLS: &[&str] = &[
     "s0.indexOf(w(\"\"), w(-1))",
     "s0.indexOf(w(\"a\"), w(99))",
     "s0.replace(w(2), w(\"x\"))",
-    "s0.split(w(<%01%>)).count",
     "s0.charAt(w(-1))",
     "s0.charAt(w(99))",
     "s0.substr(w(1))",
@@ -2989,14 +3104,7 @@ const DATE_MEMBERS: &[&str] = &[
 ];
 
 /// A thrown integer, real, text, octet, object and void, in that order.
-const THROWNS: &[&str] = &[
-    "w(7)",
-    "w(1.5)",
-    "w(\"s\")",
-    "w(<%01%>)",
-    "w(new Dictionary())",
-    "void",
-];
+const THROWNS: &[&str] = &["w(7)", "w(1.5)", "w(\"s\")", "w(new Dictionary())", "void"];
 
 /// A condition from the pool of non-boolean value kinds.
 fn condition(builder: &mut Builder) -> String {

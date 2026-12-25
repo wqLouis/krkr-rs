@@ -381,8 +381,11 @@ fn text_of(value: &Variant) -> Result<TjsString, StringError> {
 
 /// `charAt`: the one unit at the position, or the empty text.
 fn char_at(target: &TjsString, index: &Variant) -> Result<Variant, StringError> {
-    let index = index_value(index)?;
     let units = target.as_utf16();
+    if units.is_empty() {
+        return Ok(Variant::String(TjsString::new()));
+    }
+    let index = index_value(index)?;
     let length = i64::try_from(units.len()).map_err(|_| StringError::LengthOutOfRange)?;
     if index < 0 || index >= length {
         return Ok(Variant::String(TjsString::new()));

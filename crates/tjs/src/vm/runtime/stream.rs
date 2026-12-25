@@ -178,6 +178,14 @@ pub enum StreamError {
         name: TjsString,
     },
 
+    /// A write named a member inside an archive.
+    #[error("Cannot write to archive")]
+    CannotWriteToArchive,
+
+    /// The storage reported a failure; the message is its own.
+    #[error("{0}")]
+    Storage(String),
+
     /// A read did not answer the bytes it was asked for.
     #[error("Read error")]
     Read,
@@ -189,6 +197,10 @@ pub enum StreamError {
     /// A stream cannot be positioned.
     #[error("Seek error")]
     Seek,
+
+    /// The mode string names a value the stream does not support.
+    #[error("{0} is unsupported mode string")]
+    UnsupportedModeString(String),
 
     /// No host is installed.
     #[error("the stream host is not installed")]
@@ -419,7 +431,8 @@ impl StreamHost for FileStreams {
     ) -> Result<Box<dyn TextWriteStream>, StreamError> {
         let mode_text = tjs_text(mode).map_err(|_| StreamError::Write)?;
         let path = self.store.write_path(name)?;
-        let format = text_write_format(&mode_text).map_err(|_| StreamError::Write)?;
+        let format = text_write_format(&mode_text)
+            .map_err(|_| StreamError::UnsupportedModeString("unsupported cipher mode".into()))?;
         let offset = mode_offset(&mode_text).map_err(|_| StreamError::Write)?;
         self.store.create_parents(&path, name)?;
         let file = self
@@ -755,8 +768,11 @@ impl LocalStore {
     /// The path a write names.
     fn write_path(&self, name: &TjsString) -> Result<PathBuf, StreamError> {
         let text = tjs_text(name).map_err(|_| StreamError::CannotOpen { name: name.clone() })?;
-        if text.contains('>') || has_foreign_media_prefix(&text) {
+        if has_foreign_media_prefix(&text) {
             return Err(StreamError::CannotOpen { name: name.clone() });
+        }
+        if text.contains('>') {
+            return Err(StreamError::CannotWriteToArchive);
         }
         let clean = strip_file_media(&text);
         if clean.is_empty() {

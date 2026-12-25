@@ -708,7 +708,9 @@ impl Container {
         for (index, raw) in contexts.iter().enumerate().rev() {
             let code = code_of(&pool, raw, index, &objects)?;
             let name = raw.name.clone().unwrap_or_default();
-            objects[index] = Some(Rc::new(ContextObject::new(code, raw.kind, name)));
+            let object = Rc::new(ContextObject::new(code, raw.kind, name));
+            object.set_self(&object);
+            objects[index] = Some(object);
         }
 
         // the parent links, now that every object exists

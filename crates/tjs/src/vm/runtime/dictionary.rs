@@ -101,7 +101,8 @@
 //! through the runtime's one stream seam ([`super::stream`]): the host opens
 //! the stream the name and the mode name, and this module never opens one.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use super::array::{ArrayObject, array_elements};
 use super::cache::MemberSite;
@@ -366,9 +367,10 @@ pub fn read_structure(body: &[u8]) -> Result<Variant, StructError> {
 /// # Errors
 ///
 /// [`StructError::Stream`] when the host cannot open the name or the stream
-/// fails, [`StructError::InvalidArgument`] when no host can supply a stream or
-/// the stream does not start with the binary signature, and
-/// [`StructError::Read`] when the body is not one this reader accepts.
+/// fails, [`StructError::InvalidArgument`] when no host can supply a stream,
+/// the stream cannot supply the whole binary header, or the header does not
+/// carry the binary signature, and [`StructError::Read`] when the body is not
+/// one this reader accepts.
 pub fn read_struct_stream(name: &TjsString, mode: &TjsString) -> Result<Variant, StructError> {
     let mut stream = stream::open_binary_read(name, mode)?;
     let size = stream.size()?;
@@ -378,7 +380,7 @@ pub fn read_struct_stream(name: &TjsString, mode: &TjsString) -> Result<Variant,
     let mut header = [0u8; BINARY_HEADER.len()];
     let read = stream.read(&mut header)?;
     if read != header.len() {
-        return Err(StructError::Read);
+        return Err(StructError::InvalidArgument);
     }
     if !is_binary(&header) {
         return Err(StructError::InvalidArgument);
@@ -1173,8 +1175,8 @@ fn read_dictionary(body: &[u8], index: &mut usize, count: usize) -> Result<Varia
 
 /// Reads the name a map writes before each value.
 ///
-/// A name is a text and nothing else, so a tag that is not a text is the read
-/// error rather than a name.
+/// A name is a non-empty text and nothing else, so a tag that is not a text
+/// and a text of length zero are the read error rather than a name.
 fn read_name(body: &[u8], index: &mut usize) -> Result<TjsString, StructError> {
     let tag = take_byte(body, index)?;
     let length = match tag {
@@ -1186,6 +1188,9 @@ fn read_name(body: &[u8], index: &mut usize) -> Result<TjsString, StructError> {
         }
         _ => return Err(StructError::Read),
     };
+    if length == 0 {
+        return Err(StructError::Read);
+    }
     match read_text(body, index, length)? {
         Variant::String(text) => Ok(text),
         _ => Err(StructError::Read),
@@ -1356,10 +1361,10 @@ impl DictionaryMember {
                 let receiver = receiver.ok_or(invalid_object_context())?;
                 let clear = match arguments.get(1) {
                     None | Some(Variant::Void) => true,
-                    Some(value) => value
-                        .to_integer()
-                        .map(|number| number != 0)
-                        .map_err(conversion_error)?,
+                    Some(value) => {
+                        let integer = value.to_integer().map_err(conversion_error)?;
+                        (integer as i32) != 0
+                    }
                 };
                 source_object(&arguments[0])?;
                 assign_into(receiver.object, &arguments[0], clear)
@@ -1446,6 +1451,8 @@ impl StructError {
 pub struct Dictionary {
     /// The members and the member surface the policy wraps.
     object: CustomObject,
+    /// The dictionary's own handle once the code that made it holds an `Rc`.
+    this: RefCell<Option<Weak<Dictionary>>>,
 }
 
 impl Dictionary {
@@ -1466,7 +1473,22 @@ impl Dictionary {
     pub fn new() -> Self {
         Self {
             object: CustomObject::new([TjsString::from(CLASS_NAME)]),
+            this: RefCell::new(None),
         }
+    }
+
+    /// A dictionary held by its own handle.
+    pub fn new_rc() -> Rc<Self> {
+        let dictionary = Rc::new(Self::new());
+        dictionary.set_self(&dictionary);
+        let owner: Rc<dyn Dispatch> = dictionary.clone();
+        dictionary.object.set_owner_handle(&owner);
+        dictionary
+    }
+
+    /// Gives the dictionary its own handle.
+    fn set_self(&self, this: &Rc<Self>) {
+        *self.this.borrow_mut() = Some(Rc::downgrade(this));
     }
 
     /// The text a structured save writes for this dictionary.
@@ -1684,10 +1706,10 @@ fn assign_members(destination: &dyn Dispatch, source: &dyn Dispatch) -> Result<(
 /// The pair's name is taken as a text: a text is copied as it is and the empty
 /// value names nothing. Every other kind of pair name is a conversion failure,
 /// with the pair's own value quoted in the message.
-fn array_pair_name(value: Variant) -> Result<TjsString, StructError> {
+fn array_pair_name(value: Variant) -> Result<Option<TjsString>, StructError> {
     match value {
-        Variant::String(text) => Ok(text),
-        Variant::Void => Ok(TjsString::new()),
+        Variant::String(text) => Ok(Some(text)),
+        Variant::Void => Ok(None),
         other => Err(StructError::Members(conversion_error(
             VariantError::Convert {
                 to: Target::Text.name(),
@@ -1722,27 +1744,30 @@ pub fn assign_into(
         if clear {
             clear_object(destination).map_err(member_error)?;
         }
-        // A native assign reads the array's own items, not its `count` member.
-        // It also ignores the walk's refusal from an invalidated source: the
-        // target stays cleared.
-        let elements = match array_elements(&**object) {
-            Ok(elements) => elements,
-            Err(ObjectError::InvalidObject) => Vec::new(),
-            Err(error) => return Err(member_error(error)),
-        };
+        // An array source contributes its own items, not its `count` member,
+        // even when the source has been invalidated.
+        let elements = array_elements(&**object).map_err(member_error)?;
         let mut index = 0usize;
-        while index + 1 < elements.len() {
+        while index < elements.len() {
+            // The name converts before the walk asks whether a value follows
+            // it, so an unpaired last item still answers its conversion error.
             let name = array_pair_name(elements[index].clone())?;
-            let value = elements[index + 1].clone();
-            destination
-                .prop_set(
-                    &name,
-                    MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
-                    &value,
-                    None,
-                )
-                .map_err(member_error)?;
-            index += 2;
+            index += 1;
+            if index == elements.len() {
+                break;
+            }
+            if let Some(name) = name {
+                let value = elements[index].clone();
+                destination
+                    .prop_set(
+                        &name,
+                        MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+                        &value,
+                        None,
+                    )
+                    .map_err(member_error)?;
+            }
+            index += 1;
         }
         return Ok(());
     }
@@ -1775,32 +1800,33 @@ pub fn assign_struct_into(destination: &dyn Dispatch, source: &Variant) -> Resul
     clear_object(destination).map_err(member_error)?;
     let mut stack = vec![identity(&**object)];
     let mut failure = None;
-    object
-        .enum_members(MemberFlags::IGNORE_PROPERTY, &mut |name, flags, value| {
-            if flags & MemberFlags::HIDDEN.bits() != 0 {
-                return true;
+    match object.enum_members(MemberFlags::IGNORE_PROPERTY, &mut |name, flags, value| {
+        if flags & MemberFlags::HIDDEN.bits() != 0 {
+            return true;
+        }
+        let copied = (|| -> Result<(), StructError> {
+            let copied = copy_value(value, &mut stack)?;
+            destination
+                .prop_set(
+                    name,
+                    MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+                    &copied,
+                    None,
+                )
+                .map_err(member_error)?;
+            Ok(())
+        })();
+        match copied {
+            Ok(()) => true,
+            Err(error) => {
+                failure = Some(error);
+                false
             }
-            let copied = (|| -> Result<(), StructError> {
-                let copied = copy_value(value, &mut stack)?;
-                destination
-                    .prop_set(
-                        name,
-                        MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
-                        &copied,
-                        None,
-                    )
-                    .map_err(member_error)?;
-                Ok(())
-            })();
-            match copied {
-                Ok(()) => true,
-                Err(error) => {
-                    failure = Some(error);
-                    false
-                }
-            }
-        })
-        .map_err(member_error)?;
+        }
+    }) {
+        Ok(()) | Err(ObjectError::InvalidObject) => {}
+        Err(error) => return Err(member_error(error)),
+    }
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
@@ -1821,6 +1847,15 @@ fn clear_object(object: &dyn Dispatch) -> Result<(), ObjectError> {
 }
 
 impl Dispatch for Dictionary {
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        let this = self.this.borrow().as_ref()?.upgrade()?;
+        Some(this)
+    }
+
+    fn is_native_dictionary(&self) -> bool {
+        true
+    }
+
     fn object_id(&self) -> Option<u64> {
         self.object.object_id()
     }
@@ -1918,6 +1953,22 @@ impl Dispatch for Dictionary {
 
     fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
         self.object.add_class_name(name)
+    }
+
+    fn text_type(&self) -> Option<TjsString> {
+        self.object.text_type()
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.object.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.object.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.object.set_call_missing()
     }
 
     fn is_valid(&self) -> bool {

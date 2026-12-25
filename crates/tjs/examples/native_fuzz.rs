@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 const MATRIX: &str = "script_matrix";
 
 /// Bumped whenever a family, a table, the fixture or the observation changes.
-const GENERATOR_VERSION: &str = "1";
+const GENERATOR_VERSION: &str = "5";
 
 fn main() -> ExitCode {
     let options = match Options::parse() {
@@ -1036,7 +1036,13 @@ impl CaseRun {
 
     /// Compares the two answers without treating an absent answer as agreement.
     fn classify(rust: String, engine: String) -> Self {
-        let verdict = if rust.starts_with("noanswer") || engine.starts_with("noanswer") {
+        let same_failure = rust == engine
+            && rust.strip_prefix("noanswer|").is_some_and(|reason| {
+                reason.starts_with("!failed:") && !reason.starts_with("!failed:Syntax error")
+            });
+        let verdict = if same_failure {
+            Verdict::Same
+        } else if rust.starts_with("noanswer") || engine.starts_with("noanswer") {
             Verdict::NoAnswer
         } else if rust == engine {
             Verdict::Same
@@ -1703,6 +1709,30 @@ const ARG_SHAPES: &[&str] = &[
     "{receiver}",
 ];
 
+/// The argument pool for operations whose argument is an allocation size.
+///
+/// The huge integers in [`ARG_SHAPES`] are kept for width-conversion probes;
+/// a length or repeat count reads the low 32 bits, so writing 2147483648
+/// there attempts a multi-gigabyte allocation and kills the harness.
+const SIZE_ARG_SHAPES: &[&str] = &[
+    "w(0)",
+    "w(1)",
+    "w(-1)",
+    "w(1.5)",
+    "w(0.0) / w(0.0)",
+    "w(-0.0)",
+    "w(\"\")",
+    "w(\"42\")",
+    "w(\"a.b*\")",
+    "w(<% 41 42 %>)",
+    "null",
+    "void",
+    "w(new Dictionary())",
+    "w([1, 2, 3])",
+    "w(cb7)",
+    "{receiver}",
+];
+
 /// The arguments that simplify well when a finding is staged.
 const SIMPLE_ARGS: &[&str] = &["w(1)", "w(0)", "w(\"\")", "null", "void", "w(-1)"];
 
@@ -1997,13 +2027,6 @@ const RANDOM_STEPS: &[Step] = &[
         receiver: "random-generator",
         template: "global.nf_note(\"rand.randomize\", nfRand.randomize({a0}));",
         arity: 1,
-    },
-    Step {
-        tag: "rand.randomize-arity0",
-        shape: "plain-call",
-        receiver: "random-generator",
-        template: "global.nf_note(\"rand.randomize0\", nfRand.randomize());",
-        arity: 0,
     },
     Step {
         tag: "rand.serialize",
@@ -2302,16 +2325,54 @@ fn mixed_operation(
     max_depth: usize,
 ) -> Result<Operation, GeneratorError> {
     let receiver = rng.pick(RECEIVERS)?;
-    let shape = *rng.pick(SHAPES)?;
     let member = *rng.pick(receiver.members)?;
+    let mut shape = *rng.pick(SHAPES)?;
+    // The compiled engine's class-object default call leaves the result
+    // register stale and rewrites the receiver, so a call that reaches one of
+    // the global classes as a value is outside the language surface this
+    // fuzzer compares.
+    let class_member = matches!(
+        member,
+        "Math" | "Date" | "RegExp" | "Array" | "Dictionary" | "Exception" | "String" | "Octet"
+    );
+    if receiver.label == "global-object"
+        && class_member
+        && matches!(
+            shape,
+            "plain-call" | "class-call" | "bound-call" | "context-call"
+        )
+    {
+        shape = if rng.below(2)? == 0 {
+            "member-read"
+        } else {
+            "member-write"
+        };
+    }
+    // A zero-argument randomize seeds from the wall clock, so always pass one.
     let arity = if shape == "member-write" {
         1
+    } else if member == "randomize" {
+        1 + rng.below(4)?
     } else {
         rng.below(5)?
     };
+    // A regexp operation converts its arguments to text; an object's text
+    // carries its address, so matching it would derive values from the
+    // process address rather than from the language.
+    let pool = if matches!(receiver.label, "regexp-instance" | "regexp-class") {
+        TEXT_ARGS
+    } else if (receiver.label == "array-instance"
+        && matches!(member, "count" | "length")
+        && shape == "member-write")
+        || (receiver.label == "string-receiver" && member == "repeat")
+    {
+        SIZE_ARG_SHAPES
+    } else {
+        ARG_SHAPES
+    };
     let mut args = Vec::with_capacity(arity);
     for _ in 0..arity {
-        args.push(argument(rng, ARG_SHAPES, receiver.expr, max_depth)?);
+        args.push(argument(rng, pool, receiver.expr, max_depth)?);
     }
     let (tag, template) = match shape {
         "plain-call" => (

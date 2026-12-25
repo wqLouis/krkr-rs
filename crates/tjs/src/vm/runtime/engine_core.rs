@@ -203,7 +203,7 @@ impl EngineCore {
     /// An engine with an empty global scope.
     pub fn new() -> Self {
         Self {
-            global: Rc::new(GlobalObject::new()),
+            global: GlobalObject::new_rc(),
             retained: RefCell::new(RetainedTable::new()),
             handles: RefCell::new(HandleTable::default()),
             scripts: RefCell::new(BTreeMap::new()),
@@ -216,7 +216,7 @@ impl EngineCore {
     /// the host engine shares.
     pub fn with_registry(registry: Rc<RefCell<super::natives::registry::NativeRegistry>>) -> Self {
         Self {
-            global: Rc::new(GlobalObject::with_registry(registry, None)),
+            global: GlobalObject::with_registry_rc(registry, None),
             retained: RefCell::new(RetainedTable::new()),
             handles: RefCell::new(HandleTable::default()),
             scripts: RefCell::new(BTreeMap::new()),
@@ -323,7 +323,9 @@ impl EngineCore {
     ///
     /// [`RetainError::Stale`] when the id names no held value.
     pub fn release(&self, id: RetainedId) -> Result<(), RetainError> {
-        self.retained.borrow_mut().release(id).map(|_| ())
+        let released = self.retained.borrow_mut().release(id)?;
+        drop(released);
+        Ok(())
     }
 
     /// How many values the engine holds right now, including its own
@@ -409,7 +411,9 @@ impl EngineCore {
         handles.internal.remove(&handle.raw());
         handles.consumed.insert(handle.raw());
         drop(handles);
-        Ok(self.retained.borrow_mut().release(id).map(|_| ())?)
+        let released = self.retained.borrow_mut().release(id)?;
+        drop(released);
+        Ok(())
     }
 
     /// Releases one holder of the value a host handle names.
@@ -430,7 +434,8 @@ impl EngineCore {
         handles.internal.remove(&handle.raw());
         drop(handles);
         // the value stays held while another handle names it
-        self.retained.borrow_mut().release(id)?;
+        let released = self.retained.borrow_mut().release(id)?;
+        drop(released);
         Ok(())
     }
 
@@ -507,6 +512,22 @@ impl EngineCore {
         self.member_read(id, name)
     }
 
+    /// The member `name` of the object a host handle names, with explicit
+    /// `PropGet` flags.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object.
+    pub fn member_read_handle_with_flags(
+        &self,
+        handle: RetainedHandle,
+        name: &TjsString,
+        flags: u32,
+    ) -> Result<Option<Variant>, CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.member_read_with_flags(id, name, flags)
+    }
+
     /// Writes `value` to the member `name` of the object a host handle names.
     ///
     /// # Errors
@@ -520,6 +541,22 @@ impl EngineCore {
     ) -> Result<(), CoreError> {
         let id = self.resolve_handle(handle)?;
         self.member_write(id, name, value)
+    }
+
+    /// Removes the member `name` from the object a host handle names.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the handle is stale or names no object,
+    /// and [`CoreError::Object`] when the member is not there or the delete is
+    /// refused.
+    pub fn delete_member_handle(
+        &self,
+        handle: RetainedHandle,
+        name: &TjsString,
+    ) -> Result<(), CoreError> {
+        let id = self.resolve_handle(handle)?;
+        self.delete_member(id, name)
     }
 
     /// Invokes the named member of the object a host handle names.
@@ -562,7 +599,8 @@ impl EngineCore {
     pub fn invalidate_handle(&self, handle: RetainedHandle) -> Result<bool, CoreError> {
         let id = self.resolve_handle(handle)?;
         let (object, _) = self.object(id)?;
-        Ok(object.invalidate())
+        let machine = self.machine();
+        super::exec::call::invalidate_object(&machine, &object).map_err(CoreError::Run)
     }
 
     /// A host name for a value the engine has just made.
@@ -639,13 +677,85 @@ impl EngineCore {
         id: RetainedId,
         name: &TjsString,
     ) -> Result<Option<Variant>, CoreError> {
+        self.member_read_with_flags(id, name, MemberFlags::MUST_EXIST.bits())
+    }
+
+    /// Reads the member `name` of the object `id` names with explicit
+    /// `PropGet` flags.
+    ///
+    /// The flags decide whether a missing member is an error or a created
+    /// empty member, and whether a property's own value is returned. `None`
+    /// is the absent member result when the object reports it.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the id names no object, and
+    /// [`CoreError::Object`] when the read is refused.
+    pub fn member_read_with_flags(
+        &self,
+        id: RetainedId,
+        name: &TjsString,
+        flags: u32,
+    ) -> Result<Option<Variant>, CoreError> {
+        // A read that runs a property's accessor runs it in the scope of the
+        // script that is executing; outside a script it runs in this engine's
+        // own global scope.
+        if let Some(answer) = super::exec::call::with_active_machine(|machine| {
+            self.member_read_with_flags_in(machine, id, name, flags)
+        }) {
+            return answer;
+        }
+        let machine = self.machine();
+        self.member_read_with_flags_in(&machine, id, name, flags)
+    }
+
+    /// Reads the member `name` of the object `id` names in `machine`.
+    fn member_read_with_flags_in(
+        &self,
+        machine: &Machine,
+        id: RetainedId,
+        name: &TjsString,
+        flags: u32,
+    ) -> Result<Option<Variant>, CoreError> {
         let (object, objthis) = self.object(id)?;
-        match object.prop_get(name, MemberFlags::MUST_EXIST, objthis.as_deref()) {
-            Ok(value) => Ok(Some(value)),
+        let receiver = Some(objthis.unwrap_or_else(|| Rc::clone(&object)));
+        match machine.member_get(
+            object.as_ref(),
+            name,
+            MemberFlags::from_bits(flags),
+            receiver.as_ref(),
+            None,
+        ) {
+            Ok(answer) => {
+                // A callable member read through the engine carries the object
+                // that holds it as its receiver; a value that already carries
+                // one keeps it.
+                let value = match answer.value {
+                    Variant::Object(closure)
+                        if closure.objthis().is_none()
+                            && closure.object().is_some_and(|held| {
+                                held.binds_member_receiver()
+                                    || held.context().is_some_and(|context| {
+                                        context.kind() != ContextType::Property
+                                    })
+                            }) =>
+                    {
+                        let reached = answer.objthis.unwrap_or_else(|| Rc::clone(&object));
+                        Variant::Object(closure.rebind(Some(reached)))
+                    }
+                    other => other,
+                };
+                Ok(Some(value))
+            }
             // the member is not there, which is the read's answer and not a
             // failure of the object
-            Err(ObjectError::MemberMustExist | ObjectError::MemberNotFound) => Ok(None),
-            Err(error) => Err(CoreError::Object(error)),
+            Err(super::exec::MemberFault::Surface(
+                ObjectError::MemberMustExist | ObjectError::MemberNotFound,
+            )) => Ok(None),
+            Err(super::exec::MemberFault::Surface(error)) => Err(CoreError::Object(error)),
+            Err(super::exec::MemberFault::Raised(unwind)) => Err(CoreError::Object(
+                ObjectError::Engine(TjsString::from(member_failure_message(&unwind))),
+            )),
         }
     }
 
@@ -662,8 +772,29 @@ impl EngineCore {
         name: &TjsString,
         value: &Variant,
     ) -> Result<(), CoreError> {
+        self.member_write_flags(id, name, value, MemberFlags::ENSURE.bits())
+    }
+
+    /// Writes `value` to the member `name` with the given flags.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Retained`] when the id names no object, and
+    /// [`CoreError::Object`] when the write is refused.
+    pub fn member_write_flags(
+        &self,
+        id: RetainedId,
+        name: &TjsString,
+        value: &Variant,
+        flags: u32,
+    ) -> Result<(), CoreError> {
         let (object, objthis) = self.object(id)?;
-        Ok(object.prop_set(name, MemberFlags::ENSURE, value, objthis.as_deref())?)
+        Ok(object.prop_set(
+            name,
+            MemberFlags::from_bits(flags),
+            value,
+            objthis.as_deref(),
+        )?)
     }
 
     /// Removes the member `name` from the object `id` names.
@@ -861,6 +992,14 @@ impl fmt::Debug for EngineCore {
             .field("caller_handles", &self.caller_count())
             .field("scripts", &self.scripts.borrow().len())
             .finish()
+    }
+}
+
+/// The message a member read's raised failure reports.
+fn member_failure_message(unwind: &Unwind) -> String {
+    match unwind.fault() {
+        super::exec::Fault::Thrown => super::engine::thrown_message(unwind),
+        _ => super::exec::throw::message_of(unwind),
     }
 }
 

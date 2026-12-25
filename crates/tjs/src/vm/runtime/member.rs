@@ -157,6 +157,21 @@ impl<V> MemberMap<V> {
         }
     }
 
+    /// A map holding no member with a bucket array of `1 << hash_bits`.
+    ///
+    /// The global object starts with a larger bucket array than an ordinary
+    /// object, so its members' bucket order is the one this size gives.
+    pub(crate) fn with_hash_bits(hash_bits: u32) -> Self {
+        let size = 1usize << hash_bits;
+        Self {
+            buckets: (0..size).map(|_| Bucket::new()).collect(),
+            overflow: Vec::new(),
+            free: Vec::new(),
+            len: 0,
+            generation: 0,
+        }
+    }
+
     /// The number of members.
     pub fn len(&self) -> usize {
         self.len
@@ -576,14 +591,14 @@ impl<'a, V: 'a> Iterator for Iter<'a, V> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{c_char, c_void};
     use std::fs;
     use std::path::PathBuf;
 
     use super::MemberMap;
+    use crate::vm::runtime::object::{Dispatch, MemberFlags};
     use crate::vm::runtime::string::TjsString;
     use crate::vm::runtime::test_support::vm_lock;
-    use crate::{RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue, VAL_RETAINED, VAL_VOID, Value};
+    use crate::{RetainedValue, Tjs2Engine};
 
     // Citations name reference/krkr2/cpp/core/tjs2/tjsObject.cpp unless the
     // line says otherwise; the entry that grows the array is in the shipped
@@ -898,10 +913,9 @@ mod tests {
 
     /// The engine's own enumeration order for one probe.
     ///
-    /// The safe wrapper sorts and de-duplicates the names; the ABI entry hands
-    /// them back in the order the engine enumerated them, so it is called here
+    /// The public wrapper sorts the names; the object's own member walk
+    /// yields them in the engine's enumeration order, so it is called here
     /// directly.
-    #[allow(unsafe_code)]
     fn recorded_order(engine: &Tjs2Engine, probe: &str, removals: bool) -> Vec<String> {
         engine
             .exec_script_discard(&script(removals), probe)
@@ -912,42 +926,22 @@ mod tests {
         let RetainedValue::Object(dictionary) = value else {
             panic!("probe {probe}: the script did not answer an object");
         };
-        let mut out = Value {
-            ty: VAL_VOID,
-            integer: 0,
-            real: 0.0,
-            string: std::ptr::null(),
-            array: std::ptr::null(),
-            array_count: 0,
-            retained: 0,
-        };
-        let mut error: *mut c_char = std::ptr::null_mut();
-        // SAFETY: the engine and the dictionary id are live, and `out` is a
-        // valid result slot for the call.
-        let rc = unsafe {
-            crate::tjs2_enum_members(engine.raw(), dictionary.raw_id(), &mut out, &mut error)
-        };
-        if rc != 0 {
-            panic!(
-                "probe {probe}: the enumeration failed: {}",
-                crate::take_error(error)
-            );
-        }
-        assert_eq!(out.ty, VAL_RETAINED, "probe {probe}: no retained array");
-        let array = Tjs2ValueId::from_raw(out.retained as *mut c_void);
-        let count = match engine.member(array, "count") {
-            Ok(TjsValue::Integer(count)) => count,
-            other => panic!("probe {probe}: the array count is not an integer: {other:?}"),
-        };
-        let mut names = Vec::with_capacity(count.max(0) as usize);
-        for index in 0..count {
-            match engine.member(array, &index.to_string()) {
-                Ok(TjsValue::String(name)) => names.push(name),
-                other => panic!("probe {probe}: slot {index} is not a name: {other:?}"),
-            }
-        }
-        // SAFETY: the id came from the call above and has not been released.
-        unsafe { crate::tjs2_release_value(engine.raw(), array) };
+        let object = engine
+            .rust_object(dictionary.raw_id())
+            .unwrap_or_else(|| panic!("probe {probe}: the dictionary is not a Rust object"));
+        let mut names = Vec::new();
+        Dispatch::enum_members(
+            object.as_ref(),
+            MemberFlags::IGNORE_PROPERTY | MemberFlags::ENUM_NO_VALUE,
+            &mut |name, flags, _| {
+                if (flags & MemberFlags::HIDDEN.bits()) == 0 {
+                    names.push(name.to_string());
+                }
+                true
+            },
+        )
+        .unwrap_or_else(|error| panic!("probe {probe}: the enumeration failed: {error}"));
+        drop(dictionary);
         engine
             .exec_script_discard("delete this.built;", "member_order_cleanup")
             .expect("the dictionary is dropped");

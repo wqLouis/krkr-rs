@@ -1779,3 +1779,470 @@ fn a_script_sort_calls_its_comparator_through_the_interpreter() {
     // the sort catches it and the code after the sort runs
     assert_eq!(evaluated(&core, "catchSort()"), "String:caught");
 }
+
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:340-375 — a native class copies
+// its non-static members onto each instance at construction.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1537-1552 — DeleteMember removes
+// the instance's own member rather than hiding the class table.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1652-1684 — an index delete shifts
+// the sequence, while a named delete delegates to the custom object.
+#[test]
+fn deleting_an_array_class_member_removes_the_instance_copy() {
+    let core = EngineCore::new();
+    let answer = match core.run(
+        r#"
+var a = new Array();
+a[0] = "x";
+delete a.length;
+var length_type = typeof a.length;
+var b = new Array();
+delete b.push;
+var push_type = typeof b.push;
+var c = new Array();
+delete c.length;
+c.length = 5;
+var write_after = typeof c.length + ":" + c.length + ":" + c.count;
+var d = new Array();
+d[0] = "y";
+delete d.count;
+var count_type = typeof d.count + ":" + typeof d.length;
+return length_type + "|" + push_type + "|" + write_after + "|" + count_type;
+"#,
+        "array_delete_class_member",
+    ) {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the script answered {other:?}"),
+        Err(error) => panic!("the script did not run: {error}"),
+    };
+    assert_eq!(answer, "undefined|undefined|Integer:5:0|undefined:Integer");
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:340-375 — a deleted class member
+// is absent from the instance, and a write after deletion creates an ordinary
+// own member.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1537-1552 — DeleteMember removes
+// the member from the instance's map.
+#[test]
+fn a_deleted_array_member_call_is_absent_and_an_own_write_shadows() {
+    let core = EngineCore::new();
+    let answer = match core.run(
+        r#"
+var a = new Array();
+a.push(1);
+delete a.push;
+var call = "";
+try { a.push(2); call = "served"; } catch (e) { call = e.message; }
+var b = new Array();
+delete b.push;
+b.push = 7;
+var own = typeof b.push + ":" + b.push;
+var c = new Array();
+c.push = 3;
+delete c.push;
+var removed = typeof c.push;
+return call + "|" + own + "|" + removed;
+"#,
+        "array_deleted_member_call",
+    ) {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the script answered {other:?}"),
+        Err(error) => panic!("the script did not run: {error}"),
+    };
+    assert_eq!(answer, "Member \"push\" does not exist|Integer:7|undefined");
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.h:221-225 — tTJSArrayObject::EnumMembers
+// answers TJS_E_NOTIMPL, so a member walk visits no member;
+// reference/tjs-vm/tjs2/tjsArray.h:221-225 has the same override in the
+// compiled oracle.
+#[test]
+fn an_array_instance_enumerates_no_members() {
+    let array = ArrayObject::new();
+    array
+        .push(&[Variant::from(1i64), Variant::from(2i64)])
+        .expect("the elements are appended");
+    array
+        .prop_set(
+            &text("note"),
+            MemberFlags::ENSURE,
+            &Variant::from(3i64),
+            None,
+        )
+        .expect("the named member is written");
+    array
+        .delete_member(&text("push"), MemberFlags::NONE, None)
+        .expect("deleting the class member succeeds");
+    let mut names = Vec::new();
+    array
+        .enum_members(MemberFlags::ENUM_NO_VALUE, &mut |name, _, _| {
+            names.push(name.to_string());
+            true
+        })
+        .expect("the array answers the walk without visiting a member");
+    assert!(names.is_empty(), "the walk visited {names:?}");
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:650-660 — the default sort runs
+// std::sort on the live item buffer; a comparison that converts an element and
+// throws leaves the partial permutation it had reached.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1971-1983 — an object has no
+// numeric conversion, so comparing it raises.
+#[test]
+fn a_default_sort_that_fails_conversion_keeps_the_partial_permutation() {
+    let _lock = vm_lock();
+    let script = r#"
+var a = [3, 2, 2, 1, "a"];
+a.push(new Dictionary());
+try { a.sort(); } catch (exception) {}
+var text = "";
+for (var i = 0; i < a.count; i = i + 1) {
+    if (typeof a[i] != "Object") {
+        text = text + "," + ("" + a[i]);
+    }
+}
+return a.count + ":" + text;
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "array_sort_partial") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "array_sort_partial") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_ne!(
+        executed, "6:,3,2,2,1,a",
+        "the failed sort did not leave the original order"
+    );
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:650-660 — the default stable sort
+// runs std::stable_sort on the live item buffer; a comparison that converts an
+// element and throws leaves the partial permutation it had reached.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1971-1983 — an object has no
+// numeric conversion, so comparing it raises.
+#[test]
+fn a_stable_sort_that_fails_conversion_keeps_the_partial_permutation() {
+    let _lock = vm_lock();
+    let script = r#"
+var a = [];
+for (var i = 16; i >= 0; i = i - 1) { a.push(i); }
+a[16] = new Dictionary();
+try { a.sort("+", true); } catch (exception) {}
+var text = "";
+for (var i = 0; i < a.count; i = i + 1) {
+    if (typeof a[i] == "Object") {
+        text = text + ",OBJ";
+    } else {
+        text = text + "," + ("" + a[i]);
+    }
+}
+return a.count + ":" + text;
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "array_stable_sort_partial") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "array_stable_sort_partial") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_ne!(
+        executed, "17:,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,OBJ",
+        "the failed stable sort did not leave the original order"
+    );
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:731-749 — assign clears the
+// receiver before it converts param[0] to an object closure.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:752-772 — assignStruct clears the
+// receiver before the same conversion.
+#[test]
+fn assign_and_assign_struct_clear_before_the_source_is_converted() {
+    let values = [Variant::from(1i64), Variant::from(2i64)];
+    let cases = [
+        (
+            Variant::from(5i64),
+            "Cannot convert the variable type ((int)5 to Object)",
+        ),
+        (
+            Variant::from("abc"),
+            "Cannot convert the variable type ((string)\"abc\" to Object)",
+        ),
+        (
+            Variant::Void,
+            "Cannot convert the variable type (() to Object)",
+        ),
+        (
+            Variant::Octet(Octet::from_slice(&[1])),
+            "Cannot convert the variable type ((octet)<% 01 %> to Object)",
+        ),
+        (
+            Variant::Object(Closure::null()),
+            "Accessing to nullptr object",
+        ),
+    ];
+    for member in ["assign", "assignStruct"] {
+        for (source, message) in &cases {
+            let array = ArrayObject::new();
+            array.push(&values).expect("the elements are appended");
+            let error = array
+                .func_call(&text(member), Some(std::slice::from_ref(source)), None)
+                .expect_err("the source is refused");
+            assert_eq!(
+                error,
+                ObjectError::Engine(text(message)),
+                "member {member}, source {source:?}"
+            );
+            assert_eq!(array.len(), 0, "member {member} leaves the array empty");
+        }
+    }
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1000 — the count setter casts
+// the integer to tjs_uint before it resizes the elements.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1020 — the length setter casts
+// the same way.
+// reference/krkr2/cpp/core/tjs2/tjsTypes.h:52 — tjs_uint is a 32-bit
+// unsigned integer, so the cast keeps the low 32 bits of the value.
+#[test]
+fn a_length_or_count_write_keeps_the_low_32_bits() {
+    let _lock = vm_lock();
+    let script = r#"
+var a = [1, 2, 3];
+var text = "";
+a.length = 4294967297;
+text = text + a.length;
+a.length = 9007199254740993;
+text = text + "," + a.length;
+a.length = -4294967295;
+text = text + "," + a.length;
+a.length = 0;
+text = text + "," + a.count;
+var b = [1, 2, 3];
+b.count = 4294967296;
+text = text + "," + b.count;
+return text;
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "array_length_wrap") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "array_length_wrap") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(compiled, "1,1,1,0,0");
+    assert_eq!(executed, compiled);
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:344-369 — assign reads an
+// array source's items in name/value pairs and converts the name with
+// AsStringNoAddRef before it checks whether a value follows, so the unpaired
+// last item still converts and can raise.
+#[test]
+fn a_dictionary_assign_from_an_odd_array_converts_the_last_name() {
+    let _lock = vm_lock();
+    let script = r#"
+var source = [1];
+var target = new Dictionary();
+var text = "";
+try {
+    (Dictionary.assign incontextof target)(source);
+    text = "ok";
+} catch (exception) {
+    text = exception.message;
+}
+return text;
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "dictionary_assign_odd_array") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "dictionary_assign_odd_array") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_eq!(
+        executed,
+        "Cannot convert the variable type ((int)1 to string)"
+    );
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1537-1552 — deleting a member
+// removes the instance's own copy.
+// reference/krkr2/cpp/core/tjs2/tjsNative.cpp:340-375 — a native class copies
+// its non-static members onto each instance at construction.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:596-718 — sort operates on the
+// array's own item buffer rather than reading its `count` member.
+#[test]
+fn a_comparator_sort_still_runs_after_count_is_deleted() {
+    let _lock = vm_lock();
+    let script = r#"
+var a = new Array();
+a[0] = "y";
+a[1] = "x";
+delete a.count;
+var type = typeof a.count;
+a.sort(function (left, right) { return left > right; });
+return type + ":" + a.join(",");
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "array_sort_deleted_count") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "array_sort_deleted_count") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_eq!(executed, "undefined:y,x");
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:784-799 — erase reads its position
+// through tjs_int.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:829-845 — insert reads its
+// position through tjs_int.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:934-971 — find reads its start
+// through tjs_int.
+// reference/krkr2/cpp/core/tjs2/tjsVariant.h:933-935 — the conversion casts
+// AsInteger() to tjs_int.
+// reference/krkr2/cpp/core/tjs2/tjsTypes.h:51 — tjs_int is a 32-bit signed
+// integer, so the cast keeps the low 32 bits.
+#[test]
+fn array_position_arguments_keep_the_low_32_bits() {
+    let _lock = vm_lock();
+    let script = r#"
+var a = [3, 1, 2, "a", 2];
+a.erase(9007199254740993);
+var b = [1, 2];
+b.insert(4294967297, 9);
+var c = [1, 2, 3];
+var d = [1, 2, 3];
+var e = [1, 2, 3];
+return a.count + ":" + a.join(",") + "|" + b.join(",") + "|"
+    + c.find(2, 4294967297) + "|" + d.find(2, -4294967295)
+    + "|" + e.find(2, 9007199254740993);
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "array_argument_width") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "array_argument_width") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_eq!(executed, "4:3,2,a,2|1,9,2|1|1|1");
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1170-1193 — a member holding the
+// null object is not callable, so a call answers TJS_E_INVALIDTYPE.
+// reference/krkr2/cpp/core/tjs2/tjsError.h:269-270 — TJS_E_INVALIDTYPE is the
+// text "Not a function or invalid method/property type".
+#[test]
+fn a_null_class_member_call_is_not_callable() {
+    let _lock = vm_lock();
+    let script = r#"
+class C {
+    function bump(x) { return x; }
+}
+C.bump = null;
+var text = "";
+try {
+    C.bump(1);
+    text = "served";
+} catch (exception) {
+    text = exception.message;
+}
+return text;
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "class_member_null_call") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "class_member_null_call") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_eq!(executed, "Not a function or invalid method/property type");
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1396-1406 — invalidating an array
+// clears its items.
+// reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1940-1955 — a class method called
+// with a receiver reaches the receiver's native instance without checking its
+// validity, so push appends to the invalidated array's item buffer.
+// reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1063-1087 — Array.assign copies
+// the source array's item buffer directly.
+// reference/krkr2/cpp/core/tjs2/tjsDictionary.cpp:344-369 — Dictionary.assign
+// reads an array source's item buffer directly and converts each name to text.
+#[test]
+fn assign_reads_an_invalidated_arrays_own_items() {
+    let _lock = vm_lock();
+    let script = r#"
+var source = new Array();
+invalidate source;
+(Array.push incontextof source)(7);
+var copy = [1, 2];
+copy.assign(source);
+var dictionary = new Dictionary();
+var message = "";
+try {
+    (Dictionary.assign incontextof dictionary)(source);
+    message = "ok";
+} catch (exception) {
+    message = exception.message;
+}
+return copy.count + ":" + copy.join(",") + "|" + message;
+"#;
+    let engine = Tjs2Engine::new().expect("the engine starts");
+    let compiled = match engine.exec_script_cpp(script, "assign_invalidated_array_items") {
+        Ok(TjsValue::String(text)) => text,
+        Ok(other) => panic!("the compiled engine answered {other:?}"),
+        Err(error) => panic!("the compiled engine raised: {error}"),
+    };
+    let core = EngineCore::new();
+    let executed = match core.run(script, "assign_invalidated_array_items") {
+        Ok(Variant::String(text)) => text.to_string(),
+        Ok(other) => panic!("the Rust executor answered {other:?}"),
+        Err(error) => panic!("the Rust executor raised: {error}"),
+    };
+    assert_eq!(executed, compiled);
+    assert_eq!(
+        executed,
+        "1:7|Cannot convert the variable type ((int)7 to string)"
+    );
+}

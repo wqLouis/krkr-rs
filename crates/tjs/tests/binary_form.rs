@@ -21,7 +21,8 @@ use std::rc::Rc;
 
 use tjs::vm::runtime::array::ArrayObject;
 use tjs::vm::runtime::dictionary::{
-    BINARY_HEADER, ClassNames, Dictionary, read_structure, structure_binary, structure_text,
+    BINARY_HEADER, ClassNames, Dictionary, StructError, read_structure, structure_binary,
+    structure_text,
 };
 use tjs::vm::runtime::object::{Dispatch, MemberFlags};
 use tjs::vm::runtime::octet::Octet;
@@ -234,6 +235,66 @@ fn the_binary_form_writes_and_reads_the_recorded_rows() {
         let value =
             read_structure(&recorded[BINARY_HEADER.len()..]).expect("the recorded bytes read");
         assert_eq!(text_of(&value), record.value, "the value {id} reads back");
+    }
+}
+
+// reference/krkr2/cpp/core/tjs2/tjsBinarySerializer.h:434-447
+// reference/krkr2/cpp/core/tjs2/tjsBinarySerializer.h:450-461
+// reference/krkr2/cpp/core/tjs2/tjsBinarySerializer.cpp:167-189
+#[test]
+fn an_empty_text_value_reads_and_an_empty_dictionary_key_is_the_read_error() {
+    // A text value of length zero is valid: ReadString returns null for it and
+    // ReadStringVarint answers the empty string.
+    let empty = read_structure(&[0xA0]).expect("the empty fixed text reads");
+    let Variant::String(empty) = empty else {
+        panic!("the empty fixed text reads as a string");
+    };
+    assert!(empty.as_utf16().is_empty(), "the fixed text is empty");
+    for body in [
+        &[0xC4, 0x00][..],
+        &[0xC5, 0x00, 0x00][..],
+        &[0xC6, 0x00, 0x00, 0x00, 0x00][..],
+    ] {
+        let empty = read_structure(body).expect("the empty sized text reads");
+        let Variant::String(empty) = empty else {
+            panic!("the empty sized text reads as a string");
+        };
+        assert!(
+            empty.as_utf16().is_empty(),
+            "the sized text {body:?} is empty"
+        );
+    }
+
+    // A non-empty key with an empty text value is a valid map.
+    // reference/krkr2/cpp/core/tjs2/tjsBinarySerializer.cpp:345-405
+    let map =
+        read_structure(&[0x81, 0xA1, 0x6B, 0x00, 0xA0]).expect("the map with an empty value reads");
+    let Variant::Object(closure) = map else {
+        panic!("the map reads as an object");
+    };
+    let dictionary = closure.object().cloned().expect("the map is an object");
+    let value = dictionary
+        .prop_get(&TjsString::from("k"), MemberFlags::NONE, None)
+        .expect("the member is read");
+    let Variant::String(value) = value else {
+        panic!("the member holds a string");
+    };
+    assert!(value.as_utf16().is_empty(), "the member is the empty text");
+
+    // A dictionary name of length zero is null in ReadString, which
+    // AddDictionary rejects with TJSReadError.
+    // reference/krkr2/cpp/core/tjs2/tjsBinarySerializer.cpp:125-131
+    // reference/krkr2/cpp/core/tjs2/tjsBinarySerializer.cpp:345-405
+    for body in [
+        &[0x81, 0xA0, 0x00][..],
+        &[0x81, 0xC4, 0x00, 0x00][..],
+        &[0x81, 0xC5, 0x00, 0x00, 0x00][..],
+        &[0x81, 0xC6, 0x00, 0x00, 0x00, 0x00, 0x00][..],
+    ] {
+        assert!(
+            matches!(read_structure(body), Err(StructError::Read)),
+            "the empty dictionary key {body:?} must be the read error"
+        );
     }
 }
 

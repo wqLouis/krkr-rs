@@ -53,14 +53,14 @@ use crate::vm::runtime::message::{
     TJS_VARIANT_CONVERT_ERROR_TO_OBJECT,
 };
 use crate::vm::runtime::natives::exception::Exception;
-use crate::vm::runtime::object::ObjectError;
+use crate::vm::runtime::object::{MemberFlags, ObjectError};
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::Variant;
 
-use super::frame::Frame;
+use super::frame::{Argv, Frame};
 use super::instruction::Slot;
 use super::source::{FrameSource, PlacedFrame};
-use super::{ContextObject, Fault, Raise};
+use super::{ContextObject, Fault, Machine, Raise};
 use crate::vm::codegen::context::ContextType;
 
 /// One line of a trace: the frame a failure passed and the place in it.
@@ -354,11 +354,16 @@ pub fn raise(frame: &Frame, context: Option<&ContextObject>, value: Slot, at: us
 /// an exception object carrying the message and the trace, because that is what a
 /// handler reads. A failure that is neither — a defective code stream, say —
 /// leaves the register empty, which is what the engine's own catch-all does.
-pub(super) fn deliver(unwind: &Unwind, frame: &mut Frame, register: Slot) -> Result<(), Unwind> {
+pub(super) fn deliver(
+    unwind: &Unwind,
+    frame: &mut Frame,
+    register: Slot,
+    machine: &Machine,
+) -> Result<(), Unwind> {
     let value = match unwind.thrown_value() {
         Some(value) => value.clone(),
         None => match unwind.fault() {
-            Fault::Raised(_) => exception_object(&message_of(unwind), unwind.trace())?,
+            Fault::Raised(_) => exception_object(machine, &message_of(unwind), unwind.trace())?,
             _ => Variant::Void,
         },
     };
@@ -368,15 +373,85 @@ pub(super) fn deliver(unwind: &Unwind, frame: &mut Frame, register: Slot) -> Res
 
 /// The exception object a handler reads.
 ///
-/// The exception is constructed with the message and then given the trace, and
-/// its members and class name come from the class's member table.
-fn exception_object(message: &str, trace: &[FrameTrace]) -> Result<Variant, Fault> {
-    let lines: Vec<String> = trace.iter().map(FrameTrace::line).collect();
-    let exception = Exception::raised(
-        Variant::String(TjsString::from(message)),
-        Variant::String(TjsString::from(lines.join(" <-- "))),
-    );
-    exception.object().map_err(Fault::from)
+/// The class comes from the global name `Exception`; the object is made with
+/// the message as its first constructor argument and then given the trace when
+/// the failure carried one.
+fn exception_object(
+    machine: &Machine,
+    message_text: &str,
+    trace: &[FrameTrace],
+) -> Result<Variant, Unwind> {
+    let message_string = TjsString::from(message_text);
+    if let Some(value) =
+        crate::vm::runtime::natives::exception::take_pending_thrown(&message_string)
+    {
+        return Ok(value);
+    }
+    let Some(global) = machine.global.as_ref() else {
+        let lines: Vec<String> = trace.iter().map(FrameTrace::line).collect();
+        let exception = Exception::raised(
+            Variant::String(TjsString::from(message_text)),
+            Variant::String(TjsString::from(lines.join(" <-- "))),
+        );
+        return exception.object().map_err(Unwind::from);
+    };
+    let class_name = TjsString::from("Exception");
+    let class = match global.prop_get(&class_name, MemberFlags::NONE, Some(global.as_ref())) {
+        Ok(value) => value,
+        Err(_) => return Err(exception_not_found()),
+    };
+    let Variant::Object(closure) = &class else {
+        return Err(conversion_refused("Object", &class));
+    };
+    let Some(object) = closure.object() else {
+        return Err(Raise::NullAccess.into());
+    };
+    let argument = Variant::String(message_string);
+    let instance = if let Some(context) = object.context() {
+        if context.kind() != ContextType::Class {
+            return Err(exception_not_found());
+        }
+        context.construct_from(machine, Argv::values(std::slice::from_ref(&argument)))?
+    } else {
+        let empty = machine.empty_name();
+        match object.create_new(
+            empty,
+            Some(std::slice::from_ref(&argument)),
+            closure.objthis().map(|receiver| &**receiver),
+        ) {
+            Ok(value) => value,
+            Err(ObjectError::Engine(text)) => {
+                return Err(Unwind::raised(Raise::ScriptError).with_text(text));
+            }
+            Err(_) => return Err(exception_not_found()),
+        }
+    };
+    if !trace.is_empty() {
+        let lines: Vec<String> = trace.iter().map(FrameTrace::line).collect();
+        let Variant::Object(closure) = &instance else {
+            return Ok(instance);
+        };
+        let Some(object) = closure.object() else {
+            return Ok(instance);
+        };
+        let trace_name = TjsString::from("trace");
+        let trace_value = Variant::String(TjsString::from(lines.join(" <-- ")));
+        object
+            .prop_set(
+                &trace_name,
+                MemberFlags::ENSURE,
+                &trace_value,
+                Some(object.as_ref()),
+            )
+            .map_err(Unwind::from)?;
+    }
+    Ok(instance)
+}
+
+/// The raise a handler gets when the global `Exception` cannot be made.
+fn exception_not_found() -> Unwind {
+    Unwind::raised(Raise::ScriptError)
+        .with_text(TjsString::from(required("TJSExceptionNotFound", &[])))
 }
 
 /// The message a raise reads as.
@@ -746,7 +821,7 @@ mod tests {
                 kind: None,
             },
         ];
-        let value = exception_object("boom", &trace).expect("the object builds");
+        let value = exception_object(&Machine::new(), "boom", &trace).expect("the object builds");
         let Variant::Object(closure) = value else {
             panic!("the exception is not an object");
         };

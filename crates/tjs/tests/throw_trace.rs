@@ -22,8 +22,8 @@ use tjs::vm::runtime::exec::build::Block;
 use tjs::vm::runtime::exec::decode;
 use tjs::vm::runtime::exec::throw::{FrameTrace, Unwind, message_of};
 use tjs::vm::runtime::exec::{Machine, Raise};
-use tjs::vm::runtime::object::{CustomObject, Dispatch};
-use tjs::vm::runtime::string::TjsString;
+use tjs::vm::runtime::global::GlobalObject;
+use tjs::vm::runtime::object::Dispatch;
 use tjs::vm::runtime::variant::Variant;
 
 /// The label the compiled block carries; the top-level context's trace line
@@ -46,7 +46,7 @@ fn block_of(script: &str) -> Block {
 
 /// Runs the block's top-level context in a machine with a global object.
 fn run(block: &Block) -> Result<Variant, Unwind> {
-    let global: Rc<dyn Dispatch> = Rc::new(CustomObject::new([TjsString::from("global")]));
+    let global: Rc<dyn Dispatch> = Rc::new(GlobalObject::new());
     let mut machine = Machine::with_global(global);
     let top = block.top_level().expect("the script has a top level");
     machine.run_context_traced(top.object(), None, &[])

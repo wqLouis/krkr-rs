@@ -383,7 +383,7 @@ pub fn call_in_scope(
 ) -> Result<Variant, String> {
     let global: Rc<dyn Dispatch> = match scope_global(scope) {
         Some(global) => global,
-        None => Rc::new(GlobalObject::new()),
+        None => GlobalObject::new_rc(),
     };
     let machine = crate::vm::runtime::exec::Machine::with_global(global);
     crate::vm::runtime::exec::call::call_named(&machine, value, name, arguments, receiver, false)
@@ -408,6 +408,23 @@ pub fn flush_globals(scope: &SharedGlobals) -> Result<(), ObjectError> {
     }
 }
 
+/// Answers the scope's global object, making one over the engine's registry
+/// when the scope has none.
+///
+/// A scope has one global object: a scope that already has one keeps it, so a
+/// member a script declared in an earlier call is still there. The object the
+/// scope is given has its own handle and no source behind it.
+pub fn scope_global_or_create(engine: &Tjs2Engine, scope: &SharedGlobals) -> Rc<GlobalObject> {
+    let root = root_of(scope);
+    root.attach_registry(engine.shared_registry());
+    if let Some(global) = root.global.borrow().clone() {
+        return global;
+    }
+    let global = GlobalObject::with_registry_rc(engine.shared_registry(), None);
+    root.global.borrow_mut().replace(Rc::clone(&global));
+    global
+}
+
 /// Makes `value`, the engine's global object, the one source behind the scope's
 /// global object, and answers that object.
 ///
@@ -427,16 +444,12 @@ pub fn global_object(
 ) -> Result<Rc<GlobalObject>, ObjectError> {
     let root = root_of(scope);
     root.attach_registry(engine.shared_registry());
-    let existing = root.global.borrow().clone();
-    if let Some(global) = existing {
+    if let Some(global) = root.global.borrow().clone() {
         return Ok(global);
     }
     let store = Rc::new(GlobalMembers::detached_to(&root));
     let fallback = CHandle::with_store(Rc::clone(engine), value, store, &root, false)?;
-    let global = Rc::new(GlobalObject::with_registry(
-        engine.shared_registry(),
-        Some(Rc::new(fallback)),
-    ));
+    let global = GlobalObject::with_registry_rc(engine.shared_registry(), Some(Rc::new(fallback)));
     root.global.borrow_mut().replace(Rc::clone(&global));
     Ok(global)
 }
@@ -488,6 +501,8 @@ pub struct CHandle {
     /// Whether the engine object is an anchor, whose dictionary members only
     /// mirror the Rust object's.
     mirror: bool,
+    /// Whether the handle names a Rust object directly.
+    direct: bool,
     /// The sink a refused engine call reports to.
     log: Option<LogSink>,
 }
@@ -540,7 +555,9 @@ impl CHandle {
         let root = root_of(&globals);
         root.attach_registry(engine.shared_registry());
         let store = Rc::new(GlobalMembers::detached_to(&root));
-        let fallback = Self::with_store(std::rc::Rc::clone(&engine), value, store, &root, false)?;
+        let mut fallback =
+            Self::with_store(std::rc::Rc::clone(&engine), value, store, &root, false)?;
+        fallback.owned_root = Some(root);
         Ok(GlobalObject::with_registry(
             engine.shared_registry(),
             Some(Rc::new(fallback)),
@@ -574,8 +591,14 @@ impl CHandle {
         root: SharedGlobals,
     ) -> Result<Self, ObjectError> {
         let id = value.raw_id();
-        let globals =
-            store_for(&root, id).unwrap_or_else(|| Rc::new(GlobalMembers::detached_to(&root)));
+        let store = store_for(&root, id).or_else(|| {
+            root.children.borrow().iter().find_map(|(anchor, store)| {
+                engine
+                    .same_retained_object(id, *anchor)
+                    .then(|| Rc::clone(store))
+            })
+        });
+        let globals = store.unwrap_or_else(|| Rc::new(GlobalMembers::detached_to(&root)));
         Self::with_store(engine, value, globals, &root, true)
     }
 
@@ -609,8 +632,10 @@ impl CHandle {
         // engine object the scope published, so its host is found through the
         // id the scope already holds. Every other object is found by its store.
         let dictionary = class_names.iter().any(|name| name.eq_str("Dictionary"));
-        if host.is_none() && (class_names.is_empty() || (anchor && dictionary)) && canonical != id {
-            host = store_for(root, canonical).and_then(|store| store.host());
+        if host.is_none() && (class_names.is_empty() || (anchor && dictionary)) {
+            host = store_for(root, id)
+                .and_then(|store| store.host())
+                .or_else(|| store_for(root, canonical).and_then(|store| store.host()));
         }
         // The store answers for an anchor it published; one VM can run more
         // than one store root, so the VM's own table answers when this store
@@ -618,10 +643,16 @@ impl CHandle {
         if host.is_none() {
             host = engine.identities().anchor_host(canonical);
         }
+        let mut discovered_host = false;
+        if host.is_none() {
+            host = engine.rust_object(id);
+            discovered_host = host.is_some();
+        }
         // An anchor is a mirror even when its Rust object is not known: a name
         // the object does not hold is looked for on the anchor, whose
         // dictionary members are only the copy the object published.
-        let mirror = anchor
+        let mirror = !discovered_host
+            && anchor
             && dictionary
             && (host.is_some() || engine.identities().is_receiver_anchor(canonical));
         let receiver = root.function_receiver(canonical);
@@ -637,6 +668,7 @@ impl CHandle {
             host,
             receiver,
             mirror,
+            direct: discovered_host,
             log,
         })
     }
@@ -815,9 +847,6 @@ impl CHandle {
     /// write.
     pub fn project_member(&self, name: &TjsString, value: &Variant) -> Result<(), ObjectError> {
         self.live()?;
-        if self.host.is_some() {
-            return Err(ObjectError::CallNotServed);
-        }
         self.store_member(name, MemberFlags::ENSURE, value)
     }
 
@@ -849,6 +878,11 @@ impl CHandle {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
         self.live()?;
+        if self.direct
+            && let Some(host) = &self.host
+        {
+            return host.prop_get(name, flags, objthis);
+        }
         // An anchor is a mirror: the dictionary the engine holds for a Rust
         // object does not own the object's members, so a key it does not hold is
         // no member at all and not an empty one that happens to be stored there.
@@ -1267,9 +1301,15 @@ fn member_value(
 pub fn retain_host_object(
     engine: &Tjs2Engine,
     object: &Rc<dyn Dispatch>,
-    globals: &SharedGlobals,
+    _globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
-    anchor_object(engine, object, globals, None)
+    match engine
+        .retain_rust_object(Rc::clone(object))
+        .map_err(|_| ObjectError::CallNotServed)?
+    {
+        crate::RetainedValue::Object(value) => Ok(value),
+        crate::RetainedValue::Value(_) => Err(ObjectError::CallNotServed),
+    }
 }
 
 /// The address that names a Rust object in its scope's anchor table.
@@ -1360,9 +1400,7 @@ fn anchor_for_receiver(
         engine.identities().set_mirrored(identity, generation);
         return Ok(id);
     }
-    let anchor = engine
-        .new_dictionary()
-        .map_err(|_| ObjectError::CallNotServed)?;
+    let anchor = new_anchor(engine, receiver)?;
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
     root.mark_hosted();
@@ -1404,7 +1442,8 @@ fn anchor_object(
         object
     };
     let root = root_of(globals);
-    if is_callable(engine, object)? {
+    let valid = object.is_valid();
+    if valid && is_callable(engine, object)? {
         return function_object(engine, object, receiver, globals);
     }
     let key = object_key(object)?;
@@ -1416,6 +1455,11 @@ fn anchor_object(
         }
         store.set_host(Rc::clone(object));
         engine.identities().set_anchor_host(id, Rc::clone(object));
+        if !valid {
+            return engine
+                .duplicate_retained(id)
+                .map_err(|_| ObjectError::CallNotServed);
+        }
         // The anchor of an object the walk is inside is the value the cycle
         // names: it is the object's own engine value, filled as far as the walk
         // has reached it. Only the frame that owns the walk advances the
@@ -1447,14 +1491,17 @@ fn anchor_object(
             .duplicate_retained(id)
             .map_err(|_| ObjectError::CallNotServed);
     }
-    let anchor = engine
-        .new_dictionary()
-        .map_err(|_| ObjectError::CallNotServed)?;
+    let anchor = new_anchor(engine, object.as_ref())?;
     let id = anchor.raw_id();
     root.cache_anchor(key, Rc::new(anchor));
     root.mark_hosted();
     child_of(globals, id).set_host(Rc::clone(object));
     engine.identities().set_anchor_host(id, Rc::clone(object));
+    if !valid {
+        return engine
+            .duplicate_retained(id)
+            .map_err(|_| ObjectError::CallNotServed);
+    }
     let identity = engine.identities().id(canonical_id(engine, id)?);
     let generation = mirror_object(
         engine,
@@ -1471,6 +1518,19 @@ fn anchor_object(
     engine
         .duplicate_retained(id)
         .map_err(|_| ObjectError::CallNotServed)
+}
+
+/// The fresh engine anchor a Rust object is published as.
+///
+/// A dense sequence becomes an engine array, so its indices and length answer
+/// there; every other object becomes a dictionary.
+fn new_anchor(engine: &Tjs2Engine, object: &dyn Dispatch) -> Result<DetachedValue, ObjectError> {
+    let anchor = if object.dense_items().is_some() {
+        engine.new_array()
+    } else {
+        engine.new_dictionary()
+    };
+    anchor.map_err(|_| ObjectError::CallNotServed)
 }
 
 /// The receiver a mirrored callable member is published with.
@@ -1684,7 +1744,7 @@ fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectE
         None => {
             let mut all = Vec::new();
             object
-                .enum_members(MemberFlags::NONE, &mut |name, _flags, value| {
+                .enum_members(MemberFlags::IGNORE_PROPERTY, &mut |name, _flags, value| {
                     all.push((name.clone(), value.clone()));
                     true
                 })
@@ -1733,6 +1793,17 @@ fn mirror_object(engine: &Tjs2Engine, run: MirrorRun<'_>) -> Result<u64, ObjectE
         }
         let receiver = mirrored_receiver(engine, &value, holder)?;
         mirror_member(engine, anchor, &name, &value, globals, receiver.as_ref())?;
+    }
+    if let Some(elements) = object.dense_items() {
+        for (index, value) in elements.iter().enumerate() {
+            let index = i64::try_from(index).map_err(|_| ObjectError::CallNotServed)?;
+            let name = TjsString::from(&Number::Integer(index));
+            mirror_member(engine, anchor, &name, value, globals, None)?;
+        }
+        let length = i64::try_from(elements.len()).map_err(|_| ObjectError::CallNotServed)?;
+        engine
+            .set_member(anchor, "length", &TjsValue::Integer(length))
+            .map_err(|_| ObjectError::CallNotServed)?;
     }
     Ok(generation)
 }
@@ -2033,6 +2104,16 @@ impl CHandle {
 }
 
 impl Dispatch for CHandle {
+    fn object_id(&self) -> Option<u64> {
+        self.host.as_ref().and_then(|host| host.object_id())
+    }
+
+    fn is_native_dictionary(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.is_native_dictionary())
+    }
+
     fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
         // The base call of a compiled script hands the receiver over as a
         // borrowed surface; the host needs an owned handle to install its
@@ -2049,6 +2130,7 @@ impl Dispatch for CHandle {
             host: self.host.clone(),
             receiver: self.receiver.clone(),
             mirror: self.mirror,
+            direct: self.direct,
             log: self.log.clone(),
         };
         Some(Rc::new(handle))
@@ -2072,6 +2154,11 @@ impl Dispatch for CHandle {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         self.live()?;
+        if self.direct
+            && let Some(host) = &self.host
+        {
+            return host.prop_set(name, flags, value, objthis);
+        }
         if let Some(host) = &self.host {
             let root = self.root()?;
             let receiver = mirrored_receiver(&self.engine, value, Some(host))?;
@@ -2177,6 +2264,11 @@ impl Dispatch for CHandle {
         _objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         self.live()?;
+        if self.direct
+            && let Some(host) = &self.host
+        {
+            return host.delete_member(name, _flags, _objthis);
+        }
         if let Some(host) = &self.host {
             let answer = host.delete_member(name, _flags, _objthis);
             self.enter()?;
@@ -2277,6 +2369,50 @@ impl Dispatch for CHandle {
         Ok(())
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        match &self.host {
+            Some(host) => host.text_type(),
+            None => self
+                .class_names()
+                .first()
+                .map(|class| TjsString::from(format!("instance of class {class}"))),
+        }
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.set_object_type(text);
+        }
+        self.enter()?;
+        let text = text.map(|text| text.to_string()).unwrap_or_default();
+        self.engine
+            .set_object_type(self.id(), &text)
+            .map_err(|_| ObjectError::CallNotServed)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.set_class_display(name);
+        }
+        self.enter()?;
+        self.engine
+            .set_class_display(self.id(), &name.to_string())
+            .map_err(|_| ObjectError::CallNotServed)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.live()?;
+        if let Some(host) = &self.host {
+            return host.set_call_missing();
+        }
+        self.enter()?;
+        self.engine
+            .set_call_missing(self.id())
+            .map_err(|_| ObjectError::CallNotServed)
+    }
+
     fn engine_id(&self) -> Option<Tjs2ValueId> {
         // the id the engine acts on is the retention's own: a canonicalised id
         // names the value the retention was made from, and the engine refuses
@@ -2293,6 +2429,9 @@ impl Dispatch for CHandle {
     /// is its anchor, and otherwise the anchored Rust object the engine member
     /// names.
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
+        if self.direct {
+            return self.host.as_ref().and_then(|host| host.rust_member(name));
+        }
         if let Some(host) = &self.host
             && let Some(member) = host.rust_member(name)
         {
@@ -2339,6 +2478,11 @@ impl Dispatch for CHandle {
         // invalidation whose `finalize` raised leaves nothing this adapter
         // can call.
         self.valid.set(false);
+        if self.direct
+            && let Some(host) = &self.host
+        {
+            return host.invalidate();
+        }
         let host_changed = self.host.as_ref().is_some_and(|host| host.invalidate());
         // this entry answers whether the object changed, not a member failure;
         // a projection the engine refused is reported and left for the next

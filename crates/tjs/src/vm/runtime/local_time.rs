@@ -66,6 +66,61 @@ pub fn offset_at(seconds: i64) -> Result<i64, LocalTimeError> {
     widen(local.tm_gmtoff).map_err(|_| LocalTimeError::Offset)
 }
 
+/// The civil fields and daylight-saving flag of the local clock at `seconds`.
+///
+/// # Errors
+///
+/// [`LocalTimeError`] when the instant does not fit the platform's clock or
+/// the zone cannot be read.
+pub fn fields_and_isdst_at(seconds: i64) -> Result<(LocalFields, i32), LocalTimeError> {
+    let value: libc::time_t = narrow(seconds).map_err(|_| LocalTimeError::Instant)?;
+    let mut local = empty_tm();
+    // SAFETY: `value` is a live `time_t` and `local` is a writable `tm` that
+    // this function zero-initialised. `localtime_r` retains neither pointer,
+    // and the fields are copied only after its result is checked.
+    let result = unsafe { libc::localtime_r(&value, &mut local) };
+    if result.is_null() {
+        return Err(LocalTimeError::Zone);
+    }
+    Ok((
+        LocalFields {
+            year: local.tm_year.wrapping_add(1900),
+            month: local.tm_mon,
+            day: local.tm_mday,
+            hour: local.tm_hour,
+            minute: local.tm_min,
+            second: local.tm_sec,
+        },
+        local.tm_isdst,
+    ))
+}
+
+/// The epoch second `fields` name with the daylight-saving flag `isdst`.
+///
+/// # Errors
+///
+/// [`LocalTimeError`] when the fields do not fit the platform's clock or
+/// the platform refuses them.
+pub fn epoch_with_isdst(fields: &LocalFields, isdst: i32) -> Result<i64, LocalTimeError> {
+    let mut value = empty_tm();
+    value.tm_sec = fields.second;
+    value.tm_min = fields.minute;
+    value.tm_hour = fields.hour;
+    value.tm_mday = fields.day;
+    value.tm_mon = fields.month;
+    value.tm_year = fields.year.wrapping_sub(1900);
+    value.tm_isdst = isdst;
+    // SAFETY: `value` is a writable `tm` fully initialised by this function.
+    // `mktime` normalises it in place and retains no pointer; the returned
+    // second is copied before the struct goes out of scope. A -1 result is
+    // the platform's refusal.
+    let seconds = unsafe { libc::mktime(&mut value) };
+    if seconds == -1 {
+        return Err(LocalTimeError::Fields);
+    }
+    widen(seconds).map_err(|_| LocalTimeError::Instant)
+}
+
 /// The epoch second `fields` name at the zone's standard offset.
 ///
 /// The platform call receives a zero daylight-saving flag: a field set is
@@ -77,23 +132,7 @@ pub fn offset_at(seconds: i64) -> Result<i64, LocalTimeError> {
 /// [`LocalTimeError`] when the fields do not fit the platform's clock or the
 /// platform refuses them.
 pub fn standard_epoch(fields: &LocalFields) -> Result<i64, LocalTimeError> {
-    let mut value = empty_tm();
-    value.tm_sec = fields.second;
-    value.tm_min = fields.minute;
-    value.tm_hour = fields.hour;
-    value.tm_mday = fields.day;
-    value.tm_mon = fields.month;
-    value.tm_year = fields.year.wrapping_sub(1900);
-    value.tm_isdst = 0;
-    // SAFETY: `value` is a writable `tm` fully initialised by this function,
-    // including the zero daylight-saving flag. `mktime` normalises it in place
-    // and retains no pointer; the returned second is copied before the struct
-    // goes out of scope. A -1 result is the platform's refusal.
-    let seconds = unsafe { libc::mktime(&mut value) };
-    if seconds == -1 {
-        return Err(LocalTimeError::Fields);
-    }
-    widen(seconds).map_err(|_| LocalTimeError::Instant)
+    epoch_with_isdst(fields, 0)
 }
 
 /// Narrows a VM second count to the platform's `time_t`.

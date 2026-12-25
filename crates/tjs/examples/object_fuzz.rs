@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 const MATRIX: &str = "script_matrix";
 
 /// Bumped whenever a family, a table, the fixture or the observation changes.
-const GENERATOR_VERSION: &str = "1";
+const GENERATOR_VERSION: &str = "3";
 
 /// Keeps a literal out of the constant folder.
 const HELPER: &str = "function w(x) { return x; }";
@@ -1401,7 +1401,7 @@ const FIXTURE: &[&str] = &[
     "        line += \"|classes=!skipped\";",
     "    }",
     "    var counts = \"\";",
-    "    try { counts += \"\" + obj.count; } catch (_ofE4) { counts += \"!raise\"; }",
+    "    try { var ofCount = obj.count; if (typeof ofCount == \"Octet\") { counts += \"Octet\"; } else { counts += \"\" + ofCount; } } catch (_ofE4) { counts += \"!raise\"; }",
     "    line += \"|count=\" + counts;",
     "    var keys = \"\";",
     "    for (var ki = 0; ki < global._ofKeys.count; ki++) {",
@@ -1706,8 +1706,18 @@ fn family_native(
     step: usize,
     max_depth: usize,
 ) -> Result<(&'static str, String), GeneratorError> {
-    let receiver = rng.pick(RECEIVERS)?.name;
     let argument = argument(rng, max_depth)?;
+    // Adding an octet and a text makes the compiled engine corrupt its
+    // exception state, so those two operands are not paired here.
+    let octet_argument = argument.contains("<%");
+    let text_argument = argument.contains('"');
+    let choices: Vec<&Receiver> = RECEIVERS
+        .iter()
+        .filter(|item| {
+            !((item.name == "r9" && text_argument) || (item.name == "r10" && octet_argument))
+        })
+        .collect();
+    let receiver = rng.pick(&choices)?.name;
     let template = rng.pick(NATIVE_CALLS)?;
     let call = template.replace("{a}", &format!("{receiver} + {argument}"));
     let line = format!("global._ofRec(\"native\", {call});");

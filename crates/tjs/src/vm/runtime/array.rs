@@ -23,21 +23,22 @@
 //! index counts from the end. The conversion is checked: a name whose digits do
 //! not fit a 64-bit integer is a typed error, never a wrapped index.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use super::dictionary::{
     ClassNames, Container, StructError, container_kind, copy_value, member_error,
     read_struct_stream, structure_binary, structure_text,
 };
+use super::natives::conversion_error;
 use super::number::Number;
 use super::object::{CustomObject, MemberFlags, ObjectError};
 use super::object::{Dispatch, PropertyCall};
 use super::octet_pack::{self, PackError};
 use super::stream;
 use super::string::TjsString;
-use super::variant::{Closure, Variant, VariantError, conversion_message};
+use super::variant::{Closure, Target, Variant, VariantError, conversion_message};
 use crate::vm::runtime::exec::Raise;
 use crate::vm::runtime::exec::op::discern_equals;
 use crate::vm::runtime::exec::throw::{self, Unwind};
@@ -259,6 +260,20 @@ impl ArrayMember {
         CLASS_MEMBERS.iter().map(|spec| spec.name)
     }
 
+    /// The bit the instance's deleted-member set uses for this member.
+    fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    /// The name the class publishes for this member.
+    pub fn name(self) -> &'static str {
+        CLASS_MEMBERS
+            .iter()
+            .find(|spec| spec.member == self)
+            .map(|spec| spec.name)
+            .unwrap_or("")
+    }
+
     /// The fewest parameters a call to the member accepts.
     ///
     /// `None` for a property, which takes none and is read and written rather
@@ -385,7 +400,7 @@ impl ArrayMember {
                 Ok(Variant::Void)
             }
             Self::Erase => {
-                let index = integer_argument(&arguments[0])?;
+                let index = i64::from(integer32_argument(&arguments[0])?);
                 array.erase(index).map_err(object_error)?;
                 Ok(Variant::Void)
             }
@@ -399,7 +414,7 @@ impl ArrayMember {
                 Ok(Variant::from(removed))
             }
             Self::Insert => {
-                let index = integer_argument(&arguments[0])?;
+                let index = i64::from(integer32_argument(&arguments[0])?);
                 array
                     .insert(index, arguments[1].clone())
                     .map_err(object_error)?;
@@ -424,7 +439,7 @@ impl ArrayMember {
             }
             Self::Find => {
                 let start = match arguments.get(1) {
-                    Some(value) => integer_argument(value)?,
+                    Some(value) => i64::from(integer32_argument(value)?),
                     None => 0,
                 };
                 let found = array.find(&arguments[0], start).map_err(object_error)?;
@@ -582,6 +597,17 @@ pub enum SortFailure {
 /// code left.
 pub type ComparatorCall<'a> = dyn FnMut(&Variant, &[Variant]) -> Result<Variant, SortFailure> + 'a;
 
+/// The failure a source with no object form raises when a member converts it.
+///
+/// The message quotes the source value and the object target the way the
+/// engine's variant conversion failure does.
+fn object_conversion_error(value: &Variant) -> ObjectError {
+    conversion_error(VariantError::Convert {
+        to: Target::Object.name(),
+        value: value.readable(),
+    })
+}
+
 /// The failure a sort of an array's own rule refuses a call with.
 fn refused(error: ArrayError) -> SortFailure {
     SortFailure::Refused(object_error(error))
@@ -602,6 +628,10 @@ pub enum ArrayError {
     /// A requested length cannot be held.
     #[error("the length is out of range")]
     LengthOutOfRange,
+
+    /// The element storage could not be allocated.
+    #[error("the element storage could not be allocated")]
+    AllocationFailed,
 
     /// A value cannot be converted where the operation needs it.
     #[error("{message}")]
@@ -637,6 +667,11 @@ struct ArrayState {
     elements: RefCell<Vec<Variant>>,
     /// The named members and the object's identity.
     members: CustomObject,
+    /// The class members this instance has had deleted from it.
+    ///
+    /// A native class copies its members onto each instance, so deleting one
+    /// removes that instance's copy rather than hiding the class's table.
+    deleted: Cell<u32>,
 }
 
 /// An array object: a dense sequence of values and the class's member surface.
@@ -648,12 +683,20 @@ pub struct ArrayObject {
 impl ArrayObject {
     /// An array with no element.
     pub fn new() -> Self {
-        Self {
-            state: Rc::new(ArrayState {
+        let state = Rc::new_cyclic(|state: &Weak<ArrayState>| {
+            let members = CustomObject::new([TjsString::from(CLASS_NAME)]);
+            let weak = Weak::clone(state);
+            members.set_owner_provider(move || {
+                weak.upgrade()
+                    .map(|state| Rc::new(ArrayObject::over(state)) as Rc<dyn Dispatch>)
+            });
+            ArrayState {
                 elements: RefCell::new(Vec::new()),
-                members: CustomObject::new([TjsString::from(CLASS_NAME)]),
-            }),
-        }
+                members,
+                deleted: Cell::new(0),
+            }
+        });
+        Self { state }
     }
 
     /// An array in a handle, for a caller that holds one from the start.
@@ -688,18 +731,16 @@ impl ArrayObject {
 
     /// Appends `value` and answers the position it was stored at.
     pub fn append(&self, value: Variant) -> Result<usize, ArrayError> {
-        self.check()?;
         let mut elements = self.state.elements.borrow_mut();
         elements
             .try_reserve(1)
-            .map_err(|_| ArrayError::LengthOutOfRange)?;
+            .map_err(|_| ArrayError::AllocationFailed)?;
         elements.push(value);
         Ok(elements.len() - 1)
     }
 
     /// Appends `values` and answers the new count.
     pub fn push(&self, values: &[Variant]) -> Result<usize, ArrayError> {
-        self.check()?;
         let index = i64::try_from(self.len()).map_err(|_| ArrayError::LengthOutOfRange)?;
         self.insert_many(index, values)?;
         Ok(self.len())
@@ -707,7 +748,6 @@ impl ArrayObject {
 
     /// Appends `values` at the front and answers the new count.
     pub fn unshift(&self, values: &[Variant]) -> Result<usize, ArrayError> {
-        self.check()?;
         self.insert_many(0, values)?;
         Ok(self.len())
     }
@@ -725,12 +765,11 @@ impl ArrayObject {
     ///
     /// The position rules are [`ArrayObject::insert`]'s.
     pub fn insert_many(&self, index: i64, values: &[Variant]) -> Result<(), ArrayError> {
-        self.check()?;
         let mut elements = self.state.elements.borrow_mut();
         let position = insert_position(index, elements.len())?;
         elements
             .try_reserve(values.len())
-            .map_err(|_| ArrayError::LengthOutOfRange)?;
+            .map_err(|_| ArrayError::AllocationFailed)?;
         elements.splice(position..position, values.iter().cloned());
         Ok(())
     }
@@ -738,7 +777,6 @@ impl ArrayObject {
     /// Removes and answers the last element, or the empty value when there is
     /// none.
     pub fn pop(&self) -> Result<Variant, ArrayError> {
-        self.check()?;
         match self.state.elements.borrow_mut().pop() {
             Some(value) => Ok(value),
             None => Ok(Variant::Void),
@@ -748,7 +786,6 @@ impl ArrayObject {
     /// Removes and answers the first element, or the empty value when there is
     /// none.
     pub fn shift(&self) -> Result<Variant, ArrayError> {
-        self.check()?;
         let mut elements = self.state.elements.borrow_mut();
         if elements.is_empty() {
             return Ok(Variant::Void);
@@ -761,7 +798,6 @@ impl ArrayObject {
     /// A negative index counts from the end. An index outside the array is
     /// [`ArrayError::IndexOutOfRange`].
     pub fn erase(&self, index: i64) -> Result<(), ArrayError> {
-        self.check()?;
         let mut elements = self.state.elements.borrow_mut();
         let position = erase_position(index, elements.len())?;
         elements.remove(position);
@@ -776,7 +812,6 @@ impl ArrayObject {
     /// same receiver. With `all` false only the first equal element is
     /// removed.
     pub fn remove(&self, value: &Variant, all: bool) -> Result<usize, ArrayError> {
-        self.check()?;
         let mut elements = self.state.elements.borrow_mut();
         let mut removed = 0usize;
         elements.retain(|element| {
@@ -796,7 +831,6 @@ impl ArrayObject {
     /// position searched; a negative one counts from the end and is clamped to
     /// the start.
     pub fn find(&self, value: &Variant, start: i64) -> Result<i64, ArrayError> {
-        self.check()?;
         let elements = self.state.elements.borrow();
         let len = elements.len();
         let length = i64::try_from(len).map_err(|_| ArrayError::LengthOutOfRange)?;
@@ -825,7 +859,6 @@ impl ArrayObject {
 
     /// Removes every element; the named members stay.
     pub fn clear(&self) -> Result<(), ArrayError> {
-        self.check()?;
         self.state.elements.borrow_mut().clear();
         Ok(())
     }
@@ -835,7 +868,6 @@ impl ArrayObject {
     /// The target is emptied first, so an array assigned from itself ends
     /// empty. The named members are not touched.
     pub fn assign(&self, source: &Self) -> Result<(), ArrayError> {
-        self.check()?;
         self.state.elements.borrow_mut().clear();
         let values = source.snapshot();
         *self.state.elements.borrow_mut() = values;
@@ -858,7 +890,6 @@ impl ArrayObject {
         text: &Variant,
         purge: &Variant,
     ) -> Result<(), ArrayError> {
-        self.check()?;
         self.state.elements.borrow_mut().clear();
         let text = text.to_string().map_err(conversion)?;
         let purge = truthy(purge)?;
@@ -890,7 +921,6 @@ impl ArrayObject {
     /// Every element becomes its text; with `purge_empty` the elements holding
     /// the empty value are skipped instead of contributing an empty field.
     pub fn join(&self, delimiter: &TjsString, purge_empty: bool) -> Result<TjsString, ArrayError> {
-        self.check()?;
         let values = self.snapshot();
         let mut out = TjsString::new();
         let mut first = true;
@@ -912,24 +942,23 @@ impl ArrayObject {
     ///
     /// With `stable` the elements that compare equal keep their order; without
     /// it their order is the sort's own. An element that has no order (an octet
-    /// or an object) is [`ArrayError::Convert`], and the elements are left as
-    /// they were.
+    /// or an object) is [`ArrayError::Convert`]. The sort runs on the live
+    /// elements, so a conversion that fails part way leaves the partial
+    /// ordering the sort had reached.
     pub fn sort(&self, order: SortOrder, stable: bool) -> Result<(), ArrayError> {
-        self.check()?;
-        let mut values = self.snapshot();
         let mut before = |left: &Variant, right: &Variant| less(left, right, order);
+        let mut elements = self.state.elements.borrow_mut();
         if stable {
-            stable_sort_values(&mut values, &mut before, &|| ArrayError::LengthOutOfRange)?;
+            stable_sort_values(&mut elements[..], &mut before, &|| {
+                ArrayError::LengthOutOfRange
+            })
         } else {
-            sort_values(&mut values, &mut before)?;
+            sort_values(&mut elements[..], &mut before)
         }
-        *self.state.elements.borrow_mut() = values;
-        Ok(())
     }
 
     /// Reverses the order of the elements.
     pub fn reverse(&self) -> Result<(), ArrayError> {
-        self.check()?;
         self.state.elements.borrow_mut().reverse();
         Ok(())
     }
@@ -940,7 +969,6 @@ impl ArrayObject {
     /// at all; the format itself is the only description of what the bytes
     /// hold.
     pub fn pack(&self, format: &TjsString) -> Result<Variant, ArrayError> {
-        self.check()?;
         let values = self.snapshot();
         match octet_pack::pack(format, &values)? {
             Some(octet) => Ok(Variant::Octet(octet)),
@@ -1102,26 +1130,28 @@ impl ArrayObject {
     /// Copies `source`'s elements into this array, one deep copy per element,
     /// and drops the elements it held.
     ///
-    /// The source must be an array: a dictionary, and any other object, is
-    /// [`StructError::NotAContainer`], and a value that is not an object is
+    /// The array is emptied before the source is checked, so a refused source
+    /// leaves it empty. The source must be an array: a dictionary, and any
+    /// other object, is [`StructError::NotAContainer`], a value that is not an
+    /// object raises the conversion failure, and the null object is
     /// [`StructError::NullAccess`].
     ///
     /// # Errors
     ///
-    /// [`StructError::NotAContainer`] and [`StructError::NullAccess`] for a
-    /// source this member does not take, and the copy's own failures as
+    /// [`StructError::NotAContainer`], [`StructError::NullAccess`], the object
+    /// conversion failure, and the copy's own failures as
     /// [`super::dictionary::copy_value`] reports them.
     pub fn assign_struct(&self, source: &Variant) -> Result<(), StructError> {
+        self.clear().map_err(|_| StructError::InvalidObject)?;
         let Variant::Object(closure) = source else {
-            return Err(StructError::NullAccess);
+            return Err(StructError::Members(object_conversion_error(source)));
         };
-        let Some(object) = closure.object() else {
+        let Some(object) = closure.objthis().or_else(|| closure.object()) else {
             return Err(StructError::NullAccess);
         };
         if container_kind(&**object) != Some(Container::Array) {
             return Err(StructError::NotAContainer);
         }
-        self.clear().map_err(|_| StructError::InvalidObject)?;
         let count = object
             .prop_get(&TjsString::from("count"), MemberFlags::NONE, None)
             .map_err(member_error)?;
@@ -1256,6 +1286,28 @@ impl ArrayObject {
         Ok(())
     }
 
+    /// The class member `name` names when this instance still holds it.
+    ///
+    /// Deleting a class member removes this instance's copy, so a deleted
+    /// name resolves to no member until a write installs an ordinary own
+    /// member under it.
+    fn live_member(&self, name: &TjsString) -> Option<ArrayMember> {
+        let member = ArrayMember::lookup(name)?;
+        (!self.class_member_deleted(member)).then_some(member)
+    }
+
+    /// Whether this instance has had the class member `member` deleted.
+    fn class_member_deleted(&self, member: ArrayMember) -> bool {
+        self.state.deleted.get() & member.bit() != 0
+    }
+
+    /// Records that this instance no longer holds the class member `member`.
+    fn delete_class_member(&self, member: ArrayMember) {
+        self.state
+            .deleted
+            .set(self.state.deleted.get() | member.bit());
+    }
+
     /// The failure an invalidated array answers with.
     fn check_valid(&self) -> Result<(), ObjectError> {
         if self.state.members.is_valid() {
@@ -1289,7 +1341,7 @@ impl ArrayObject {
         let additional = length - elements.len();
         elements
             .try_reserve(additional)
-            .map_err(|_| ArrayError::LengthOutOfRange)?;
+            .map_err(|_| ArrayError::AllocationFailed)?;
         elements.resize(length, Variant::Void);
         Ok(())
     }
@@ -1298,10 +1350,7 @@ impl ArrayObject {
     fn set_length(&self, length: &Variant) -> Result<(), ArrayError> {
         self.check()?;
         let length = length.to_integer().map_err(conversion)?;
-        if length < 0 {
-            return Err(ArrayError::LengthOutOfRange);
-        }
-        let length = usize::try_from(length).map_err(|_| ArrayError::LengthOutOfRange)?;
+        let length = (length as u32) as usize;
         self.resize(length)
     }
 }
@@ -1484,6 +1533,18 @@ impl Dispatch for ArrayMethod {
         false
     }
 
+    fn func_member(
+        &self,
+        name: &TjsString,
+        _objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        if name.is_empty() {
+            Some(Ok(Variant::String(TjsString::from(self.member.name()))))
+        } else {
+            None
+        }
+    }
+
     fn func_call(
         &self,
         name: &TjsString,
@@ -1528,7 +1589,7 @@ impl Dispatch for ArrayObject {
         &self,
         name: &TjsString,
     ) -> Option<(Rc<dyn PropertyCall>, Rc<dyn PropertyCall>)> {
-        match ArrayMember::lookup(name) {
+        match self.live_member(name) {
             Some(ArrayMember::Count | ArrayMember::Length) => {
                 let call: Rc<dyn PropertyCall> = Rc::new(ArrayCountProperty {
                     state: Rc::clone(&self.state),
@@ -1570,13 +1631,13 @@ impl Dispatch for ArrayObject {
         match self
             .state
             .members
-            .prop_get(name, MemberFlags::IGNORE_PROPERTY, objthis)
+            .read_own(name, MemberFlags::IGNORE_PROPERTY, objthis, None)
         {
-            Ok(_) => return self.state.members.prop_get(name, flags, objthis),
-            Err(ObjectError::MemberNotFound) => {}
+            Ok(Some(_)) => return self.state.members.prop_get(name, flags, objthis),
+            Ok(None) => {}
             Err(error) => return Err(error),
         }
-        match ArrayMember::lookup(name) {
+        match self.live_member(name) {
             Some(ArrayMember::Count | ArrayMember::Length) => {
                 if flags.contains(MemberFlags::IGNORE_PROPERTY) {
                     // An address-of read answers the raw property, whose
@@ -1588,10 +1649,14 @@ impl Dispatch for ArrayObject {
             }
             // A native member read as a value is callable on the array it was
             // read from; a named call still reaches the operation directly.
-            Some(member) => Ok(Variant::Object(Closure::new(Rc::new(ArrayMethod {
-                member,
-                state: Rc::clone(&self.state),
-            })))),
+            Some(member) => {
+                let method: Rc<dyn Dispatch> = Rc::new(ArrayMethod {
+                    member,
+                    state: Rc::clone(&self.state),
+                });
+                let receiver: Rc<dyn Dispatch> = Rc::new(ArrayObject::over(Rc::clone(&self.state)));
+                Ok(Variant::Object(Closure::with(Some(method), Some(receiver))))
+            }
             None => self.state.members.prop_get(name, flags, objthis),
         }
     }
@@ -1610,13 +1675,13 @@ impl Dispatch for ArrayObject {
         match self
             .state
             .members
-            .prop_get(name, MemberFlags::IGNORE_PROPERTY, objthis)
+            .read_own(name, MemberFlags::IGNORE_PROPERTY, objthis, None)
         {
-            Ok(_) => return self.state.members.prop_set(name, flags, value, objthis),
-            Err(ObjectError::MemberNotFound) => {}
+            Ok(Some(_)) => return self.state.members.prop_set(name, flags, value, objthis),
+            Ok(None) => {}
             Err(error) => return Err(error),
         }
-        match ArrayMember::lookup(name) {
+        match self.live_member(name) {
             Some(ArrayMember::Count | ArrayMember::Length)
                 if !flags.contains(MemberFlags::IGNORE_PROPERTY) =>
             {
@@ -1644,45 +1709,38 @@ impl Dispatch for ArrayObject {
         if let Some(index) = script_index(name).map_err(object_error)? {
             return self.delete_member_by_num(index);
         }
+        let class_member = ArrayMember::lookup(name);
         match self.state.members.delete_member(name, flags, objthis) {
-            Ok(()) => Ok(()),
-            // A class member is not held by the instance, so a delete removes
-            // only an instance's own copy and leaves the class's member in
-            // place.
-            Err(ObjectError::MemberNotFound) if ArrayMember::lookup(name).is_some() => Ok(()),
+            Ok(()) => {
+                // An own member written over a class member's name replaces the
+                // instance's copy; deleting it removes the name entirely.
+                if let Some(member) = class_member {
+                    self.delete_class_member(member);
+                }
+                Ok(())
+            }
+            // A class member the instance still holds is its own copy at
+            // construction; deleting it removes that copy, not the class's
+            // table.
+            Err(ObjectError::MemberNotFound) => match class_member {
+                Some(member) if !self.class_member_deleted(member) => {
+                    self.delete_class_member(member);
+                    Ok(())
+                }
+                _ => Err(ObjectError::MemberNotFound),
+            },
             Err(error) => Err(error),
         }
     }
 
     fn enum_members(
         &self,
-        flags: MemberFlags,
-        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+        _flags: MemberFlags,
+        _callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
     ) -> Result<(), ObjectError> {
-        self.check_valid()?;
-        let without_value = flags.contains(MemberFlags::ENUM_NO_VALUE);
-        let elements: Vec<(TjsString, Variant)> = {
-            let elements = self.state.elements.borrow();
-            elements
-                .iter()
-                .enumerate()
-                .map(|(index, element)| {
-                    let name = TjsString::from(index.to_string());
-                    let value = if without_value {
-                        Variant::Void
-                    } else {
-                        element.clone()
-                    };
-                    (name, value)
-                })
-                .collect()
-        };
-        for (name, value) in &elements {
-            if !callback(name, 0, value) {
-                return Ok(());
-            }
-        }
-        self.state.members.enum_members(flags, callback)
+        // The array's native surface does not implement member enumeration,
+        // so the walk visits no member.
+        Ok(())
     }
 
     fn is_instance_of(
@@ -1701,6 +1759,22 @@ impl Dispatch for ArrayObject {
         self.state.members.add_class_name(name)
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        self.state.members.text_type()
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.state.members.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.state.members.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.state.members.set_call_missing()
+    }
+
     fn is_valid(&self) -> bool {
         self.state.members.is_valid()
     }
@@ -1713,6 +1787,10 @@ impl Dispatch for ArrayObject {
         true
     }
 
+    fn dense_items(&self) -> Option<Vec<Variant>> {
+        Some(self.snapshot())
+    }
+
     fn func_member(
         &self,
         name: &TjsString,
@@ -1722,7 +1800,7 @@ impl Dispatch for ArrayObject {
         if !matches!(&stored, Some(Err(ObjectError::MemberNotFound))) {
             return stored;
         }
-        match ArrayMember::lookup(name) {
+        match self.live_member(name) {
             Some(ArrayMember::Count | ArrayMember::Length) => {
                 Some(Err(ObjectError::NotImplemented))
             }
@@ -1739,8 +1817,23 @@ impl Dispatch for ArrayObject {
     ) -> Result<Variant, ObjectError> {
         self.check_valid()?;
         let arguments = argv.unwrap_or(&[]);
-        match ArrayMember::lookup(name) {
-            Some(member) => member.call(self, arguments),
+        match self.live_member(name) {
+            Some(member) => {
+                let answer = member.call(self, arguments)?;
+                if objthis.is_none()
+                    && matches!(
+                        member,
+                        ArrayMember::Load
+                            | ArrayMember::LoadStruct
+                            | ArrayMember::Save
+                            | ArrayMember::SaveStruct
+                    )
+                {
+                    Ok(Variant::Void)
+                } else {
+                    Ok(answer)
+                }
+            }
             None => self.state.members.func_call(name, argv, objthis),
         }
     }
@@ -1788,6 +1881,7 @@ pub(crate) fn object_error(error: ArrayError) -> ObjectError {
         ArrayError::IndexOutOfRange | ArrayError::LengthOutOfRange => {
             ObjectError::Engine(TjsString::from("The value is out of the range"))
         }
+        ArrayError::AllocationFailed => ObjectError::Engine(TjsString::from("std::bad_alloc")),
         ArrayError::Convert { message, .. } => ObjectError::Engine(message),
         ArrayError::Pack(error) => pack_error(error),
         ArrayError::Dispatch(error) => error,
@@ -1846,6 +1940,12 @@ fn integer_argument(value: &Variant) -> Result<i64, ObjectError> {
         .map_err(|error| object_error(conversion(error)))
 }
 
+/// The 32-bit integer a call's position argument is read as.
+fn integer32_argument(value: &Variant) -> Result<i32, ObjectError> {
+    let integer = integer_argument(value)?;
+    Ok(integer as i32)
+}
+
 /// The text a call's name or mode argument is read as.
 ///
 /// An argument that is not given, or that holds the empty value, is the empty
@@ -1892,13 +1992,15 @@ fn split_lines(text: &TjsString) -> Vec<Variant> {
     lines
 }
 
-/// The elements of an array, in index order, read from the index space.
+/// The elements of an array, in index order.
 ///
-/// The index space is read one position at a time until a position is absent,
-/// so a script can delete the `count` member and the elements are still there.
-/// A source the script has invalidated refuses the read; its caller decides
-/// what that refusal means.
+/// A surface that owns a dense sequence answers its items even when the
+/// sequence is invalid or its `count` member was deleted. Any other surface
+/// is read one position at a time until a position is absent.
 pub(crate) fn array_elements(object: &dyn Dispatch) -> Result<Vec<Variant>, ObjectError> {
+    if let Some(elements) = object.dense_items() {
+        return Ok(elements);
+    }
     let mut elements = Vec::new();
     let mut index = 0i64;
     loop {
@@ -1914,26 +2016,22 @@ pub(crate) fn array_elements(object: &dyn Dispatch) -> Result<Vec<Variant>, Obje
 /// Replaces `array`'s elements with `source`'s, the way the `assign` member
 /// does.
 ///
-/// An array contributes its elements, and any other object contributes its
+/// An array contributes its items, and any other object contributes its
 /// non-hidden members as name and value pairs. The target is cleared before the
-/// source is read, so an array assigned from itself ends empty. The native
-/// assign ignores the member walk's refusal from an invalidated source: it has
-/// already cleared the target, and leaves it cleared.
+/// source is converted or read, so a refused source and an array assigned from
+/// itself both leave it empty. An invalidated non-array source is ignored
+/// after the clear, leaving the target empty.
 fn assign_from(array: &ArrayObject, source: &Variant) -> Result<(), ObjectError> {
-    let Variant::Object(closure) = source else {
-        return Err(ObjectError::CallNotServed);
-    };
-    let Some(object) = closure.object() else {
-        return Err(ObjectError::CallNotServed);
-    };
     array.clear().map_err(object_error)?;
+    let Variant::Object(closure) = source else {
+        return Err(object_conversion_error(source));
+    };
+    let Some(object) = closure.objthis().or_else(|| closure.object()) else {
+        return Err(StructError::NullAccess.into_dispatch_error());
+    };
     let array_class = TjsString::from(CLASS_NAME);
     if object.class_names().iter().any(|name| name == &array_class) {
-        let elements = match array_elements(&**object) {
-            Ok(elements) => elements,
-            Err(ObjectError::InvalidObject) => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let elements = array_elements(&**object)?;
         for value in elements {
             array.append(value).map_err(object_error)?;
         }
@@ -3087,10 +3185,13 @@ fn merge_move_construct<E>(
 
 /// The elements an array's index space publishes.
 ///
-/// A caller that runs a comparator holds the array as a member surface and not
-/// as the object, so the elements are read through the surface the array
-/// publishes: its count, then one read per position.
+/// A surface that owns a dense sequence answers its items directly, independent
+/// of its `count` member. Any other surface is read through its index space:
+/// its count, then one read per position.
 fn elements_of(receiver: &dyn Dispatch) -> Result<Vec<Variant>, SortFailure> {
+    if let Some(values) = receiver.dense_items() {
+        return Ok(values);
+    }
     let count = receiver
         .prop_get(&TjsString::from("count"), MemberFlags::NONE, None)
         .map_err(SortFailure::Refused)?;
@@ -3328,19 +3429,27 @@ mod tests {
             )
             .expect("the count shrinks the array");
         assert_eq!(array.len(), 1);
-        // A negative length cannot be held. The reference resizes with an
-        // unsigned cast of the value, so the same request aborts there on the
-        // allocation; the refusal is ours to raise, and it names the range.
-        // reference/cpp/core/tjs2/tjsArray.cpp:1013-1021
-        assert_eq!(
-            array.prop_set(
+        // The reference truncates the integer to unsigned 32 bits before it
+        // resizes, so a value above that width wraps to the low 32 bits.
+        // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1013-1021
+        array
+            .prop_set(
                 &text("length"),
                 MemberFlags::NONE,
-                &Variant::from(-1i64),
-                None
-            ),
-            Err(ObjectError::Engine(text("The value is out of the range")))
-        );
+                &Variant::from(4294967297i64),
+                None,
+            )
+            .expect("the length wraps to its low 32 bits");
+        assert_eq!(array.len(), 1);
+        array
+            .prop_set(
+                &text("length"),
+                MemberFlags::NONE,
+                &Variant::from(-4294967295i64),
+                None,
+            )
+            .expect("a negative value wraps as an unsigned cast does");
+        assert_eq!(array.len(), 1);
     }
 
     // reference/krkr2/cpp/core/tjs2/tjsOctPack.cpp:1002-1022
@@ -3489,6 +3598,67 @@ mod tests {
         );
     }
 
+    // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:731-749 — assign reads
+    // the closure's ObjThis before its Object.
+    // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:752-772 — assignStruct makes
+    // the same choice.
+    #[test]
+    fn assign_reads_the_closure_receiver_before_its_object() {
+        use crate::vm::runtime::object::CustomObject;
+        use crate::vm::runtime::variant::Closure;
+        use std::rc::Rc;
+
+        let source: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let receiver: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        receiver
+            .prop_set(
+                &text("outside"),
+                MemberFlags::ENSURE,
+                &Variant::from(2i64),
+                None,
+            )
+            .expect("the receiver holds a member");
+        let bound = Closure::with(Some(Rc::clone(&source)), Some(Rc::clone(&receiver)));
+        let array = ArrayObject::new();
+        array
+            .func_call(
+                &text("assign"),
+                Some(std::slice::from_ref(&Variant::Object(bound))),
+                None,
+            )
+            .expect("assign copies the receiver");
+        assert_eq!(array.len(), 2);
+        assert!(matches!(
+            array.prop_get_by_num(0, MemberFlags::NONE),
+            Ok(Variant::String(name)) if name == text("outside")
+        ));
+        assert!(matches!(
+            array.prop_get_by_num(1, MemberFlags::NONE),
+            Ok(Variant::Integer(2))
+        ));
+
+        let object = ArrayObject::new();
+        object
+            .prop_set_by_num(0, MemberFlags::NONE, &Variant::from(1i64))
+            .expect("the object holds one value");
+        let object: Rc<dyn Dispatch> = Rc::new(object);
+        let receiver = ArrayObject::new();
+        receiver
+            .prop_set_by_num(0, MemberFlags::NONE, &Variant::from(9i64))
+            .expect("the receiver holds one value");
+        let receiver: Rc<dyn Dispatch> = Rc::new(receiver);
+        let bound = Closure::with(Some(Rc::clone(&object)), Some(Rc::clone(&receiver)));
+        let target = ArrayObject::new();
+        target
+            .assign_struct(&Variant::Object(bound))
+            .expect("assignStruct copies the receiver");
+        assert_eq!(target.len(), 1);
+        assert!(matches!(
+            target.prop_get_by_num(0, MemberFlags::NONE),
+            Ok(Variant::Integer(9))
+        ));
+    }
+
     // reference/krkr2/cpp/core/tjs2/tjsArray.cpp:1518-1527
     // reference/krkr2/cpp/core/tjs2/tjsError.h:294
     #[test]
@@ -3496,6 +3666,17 @@ mod tests {
         assert_eq!(
             object_error(ArrayError::LengthOutOfRange),
             ObjectError::Engine(text("The value is out of the range"))
+        );
+    }
+
+    // reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:1376-1384 — a
+    // std::exception the element resize throws is converted to the raise
+    // carrying e.what(), and libstdc++ writes std::bad_alloc there.
+    #[test]
+    fn a_failed_resize_names_the_allocators_message() {
+        assert_eq!(
+            object_error(ArrayError::AllocationFailed),
+            ObjectError::Engine(text("std::bad_alloc"))
         );
     }
 }

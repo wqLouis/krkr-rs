@@ -87,9 +87,10 @@ fn the_native_classes_are_reachable_from_a_script() {
     // reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:330-360 — test records the
     // instance as the class static.
     // reference/krkr2/cpp/core/tjs2/tjsRegExp.cpp:607-616 — last reads it.
+    let fresh = Rc::new(Tjs2Engine::new().expect("the engine starts"));
     assert_eq!(
         answer(
-            &engine,
+            &fresh,
             "var re = new RegExp(\"a\");\n\
              var before = typeof RegExp.last;\n\
              var matched = re.test(\"a\");\n\

@@ -32,8 +32,8 @@
 //!
 //! The state is the 624 words in lowercase hexadecimal, eight digits each, in
 //! the order the generator uses them; `left` is the draws left before the
-//! next twist and `next` is the word the next answer reads. A state whose
-//! `next` is outside the array is refused rather than read past the end.
+//! next twist and `next` is the offset the next answer reads. A state whose
+//! reconstructed `next` is outside the array keeps it until a draw refuses it.
 
 use std::rc::Rc;
 
@@ -181,14 +181,9 @@ impl RandomGenerator {
     }
 
     /// The generator a serialised state reconstructs.
-    ///
-    /// # Errors
-    ///
-    /// [`RandomError::NotReconstructive`] when `next` is not a word of the
-    /// state array.
     pub fn restored(state: [u32; N], left: i32, next: i64) -> Result<Self, RandomError> {
         Ok(Self {
-            words: MersenneTwister::restored(state, left, next)?,
+            words: MersenneTwister::restored(state, left, next),
         })
     }
 
@@ -266,7 +261,7 @@ impl RandomGenerator {
         SerializedState {
             state: self.words.state_text(),
             left: i64::from(self.words.left),
-            next: i64::try_from(self.words.next).expect("a state index fits an integer"),
+            next: self.words.next,
         }
     }
 
@@ -299,7 +294,7 @@ impl RandomGenerator {
             next.to_integer()
                 .map_err(|_| RandomError::NotReconstructive)?,
         );
-        self.words = MersenneTwister::restored(state, left, i64::from(next))?;
+        self.words = MersenneTwister::restored(state, left, i64::from(next));
         Ok(())
     }
 
@@ -419,7 +414,7 @@ impl RandomGeneratorMember {
 
 /// The object value a serialised state answers.
 fn serialize_value(state: SerializedState) -> Result<Variant, RandomError> {
-    let dictionary = Rc::new(Dictionary::new());
+    let dictionary = Dictionary::new_rc();
     let object: Rc<dyn Dispatch> = dictionary.clone();
     let members = [
         ("state", Variant::String(state.state)),
@@ -475,7 +470,7 @@ struct MersenneTwister {
     /// The draws left before the next twist.
     left: i32,
     /// The word the next answer reads.
-    next: usize,
+    next: i64,
 }
 
 impl MersenneTwister {
@@ -546,12 +541,8 @@ impl MersenneTwister {
     }
 
     /// The generator a serialised state reconstructs.
-    fn restored(state: [u32; N], left: i32, next: i64) -> Result<Self, RandomError> {
-        let next = usize::try_from(next).map_err(|_| RandomError::NotReconstructive)?;
-        if next >= N {
-            return Err(RandomError::NotReconstructive);
-        }
-        Ok(Self { state, left, next })
+    fn restored(state: [u32; N], left: i32, next: i64) -> Self {
+        Self { state, left, next }
     }
 
     /// The next 32-bit answer.
@@ -560,10 +551,11 @@ impl MersenneTwister {
         if self.left == 0 {
             self.twist();
         }
-        if self.next >= N {
+        let next = usize::try_from(self.next).map_err(|_| RandomError::StateRange)?;
+        if next >= N {
             return Err(RandomError::StateRange);
         }
-        let word = self.state[self.next];
+        let word = self.state[next];
         self.next += 1;
         Ok(temper(word))
     }
@@ -726,6 +718,11 @@ pub(crate) fn class() -> Rc<NativeClass> {
             Ok(object_value(instance))
         })),
     );
+    class.set_default_constructor(|class, _arguments| {
+        let generator = RandomGenerator::new(&[], fresh_seed()).map_err(object_error)?;
+        let instance: Rc<dyn Dispatch> = NativeInstance::new(class, CLASS_NAME, generator);
+        Ok(object_value(instance))
+    });
     class.set_base_constructor(|class, receiver| {
         let generator = RandomGenerator::new(&[], fresh_seed()).map_err(object_error)?;
         let instance = NativeInstance::new(class, CLASS_NAME, generator);
@@ -747,8 +744,6 @@ pub(crate) fn class() -> Rc<NativeClass> {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-
     use super::{RandomError, RandomGenerator, RandomGeneratorMember, Seed, Xorshift, parse_state};
     use crate::vm::runtime::dictionary::Dictionary;
     use crate::vm::runtime::object::{Dispatch, MemberFlags};
@@ -854,7 +849,7 @@ mod tests {
     fn an_object_seed_must_carry_the_three_members() {
         let generator = RandomGenerator::seeded(1);
         let state = generator.serialize();
-        let dictionary = Rc::new(Dictionary::new());
+        let dictionary = Dictionary::new_rc();
         let value = |name: &str, value: Variant| {
             dictionary
                 .prop_set(&TjsString::from(name), MemberFlags::ENSURE, &value, None)

@@ -125,14 +125,14 @@ value_max_one	Real	3
 value_max_mixed	Real	2.5
 value_max_negative	Real	-2
 value_max_text	Real	10
-value_max_positive_zero	Real	-0.0
+value_max_positive_zero	Real	+0.0
 value_max_negative_zero	Real	-0.0
 value_max_nan	Real	NaN
 value_max_object	!raise	!raise
 value_min_none	Real	+Infinity
 value_min_one	Real	3
 value_min_mixed	Real	1
-value_min_positive_zero	Real	+0.0
+value_min_positive_zero	Real	-0.0
 value_min_negative_zero	Real	-0.0
 value_min_nan	Real	NaN
 value_min_text	Real	9

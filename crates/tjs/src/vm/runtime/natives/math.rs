@@ -23,8 +23,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::random::Xorshift;
-use super::registry::class_value;
-use super::seam::{self, MemberFn, NativeClass};
+use super::registry::{class_value, object_value};
+use super::seam::{self, MemberFn, NativeClass, NativeInstance, class_named_constructor};
 use crate::vm::runtime::object::{Dispatch, ObjectError};
 
 /// The name the class is registered under.
@@ -363,9 +363,11 @@ fn maximum(arguments: &[Variant]) -> Result<Variant, MathError> {
         if value.is_nan() {
             return Ok(Variant::Real(f64::NAN));
         }
-        // a strict comparison, so a tie keeps the argument that came first -
-        // which is what decides the sign of a zero
-        if greatest < value {
+        if value == 0.0 && value.is_sign_positive() {
+            if greatest.is_sign_negative() {
+                greatest = value;
+            }
+        } else if greatest < value {
             greatest = value;
         }
     }
@@ -382,8 +384,11 @@ fn minimum(arguments: &[Variant]) -> Result<Variant, MathError> {
         if value.is_nan() {
             return Ok(Variant::Real(f64::NAN));
         }
-        // a strict comparison, so a tie keeps the argument that came first
-        if value < smallest {
+        if value == 0.0 && value.is_sign_negative() {
+            if !smallest.is_sign_negative() {
+                smallest = value;
+            }
+        } else if value < smallest {
             smallest = value;
         }
     }
@@ -404,7 +409,10 @@ pub(crate) fn class(generator: Rc<dyn Dispatch>, seed: u32) -> Rc<NativeClass> {
         .iter()
         .map(|&member| {
             let function = match member.value() {
-                Some(value) => seam::value(move |_| value.clone()),
+                Some(value) => seam::class_property(
+                    move || Ok(value.clone()),
+                    None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+                ),
                 None => seam::static_member(move |_class, arguments, _objthis| {
                     member.call(arguments).map_err(object_error)
                 }),
@@ -433,6 +441,10 @@ pub(crate) fn class(generator: Rc<dyn Dispatch>, seed: u32) -> Rc<NativeClass> {
             generator,
         }),
         table,
-        None,
+        Some(Rc::new(|class, _arguments| {
+            let instance: Rc<dyn Dispatch> = NativeInstance::new(class, CLASS_NAME, ());
+            class_named_constructor(class, &instance, |_arguments| Ok(()))?;
+            Ok(object_value(instance))
+        })),
     )
 }
