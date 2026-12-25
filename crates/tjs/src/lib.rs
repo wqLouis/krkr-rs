@@ -542,7 +542,7 @@ impl Tjs2ValueId {
 const RUST_VALUE_TAG: usize = 1 << (usize::BITS - 1);
 
 /// The bit that marks an opaque native object handle in a callback value.
-const LEGACY_OBJECT_TAG: usize = 1 << (usize::BITS - 2);
+const CALLBACK_OBJECT_TAG: usize = 1 << (usize::BITS - 2);
 
 /// The Rust table's name for `id`, when `id` names one of its values.
 ///
@@ -567,23 +567,23 @@ fn id_from_handle(handle: RetainedHandle) -> Result<Tjs2ValueId, String> {
 }
 
 /// The opaque object handle a native callback value carries for `id`.
-fn legacy_object_token(id: u64) -> Option<usize> {
+fn callback_object_token(id: u64) -> Option<usize> {
     let id = usize::try_from(id).ok()?;
-    if id == 0 || id >= LEGACY_OBJECT_TAG {
+    if id == 0 || id >= CALLBACK_OBJECT_TAG {
         return None;
     }
-    Some(LEGACY_OBJECT_TAG | id)
+    Some(CALLBACK_OBJECT_TAG | id)
 }
 
 /// The runtime object id a native callback object handle names.
-fn legacy_object_id(token: usize) -> Option<u64> {
-    if (token & LEGACY_OBJECT_TAG) == 0 || (token & RUST_VALUE_TAG) != 0 {
+fn callback_object_id(token: usize) -> Option<u64> {
+    if (token & CALLBACK_OBJECT_TAG) == 0 || (token & RUST_VALUE_TAG) != 0 {
         return None;
     }
-    if (token & !(LEGACY_OBJECT_TAG | (LEGACY_OBJECT_TAG - 1))) != 0 {
+    if (token & !(CALLBACK_OBJECT_TAG | (CALLBACK_OBJECT_TAG - 1))) != 0 {
         return None;
     }
-    u64::try_from(token & (LEGACY_OBJECT_TAG - 1)).ok()
+    u64::try_from(token & (CALLBACK_OBJECT_TAG - 1)).ok()
 }
 
 /// Non-script inputs to [`Tjs2Engine::compile_script`].
@@ -656,7 +656,7 @@ struct EngineLife {
     /// The values the Rust executor holds, and the names callers use for them.
     core: EngineCore,
     /// The objects named by the handles of native callbacks in flight.
-    legacy_objects:
+    callback_objects:
         std::cell::RefCell<Vec<std::collections::HashMap<u64, std::rc::Rc<dyn RuntimeDispatch>>>>,
     /// Whether the engine is releasing its owned state.
     tearing_down: std::cell::Cell<bool>,
@@ -1621,7 +1621,7 @@ impl Tjs2Engine {
             rust_global,
             core: EngineCore::with_registry(std::rc::Rc::clone(&registry)),
             registry,
-            legacy_objects: std::cell::RefCell::new(Vec::new()),
+            callback_objects: std::cell::RefCell::new(Vec::new()),
             tearing_down: std::cell::Cell::new(false),
             identities: crate::vm::runtime::identity::Identities::default(),
         });
@@ -2415,8 +2415,8 @@ impl Tjs2Engine {
                 builder.name
             ));
         }
-        let class_name = legacy_static_name(builder.name, "class name")?;
-        let class = build_legacy_static_class(self.inner, class_name, builder)?;
+        let class_name = leak_static_name(builder.name, "class name")?;
+        let class = build_callback_static_class(self.inner, class_name, builder)?;
         self.register_rust_class(class)
     }
 
@@ -2436,8 +2436,8 @@ impl Tjs2Engine {
                 builder.name
             ));
         }
-        let class_name = legacy_static_name(builder.name, "class name")?;
-        let class = build_legacy_instance_class(self.inner, class_name, builder)?;
+        let class_name = leak_static_name(builder.name, "class name")?;
+        let class = build_callback_instance_class(self.inner, class_name, builder)?;
         self.register_rust_class(class)
     }
 
@@ -2456,26 +2456,26 @@ impl Tjs2Engine {
         let engine_raw = self.inner;
         let mut functions = Vec::new();
         for method in &members.methods {
-            let name = legacy_static_name(method.name, "method name")?;
+            let name = leak_static_name(method.name, "method name")?;
             let callback = method.f;
             functions.push((
                 name,
                 seam::static_member(move |_class, arguments, _objthis| {
-                    invoke_legacy_static_method(engine_raw, callback, arguments)
+                    invoke_callback_static_method(engine_raw, callback, arguments)
                 }),
             ));
         }
         for property in &members.properties {
-            let name = legacy_static_name(property.name, "property name")?;
+            let name = leak_static_name(property.name, "property name")?;
             let get = property.get;
             let set = property.set;
             let getter = move || match get {
-                Some(callback) => invoke_legacy_static_property_get(engine_raw, callback),
+                Some(callback) => invoke_callback_static_property_get(engine_raw, callback),
                 None => Ok(Variant::Void),
             };
             let setter = set.map(move |callback| {
                 move |value: &Variant| {
-                    invoke_legacy_static_property_set(engine_raw, callback, value)
+                    invoke_callback_static_property_set(engine_raw, callback, value)
                 }
             });
             functions.push((name, seam::class_property(getter, setter)));
@@ -2505,28 +2505,28 @@ impl Tjs2Engine {
         let engine_raw = self.inner;
         let mut functions = Vec::new();
         for method in &members.methods {
-            let name = legacy_static_name(method.name, "method name")?;
+            let name = leak_static_name(method.name, "method name")?;
             let callback = method.f;
             functions.push((
                 name,
                 seam::hidden_member(move |_class, arguments, objthis| {
-                    invoke_legacy_objthis_method(engine_raw, callback, arguments, objthis)
+                    invoke_callback_objthis_method(engine_raw, callback, arguments, objthis)
                 }),
             ));
         }
         for property in &members.properties {
-            let name = legacy_static_name(property.name, "property name")?;
+            let name = leak_static_name(property.name, "property name")?;
             let get = property.get;
             let set = property.set;
             let getter = move |receiver: Option<&dyn RuntimeDispatch>| match get {
                 Some(callback) => {
-                    invoke_legacy_objthis_property_get(engine_raw, callback, receiver)
+                    invoke_callback_objthis_property_get(engine_raw, callback, receiver)
                 }
                 None => Ok(Variant::Void),
             };
             let setter = set.map(move |callback| {
                 move |value: &Variant, receiver: Option<&dyn RuntimeDispatch>| {
-                    invoke_legacy_objthis_property_set(engine_raw, callback, value, receiver)
+                    invoke_callback_objthis_property_set(engine_raw, callback, value, receiver)
                 }
             });
             functions.push((
@@ -2647,17 +2647,17 @@ impl Tjs2Engine {
         if raw.is_null() {
             return self.retain_null();
         }
-        if let Some(object_id) = legacy_object_id(raw as usize) {
+        if let Some(object_id) = callback_object_id(raw as usize) {
             let object = self
-                .legacy_object(object_id)
+                .callback_object(object_id)
                 .ok_or_else(|| "retain_object_arg: unknown native object handle".to_string())?;
             let receiver_ptr = v.object_objthis();
             let receiver = if !receiver_ptr.is_null() && !ptr::eq(receiver_ptr, raw) {
-                legacy_object_id(receiver_ptr as usize).and_then(|id| self.legacy_object(id))
+                callback_object_id(receiver_ptr as usize).and_then(|id| self.callback_object(id))
             } else {
                 None
             };
-            return self.retain_legacy_object(object, receiver);
+            return self.retain_callback_object(object, receiver);
         }
         self.retain_object_detached(Tjs2ValueId::from_raw(raw))
     }
@@ -2678,11 +2678,11 @@ impl Tjs2Engine {
         if obj.is_null() {
             return Err("cannot retain a null object".into());
         }
-        if let Some(object_id) = legacy_object_id(obj.as_ptr() as usize) {
-            let object = self.legacy_object(object_id).ok_or_else(|| {
+        if let Some(object_id) = callback_object_id(obj.as_ptr() as usize) {
+            let object = self.callback_object(object_id).ok_or_else(|| {
                 "retain_object_detached: unknown native object handle".to_string()
             })?;
-            return self.retain_legacy_object(object, None);
+            return self.retain_callback_object(object, None);
         }
         let handle = handle_from_id(obj)
             .ok_or_else(|| "retain_object_detached: unknown retained id".to_string())?;
@@ -3601,7 +3601,7 @@ impl Tjs2Engine {
         };
         let Some(payload) = instance
             .payload()
-            .downcast_ref::<std::cell::RefCell<LegacyInstancePayload>>()
+            .downcast_ref::<std::cell::RefCell<CallbackInstancePayload>>()
         else {
             return Ok(None);
         };
@@ -3726,14 +3726,14 @@ fn take_error_string(e: *mut c_char) -> String {
     msg
 }
 
-/// One legacy native instance's payload and the callback that frees it.
-struct LegacyInstancePayload {
+/// A native instance's payload and the callback that frees it.
+struct CallbackInstancePayload {
     engine: *mut Engine,
     instance: *mut c_void,
     destroy: NativeDestroyInstanceFn,
 }
 
-impl Drop for LegacyInstancePayload {
+impl Drop for CallbackInstancePayload {
     fn drop(&mut self) {
         if !self.instance.is_null() {
             let raw = self.instance;
@@ -3745,44 +3745,44 @@ impl Drop for LegacyInstancePayload {
 
 /// The objects a native callback can resolve its opaque handles against while
 /// it runs.
-struct LegacyObjectScope<'a> {
+struct CallbackObjectScope<'a> {
     engine: &'a Tjs2Engine,
 }
 
-impl Drop for LegacyObjectScope<'_> {
+impl Drop for CallbackObjectScope<'_> {
     fn drop(&mut self) {
-        self.engine.life.legacy_objects.borrow_mut().pop();
+        self.engine.life.callback_objects.borrow_mut().pop();
     }
 }
 
 impl Tjs2Engine {
     /// Opens a scope for the opaque object handles one native callback sees.
-    fn push_legacy_scope(&self) -> LegacyObjectScope<'_> {
+    fn push_callback_scope(&self) -> CallbackObjectScope<'_> {
         self.life
-            .legacy_objects
+            .callback_objects
             .borrow_mut()
             .push(std::collections::HashMap::new());
-        LegacyObjectScope { engine: self }
+        CallbackObjectScope { engine: self }
     }
 
     /// Files an object under its runtime identity for the active callback.
-    fn note_legacy_object(&self, id: u64, object: std::rc::Rc<dyn RuntimeDispatch>) {
-        if let Some(scope) = self.life.legacy_objects.borrow_mut().last_mut() {
+    fn note_callback_object(&self, id: u64, object: std::rc::Rc<dyn RuntimeDispatch>) {
+        if let Some(scope) = self.life.callback_objects.borrow_mut().last_mut() {
             scope.insert(id, object);
         }
     }
 
     /// The object a callback handle's runtime identity names.
-    fn legacy_object(&self, id: u64) -> Option<std::rc::Rc<dyn RuntimeDispatch>> {
-        let scopes = self.life.legacy_objects.borrow();
+    fn callback_object(&self, id: u64) -> Option<std::rc::Rc<dyn RuntimeDispatch>> {
+        let scopes = self.life.callback_objects.borrow();
         scopes
             .iter()
             .rev()
             .find_map(|scope| scope.get(&id).cloned())
     }
 
-    /// Retains a legacy callback object, preserving its closure receiver.
-    fn retain_legacy_object(
+    /// Retains a callback object, preserving its closure receiver.
+    fn retain_callback_object(
         &self,
         object: std::rc::Rc<dyn RuntimeDispatch>,
         receiver: Option<std::rc::Rc<dyn RuntimeDispatch>>,
@@ -3803,13 +3803,13 @@ impl Tjs2Engine {
 }
 
 /// Buffers that keep a native callback's argument values alive for the call.
-struct LegacyValueBuffers {
+struct CallbackValueBuffers {
     strings: Vec<CString>,
     octets: Vec<Vec<u8>>,
     keep: Vec<DetachedValue>,
 }
 
-impl LegacyValueBuffers {
+impl CallbackValueBuffers {
     fn new() -> Self {
         Self {
             strings: Vec::new(),
@@ -3819,8 +3819,8 @@ impl LegacyValueBuffers {
     }
 }
 
-/// A fixed-size string form of a class or member name for the native seam.
-fn legacy_static_name(name: &str, what: &str) -> Result<&'static str, String> {
+/// Leaks a NUL-free class or member name as a `&'static str` key for the native seam.
+fn leak_static_name(name: &str, what: &str) -> Result<&'static str, String> {
     if name.as_bytes().contains(&0) {
         return Err(format!("{what} contains a NUL byte: {name:?}"));
     }
@@ -3830,15 +3830,15 @@ fn legacy_static_name(name: &str, what: &str) -> Result<&'static str, String> {
 
 /// The opaque handle for a resolved object, retaining it when it has no
 /// runtime id of its own.
-fn legacy_token_for_object(
+fn callback_token_for_object(
     engine: &Tjs2Engine,
     object: &std::rc::Rc<dyn RuntimeDispatch>,
     keep: &mut Vec<DetachedValue>,
 ) -> Result<usize, ObjectError> {
     if let Some(id) = object.object_id()
-        && let Some(token) = legacy_object_token(id)
+        && let Some(token) = callback_object_token(id)
     {
-        engine.note_legacy_object(id, std::rc::Rc::clone(object));
+        engine.note_callback_object(id, std::rc::Rc::clone(object));
         return Ok(token);
     }
     let answer = engine
@@ -3857,7 +3857,7 @@ fn legacy_token_for_object(
 }
 
 /// The opaque handle for a callback's receiver.
-fn legacy_token_for_receiver(
+fn callback_token_for_receiver(
     engine: &Tjs2Engine,
     receiver: Option<&dyn RuntimeDispatch>,
     keep: &mut Vec<DetachedValue>,
@@ -3867,10 +3867,10 @@ fn legacy_token_for_receiver(
     };
     let owned = object.owned_handle();
     if let Some(id) = object.object_id()
-        && let Some(token) = legacy_object_token(id)
+        && let Some(token) = callback_object_token(id)
     {
         if let Some(owned) = owned {
-            engine.note_legacy_object(id, owned);
+            engine.note_callback_object(id, owned);
         }
         return Ok(token);
     }
@@ -3879,14 +3879,14 @@ fn legacy_token_for_receiver(
             "the receiver has no object identity",
         )));
     };
-    legacy_token_for_object(engine, &owned, keep)
+    callback_token_for_object(engine, &owned, keep)
 }
 
 /// Converts one variant into the callback value form.
-fn legacy_value_from_variant(
+fn callback_value_from_variant(
     engine: &Tjs2Engine,
     value: &Variant,
-    buffers: &mut LegacyValueBuffers,
+    buffers: &mut CallbackValueBuffers,
 ) -> Result<Value, ObjectError> {
     let mut out = Value {
         ty: VAL_VOID,
@@ -3931,13 +3931,13 @@ fn legacy_value_from_variant(
                 out.ty = VAL_NULL;
                 return Ok(out);
             };
-            let token = legacy_token_for_object(engine, object, &mut buffers.keep)?;
+            let token = callback_token_for_object(engine, object, &mut buffers.keep)?;
             out.ty = VAL_OBJECT;
             out.retained = token;
             if let Some(receiver) = closure.objthis()
                 && !std::rc::Rc::ptr_eq(receiver, object)
             {
-                let receiver = legacy_token_for_object(engine, receiver, &mut buffers.keep)?;
+                let receiver = callback_token_for_object(engine, receiver, &mut buffers.keep)?;
                 out.array = receiver as *const *const c_char;
             }
         }
@@ -3946,20 +3946,20 @@ fn legacy_value_from_variant(
 }
 
 /// Converts a call's arguments into callback value form.
-fn legacy_argument_values(
+fn callback_argument_values(
     engine: &Tjs2Engine,
     arguments: &[Variant],
-    buffers: &mut LegacyValueBuffers,
+    buffers: &mut CallbackValueBuffers,
 ) -> Result<Vec<Value>, ObjectError> {
     let mut values = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        values.push(legacy_value_from_variant(engine, argument, buffers)?);
+        values.push(callback_value_from_variant(engine, argument, buffers)?);
     }
     Ok(values)
 }
 
 /// The error text a callback reported in its out-error slot.
-fn legacy_callback_error(error: *mut c_char, fallback: &str) -> ObjectError {
+fn callback_error(error: *mut c_char, fallback: &str) -> ObjectError {
     let message = if error.is_null() {
         fallback.to_string()
     } else {
@@ -3969,7 +3969,7 @@ fn legacy_callback_error(error: *mut c_char, fallback: &str) -> ObjectError {
 }
 
 /// Converts a callback's answer into a variant.
-fn legacy_answer_to_variant(engine: &Tjs2Engine, out: &Value) -> Result<Variant, ObjectError> {
+fn callback_answer_to_variant(engine: &Tjs2Engine, out: &Value) -> Result<Variant, ObjectError> {
     match out.ty {
         VAL_VOID => Ok(Variant::Void),
         VAL_INTEGER => Ok(Variant::Integer(out.integer)),
@@ -4013,15 +4013,15 @@ fn legacy_answer_to_variant(engine: &Tjs2Engine, out: &Value) -> Result<Variant,
                     "the callback returned an empty retained id",
                 )));
             }
-            if let Some(object_id) = legacy_object_id(out.retained) {
-                let object = engine.legacy_object(object_id).ok_or_else(|| {
+            if let Some(object_id) = callback_object_id(out.retained) {
+                let object = engine.callback_object(object_id).ok_or_else(|| {
                     ObjectError::Engine(TjsString::from(
                         "the callback returned an unknown object handle",
                     ))
                 })?;
                 let receiver_token = out.array as usize;
                 let receiver =
-                    legacy_object_id(receiver_token).and_then(|id| engine.legacy_object(id));
+                    callback_object_id(receiver_token).and_then(|id| engine.callback_object(id));
                 let closure = match receiver {
                     Some(receiver) if !std::rc::Rc::ptr_eq(&receiver, &object) => {
                         Closure::with(Some(object), Some(receiver))
@@ -4083,22 +4083,22 @@ fn legacy_answer_to_variant(engine: &Tjs2Engine, out: &Value) -> Result<Variant,
 }
 
 /// Converts an engine handle into a callback-visible engine pointer.
-fn legacy_engine(engine_raw: *mut Engine) -> Result<Tjs2Engine, ObjectError> {
+fn callback_engine(engine_raw: *mut Engine) -> Result<Tjs2Engine, ObjectError> {
     engine_from_raw(engine_raw).ok_or_else(|| {
         ObjectError::Engine(TjsString::from("the native callback's engine is not live"))
     })
 }
 
-/// Calls one legacy static method callback.
-fn invoke_legacy_static_method(
+/// Calls one static method callback.
+fn invoke_callback_static_method(
     engine_raw: *mut Engine,
     callback: NativeMethodFn,
     arguments: &[Variant],
 ) -> Result<Variant, ObjectError> {
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let values = legacy_argument_values(&engine, arguments, &mut buffers)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let values = callback_argument_values(&engine, arguments, &mut buffers)?;
     let argc = c_int::try_from(values.len()).map_err(|_| {
         ObjectError::Engine(TjsString::from("too many arguments for a native callback"))
     })?;
@@ -4124,16 +4124,13 @@ fn invoke_legacy_static_method(
         &mut error,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
-            error,
-            "native method reported an error",
-        ));
+        return Err(callback_error(error, "native method reported an error"));
     }
-    legacy_answer_to_variant(&engine, &out)
+    callback_answer_to_variant(&engine, &out)
 }
 
-/// Calls one legacy instance method callback.
-fn invoke_legacy_instance_method(
+/// Calls one instance method callback.
+fn invoke_callback_instance_method(
     engine_raw: *mut Engine,
     callback: NativeInstanceMethodFn,
     instance: *mut c_void,
@@ -4145,11 +4142,11 @@ fn invoke_legacy_instance_method(
             "native instance method called on an invalidated object",
         )));
     }
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let values = legacy_argument_values(&engine, arguments, &mut buffers)?;
-    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let values = callback_argument_values(&engine, arguments, &mut buffers)?;
+    let objthis_token = callback_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
     let argc = c_int::try_from(values.len()).map_err(|_| {
         ObjectError::Engine(TjsString::from("too many arguments for a native callback"))
     })?;
@@ -4177,26 +4174,26 @@ fn invoke_legacy_instance_method(
         objthis_token as *mut c_void,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native instance method reported an error",
         ));
     }
-    legacy_answer_to_variant(&engine, &out)
+    callback_answer_to_variant(&engine, &out)
 }
 
-/// Calls one legacy objthis-only method callback.
-fn invoke_legacy_objthis_method(
+/// Calls one objthis-only method callback.
+fn invoke_callback_objthis_method(
     engine_raw: *mut Engine,
     callback: NativeObjThisMethodFn,
     arguments: &[Variant],
     objthis: Option<&dyn RuntimeDispatch>,
 ) -> Result<Variant, ObjectError> {
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let values = legacy_argument_values(&engine, arguments, &mut buffers)?;
-    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let values = callback_argument_values(&engine, arguments, &mut buffers)?;
+    let objthis_token = callback_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
     let argc = c_int::try_from(values.len()).map_err(|_| {
         ObjectError::Engine(TjsString::from("too many arguments for a native callback"))
     })?;
@@ -4223,21 +4220,21 @@ fn invoke_legacy_objthis_method(
         &mut error,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native instance member reported an error",
         ));
     }
-    legacy_answer_to_variant(&engine, &out)
+    callback_answer_to_variant(&engine, &out)
 }
 
-/// Calls one legacy static property getter callback.
-fn invoke_legacy_static_property_get(
+/// Calls one static property getter callback.
+fn invoke_callback_static_property_get(
     engine_raw: *mut Engine,
     callback: NativePropertyGetFn,
 ) -> Result<Variant, ObjectError> {
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
     let mut out = Value {
         ty: VAL_VOID,
         integer: 0,
@@ -4250,28 +4247,28 @@ fn invoke_legacy_static_property_get(
     let mut error: *mut c_char = ptr::null_mut();
     let rc = callback(engine_raw as *mut c_void, &mut out, &mut error);
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native property get reported an error",
         ));
     }
-    legacy_answer_to_variant(&engine, &out)
+    callback_answer_to_variant(&engine, &out)
 }
 
-/// Calls one legacy static property setter callback.
-fn invoke_legacy_static_property_set(
+/// Calls one static property setter callback.
+fn invoke_callback_static_property_set(
     engine_raw: *mut Engine,
     callback: NativePropertySetFn,
     value: &Variant,
 ) -> Result<Variant, ObjectError> {
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let value = legacy_value_from_variant(&engine, value, &mut buffers)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let value = callback_value_from_variant(&engine, value, &mut buffers)?;
     let mut error: *mut c_char = ptr::null_mut();
     let rc = callback(engine_raw as *mut c_void, &value, &mut error);
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native property set reported an error",
         ));
@@ -4279,8 +4276,8 @@ fn invoke_legacy_static_property_set(
     Ok(Variant::Void)
 }
 
-/// Calls one legacy instance property getter callback.
-fn invoke_legacy_instance_property_get(
+/// Calls one instance property getter callback.
+fn invoke_callback_instance_property_get(
     engine_raw: *mut Engine,
     callback: NativeInstancePropertyGetFn,
     instance: *mut c_void,
@@ -4291,10 +4288,10 @@ fn invoke_legacy_instance_property_get(
             "native instance property read on an invalidated object",
         )));
     }
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let objthis_token = callback_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
     let mut out = Value {
         ty: VAL_VOID,
         integer: 0,
@@ -4313,16 +4310,16 @@ fn invoke_legacy_instance_property_get(
         objthis_token as *mut c_void,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native instance property get reported an error",
         ));
     }
-    legacy_answer_to_variant(&engine, &out)
+    callback_answer_to_variant(&engine, &out)
 }
 
-/// Calls one legacy instance property setter callback.
-fn invoke_legacy_instance_property_set(
+/// Calls one instance property setter callback.
+fn invoke_callback_instance_property_set(
     engine_raw: *mut Engine,
     callback: NativeInstancePropertySetFn,
     instance: *mut c_void,
@@ -4334,11 +4331,11 @@ fn invoke_legacy_instance_property_set(
             "native instance property write on an invalidated object",
         )));
     }
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let value = legacy_value_from_variant(&engine, value, &mut buffers)?;
-    let objthis_token = legacy_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let value = callback_value_from_variant(&engine, value, &mut buffers)?;
+    let objthis_token = callback_token_for_receiver(&engine, objthis, &mut buffers.keep)?;
     let mut error: *mut c_char = ptr::null_mut();
     let rc = callback(
         engine_raw as *mut c_void,
@@ -4348,7 +4345,7 @@ fn invoke_legacy_instance_property_set(
         objthis_token as *mut c_void,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native instance property set reported an error",
         ));
@@ -4356,16 +4353,16 @@ fn invoke_legacy_instance_property_set(
     Ok(Variant::Void)
 }
 
-/// Calls one legacy objthis-only property getter callback.
-fn invoke_legacy_objthis_property_get(
+/// Calls one objthis-only property getter callback.
+fn invoke_callback_objthis_property_get(
     engine_raw: *mut Engine,
     callback: NativeObjThisPropertyGetFn,
     receiver: Option<&dyn RuntimeDispatch>,
 ) -> Result<Variant, ObjectError> {
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let token = legacy_token_for_receiver(&engine, receiver, &mut buffers.keep)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let token = callback_token_for_receiver(&engine, receiver, &mut buffers.keep)?;
     let mut out = Value {
         ty: VAL_VOID,
         integer: 0,
@@ -4383,26 +4380,26 @@ fn invoke_legacy_objthis_property_get(
         &mut error,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native instance property get reported an error",
         ));
     }
-    legacy_answer_to_variant(&engine, &out)
+    callback_answer_to_variant(&engine, &out)
 }
 
-/// Calls one legacy objthis-only property setter callback.
-fn invoke_legacy_objthis_property_set(
+/// Calls one objthis-only property setter callback.
+fn invoke_callback_objthis_property_set(
     engine_raw: *mut Engine,
     callback: NativeObjThisPropertySetFn,
     value: &Variant,
     receiver: Option<&dyn RuntimeDispatch>,
 ) -> Result<Variant, ObjectError> {
-    let engine = legacy_engine(engine_raw)?;
-    let _scope = engine.push_legacy_scope();
-    let mut buffers = LegacyValueBuffers::new();
-    let value = legacy_value_from_variant(&engine, value, &mut buffers)?;
-    let token = legacy_token_for_receiver(&engine, receiver, &mut buffers.keep)?;
+    let engine = callback_engine(engine_raw)?;
+    let _scope = engine.push_callback_scope();
+    let mut buffers = CallbackValueBuffers::new();
+    let value = callback_value_from_variant(&engine, value, &mut buffers)?;
+    let token = callback_token_for_receiver(&engine, receiver, &mut buffers.keep)?;
     let mut error: *mut c_char = ptr::null_mut();
     let rc = callback(
         engine_raw as *mut c_void,
@@ -4411,7 +4408,7 @@ fn invoke_legacy_objthis_property_set(
         &mut error,
     );
     if rc != 0 {
-        return Err(legacy_callback_error(
+        return Err(callback_error(
             error,
             "native instance property set reported an error",
         ));
@@ -4420,12 +4417,12 @@ fn invoke_legacy_objthis_property_set(
 }
 
 /// Reads the payload pointer of one native instance.
-fn legacy_payload_ptr(
+fn callback_payload_ptr(
     instance: &std::rc::Rc<dyn NativeObject>,
 ) -> Result<*mut c_void, ObjectError> {
     let cell = instance
         .payload()
-        .downcast_ref::<std::cell::RefCell<LegacyInstancePayload>>()
+        .downcast_ref::<std::cell::RefCell<CallbackInstancePayload>>()
         .ok_or(ObjectError::InvalidObject)?;
     let raw = cell.borrow().instance;
     if raw.is_null() {
@@ -4437,33 +4434,33 @@ fn legacy_payload_ptr(
     }
 }
 
-/// Builds the native class of a static-only legacy builder.
-fn build_legacy_static_class(
+/// Builds the native class of a static-only native builder.
+fn build_callback_static_class(
     engine_raw: *mut Engine,
     class_name: &'static str,
     builder: &NativeClassBuilder,
 ) -> Result<std::rc::Rc<NativeClass>, String> {
     let mut table = Vec::new();
     for method in &builder.methods {
-        let name = legacy_static_name(method.name, "method name")?;
+        let name = leak_static_name(method.name, "method name")?;
         let callback = method.f;
         table.push((
             name,
             seam::static_member(move |_class, arguments, _objthis| {
-                invoke_legacy_static_method(engine_raw, callback, arguments)
+                invoke_callback_static_method(engine_raw, callback, arguments)
             }),
         ));
     }
     for property in &builder.properties {
-        let name = legacy_static_name(property.name, "property name")?;
+        let name = leak_static_name(property.name, "property name")?;
         let get = property.get;
         let set = property.set;
         let getter = move || match get {
-            Some(callback) => invoke_legacy_static_property_get(engine_raw, callback),
+            Some(callback) => invoke_callback_static_property_get(engine_raw, callback),
             None => Ok(Variant::Void),
         };
         let setter = set.map(move |callback| {
-            move |value: &Variant| invoke_legacy_static_property_set(engine_raw, callback, value)
+            move |value: &Variant| invoke_callback_static_property_set(engine_raw, callback, value)
         });
         table.push((name, seam::class_property(getter, setter)));
     }
@@ -4475,8 +4472,8 @@ fn build_legacy_static_class(
     ))
 }
 
-/// Builds the native class of an instance-based legacy builder.
-fn build_legacy_instance_class(
+/// Builds the native class of an instance-based native builder.
+fn build_callback_instance_class(
     engine_raw: *mut Engine,
     class_name: &'static str,
     builder: &NativeInstanceBuilder,
@@ -4489,15 +4486,15 @@ fn build_legacy_instance_class(
     let mut table = Vec::new();
     let mut has_finalize = false;
     for method in &builder.methods {
-        let name = legacy_static_name(method.name, "method name")?;
+        let name = leak_static_name(method.name, "method name")?;
         if method.name == "finalize" {
             has_finalize = true;
         }
         let callback = method.f;
         table.push((
             name,
-            seam::instance::<LegacyInstancePayload>(move |payload, arguments, objthis| {
-                invoke_legacy_instance_method(
+            seam::instance::<CallbackInstancePayload>(move |payload, arguments, objthis| {
+                invoke_callback_instance_method(
                     engine_raw,
                     callback,
                     payload.instance,
@@ -4511,21 +4508,24 @@ fn build_legacy_instance_class(
         table.push(("finalize", seam::finalizer()));
     }
     for property in &builder.properties {
-        let name = legacy_static_name(property.name, "property name")?;
+        let name = leak_static_name(property.name, "property name")?;
         let get = property.get;
         let set = property.set;
-        let getter = move |payload: &LegacyInstancePayload,
+        let getter = move |payload: &CallbackInstancePayload,
                            objthis: Option<&dyn RuntimeDispatch>| match get {
-            Some(callback) => {
-                invoke_legacy_instance_property_get(engine_raw, callback, payload.instance, objthis)
-            }
+            Some(callback) => invoke_callback_instance_property_get(
+                engine_raw,
+                callback,
+                payload.instance,
+                objthis,
+            ),
             None => Ok(Variant::Void),
         };
         let setter = set.map(move |callback| {
-            move |payload: &mut LegacyInstancePayload,
+            move |payload: &mut CallbackInstancePayload,
                   value: &Variant,
                   objthis: Option<&dyn RuntimeDispatch>| {
-                invoke_legacy_instance_property_set(
+                invoke_callback_instance_property_set(
                     engine_raw,
                     callback,
                     payload.instance,
@@ -4536,7 +4536,7 @@ fn build_legacy_instance_class(
         });
         table.push((
             name,
-            seam::property_with_receiver::<LegacyInstancePayload>(
+            seam::property_with_receiver::<CallbackInstancePayload>(
                 getter,
                 setter,
                 invalid_object_context,
@@ -4554,7 +4554,7 @@ fn build_legacy_instance_class(
                     "the native instance create callback returned null",
                 )));
             }
-            let payload = LegacyInstancePayload {
+            let payload = CallbackInstancePayload {
                 engine: engine_raw,
                 instance: instance_ptr,
                 destroy,
@@ -4562,7 +4562,7 @@ fn build_legacy_instance_class(
             let instance = NativeInstance::new(class, class_name, payload);
             if let Some(callback) = invalidate {
                 instance.set_invalidate_hook(
-                    move |payload: &std::cell::RefCell<LegacyInstancePayload>| {
+                    move |payload: &std::cell::RefCell<CallbackInstancePayload>| {
                         let (engine, instance) = {
                             let payload = payload.borrow();
                             (payload.engine, payload.instance)
@@ -4578,11 +4578,11 @@ fn build_legacy_instance_class(
                 let class_ref = std::rc::Rc::clone(class);
                 seam::set_class_named_method(class_name, &receiver, move |arguments, objthis| {
                     let instance = class_ref.instance_for_dispatch(objthis)?;
-                    let raw = legacy_payload_ptr(&instance)?;
-                    invoke_legacy_instance_method(engine_raw, callback, raw, arguments, objthis)?;
+                    let raw = callback_payload_ptr(&instance)?;
+                    invoke_callback_instance_method(engine_raw, callback, raw, arguments, objthis)?;
                     Ok(Variant::Void)
                 })?;
-                invoke_legacy_instance_method(
+                invoke_callback_instance_method(
                     engine_raw,
                     callback,
                     instance_ptr,
@@ -4604,7 +4604,7 @@ fn build_legacy_instance_class(
                     "the native instance create callback returned null",
                 )));
             }
-            let payload = LegacyInstancePayload {
+            let payload = CallbackInstancePayload {
                 engine: engine_raw,
                 instance: instance_ptr,
                 destroy,
@@ -4612,7 +4612,7 @@ fn build_legacy_instance_class(
             let instance = NativeInstance::new(class, class_name, payload);
             if let Some(callback) = invalidate {
                 instance.set_invalidate_hook(
-                    move |payload: &std::cell::RefCell<LegacyInstancePayload>| {
+                    move |payload: &std::cell::RefCell<CallbackInstancePayload>| {
                         let (engine, instance) = {
                             let payload = payload.borrow();
                             (payload.engine, payload.instance)
@@ -4629,8 +4629,8 @@ fn build_legacy_instance_class(
                 let class_ref = std::rc::Rc::clone(class);
                 seam::set_class_named_method(class_name, receiver, move |arguments, objthis| {
                     let instance = class_ref.instance_for_dispatch(objthis)?;
-                    let raw = legacy_payload_ptr(&instance)?;
-                    invoke_legacy_instance_method(engine_raw, callback, raw, arguments, objthis)?;
+                    let raw = callback_payload_ptr(&instance)?;
+                    invoke_callback_instance_method(engine_raw, callback, raw, arguments, objthis)?;
                     Ok(Variant::Void)
                 })?;
             }
