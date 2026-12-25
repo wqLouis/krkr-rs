@@ -63,6 +63,7 @@ _SEAM_SHAPES: dict[str, SeamKind] = {
     # Variants of the Rust enum.
     "Value": SeamKind("property", True),
     "Static": SeamKind("method", True),
+    "Receiver": SeamKind("method", False),
     "Instance": SeamKind("method", False),
     "Refused": SeamKind("method", False),
     "Both": SeamKind("method", True),
@@ -71,11 +72,13 @@ _SEAM_SHAPES: dict[str, SeamKind] = {
     "InstanceProperty": SeamKind("property", False),
     "ClassProperty": SeamKind("property", True),
     "InstancePropertyWithReceiver": SeamKind("property", False),
+    "ReceiverProperty": SeamKind("property", False),
     "ObjectProperty": SeamKind("property", False),
     "Finalizer": SeamKind("method", False),
     # Public constructors of those variants.
     "value": SeamKind("property", True),
     "static_member": SeamKind("method", True),
+    "receiver_member": SeamKind("method", False),
     "instance": SeamKind("method", False),
     "refused_instance": SeamKind("method", False),
     "both": SeamKind("method", True),
@@ -87,6 +90,7 @@ _SEAM_SHAPES: dict[str, SeamKind] = {
     # A nested class anchored on the class object: a class-side property.
     "nested_class_property": SeamKind("property", True),
     "property_with_receiver": SeamKind("property", False),
+    "receiver_property": SeamKind("property", False),
     "object_property": SeamKind("property", False),
     "finalizer": SeamKind("method", False),
     # The compat C-ABI adapters wrap one of the constructors above.
@@ -97,6 +101,7 @@ _SEAM_VARIANT_NAMES = frozenset(
     {
         "Value",
         "Static",
+        "Receiver",
         "Instance",
         "Refused",
         "Both",
@@ -105,6 +110,7 @@ _SEAM_VARIANT_NAMES = frozenset(
         "InstanceProperty",
         "ClassProperty",
         "InstancePropertyWithReceiver",
+        "ReceiverProperty",
         "ObjectProperty",
         "Finalizer",
     }
@@ -202,20 +208,55 @@ def _find_fn_body(
     return open_pos, min(_match_group(code, open_pos, "{", "}"), limit)
 
 
+def _setter_denies_write(
+    code: str, value: str, at: int, depth: int = 0
+) -> bool:
+    """Whether a setter expression only raises, so the write stays denied."""
+    value = value.strip()
+    if not value or depth > 4:
+        return False
+    if re.match(r"(?:move\s+)?\|", value) or value.startswith("{"):
+        return bool(re.search(r"\bErr\s*\(", value)) and not re.search(
+            r"\bOk\s*\(", value
+        )
+    wrapper = re.fullmatch(r"(?:Rc::new|Some)\s*\((.*)\)", value, re.S)
+    if wrapper:
+        return _setter_denies_write(code, wrapper.group(1), at, depth + 1)
+    if re.fullmatch(r"[A-Za-z_]\w*", value):
+        rhs = _seam_declaration_rhs(code, "let", value, at)
+        if rhs is not None:
+            return _setter_denies_write(
+                code, code[rhs[0] : rhs[1]], at, depth + 1
+            )
+        body = _find_fn_body(code, value)
+        if body is not None:
+            return _setter_denies_write(
+                code, code[body[0] : body[1]], at, depth + 1
+            )
+    return False
+
+
 def _struct_field_setter(code: str, start: int, end: int) -> "bool | None":
     """Whether a property struct literal has a setter."""
     m = re.search(r"\bset\s*:\s*", code[start:end])
     if not m:
         return None
     after = start + m.end()
-    if re.match(r"Some\b", code[after:end]):
-        return True
     if re.match(r"None\b", code[after:end]):
         return False
+    some = re.match(r"Some\s*\(", code[after:end])
+    if some:
+        open_pos = after + some.end() - 1
+        close = _match_group(code, open_pos, "(", ")")
+        if _setter_denies_write(code, code[open_pos + 1 : close - 1], start):
+            return False
+        return True
     return None
 
 
-def _call_setter(code: str, args: list[tuple[int, int]]) -> "bool | None":
+def _call_setter(
+    code: str, args: list[tuple[int, int]], at: int = 0
+) -> "bool | None":
     """Whether a property constructor's second argument installs a setter."""
     if len(args) < 2:
         return None
@@ -225,21 +266,7 @@ def _call_setter(code: str, args: list[tuple[int, int]]) -> "bool | None":
     if re.match(r"Some\b", value):
         # A setter that only raises denies the write the same way a property
         # with no setter does, so it does not publish a writable accessor.
-        if re.match(
-            r"Some\s*\(\s*(?:move\s+)?\|[^|]*\|\s*\{?\s*(?:return\s+)?Err\b",
-            value,
-        ):
-            return False
-        helper = re.fullmatch(r"Some\s*\(\s*([A-Za-z_]\w*)\s*\)", value)
-        if helper:
-            body = _find_fn_body(code, helper.group(1))
-            if body is not None:
-                source = code[body[0] : body[1]]
-                if re.search(r"\bErr\s*\(", source) and not re.search(
-                    r"\bOk\s*\(", source
-                ):
-                    return False
-        return True
+        return not _setter_denies_write(code, value, at)
     return None
 
 
@@ -252,8 +279,13 @@ def _seam_kind(name: str, code: str, start: int, end: int) -> SeamKind:
         return kind
     setter = (
         _struct_field_setter(code, start, end)
-        if name in ("InstanceProperty", "ClassProperty", "InstancePropertyWithReceiver")
-        else _call_setter(code, _split_arg_spans(code, start))
+        if name in (
+            "InstanceProperty",
+            "ClassProperty",
+            "InstancePropertyWithReceiver",
+            "ReceiverProperty",
+        )
+        else _call_setter(code, _split_arg_spans(code, start), start)
     )
     return SeamKind(kind.kind, kind.static, True, setter)
 
@@ -369,7 +401,7 @@ def _seam_macro_kinds(
                 return True
             if re.match(r"None\b", supplied):
                 return False
-        return _call_setter(code, call_args)
+        return _call_setter(code, call_args, call_at)
 
     kinds: set[SeamKind] = set()
     for m in _SEAM_CALL_RE.finditer(code, body_open, body_end):

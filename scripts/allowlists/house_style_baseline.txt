@@ -96,9 +96,6 @@
 {"path": "crates/compat/src/lib.rs", "rule": "reference-citation", "anchor": "//! krkr-rs **L3 KiriKiri compatibility surface**.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/lib.rs", "rule": "reference-citation", "anchor": "/// The DLL names of every ported plugin (the `Plugins.link` targets).", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/native_util.rs", "rule": "reference-citation", "anchor": "// SAFETY: the C++ side guarantees a NUL-terminated UTF-8 string", "reason": "legacy comment, cleanup tracked in TODO §15"}
-{"path": "crates/compat/src/native_util.rs", "rule": "reference-citation", "anchor": "// copy and the C++ trampoline frees it with tjs2_free_string.", "reason": "legacy comment, cleanup tracked in TODO §15"}
-{"path": "crates/compat/src/native_util.rs", "rule": "reference-citation", "anchor": "/// C++ side passes a null `argv` when a method is called with no arguments).", "reason": "legacy comment, cleanup tracked in TODO §15"}
-{"path": "crates/compat/src/native_util.rs", "rule": "reference-citation", "anchor": "/// The C++ trampoline frees the message with `tjs2_free_string`.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/native_util.rs", "rule": "reference-citation", "anchor": "/// The `tjs` engine keeps process-wide C++ globals and `compat` installs a", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/clipboard.rs", "rule": "reference-citation", "anchor": "// The reference `switch(format)` `default` returns false without", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/clipboard.rs", "rule": "reference-citation", "anchor": "// `(tjs_int)*param[0]` raises on objects (`tjsVariant.h:933-935`).", "reason": "legacy comment, cleanup tracked in TODO §15"}
@@ -323,7 +320,6 @@
 {"path": "crates/compat/src/natives/kag/state.rs", "rule": "reference-citation", "anchor": "/// returns void). This is `_GetNextTag` ported onto parsed events.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/kag/state.rs", "rule": "reference-citation", "anchor": "/// scenario text when the handler returns a string (`KAGParser.cpp:919-937`).", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/kag/state.rs", "rule": "reference-citation", "anchor": "/// share, `KAGParser.cpp:2471-2481`).", "reason": "legacy comment, cleanup tracked in TODO §15"}
-{"path": "crates/compat/src/natives/kag/state.rs", "rule": "reference-citation", "anchor": "/// stack (the reference then reports `null`, `KAGParser.cpp:2191-2196` +", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/kag/state.rs", "rule": "reference-citation", "anchor": "/// the reference does not copy `ProcessSpecialTags`/`Interrupted`.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/kag/state.rs", "rule": "reference-citation", "anchor": "/// top macro-args list (reference attribute processing). `None` means", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/mod.rs", "rule": "reference-citation", "anchor": "//! Core TVP native classes, implemented against the L2 API.", "reason": "legacy comment, cleanup tracked in TODO §15"}
@@ -1466,14 +1462,12 @@
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// it no longer references (the reference `TVPClearGraphicCache`,", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// message by that name exists (reference `SystemIntf.cpp:288-304`,", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// never varies (`SystemImpl.cpp:439-456`, `938-945`).", "reason": "legacy comment, cleanup tracked in TODO §15"}
-{"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// pointer stays valid after this returns until the C++ trampoline copies it.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// reference — use [`try_value_as_i64`] where that error must surface. The", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// reference's `AsReal()` does for an integer variant. Anything unparsable", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// reference's `TVPClearGraphicCache`. With no scene attached there is no", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// reference's wrapping integer value; an unparsable prefix is `0.0`.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// release and build (`reference/cpp/core/base/impl/MsgImpl.cpp:20-30`).", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// removed (as in the reference); a callback may register or remove handlers,", "reason": "legacy comment, cleanup tracked in TODO §15"}
-{"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// state so a returned `out.string` stays valid until the C++ trampoline", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// the reference dialog cannot render.", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// the reference's `LastCompactedTick = 0` initial state, so the first pass is", "reason": "legacy comment, cleanup tracked in TODO §15"}
 {"path": "crates/compat/src/natives/system.rs", "rule": "reference-citation", "anchor": "/// went down (the reference scancode `0x10` \"pressed since last query\"", "reason": "legacy comment, cleanup tracked in TODO §15"}
