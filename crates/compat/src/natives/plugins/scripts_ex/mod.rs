@@ -189,11 +189,7 @@ fn retained_argument(
 }
 
 /// An argument as the value this module's helpers walk.
-fn owned_from_variant(
-    engine: &Tjs2Engine,
-    services: &CompatServices,
-    value: &Variant,
-) -> Result<Owned, String> {
+fn owned_from_variant(engine: &Tjs2Engine, value: &Variant) -> Result<Owned, String> {
     Ok(match value {
         Variant::Void => Owned::Void,
         Variant::Integer(number) => Owned::Integer(*number),
@@ -202,7 +198,11 @@ fn owned_from_variant(
         Variant::Octet(bytes) => Owned::Octet(bytes.as_slice().to_vec()),
         Variant::Object(closure) => match closure.object() {
             None => Owned::Null,
-            Some(object) => Owned::Object(retain_object(engine, services, object)?),
+            Some(_) => Owned::Object(
+                engine
+                    .retain_closure(closure)
+                    .map_err(|error| format!("Scripts: {error}"))?,
+            ),
         },
     })
 }
@@ -1090,11 +1090,7 @@ fn scripts_clone(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, 
             .ok_or("Scripts.clone: requires 1 argument")?;
         // Scalars/strings/octets clone to themselves; objects go through the
         // deep-copy walk.
-        clone_owned(
-            engine,
-            services,
-            owned_from_variant(engine, services, value)?,
-        )
+        clone_owned(engine, services, owned_from_variant(engine, value)?)
     })
 }
 
@@ -1133,8 +1129,8 @@ fn scripts_equal_struct(
         if arguments.len() < 2 {
             return Err("Scripts.equalStruct requires 2 arguments".into());
         }
-        let a = owned_from_variant(engine, services, &arguments[0])?;
-        let b = owned_from_variant(engine, services, &arguments[1])?;
+        let a = owned_from_variant(engine, &arguments[0])?;
+        let b = owned_from_variant(engine, &arguments[1])?;
         equal_struct(engine, services, a, b, false).map(|value| Owned::Integer(i64::from(value)))
     })
 }
@@ -1150,8 +1146,8 @@ fn scripts_equal_struct_numeric_loose(
             if arguments.len() < 2 {
                 return Err("Scripts.equalStructNumericLoose requires 2 arguments".into());
             }
-            let a = owned_from_variant(engine, services, &arguments[0])?;
-            let b = owned_from_variant(engine, services, &arguments[1])?;
+            let a = owned_from_variant(engine, &arguments[0])?;
+            let b = owned_from_variant(engine, &arguments[1])?;
             equal_struct(engine, services, a, b, true).map(|value| Owned::Integer(i64::from(value)))
         },
     )
@@ -1170,7 +1166,7 @@ fn scripts_foreach(
         let function = retained_argument(engine, &arguments[1], "Scripts.foreach")?;
         let extra = arguments[2..]
             .iter()
-            .map(|value| owned_from_variant(engine, services, value))
+            .map(|value| owned_from_variant(engine, value))
             .collect::<Result<Vec<_>, _>>()?;
         let mut anchor = None;
         let objthis = match objthis {
@@ -1212,7 +1208,7 @@ fn scripts_prop_set(engine: *mut c_void, arguments: &[Variant]) -> Result<Varian
         // An integer key reads as its decimal form, so `PropSet` routes to the
         // array's numeric lookup.
         let key = variant_string(&arguments[1]);
-        let value = owned_from_variant(engine, services, &arguments[2])?;
+        let value = owned_from_variant(engine, &arguments[2])?;
         let flag = arguments
             .get(3)
             .map(flag_argument)

@@ -516,6 +516,42 @@ fn prop_get_set_work_for_scripts() {
     assert_eq!(env.int("array[1]"), 88);
 }
 
+/// `propSet` forwards `param[2]` as the member value
+/// (`reference/cpp/plugins/scriptsEx.cpp:877-887`), so the closure's receiver —
+/// present or absent — reaches the write unchanged.
+#[test]
+fn prop_set_keeps_the_stored_values_receiver() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.run(
+        "var box = %[]; \
+         var anonymous = function() {}; \
+         Scripts.propSet(box, 'fn', anonymous); \
+         var anonymousHasNoContext = Scripts.isNullContext(box.fn); \
+         class Holder { \
+           var tag; \
+           function Holder() { tag = 5; } \
+           function method() { return tag; } \
+         } \
+         var holder = new Holder(); \
+         var target = %[]; \
+         Scripts.propSet(target, 'method', holder.method); \
+         var receiverKept = (Scripts.getObjectContext(target.method) === holder); \
+         var answer = target.method();",
+    );
+    assert_eq!(
+        env.int("anonymousHasNoContext"),
+        1,
+        "a receiverless function keeps no receiver"
+    );
+    assert_eq!(
+        env.int("receiverKept"),
+        1,
+        "a bound method keeps its receiver"
+    );
+    assert_eq!(env.int("answer"), 5, "the stored method reads holder state");
+}
+
 /// The reference forwards the flag to `PropSet`/`PropGet`
 /// (`reference/cpp/plugins/scriptsEx.cpp:875-876,896-897`): without
 /// `TJS_MEMBERENSURE` a write to a missing member fails, while
