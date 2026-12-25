@@ -320,7 +320,7 @@ fn disc_class(kind: Kind) -> Rc<NativeClass> {
     if kind == Kind::Midi {
         table.push((
             "midiOut",
-            native_seam::instance(|_payload: &mut DiscSoundInst, arguments, _objthis| {
+            native_seam::hidden_member(|_class, arguments, _objthis| {
                 if arguments.is_empty() {
                     return Err(engine_error("MIDISoundBuffer.midiOut(data)"));
                 }

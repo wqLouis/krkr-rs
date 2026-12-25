@@ -352,11 +352,12 @@ fn make_payload(engine: *mut c_void, arguments: &[Variant]) -> Result<ImageData,
         [Variant::String(name)] => {
             let (_host, ctx) = super::bound(engine)
                 .map_err(|error| engine_error(format!("GdiPlus.Image: {error}")))?;
-            match load_image_data(&ctx, &name.to_string())
+            let text = name.to_string();
+            match load_image_data(&ctx, &text)
                 .map_err(|error| engine_error(format!("GdiPlus.Image: {error}")))?
             {
                 Some(data) => Ok(data),
-                None => Ok(ImageData::default()),
+                None => Err(engine_error(format!("cannot open:{text}"))),
             }
         }
         _ => Err(engine_error("GdiPlus.Image: invalid parameter")),

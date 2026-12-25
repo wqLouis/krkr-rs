@@ -536,14 +536,12 @@ fn ex_event_member() -> MemberFn {
 
 /// `Window.getNotificationNum(name)`.
 fn notification_num_member() -> MemberFn {
-    native_seam::instance(|_payload: &mut WindowInst, arguments, _objthis| {
-        get_notification_num(arguments)
-    })
+    native_seam::hidden_member(|_class, arguments, _objthis| get_notification_num(arguments))
 }
 
 /// `Window.getNotificationName(number)`.
 fn notification_name_member(engine: *mut c_void) -> MemberFn {
-    native_seam::instance(move |_payload: &mut WindowInst, arguments, _objthis| {
+    native_seam::hidden_member(move |_class, arguments, _objthis| {
         get_notification_name(engine, arguments)
     })
 }

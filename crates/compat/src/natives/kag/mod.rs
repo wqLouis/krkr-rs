@@ -45,6 +45,7 @@ use crate::native_util::{class_only, engine_error, payload_cell};
 pub(crate) use crate::natives::tjsnum;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
@@ -196,6 +197,21 @@ struct DictCache {
     snapshot: Vec<(String, String)>,
 }
 
+/// Per-parser state a property read can reach without borrowing the payload.
+///
+/// A condition evaluated during `getNextTag` reads `mp` while the walk holds
+/// the payload; the macro-argument stack and its dictionary cache therefore
+/// live behind their own shared handle.
+struct KagInstanceShared {
+    /// The macro-argument stack, shared with the parser state.
+    macro_args: Rc<RefCell<Vec<Vec<(String, String)>>>>,
+    /// The `macroParams`/`mp` dictionary and its content.
+    macro_args_cache: RefCell<DictCache>,
+}
+
+/// The shared state of each parser, keyed by the receiver object's identity.
+type SharedMap = Rc<RefCell<HashMap<u64, Rc<KagInstanceShared>>>>;
+
 /// The native instance payload: the parser state plus the cached `macros` /
 /// `macroParams` dictionary objects.
 ///
@@ -208,8 +224,9 @@ struct KagParserInst {
     tag_dict: Rc<RefCell<Option<DetachedValue>>>,
     /// The `macros` dictionary and its content.
     macros_cache: RefCell<DictCache>,
-    /// The `macroParams`/`mp` dictionary and its content.
-    macro_args_cache: RefCell<DictCache>,
+    /// The macro-argument stack and its dictionary cache, reachable from a
+    /// property read while the payload is borrowed.
+    shared: Rc<KagInstanceShared>,
     /// The object this parser belongs to (its scenario scope and the owner of
     /// its callbacks).
     owner: Option<DetachedValue>,
@@ -217,11 +234,16 @@ struct KagParserInst {
 
 impl KagParserInst {
     fn new() -> Self {
+        let state = KagParserState::default();
+        let shared = Rc::new(KagInstanceShared {
+            macro_args: state.macro_args_handle(),
+            macro_args_cache: RefCell::default(),
+        });
         Self {
-            state: KagParserState::default(),
+            state,
             tag_dict: Rc::new(RefCell::new(None)),
             macros_cache: RefCell::default(),
-            macro_args_cache: RefCell::default(),
+            shared,
             owner: None,
         }
     }
@@ -232,7 +254,7 @@ impl KagParserInst {
         self.state.clear();
         self.tag_dict = Rc::new(RefCell::new(None));
         *self.macros_cache.get_mut() = DictCache::default();
-        *self.macro_args_cache.get_mut() = DictCache::default();
+        *self.shared.macro_args_cache.borrow_mut() = DictCache::default();
     }
 }
 
@@ -851,7 +873,8 @@ fn build_store_dict(host: &Tjs2Engine, state: &KagParserState) -> Result<Detache
     drop(macros);
     // `macroArgs`: an array of dictionaries.
     let levels = host.new_array()?;
-    for (index, level) in state.macro_args_entries().iter().enumerate() {
+    let macro_args = state.macro_args_entries();
+    for (index, level) in macro_args.iter().enumerate() {
         let level_dict = retain_dict(host, level)?;
         host.set_member(
             levels.raw_id(),
@@ -1352,19 +1375,48 @@ fn macros(engine: *mut c_void, inst: &KagParserInst) -> Result<Variant, ObjectEr
 }
 
 /// `macroParams` / `mp` — the top macro-args dictionary, or `null` when the
-/// stack is empty.
-fn macro_params(engine: *mut c_void, inst: &KagParserInst) -> Result<Variant, ObjectError> {
-    let host = host_of(engine)?;
-    let Some(entries) = inst.state.macro_params_entries() else {
-        return Ok(Variant::Object(Closure::null()));
-    };
-    let mut guard = inst.macro_args_cache.borrow_mut();
-    let cache = &mut *guard;
-    publish_cached_dict(host, &mut cache.dict, &mut cache.snapshot, entries)
-        .map_err(engine_error)?;
-    match cache.dict.as_ref() {
-        Some(dict) => duplicate_variant(host, dict, "macroParams"),
-        None => Ok(Variant::Void),
+/// stack is empty. The getter sees only its receiver, so a condition evaluated
+/// while the walk holds the payload can still read the macro parameters.
+fn macro_params_property(
+    engine: *mut c_void,
+    shared_map: SharedMap,
+    member: &'static str,
+) -> MemberFn {
+    let get_map = Rc::clone(&shared_map);
+    let get: Rc<tjs::native_seam::ObjThisPropertyGetter> = Rc::new(move |receiver| {
+        let receiver =
+            receiver.ok_or_else(|| engine_error("KAGParser: the parser receiver is missing"))?;
+        let key = receiver
+            .object_id()
+            .ok_or_else(|| engine_error("KAGParser: the parser receiver has no identity"))?;
+        let shared = {
+            let map = get_map.borrow();
+            map.get(&key).cloned()
+        }
+        .ok_or_else(|| engine_error("KAGParser: the parser instance is not registered"))?;
+        let host = host_of(engine)?;
+        let entries = shared.macro_args.borrow().last().cloned();
+        let Some(entries) = entries else {
+            return Ok(Variant::Object(Closure::null()));
+        };
+        let mut guard = shared.macro_args_cache.borrow_mut();
+        let cache = &mut *guard;
+        publish_cached_dict(host, &mut cache.dict, &mut cache.snapshot, &entries)
+            .map_err(engine_error)?;
+        match cache.dict.as_ref() {
+            Some(dict) => duplicate_variant(host, dict, "macroParams"),
+            None => Ok(Variant::Void),
+        }
+    });
+    let set: Rc<tjs::native_seam::ObjThisPropertySetter> = Rc::new(move |_value, _receiver| {
+        Err(engine_error(format!(
+            "KAGParser.{member}: the member cannot be written"
+        )))
+    });
+    MemberFn::ReceiverProperty {
+        get,
+        set: Some(set),
+        write: class_only,
     }
 }
 
@@ -1440,9 +1492,41 @@ fn bool_property(get: fn(&KagParserInst) -> bool, set: fn(&mut KagParserInst, bo
     )
 }
 
+/// Register a parser instance's shared state under its receiver's identity.
+fn register_shared(
+    shared_map: &SharedMap,
+    receiver: &Rc<dyn Dispatch>,
+    instance: &Rc<NativeInstance<KagParserInst>>,
+) -> Result<(), ObjectError> {
+    let receiver_key = receiver.object_id().ok_or(ObjectError::NoIdentity)?;
+    let instance_key = instance.dispatch().object_id();
+    let shared = {
+        let cell = payload_cell::<KagParserInst>(instance.as_ref())?;
+        let payload = cell.borrow();
+        Rc::clone(&payload.shared)
+    };
+    {
+        let mut map = shared_map.borrow_mut();
+        map.insert(receiver_key, Rc::clone(&shared));
+        if let Some(instance_key) = instance_key {
+            map.insert(instance_key, shared);
+        }
+    }
+    let map = Rc::clone(shared_map);
+    instance.set_cleanup(Rc::new(move |_payload| {
+        let mut map = map.borrow_mut();
+        map.remove(&receiver_key);
+        if let Some(instance_key) = instance_key {
+            map.remove(&instance_key);
+        }
+    }));
+    Ok(())
+}
+
 /// The one class object and member table this class publishes.
 fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
     let handle: ClassHandle = Rc::new(RefCell::new(None));
+    let shared_map: SharedMap = Rc::new(RefCell::new(HashMap::new()));
     let mut table: Vec<(&'static str, MemberFn)> = Vec::new();
 
     table.push((
@@ -1654,29 +1738,16 @@ fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
     ));
     table.push((
         "macroParams",
-        native_seam::property::<KagParserInst>(
-            move |inst| macro_params(engine, inst),
-            Some(|_: &mut KagParserInst, _: &Variant| {
-                Err(engine_error(
-                    "KAGParser.macroParams: the member cannot be written",
-                ))
-            }),
-            class_only,
-        ),
+        macro_params_property(engine, Rc::clone(&shared_map), "macroParams"),
     ));
     table.push((
         "mp",
-        native_seam::property::<KagParserInst>(
-            move |inst| macro_params(engine, inst),
-            Some(|_: &mut KagParserInst, _: &Variant| {
-                Err(engine_error("KAGParser.mp: the member cannot be written"))
-            }),
-            class_only,
-        ),
+        macro_params_property(engine, Rc::clone(&shared_map), "mp"),
     ));
     table.push(("finalize", native_seam::finalizer()));
 
     let ctor_engine = engine;
+    let ctor_shared = Rc::clone(&shared_map);
     let class = NativeClass::new(
         "KAGParser",
         Rc::new(()),
@@ -1684,6 +1755,7 @@ fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
         Some(Rc::new(move |class, _arguments| {
             let instance = NativeInstance::new(class, "KAGParser", KagParserInst::new());
             let receiver: Rc<dyn Dispatch> = instance.clone();
+            register_shared(&ctor_shared, &receiver, &instance)?;
             class.install_named_constructor(&receiver, |_arguments, instance| {
                 reset_payload(instance.as_ref())
             })?;
@@ -1695,10 +1767,12 @@ fn kag_parser_class(engine: *mut c_void) -> Rc<NativeClass> {
         })),
     );
     *handle.borrow_mut() = Some(Rc::downgrade(&class));
+    let base_shared = Rc::clone(&shared_map);
     class.set_base_constructor(move |class, receiver| {
         let instance = NativeInstance::new(class, "KAGParser", KagParserInst::new());
         let native: Rc<dyn NativeObject> = instance.clone();
         class.index_for(receiver.as_ref(), &native);
+        register_shared(&base_shared, receiver, &instance)?;
         class.install_named_constructor(receiver, |_arguments, instance| {
             reset_payload(instance.as_ref())
         })?;

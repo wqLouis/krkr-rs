@@ -1298,7 +1298,7 @@ fn dimension(value: &Variant, member: &str) -> Result<u32, ObjectError> {
     let number = loose_integer(value);
     if number < 0 {
         return Err(engine_error(format!(
-            "Bitmap.{member}: the size is negative"
+            "Bitmap.{member}: the requested size is too large"
         )));
     }
     u32::try_from(number)

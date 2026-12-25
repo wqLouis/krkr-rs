@@ -747,9 +747,10 @@ fn install_constructor(
     receiver: &Rc<dyn Dispatch>,
     engine: *mut c_void,
 ) -> Result<(), ObjectError> {
-    let bound_receiver = Rc::clone(receiver);
+    let bound_receiver = Rc::downgrade(receiver);
     class.install_named_constructor(receiver, move |_arguments, instance| {
-        construct_window(engine, instance, &bound_receiver)?;
+        let receiver = bound_receiver.upgrade().ok_or(ObjectError::InvalidObject)?;
+        construct_window(engine, instance, &receiver)?;
         Ok(Variant::Void)
     })
 }

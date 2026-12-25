@@ -596,6 +596,157 @@ fn read_reg_value_without_storage_is_void_and_checks_arity() {
     });
 }
 
+/// Append a short UTF-16 text (a map name or a string value) to a binary
+/// structure body.
+fn push_struct_text(out: &mut Vec<u8>, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    assert!(units.len() <= 31, "helper encodes short texts only");
+    out.push(0xA0 + u8::try_from(units.len()).expect("short text length fits"));
+    for unit in units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+}
+
+/// Encrypt text as the `FE FE 00` mode-0 container.
+fn fefe_mode0(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFE, 0xFE, 0x00, 0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        let encrypted = if unit >= 0x20 {
+            unit ^ (((unit & 0xfe) << 8) ^ 1)
+        } else {
+            unit
+        };
+        out.extend_from_slice(&encrypted.to_le_bytes());
+    }
+    out
+}
+
+/// `RegisterData.tjs` loaded through the shared storage loader reads a
+/// `KBAD100` binary structure before text, and the key walk keeps returning
+/// void on a miss.
+///
+/// Reference: `InitRegisterData` loads `RegisterData.tjs` through
+/// `TVPExecuteStorage(..., true, "")`
+/// (`reference/krkr2/cpp/core/base/impl/SystemImpl.cpp:101-110`); that loader
+/// tries bytecode/binary before text
+/// (`reference/krkr2/cpp/core/base/ScriptMgnIntf.cpp:711-760`), and
+/// `tTJS::LoadByteCode` reads the `KBAD100` body through
+/// `tTJSBinarySerializer`
+/// (`reference/krkr2/cpp/core/tjs2/tjs.cpp:512-557`).
+#[test]
+fn read_reg_value_loads_a_binary_structure_registry() {
+    let _lock = vm_lock();
+    let env = Env::with_storage();
+    let dir = env.game_dir().expect("game dir");
+    let mut bytes = b"KBAD100\0".to_vec();
+    bytes.push(0x81); // root map: one entry
+    push_struct_text(&mut bytes, "Version");
+    bytes.push(0x83); // nested map: three entries
+    push_struct_text(&mut bytes, "App");
+    push_struct_text(&mut bytes, "binary");
+    push_struct_text(&mut bytes, "Number");
+    bytes.push(42);
+    push_struct_text(&mut bytes, "Null");
+    bytes.push(0xC0);
+    std::fs::write(dir.join("RegisterData.tjs"), &bytes).expect("write register data");
+
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/App')"),
+        TjsValue::String("binary".into())
+    );
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version\\\\App')"),
+        TjsValue::String("binary".into())
+    );
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/Number')"),
+        TjsValue::Integer(42)
+    );
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/Missing')"),
+        TjsValue::Void
+    );
+    assert_eq!(
+        env.eval_int("System.readRegValue('Version/Null') === null"),
+        1
+    );
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/App/Deep')"),
+        TjsValue::Void
+    );
+}
+
+/// `RegisterData.tjs` loaded through the shared storage loader runs a
+/// `TJS2100` compiled expression container before text.
+///
+/// Reference: `InitRegisterData` calls `TVPExecuteStorage(..., true, "")`
+/// (`reference/krkr2/cpp/core/base/impl/SystemImpl.cpp:101-110`), whose
+/// bytecode path tests the compiled-script tag before reading text
+/// (`reference/krkr2/cpp/core/base/ScriptMgnIntf.cpp:711-760`,
+/// `reference/krkr2/cpp/core/tjs2/tjs.cpp:512-557`).
+#[test]
+fn read_reg_value_loads_a_compiled_register_data() {
+    let _lock = vm_lock();
+    let env = Env::with_storage();
+    let dir = env.game_dir().expect("game dir").clone();
+    std::fs::write(
+        dir.join("register_source.tjs"),
+        "%[Version: %[App: \"compiled\"]]",
+    )
+    .expect("write register source");
+    let output = dir.join("RegisterData.tjs");
+    env.run(&format!(
+        "Scripts.compileStorage('register_source.tjs', {:?}, true, false, true);",
+        output.to_string_lossy()
+    ));
+    let bytes = std::fs::read(&output).expect("read compiled register data");
+    assert_eq!(&bytes[..8], b"TJS2100\0", "compiled bytecode tag");
+
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/App')"),
+        TjsValue::String("compiled".into())
+    );
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/Missing')"),
+        TjsValue::Void
+    );
+}
+
+/// `RegisterData.tjs` loaded through the shared storage text decoder handles
+/// an `FE FE` container and an explicit read encoding.
+///
+/// Reference: `InitRegisterData` loads the registry expression through
+/// `TVPExecuteStorage(..., true, "")`
+/// (`reference/krkr2/cpp/core/base/impl/SystemImpl.cpp:101-110`), which decodes
+/// text through `tTVPTextReadStream`
+/// (`reference/krkr2/cpp/core/base/TextStream.cpp:72-141`).
+#[test]
+fn read_reg_value_decodes_register_data_text_like_the_shared_loader() {
+    let _lock = vm_lock();
+    let env = Env::with_storage();
+    let dir = env.game_dir().expect("game dir").clone();
+    std::fs::write(
+        dir.join("RegisterData.tjs"),
+        fefe_mode0("%[Version: %[App: \"fefe\"]]"),
+    )
+    .expect("write encrypted register data");
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/App')"),
+        TjsValue::String("fefe".into())
+    );
+
+    let utf16: Vec<u8> = "%[Version: %[App: \"utf16\"]]"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(dir.join("RegisterData.tjs"), utf16).expect("write UTF-16 register data");
+    env.run("Scripts.textEncoding = 'UTF-16LE';");
+    assert_eq!(
+        env.eval_ok("System.readRegValue('Version/App')"),
+        TjsValue::String("utf16".into())
+    );
+}
+
 #[test]
 fn noop_members_do_not_throw() {
     let _lock = vm_lock();

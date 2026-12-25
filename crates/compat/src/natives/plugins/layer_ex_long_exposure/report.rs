@@ -188,12 +188,10 @@ fn copy_exposure(
             };
             accumulation.extremes()
         }
-        Variant::Object(closure) => {
-            let object = closure
-                .object()
-                .ok_or_else(|| "LongExposure.copy: the argument is not an object".to_string())?;
-            ranges_from_object(host, object)?
-        }
+        Variant::Object(closure) => match closure.object() {
+            Some(object) => ranges_from_object(host, object)?,
+            None => Ranges::default(),
+        },
         Variant::Integer(_) | Variant::Real(_) | Variant::String(_) | Variant::Octet(_) => {
             Ranges::default()
         }

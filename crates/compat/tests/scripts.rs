@@ -180,7 +180,8 @@ fn set_call_missing_installs_a_handler() {
 
     // Reference: `Scripts.setCallMissing` sets the object's
     // `TJS_CII_SET_MISSING` info to the `missing` member
-    // (`reference/cpp/core/base/ScriptMgnIntf.cpp:1474-1496`).
+    // (`reference/krkr2/cpp/core/base/ScriptMgnIntf.cpp:1474-1496`;
+    // `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:2001-2006`).
     assert_eq!(env.eval_ok("Scripts.setCallMissing(o)"), TjsValue::Void);
 
     // After enabling it, an absent member read routes through `missing`.
@@ -195,6 +196,33 @@ fn set_call_missing_installs_a_handler() {
     assert!(
         message.contains("not an object"),
         "unexpected message: {message}"
+    );
+}
+
+#[test]
+fn set_call_missing_installs_a_handler_on_an_array() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.engine
+        .exec_script(
+            "var probe = '';\
+             var a = [];\
+             a.missing = function(getorset, name, value) { probe = name; return true; };",
+            "test",
+        )
+        .unwrap();
+
+    // Reference: an array derives from the custom object, so
+    // `Scripts.setCallMissing` records `TJS_CII_SET_MISSING` on it
+    // (`reference/krkr2/cpp/core/base/ScriptMgnIntf.cpp:1474-1496`;
+    // `reference/krkr2/cpp/core/tjs2/tjsArray.h:141-142`;
+    // `reference/krkr2/cpp/core/tjs2/tjsObject.cpp:2001-2006`).
+    assert_eq!(env.eval_ok("Scripts.setCallMissing(a)"), TjsValue::Void);
+
+    assert_eq!(env.eval_ok("a.absentMember"), TjsValue::Void);
+    assert_eq!(
+        env.eval_ok("probe"),
+        TjsValue::String("absentMember".into())
     );
 }
 
@@ -222,12 +250,15 @@ fn get_class_names_returns_the_object_class_chain() {
 fn get_trace_string_and_dump_run() {
     let _lock = vm_lock();
     let env = Env::new();
-    assert!(matches!(
+    // Reference: `Scripts.getTraceString` answers `TJSGetStackTraceString`,
+    // which is the empty string when no stack tracer is installed
+    // (`reference/krkr2/cpp/core/base/ScriptMgnIntf.cpp:1448-1461`;
+    // `reference/krkr2/cpp/core/tjs2/tjsDebug.cpp:685-690`).
+    assert_eq!(
         env.eval_ok("Scripts.getTraceString()"),
-        TjsValue::String(_)
-    ));
-    // Reference: `Scripts.getTraceString`/`Scripts.dump`
-    // (`reference/cpp/core/base/ScriptMgnIntf.cpp:1440-1461`).
+        TjsValue::String(String::new())
+    );
+    // Reference: `Scripts.dump` (`reference/krkr2/cpp/core/base/ScriptMgnIntf.cpp:1440-1446`).
     assert_eq!(env.eval_ok("Scripts.dump()"), TjsValue::Void);
 }
 
@@ -1530,6 +1561,441 @@ fn eval_storage_runs_a_script_shaped_storage() {
     assert_eq!(
         env.eval_ok("Scripts.eval('typeof SKN_Slider')"),
         TjsValue::String("Object".into())
+    );
+}
+
+/// A storage that starts with the serialized-dictionary signature holds a
+/// binary value, not TJS text: the loader answers the value, and both
+/// storage entries hand it back.
+///
+/// Reference: `TVPExecuteStorage` tries `LoadByteCode` before reading text
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:711-760`), and that loader
+/// reads a `KBAD100` body through `tTJSBinarySerializer`
+/// (`reference/cpp/core/tjs2/tjs.cpp:512-557`).
+#[test]
+fn eval_and_exec_storage_answer_a_binary_dictionary() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+    let mut bytes = b"KBAD100\0".to_vec();
+    // one-entry fixed map: "x" => 42
+    bytes.extend_from_slice(&[0x81, 0xA1, b'x', 0, 42]);
+    std::fs::write(dir.join("ctxfontprefs.ksd"), &bytes).expect("write the storage");
+    assert_eq!(
+        env.eval_ok("(Scripts.evalStorage('ctxfontprefs.ksd')).x"),
+        TjsValue::Integer(42)
+    );
+    assert_eq!(
+        env.eval_ok("(Scripts.execStorage('ctxfontprefs.ksd')).x"),
+        TjsValue::Integer(42)
+    );
+}
+
+/// Add the `KBAD100\0` header to a binary structure body.
+fn binary_bytes(body: &[u8]) -> Vec<u8> {
+    let mut bytes = b"KBAD100\0".to_vec();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// Append a fixed-length UTF-16 text to a binary structure body.
+fn push_binary_text(out: &mut Vec<u8>, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    assert!(units.len() <= 31, "helper encodes short texts only");
+    out.push(0xA0 + u8::try_from(units.len()).expect("short text length fits"));
+    for unit in units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+}
+
+/// Encrypt text as the `FE FE 00` mode-0 container.
+fn fefe_mode0(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFE, 0xFE, 0x00, 0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        let encrypted = if unit >= 0x20 {
+            unit ^ (((unit & 0xfe) << 8) ^ 1)
+        } else {
+            unit
+        };
+        out.extend_from_slice(&encrypted.to_le_bytes());
+    }
+    out
+}
+
+/// A binary structure storage answers scalar roots, arrays, nested maps and
+/// octets, and ignores bytes after the root value.
+///
+/// Reference: `LoadByteCode` reads a `KBAD100` body through
+/// `tTJSBinarySerializer::Read` and returns its value before the text path
+/// (`reference/cpp/core/tjs2/tjs.cpp:512-557`,
+/// `reference/cpp/core/tjs2/tjsBinarySerializer.cpp:147-429`).
+#[test]
+fn storage_binary_structures_decode_scalars_and_containers() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+
+    let mut nested = Vec::new();
+    nested.push(0x8A);
+    push_binary_text(&mut nested, "int");
+    nested.push(42);
+    push_binary_text(&mut nested, "neg");
+    nested.extend_from_slice(&[0xD0, 0xFF]);
+    push_binary_text(&mut nested, "real");
+    nested.push(0xCB);
+    nested.extend_from_slice(&1.5f64.to_le_bytes());
+    push_binary_text(&mut nested, "text");
+    push_binary_text(&mut nested, "hello");
+    push_binary_text(&mut nested, "str8");
+    nested.extend_from_slice(&[0xC4, 4]);
+    for unit in "long".encode_utf16() {
+        nested.extend_from_slice(&unit.to_le_bytes());
+    }
+    push_binary_text(&mut nested, "octet");
+    nested.extend_from_slice(&[0xD6, 0x01, 0xFE]);
+    push_binary_text(&mut nested, "array");
+    nested.extend_from_slice(&[0x93, 1]);
+    push_binary_text(&mut nested, "two");
+    nested.push(0x81);
+    push_binary_text(&mut nested, "k");
+    nested.push(3);
+    push_binary_text(&mut nested, "voidval");
+    nested.push(0xC1);
+    push_binary_text(&mut nested, "nullval");
+    nested.push(0xC0);
+    push_binary_text(&mut nested, "wide");
+    nested.extend_from_slice(&[0xCD, 0x2C, 0x01]);
+
+    let mut nested_file = binary_bytes(&nested);
+    nested_file.extend_from_slice(&[0xDE, 0xAD]);
+    std::fs::write(dir.join("nested.ksd"), &nested_file).expect("write nested binary");
+
+    std::fs::write(dir.join("root_int.ksd"), binary_bytes(&[42])).expect("write int root");
+    let mut real_root = binary_bytes(&[0xCB]);
+    real_root.extend_from_slice(&1.5f64.to_le_bytes());
+    std::fs::write(dir.join("root_real.ksd"), real_root).expect("write real root");
+    let mut text_root = binary_bytes(&[]);
+    push_binary_text(&mut text_root, "hi");
+    std::fs::write(dir.join("root_text.ksd"), text_root).expect("write text root");
+    std::fs::write(
+        dir.join("root_octet.ksd"),
+        binary_bytes(&[0xD6, 0x01, 0x02]),
+    )
+    .expect("write octet root");
+    std::fs::write(dir.join("root_array.ksd"), binary_bytes(&[0x92, 1, 2]))
+        .expect("write array root");
+    std::fs::write(dir.join("root_null.ksd"), binary_bytes(&[0xC0])).expect("write null root");
+    std::fs::write(dir.join("root_void.ksd"), binary_bytes(&[0xC1])).expect("write void root");
+
+    env.run("global.bin_nested = Scripts.evalStorage('nested.ksd');");
+    assert_eq!(env.eval_int("bin_nested.int"), 42);
+    assert_eq!(env.eval_int("bin_nested.neg"), -1);
+    assert_eq!(env.eval_ok("bin_nested.real"), TjsValue::Real(1.5));
+    assert_eq!(
+        env.eval_ok("bin_nested.text"),
+        TjsValue::String("hello".into())
+    );
+    assert_eq!(
+        env.eval_ok("bin_nested.str8"),
+        TjsValue::String("long".into())
+    );
+    assert_eq!(env.eval_int("bin_nested.octet.length"), 2);
+    assert_eq!(env.eval_int("bin_nested.array.count"), 3);
+    assert_eq!(env.eval_int("bin_nested.array[0]"), 1);
+    assert_eq!(
+        env.eval_ok("bin_nested.array[1]"),
+        TjsValue::String("two".into())
+    );
+    assert_eq!(env.eval_int("bin_nested.array[2].k"), 3);
+    assert_eq!(
+        env.eval_ok("typeof bin_nested.voidval"),
+        TjsValue::String("void".into())
+    );
+    assert_eq!(env.eval_int("bin_nested.nullval === null"), 1);
+    assert_eq!(env.eval_int("bin_nested.wide"), 300);
+    assert_eq!(env.eval_int("(Scripts.execStorage('nested.ksd')).int"), 42);
+
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('root_int.ksd')"),
+        TjsValue::Integer(42)
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('root_real.ksd')"),
+        TjsValue::Real(1.5)
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('root_text.ksd')"),
+        TjsValue::String("hi".into())
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('root_octet.ksd')"),
+        TjsValue::Octet(vec![0x01, 0x02])
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('root_void.ksd')"),
+        TjsValue::Void
+    );
+    env.run("var bin_root_array = Scripts.evalStorage('root_array.ksd');");
+    assert_eq!(env.eval_int("bin_root_array.count"), 2);
+    assert_eq!(env.eval_int("bin_root_array[1]"), 2);
+    env.run("var bin_root_null = Scripts.evalStorage('root_null.ksd');");
+    assert_eq!(env.eval_int("bin_root_null === null"), 1);
+}
+
+/// Malformed or truncated binary structures raise the serializer's read error
+/// rather than falling back to text.
+///
+/// Reference: `ReadBasicType`/`ReadArray`/`ReadDictionary` reject a short
+/// body, an unknown tag and a non-text dictionary name with `TJSReadError`
+/// (`reference/cpp/core/tjs2/tjsBinarySerializer.cpp:147-429`).
+#[test]
+fn malformed_binary_structures_are_read_errors() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+    let cases = [
+        ("empty.ksd", binary_bytes(&[])),
+        ("truncated_text.ksd", binary_bytes(&[0xA3, b'A'])),
+        ("unknown_tag.ksd", binary_bytes(&[0xC7])),
+        ("non_text_name.ksd", binary_bytes(&[0x81, 0x2A, 0x01])),
+        ("missing_value.ksd", binary_bytes(&[0x81, 0xA1, b'x', 0])),
+        ("truncated_array.ksd", binary_bytes(&[0x92, 0x01])),
+    ];
+    for (name, bytes) in &cases {
+        std::fs::write(dir.join(name), bytes).expect("write malformed binary");
+    }
+    for (name, _) in &cases {
+        let message = env.error(&format!("Scripts.evalStorage({name:?})"));
+        assert!(message.contains("Read error"), "{name}: {message}");
+    }
+    let message = env.error("Scripts.execStorage('unknown_tag.ksd')");
+    assert!(message.contains("Read error"), "{message}");
+}
+
+/// The mode's `oN` byte offset applies before a container or text is
+/// recognized, and an offset past the end is refused instead of clamped.
+///
+/// Reference: `TVPExecuteStorage` opens both the binary and the text stream
+/// with the caller's mode (`reference/cpp/core/base/ScriptMgnIntf.cpp:716-724`,
+/// `:783-785`), and `TVPCreateBinaryStreamForRead` / `tTVPTextReadStream`
+/// seek to `parseModeNumber(mode, 'o', 255, 0)`
+/// (`reference/cpp/core/base/BinaryStream.cpp:27-48`,
+/// `reference/cpp/core/base/TextStream.cpp:72-78`).
+#[test]
+fn storage_mode_offset_applies_before_container_or_text_detection() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+    std::fs::write(dir.join("prefix_text.tjs"), b"PREFIXreturn \"offset ok\";")
+        .expect("write prefixed text");
+    std::fs::write(dir.join("prefix_expr.tjs"), b"PREFIX6 * 7").expect("write prefixed expression");
+    let mut offset_binary = b"JUNK".to_vec();
+    offset_binary.extend_from_slice(&binary_bytes(&[0x81, 0xA1, b'x', 0, 42]));
+    std::fs::write(dir.join("prefix_binary.ksd"), &offset_binary).expect("write prefixed binary");
+    std::fs::write(
+        dir.join("plain_binary.ksd"),
+        binary_bytes(&[0x81, 0xA1, b'x', 0, 42]),
+    )
+    .expect("write plain binary");
+
+    assert_eq!(
+        env.eval_ok("Scripts.execStorage('prefix_text.tjs', 'o6')"),
+        TjsValue::String("offset ok".into())
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('prefix_expr.tjs', 'o6')"),
+        TjsValue::Integer(42)
+    );
+    assert_eq!(
+        env.eval_ok("(Scripts.evalStorage('prefix_binary.ksd', 'o4')).x"),
+        TjsValue::Integer(42)
+    );
+    assert_eq!(
+        env.eval_ok("(Scripts.evalStorage('plain_binary.ksd', 'ox')).x"),
+        TjsValue::Integer(42)
+    );
+    let malformed = env.error("Scripts.execStorage('prefix_text.tjs', 'ox')");
+    assert!(malformed.contains("mode"), "{malformed}");
+
+    let beyond = env.error("Scripts.execStorage('prefix_text.tjs', 'o99')");
+    assert!(beyond.contains("offset 99"), "{beyond}");
+    let huge = format!("o{}", "9".repeat(300));
+    let too_large = env.error(&format!("Scripts.execStorage('prefix_text.tjs', {huge:?})"));
+    assert!(too_large.contains("offset"), "{too_large}");
+}
+
+/// `evalStorage` passes the caller's result need to the evaluator, so a
+/// resultless expression such as `swap` is allowed in a statement context and
+/// raises only where the value is required.
+///
+/// Reference: the native member passes its `result` pointer to
+/// `TVPExecuteStorage` (`reference/cpp/core/base/ScriptMgnIntf.cpp:1343-1350`),
+/// which hands it to `EvalExpression`
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:803-808`); a bare statement
+/// passes a null result pointer
+/// (`reference/cpp/core/tjs2/tjsInterCodeExec.cpp:2124-2130`), and
+/// `tTJSScriptCache::EvalExpression` compiles with
+/// `MustReturnResult = result != nullptr`
+/// (`reference/cpp/core/tjs2/tjsScriptCache.cpp:156-164`).
+#[test]
+fn eval_storage_honours_the_callers_result_need() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+    std::fs::write(
+        dir.join("swap.tjs"),
+        b"swap_storage_left <-> swap_storage_right",
+    )
+    .expect("write swap expression");
+    env.run(
+        "global.swap_storage_left = 1; global.swap_storage_right = 2; \
+         Scripts.evalStorage('swap.tjs');",
+    );
+    assert_eq!(env.eval_int("swap_storage_left"), 2);
+    assert_eq!(env.eval_int("swap_storage_right"), 1);
+    // Requiring the value refuses the resultless expression; the port's
+    // script-shaped fallback then reports its own compile failure.
+    let error = env.error("Scripts.evalStorage('swap.tjs')");
+    assert!(!error.is_empty(), "the result-required call must raise");
+}
+
+/// `evalStorage` passes its context as `this` for an expression and for the
+/// script-mode fallback, and a script-shaped storage still runs as a script.
+///
+/// Reference: `TVPExecuteStorage` forwards the context to both
+/// `ExecScript` and `EvalExpression`
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:711-811`), and the native
+/// member converts the third argument with `AsObjectNoAddRef`
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:1338-1350`).
+#[test]
+fn eval_storage_honours_context_for_expressions_and_script_fallback() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+    std::fs::write(dir.join("ctx_expr.tjs"), b"this.base + 1").expect("write context expression");
+    std::fs::write(
+        dir.join("ctx_script.tjs"),
+        b"var storage_ctx_declared = 1;\nthis.assigned = 9;\n",
+    )
+    .expect("write context script");
+    env.run("var storage_eval_ctx = %[base: 4];");
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('ctx_expr.tjs', '', storage_eval_ctx)"),
+        TjsValue::Integer(5)
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.evalStorage('ctx_script.tjs', '', storage_eval_ctx)"),
+        TjsValue::Void
+    );
+    assert_eq!(env.eval_int("storage_eval_ctx.assigned"), 9);
+}
+
+/// A compiled script storage runs through `evalStorage` as its compiled
+/// top level, honors the context argument, and retains an object result.
+///
+/// Reference: `LoadByteCode` ignores the storage entry's expression flag and
+/// executes the block's top level with the caller's context
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:711-744`,
+/// `reference/cpp/core/tjs2/tjs.cpp:512-529`,
+/// `reference/cpp/core/tjs2/tjsScriptCache.cpp:199-212`); the header check
+/// reads from the mode offset, then the container is loaded from position 0
+/// (`reference/cpp/core/tjs2/tjs.cpp:517-527`).
+#[test]
+fn bytecode_storage_paths_honour_entry_flags_and_context() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+
+    let script_bytecode = compile_flagged(
+        &env,
+        "var bytecode_eval_ran = 11;",
+        "data/bc_eval_src.tjs",
+        "data/bc_eval.tjsb",
+        true,
+        false,
+    )
+    .expect("script bytecode compiles");
+    assert_eq!(
+        env.eval_ok(&format!("Scripts.evalStorage({script_bytecode:?})")),
+        TjsValue::Void
+    );
+    assert_eq!(env.eval_int("bytecode_eval_ran"), 11);
+
+    let script_bytes = std::fs::read(dir.join(&script_bytecode)).expect("read compiled script");
+    let mut prefixed_bytecode = b"PREFIX".to_vec();
+    prefixed_bytecode.extend_from_slice(&script_bytes);
+    std::fs::write(dir.join("data/bc_prefixed.tjsb"), prefixed_bytecode)
+        .expect("write prefixed bytecode");
+    let error = env.error("Scripts.execStorage('data/bc_prefixed.tjsb', 'o6')");
+    assert!(error.contains("Bytecode read error"), "{error}");
+
+    let expression_bytecode = compile_flagged(
+        &env,
+        "%[answer: 42]",
+        "data/bc_expr_src.tjs",
+        "data/bc_expr.tjsb",
+        true,
+        true,
+    )
+    .expect("expression bytecode compiles");
+    env.run(&format!(
+        "global.bc_expr_result = Scripts.evalStorage({expression_bytecode:?});"
+    ));
+    assert_eq!(env.eval_int("bc_expr_result.answer"), 42);
+
+    let context_bytecode = compile_flagged(
+        &env,
+        "this.bytecode_ctx = 21;",
+        "data/bc_ctx_src.tjs",
+        "data/bc_ctx.tjsb",
+        true,
+        false,
+    )
+    .expect("context bytecode compiles");
+    env.run("var bc_store_ctx = %[];");
+    env.run(&format!(
+        "Scripts.execStorage({context_bytecode:?}, '', bc_store_ctx);"
+    ));
+    assert_eq!(env.eval_int("bc_store_ctx.bytecode_ctx"), 21);
+}
+
+/// `compileStorage` reads its source through the storage text decoder, so a
+/// `FE FE` container or a UTF-16 byte-order mark compiles like plain text.
+///
+/// Reference: `TVPCompileStorage` opens the source with
+/// `TVPCreateTextStreamForRead(place, "")`
+/// (`reference/cpp/core/base/ScriptMgnIntf.cpp:813-837`), whose decoder
+/// handles the `FE FE` container and a byte-order mark
+/// (`reference/cpp/core/base/TextStream.cpp:72-140`).
+#[test]
+fn compile_storage_decodes_container_and_bom_sources_as_text() {
+    let _lock = vm_lock();
+    let env = common::Env::with_storage();
+    let dir = env.game_dir().expect("the temp game directory");
+    std::fs::create_dir_all(dir.join("data")).expect("create data dir");
+    std::fs::write(dir.join("data/fefe_src.tjs"), fefe_mode0("return 6 * 7;"))
+        .expect("write cipher source");
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend("return 8 * 9;".encode_utf16().flat_map(u16::to_le_bytes));
+    std::fs::write(dir.join("data/utf16_src.tjs"), utf16).expect("write utf16 source");
+    for (source, compiled) in [
+        ("data/fefe_src.tjs", "data/fefe.tjsb"),
+        ("data/utf16_src.tjs", "data/utf16.tjsb"),
+    ] {
+        let output = dir.join(compiled);
+        env.run(&format!(
+            "Scripts.compileStorage({source:?}, {:?});",
+            output.to_string_lossy()
+        ));
+        assert!(output.is_file(), "compileStorage did not write {compiled}");
+    }
+    assert_eq!(
+        env.eval_ok("Scripts.execStorage('data/fefe.tjsb')"),
+        TjsValue::Integer(42)
+    );
+    assert_eq!(
+        env.eval_ok("Scripts.execStorage('data/utf16.tjsb')"),
+        TjsValue::Integer(72)
     );
 }
 

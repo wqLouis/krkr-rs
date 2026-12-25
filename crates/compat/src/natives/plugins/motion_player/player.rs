@@ -3621,7 +3621,7 @@ fn player_ctor(
     let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
     let ctx = binding.ctx();
     let manager = match arguments.first() {
-        Some(value @ Variant::Object(_)) => {
+        Some(value @ Variant::Object(closure)) if !closure.is_null() => {
             let host = binding.engine();
             // SAFETY: the caller resolved the context from the installed binding.
             let services = unsafe { ctx.services() };
@@ -4383,10 +4383,25 @@ fn special_members(engine: *mut c_void, emote: bool) -> Vec<(&'static str, Membe
     ));
     table.push((
         "variableKeys",
-        stored_property(
-            engine,
-            |payload| &payload.variable_keys,
-            |payload| &mut payload.variable_keys,
+        native_seam::property::<PlayerInst>(
+            move |payload| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                if matches!(payload.variable_keys, StoredValue::Void) {
+                    let array = super::helpers::new_array(&ctx).map_err(engine_error)?;
+                    return super::adaptors::retained_variant(binding.engine(), &array);
+                }
+                payload.variable_keys.to_variant(&ctx).map_err(engine_error)
+            },
+            Some(move |payload: &mut PlayerInst, value: &Variant| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                payload.variable_keys =
+                    StoredValue::from_variant(value, &binding.ctx()).map_err(engine_error)?;
+                Ok(Variant::Void)
+            }),
+            class_only,
         ),
     ));
     table.push((
@@ -4419,10 +4434,26 @@ fn special_members(engine: *mut c_void, emote: bool) -> Vec<(&'static str, Membe
     ));
     table.push((
         "project",
-        stored_property(
-            engine,
-            |payload| &payload.project,
-            |payload| &mut payload.project,
+        native_seam::property::<PlayerInst>(
+            move |payload| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                payload
+                    .project
+                    .to_variant(&binding.ctx())
+                    .map_err(engine_error)
+            },
+            Some(move |payload: &mut PlayerInst, value: &Variant| {
+                let binding =
+                    resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
+                let ctx = binding.ctx();
+                payload.project = StoredValue::from_variant(value, &ctx).map_err(engine_error)?;
+                // Binding a module activates its motion state so `variableKeys`
+                // reflects the motion's labels on the next read.
+                payload.ensure_motion_loaded(&ctx).map_err(engine_error)?;
+                Ok(Variant::Void)
+            }),
+            class_only,
         ),
     ));
     table.push((

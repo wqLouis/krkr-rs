@@ -30,10 +30,11 @@
 //! `this`, and `lineofs` the reported line-number offset, both forwarded to
 //! the executor.
 //!
-//! A storage that starts with the compiled-script tag `TJS2100` is refused by
-//! name: the vendored bytecode loader dies with the inter-code bridge, and the
-//! Rust executor has no loader for that container yet. It is never decoded as
-//! text and never falls back to the vendored executor.
+//! A storage that starts with the serialized-structure header `KBAD100\0`
+//! yields the decoded structure value. A storage that starts with the
+//! compiled-script tag `TJS2100` runs through the compiled-bytecode loader.
+//! Every other storage is decoded as text; a malformed container raises a
+//! typed error instead of being decoded as text.
 //!
 //! An answer the engine can hold crosses back as a retained value. A Rust-owned
 //! object has no engine handle, so it is a typed refusal instead of an empty
@@ -142,11 +143,18 @@ fn finish_retained(
         RetainedValue::Value(TjsValue::String(string)) => {
             Ok(Variant::String(TjsString::from(string)))
         }
-        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Object) => Ok(Variant::Object(Closure::null())),
+        RetainedValue::Value(TjsValue::Retained(_)) => Ok(Variant::Void),
         RetainedValue::Value(TjsValue::Octet(bytes)) => {
             Ok(Variant::Octet(tjs::vm::runtime::octet::Octet::from(bytes)))
         }
         RetainedValue::Object(object) => {
+            if engine
+                .retained_is_null(object.raw_id())
+                .map_err(engine_error)?
+            {
+                return Ok(Variant::Object(Closure::null()));
+            }
             let handle = CHandle::new(Rc::new(engine.share()), object)?;
             Ok(Variant::Object(Closure::bound(Rc::new(handle))))
         }
@@ -182,8 +190,8 @@ fn reference_read_encoding(encoding: &str) -> String {
     }
 }
 
-/// Parse a text-stream mode string for the `oN` byte offset (reference
-/// `parseModeNumber(mode, 'o', 255, 0)`); other letters are ignored.
+/// Parse a text-stream mode string for the `oN` byte offset; other letters
+/// are ignored.
 fn mode_offset(mode: &str) -> Option<usize> {
     let bytes = mode.as_bytes();
     let mut i = 0;
@@ -193,11 +201,13 @@ fn mode_offset(mode: &str) -> Option<usize> {
                 return None;
             }
             let mut value = 0usize;
-            for &b in &bytes[i + 1..] {
+            for &b in bytes[i + 1..].iter().take(255) {
                 if !b.is_ascii_digit() {
                     break;
                 }
-                value = value * 10 + usize::from(b - b'0');
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(b - b'0'));
             }
             return Some(value);
         }
@@ -206,11 +216,20 @@ fn mode_offset(mode: &str) -> Option<usize> {
     None
 }
 
+/// Whether the mode names an `o` that is not followed by a digit.
+fn mode_offset_malformed(mode: &str) -> bool {
+    let bytes = mode.as_bytes();
+    bytes
+        .iter()
+        .position(|&byte| byte == b'o')
+        .is_some_and(|i| !bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+}
+
 /// The configured `Scripts.textEncoding`, if it selects a decoder. An unset
 /// property keeps the automatic decoder — the reference's `G_DefaultReadEncoding`
 /// is only the fallback after BOM/detection (`base/TextStream.cpp:141`) — and
 /// the empty spelling means auto-detection as well.
-fn configured_encoding(services: &CompatServices) -> Option<String> {
+pub(crate) fn configured_encoding(services: &CompatServices) -> Option<String> {
     services
         .state::<ScriptsState>()
         .text_encoding
@@ -231,20 +250,34 @@ fn log_script_read(name: &str, bytes: &[u8], encoding: Option<&str>) {
     );
 }
 
-/// Read storage `name` and apply the mode's `oN` byte offset. The reference
-/// opens the bytecode stream with the same mode string it later opens the
-/// text stream with (`reference/cpp/core/base/ScriptMgnIntf.cpp:716,783`),
-/// so the offset is applied before either path runs.
-fn read_storage_bytes(storage: &Storage, name: &str, mode: &str) -> Result<Vec<u8>, String> {
+/// Read storage `name` as raw bytes.
+fn read_storage(storage: &Storage, name: &str) -> Result<Vec<u8>, String> {
     // The media prefix is L3 syntax; the L2 namespace resolves the bare name.
     let lookup = strip_file_media(name);
-    let bytes = storage
+    storage
         .read(lookup)
-        .map_err(|error| format!("Scripts: '{name}': {error}"))?;
-    Ok(match mode_offset(mode) {
-        Some(offset) => bytes[offset.min(bytes.len())..].to_vec(),
-        None => bytes,
-    })
+        .map_err(|error| format!("Scripts: '{name}': {error}"))
+}
+
+/// Slice `bytes` at the mode's `oN` byte offset, refusing an offset past the
+/// end.
+fn apply_mode_offset<'a>(name: &str, bytes: &'a [u8], mode: &str) -> Result<&'a [u8], String> {
+    let Some(offset) = mode_offset(mode) else {
+        return Ok(bytes);
+    };
+    if offset > bytes.len() {
+        return Err(format!(
+            "Scripts: '{name}': offset {offset} is beyond the storage length {}",
+            bytes.len()
+        ));
+    }
+    Ok(&bytes[offset..])
+}
+
+/// Read storage `name` and apply the mode's `oN` byte offset.
+fn read_storage_bytes(storage: &Storage, name: &str, mode: &str) -> Result<Vec<u8>, String> {
+    let bytes = read_storage(storage, name)?;
+    Ok(apply_mode_offset(name, &bytes, mode)?.to_vec())
 }
 
 /// Decode `bytes` for a script read and log the `script read` diagnostic.
@@ -622,6 +655,7 @@ struct StorageScript<'a> {
     block_name: &'a str,
     context: *mut c_void,
     expression: bool,
+    result_needed: bool,
     encoding: Option<&'a str>,
     services: Option<&'a CompatServices>,
 }
@@ -639,6 +673,7 @@ fn execute_bytecode(
     name: &str,
     block_name: &str,
     context: *mut c_void,
+    result_needed: bool,
     services: Option<&CompatServices>,
 ) -> Result<RetainedValue, String> {
     let block = match tjs::vm::runtime::exec::bytecode::load(bytes) {
@@ -656,7 +691,7 @@ fn execute_bytecode(
         block,
         std::rc::Rc::clone(&globals),
         block_name,
-        script_options(context, 0, true),
+        script_options(context, 0, result_needed),
     );
     match answer {
         Ok(answer) => runtime_engine::retained_value_with_members(engine, answer, &globals)
@@ -672,7 +707,9 @@ fn execute_bytecode(
     }
 }
 
-fn execute_storage(
+/// Load a storage through the one storage loader: a structured binary value,
+/// compiled bytecode, or decoded text selected after the mode's `oN` offset.
+fn load_storage_script(
     engine: &Tjs2Engine,
     script: StorageScript<'_>,
 ) -> Result<RetainedValue, String> {
@@ -683,31 +720,55 @@ fn execute_storage(
         block_name,
         context,
         expression,
+        result_needed,
         encoding,
         services,
     } = script;
-    let _timer = ScriptExecTimer::start(services, block_name);
-    let bytes = read_storage_bytes(storage, name, mode)?;
-    if is_bytecode(&bytes) {
-        if log::log_enabled!(log::Level::Debug) {
-            log_script_read(name, &bytes, Some("precompiled bytecode"));
-        }
-        return execute_bytecode(engine, &bytes, name, block_name, context, services);
+    let original = read_storage(storage, name)?;
+    let bytes = apply_mode_offset(name, &original, mode)?;
+    // A storage that starts with the structured binary signature carries one
+    // value: the loader answers it before trying bytecode or text.
+    if bytes.len() >= tjs::vm::runtime::dictionary::BINARY_HEADER.len()
+        && tjs::vm::runtime::dictionary::is_binary(
+            &bytes[..tjs::vm::runtime::dictionary::BINARY_HEADER.len()],
+        )
+    {
+        let body = &bytes[tjs::vm::runtime::dictionary::BINARY_HEADER.len()..];
+        let value = tjs::vm::runtime::dictionary::read_structure(body)
+            .map_err(|error| format!("Scripts: '{name}': {error}"))?;
+        let globals = script_globals(services);
+        return runtime_engine::retained_value_with_members(engine, value, &globals)
+            .map_err(|error| error.to_string());
     }
-    let decoded = decode_storage_script(name, &bytes, encoding)?;
+    if is_bytecode(bytes) {
+        if log::log_enabled!(log::Level::Debug) {
+            log_script_read(name, bytes, Some("precompiled bytecode"));
+        }
+        // The compiled block is read from the start of the storage, so an
+        // offset does not shift the container the loader reads.
+        return execute_bytecode(
+            engine,
+            &original,
+            name,
+            block_name,
+            context,
+            result_needed,
+            services,
+        );
+    }
+    if mode_offset_malformed(mode) {
+        return Err(format!(
+            "Scripts: '{name}': mode {mode:?} has no digits after 'o'"
+        ));
+    }
+    let decoded = decode_storage_script(name, bytes, encoding)?;
     let source = decoded.text();
     let globals = script_globals(services);
+    let options = script_options(context, 0, result_needed);
     let result = if expression {
-        evaluate_storage(engine, &source, block_name, context, &globals)
+        evaluate_storage(engine, &source, block_name, options, &globals)
     } else {
-        run_text(
-            engine,
-            &source,
-            block_name,
-            false,
-            script_options(context, 0, true),
-            &globals,
-        )
+        run_text(engine, &source, block_name, false, options, &globals)
     };
     result.map_err(|error| {
         let message = match &error {
@@ -729,6 +790,42 @@ fn execute_storage(
         }
         message
     })
+}
+
+fn execute_storage(
+    engine: &Tjs2Engine,
+    script: StorageScript<'_>,
+) -> Result<RetainedValue, String> {
+    let _timer = ScriptExecTimer::start(script.services, script.block_name);
+    load_storage_script(engine, script)
+}
+
+/// Evaluate storage `name` as an expression through the shared storage loader
+/// and retain its value. A structured binary value, compiled bytecode or
+/// decoded text is chosen by the same loader `Scripts.execStorage` and
+/// `Scripts.evalStorage` use.
+pub(crate) fn load_storage_expression(
+    engine: &Tjs2Engine,
+    storage: &Storage,
+    name: &str,
+    services: &CompatServices,
+) -> Result<RetainedValue, String> {
+    let block_name = extract_storage_name(name);
+    let encoding = configured_encoding(services);
+    load_storage_script(
+        engine,
+        StorageScript {
+            storage,
+            name,
+            mode: "",
+            block_name: &block_name,
+            context: std::ptr::null_mut(),
+            expression: true,
+            result_needed: true,
+            encoding: encoding.as_deref(),
+            services: Some(services),
+        },
+    )
 }
 
 /// Evaluate a storage's text for `Scripts.evalStorage`.
@@ -754,17 +851,10 @@ fn evaluate_storage(
     engine: &Tjs2Engine,
     source: &str,
     block_name: &str,
-    context: *mut c_void,
+    options: runtime_engine::ScriptOptions,
     globals: &SharedGlobals,
 ) -> Result<RetainedValue, TextScriptError> {
-    match run_text(
-        engine,
-        source,
-        block_name,
-        true,
-        script_options(context, 0, true),
-        globals,
-    ) {
+    match run_text(engine, source, block_name, true, options, globals) {
         Ok(value) => Ok(value),
         Err(TextScriptError::Run(failure))
             if matches!(&*failure.error, runtime_engine::EngineError::Compile(_)) =>
@@ -777,14 +867,7 @@ fn evaluate_storage(
                 "compat.scripts: the storage is not an expression: {}",
                 failure.diagnostic()
             );
-            run_text(
-                engine,
-                source,
-                block_name,
-                false,
-                script_options(context, 0, true),
-                globals,
-            )
+            run_text(engine, source, block_name, false, options, globals)
         }
         Err(error) => Err(error),
     }
@@ -813,6 +896,7 @@ pub fn exec_storage(engine: &Tjs2Engine, storage: &Storage, name: &str) -> Resul
             block_name: &extract_storage_name(name),
             context: std::ptr::null_mut(),
             expression: false,
+            result_needed: false,
             encoding: None,
             services,
         },
@@ -882,6 +966,7 @@ fn native_exec_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Var
     let block_name = extract_storage_name(&name);
     log::debug!("Scripts.execStorage: {name:?} mode={mode:?}");
     let encoding = configured_encoding(services);
+    let result_needed = resolved.engine().result_needed();
     let Some(storage) = attached_storage(services) else {
         return Err(engine_error("Scripts.execStorage: no storage attached"));
     };
@@ -895,6 +980,7 @@ fn native_exec_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Var
             block_name: &block_name,
             context,
             expression: false,
+            result_needed,
             encoding: encoding.as_deref(),
             services: Some(services),
         },
@@ -920,6 +1006,7 @@ fn native_eval_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Var
             .map_err(|error| engine_error(format!("Scripts.evalStorage: {error}")))?;
     let block_name = extract_storage_name(&name);
     let encoding = configured_encoding(services);
+    let result_needed = resolved.engine().result_needed();
     let Some(storage) = attached_storage(services) else {
         return Err(engine_error("Scripts.evalStorage: no storage attached"));
     };
@@ -933,6 +1020,7 @@ fn native_eval_storage(engine: *mut c_void, arguments: &[Variant]) -> Result<Var
             block_name: &block_name,
             context,
             expression: true,
+            result_needed,
             encoding: encoding.as_deref(),
             services: Some(services),
         },
@@ -1248,7 +1336,8 @@ fn native_get_trace_string(
     // SAFETY: the engine is live and the returned string is malloc'd.
     let pointer = unsafe { tjs::tjs2_get_stack_trace_string(resolved.engine().raw(), limit) };
     if pointer.is_null() {
-        return Ok(Variant::Void);
+        // A VM with no installed stack tracer reports an empty trace string.
+        return Ok(Variant::String(TjsString::new()));
     }
     // SAFETY: the pointer is NUL-terminated and owned by this caller.
     let trace = unsafe { CStr::from_ptr(pointer) }

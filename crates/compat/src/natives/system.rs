@@ -62,20 +62,19 @@
 //! [`SystemState`], not a process global.
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
 
 use api::config::CacheLimit;
 use tjs::native_seam::{self, MemberFn, NativeClass};
-use tjs::vm::runtime::bridge::{CHandle, retain_host_object};
+use tjs::vm::runtime::bridge::CHandle;
 use tjs::vm::runtime::object::{Dispatch, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{
-    DetachedValue, Engine, RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL, VAL_REAL,
-    VAL_STRING, VAL_VOID, Value,
+    DetachedValue, Engine, MemberRead, RetainedValue, Tjs2Engine, TjsValue, VAL_INTEGER, VAL_NULL,
+    VAL_REAL, VAL_STRING, VAL_VOID, Value,
 };
 
 use crate::binding;
@@ -85,11 +84,11 @@ use crate::host::host_desktop_rect;
 use crate::native_util::{engine_error, variant_bool, variant_i64, variant_string};
 use crate::native_util::{host_ref, services, value_as_string};
 use crate::natives::input::vk_pressed;
+use crate::natives::scripts::load_storage_expression;
 use crate::natives::visual::{
     COLOR_KEY_NONE, PendingLoad, load_cached_storage_image, resolve_pending_load,
     submit_pending_load,
 };
-use crate::script::{ScriptOptions, ScriptScope};
 use crate::{CompatCtx, CompatError, CompatServices};
 
 // ---------------------------------------------------------------------------
@@ -167,13 +166,6 @@ impl Default for SystemState {
         }
     }
 }
-
-/// Scratch storage for native string results, kept in the per-engine dispatch
-/// state so a returned `out.string` stays valid until the C++ trampoline
-/// copies it after the callback returns. Owned here rather than in a
-/// thread-local so the only process-wide state stays the documented binding.
-#[derive(Default)]
-struct StringScratch(Vec<u8>);
 
 /// Atomically consume the pending `System.exit`/`System.terminate` request.
 ///
@@ -564,32 +556,6 @@ fn parse_decimal_real(s: &str) -> f64 {
     }
 }
 
-/// Write a string result into a native callback's out slot.
-///
-/// The bytes live in [`StringScratch`] inside the per-engine services, so the
-/// pointer stays valid after this returns until the C++ trampoline copies it.
-pub(crate) fn set_string_out(ctx: &CompatCtx, out: *mut Value, s: &str) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
-    let services = unsafe { ctx.services() };
-    let mut scratch = services.state::<StringScratch>();
-    scratch.0.clear();
-    scratch.0.extend_from_slice(s.as_bytes());
-    scratch.0.push(0);
-    // SAFETY: the trampoline passes a valid out slot for the call.
-    unsafe {
-        (*out).ty = VAL_STRING;
-        (*out).integer = 0;
-        (*out).real = 0.0;
-        (*out).string = scratch.0.as_ptr() as *const c_char;
-        (*out).array = std::ptr::null();
-        (*out).array_count = 0;
-        (*out).retained = 0;
-    }
-}
-
 /// The script's tick count in milliseconds: the clock source, read now.
 ///
 /// The tick count and the frame clock are one base read at two moments: the
@@ -747,8 +713,12 @@ fn retained_to_variant(host: &Tjs2Engine, value: RetainedValue) -> Result<Varian
         RetainedValue::Value(TjsValue::Octet(bytes)) => {
             Ok(Variant::Octet(tjs::vm::runtime::octet::Octet::from(bytes)))
         }
-        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Object) => Ok(Variant::Object(Closure::null())),
+        RetainedValue::Value(TjsValue::Retained(_)) => Ok(Variant::Void),
         RetainedValue::Object(dv) => {
+            if host.retained_is_null(dv.raw_id()).map_err(engine_error)? {
+                return Ok(Variant::Object(Closure::null()));
+            }
             let handle = CHandle::new(Rc::new(host.share()), dv)?;
             Ok(Variant::Object(Closure::bound(Rc::new(handle))))
         }
@@ -1307,10 +1277,8 @@ fn native_do_compact(engine: *mut c_void, arguments: &[Variant]) -> Result<Varia
 
 /// `System.readRegValue(key)` → value
 ///
-/// The reference's active (non-Windows) path loads a `RegisterData.tjs`
-/// expression and walks it by the `/`- or `\`-separated key. The port resolves
-/// `RegisterData.tjs` through the attached L2 storage and evaluates the walk
-/// in-script, so a miss yields void.
+/// Loads `RegisterData.tjs` as an expression through the shared storage loader
+/// and walks it by the `/`- or `\`-separated key; a miss yields void.
 fn native_read_reg_value(
     engine: *mut c_void,
     arguments: &[Variant],
@@ -1363,18 +1331,11 @@ fn native_add_continuous_handler(
     let host = resolved.engine();
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    let value = match object.engine_id() {
-        Some(id) => host.duplicate_retained(id).map_err(|e| {
-            engine_error(format!(
-                "System.addContinuousHandler: cannot retain the handler: {e}"
-            ))
-        })?,
-        None => retain_host_object(host, object, &services.script_globals()).map_err(|e| {
-            engine_error(format!(
-                "System.addContinuousHandler: cannot retain the handler: {e}"
-            ))
-        })?,
-    };
+    let value = host.retain_closure(closure).map_err(|e| {
+        engine_error(format!(
+            "System.addContinuousHandler: cannot retain the handler: {e}"
+        ))
+    })?;
     let key = (
         object_identity(object),
         closure.objthis().map(object_identity).unwrap_or(0),
@@ -2176,99 +2137,79 @@ fn make_uuid(state: &mut SystemState) -> String {
     )
 }
 
-/// Decode a `RegisterData.tjs` byte buffer: UTF-8 BOM and UTF-16 (LE/BE) BOM
-/// first, then UTF-8 (lossily).
-fn decode_script_bytes(raw: &[u8]) -> String {
-    if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8_lossy(&raw[3..]).into_owned();
-    }
-    if raw.starts_with(&[0xff, 0xfe]) {
-        let units: Vec<u16> = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if raw.starts_with(&[0xfe, 0xff]) {
-        let units: Vec<u16> = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_be_bytes(*c))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    String::from_utf8_lossy(raw).into_owned()
-}
-
-/// Quote one key segment as a TJS double-quoted string literal.
-fn tjs_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Evaluate `RegisterData.tjs` through the attached L2 storage and walk `key`.
+/// Evaluate `RegisterData.tjs` through the attached L2 storage's shared
+/// loader and walk `key`.
 ///
-/// Returns `Ok(None)` for an empty key, a missing storage/file or any
-/// traversal miss (the reference's `result->Clear()`), and `Err` only when
-/// the engine itself could not be driven.
+/// The storage loader decides binary structure, compiled bytecode or text, so
+/// `RegisterData.tjs` follows the same path as `Scripts.evalStorage`.
+/// Returns `Ok(None)` for an empty key, a missing storage/file, a loader error
+/// or any traversal miss, which clears the result to void.
 fn read_register_value(ctx: &CompatCtx, key: &str) -> Result<Option<RetainedValue>, String> {
     if key.is_empty() {
         return Ok(None);
     }
-    let raw = {
-        // SAFETY: a `CompatCtx` is only created for a bound, live engine, and
-        // the host keeps the attached storage alive for the binding lifetime.
-        let Some(ptr) = (unsafe { ctx.services() }).storage() else {
-            return Ok(None);
-        };
-        match host_ref(ptr).read("RegisterData.tjs") {
-            Ok(bytes) => bytes,
-            // Missing file / unreadable: the reference clears the result.
-            Err(_) => return Ok(None),
-        }
-    };
-    let expression = decode_script_bytes(&raw);
-    let segments: Vec<String> = key
+    let segments: Vec<&str> = key
         .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .map(tjs_string_literal)
+        .filter(|segment| !segment.is_empty())
         .collect();
     if segments.is_empty() {
         return Ok(None);
     }
-    let keys = format!("[{}]", segments.join(","));
-    // Traverse in-script so missing members yield void instead of an error.
-    let script = format!(
-        "(function(){{var __rd=({expression});var __o=__rd;var __k={keys};\
-         for(var __i=0;__i<__k.count;++__i){{\
-         if(__o===void||__o===null)return void;__o=__o[__k[__i]];}}\
-         return __o;}})()"
-    );
+    // SAFETY: a `CompatCtx` is only created for a bound, live engine.
+    let services = unsafe { ctx.services() };
+    let Some(pointer) = services.storage() else {
+        return Ok(None);
+    };
+    // SAFETY: the host keeps the attached storage alive for the binding
+    // lifetime.
+    let storage = host_ref(pointer);
     // SAFETY: a `CompatCtx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    match ScriptScope::new(engine, ctx).evaluate(
-        &script,
-        "System.readRegValue",
-        ScriptOptions::default(),
-    ) {
-        Ok(value) => Ok(Some(value)),
-        Err(e) => {
-            log::debug!("System.readRegValue({key:?}): {e}");
+    let mut current = match load_storage_expression(engine, storage, "RegisterData.tjs", services) {
+        Ok(value) => value,
+        Err(error) => {
+            log::debug!("compat.system: readRegValue({key:?}): {error}");
+            return Ok(None);
+        }
+    };
+    let Some((last, parents)) = segments.split_last() else {
+        return Ok(None);
+    };
+    for segment in parents {
+        let RetainedValue::Object(object) = current else {
+            return Ok(None);
+        };
+        current = match engine.member_read(object.raw_id(), segment) {
+            Ok(MemberRead::Object(value)) => RetainedValue::Object(value),
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                log::debug!("compat.system: readRegValue({key:?}): {error}");
+                return Ok(None);
+            }
+        };
+    }
+    let RetainedValue::Object(object) = current else {
+        return Ok(None);
+    };
+    match engine.member_read(object.raw_id(), last) {
+        Ok(MemberRead::Object(value)) => Ok(Some(RetainedValue::Object(value))),
+        Ok(MemberRead::Octet(bytes)) => Ok(Some(RetainedValue::Value(TjsValue::Octet(bytes)))),
+        Ok(MemberRead::Scalar(value)) => Ok(Some(RetainedValue::Value(value))),
+        Ok(MemberRead::Void) => {
+            // `MemberRead` folds a null member into void; ask again so an
+            // existing null member keeps its null value while a miss stays void.
+            Ok(match engine.member(object.raw_id(), last) {
+                Ok(TjsValue::Object) => Some(RetainedValue::Value(TjsValue::Object)),
+                Ok(TjsValue::Void) => None,
+                Ok(other) => Some(RetainedValue::Value(other)),
+                Err(error) => {
+                    log::debug!("compat.system: readRegValue({key:?}): {error}");
+                    None
+                }
+            })
+        }
+        Err(error) => {
+            log::debug!("compat.system: readRegValue({key:?}): {error}");
             Ok(None)
         }
     }
@@ -2306,16 +2247,8 @@ fn writable_class_property(
     )
 }
 
-fn mutable_null_slot() -> MemberFn {
-    let slot = Rc::new(RefCell::new(Variant::Object(Closure::null())));
-    let read_slot = Rc::clone(&slot);
-    native_seam::class_property(
-        move || Ok(read_slot.borrow().clone()),
-        Some(move |value: &Variant| {
-            *slot.borrow_mut() = value.clone();
-            Ok(Variant::Void)
-        }),
-    )
+fn null_data_member() -> MemberFn {
+    native_seam::value(|_| Variant::Object(Closure::null()))
 }
 
 fn system_class(engine: *mut c_void) -> Rc<NativeClass> {
@@ -2461,9 +2394,9 @@ fn system_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         // Default data members initialized to `null` so `System.onActivate` etc.
         // read as `null` before a script assigns one.
-        ("exceptionHandler", mutable_null_slot()),
-        ("onActivate", mutable_null_slot()),
-        ("onDeactivate", mutable_null_slot()),
+        ("exceptionHandler", null_data_member()),
+        ("onActivate", null_data_member()),
+        ("onDeactivate", null_data_member()),
     ];
     NativeClass::new("System", Rc::new(()), table, None)
 }

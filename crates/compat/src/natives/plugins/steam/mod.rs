@@ -119,7 +119,18 @@ fn steam_class() -> Rc<NativeClass> {
         ("dlcCount", live_integer(0)),
         ("finalize", native_seam::finalizer()),
     ];
-    NativeClass::new("Steam", Rc::new(()), table, None)
+    // The class declares no constructor: construction reports `NotImplemented`
+    // and leaves the class-level surface untouched.
+    NativeClass::new(
+        "Steam",
+        Rc::new(()),
+        table,
+        Some(Rc::new(
+            |_class: &Rc<NativeClass>, _arguments: &[Variant]| -> Result<Variant, ObjectError> {
+                Err(ObjectError::NotImplemented)
+            },
+        )),
+    )
 }
 
 /// The one member table `steam_api` publishes: the class registers its

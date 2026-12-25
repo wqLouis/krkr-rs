@@ -151,11 +151,19 @@ fn rust_class(engine: *mut c_void) -> Rc<NativeClass> {
     }
     table.push((
         "count",
-        native_seam::value(|_| Variant::Integer(LOOP_FLAG_COUNT as i64)),
+        native_seam::property::<WaveFlagsInst>(
+            |_payload| Ok(Variant::Integer(LOOP_FLAG_COUNT as i64)),
+            None::<fn(&mut WaveFlagsInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
     ));
     table.push((
         "N",
-        native_seam::value(|_| Variant::Integer(LOOP_FLAG_COUNT as i64)),
+        native_seam::property::<WaveFlagsInst>(
+            |_payload| Ok(Variant::Integer(LOOP_FLAG_COUNT as i64)),
+            None::<fn(&mut WaveFlagsInst, &Variant) -> Result<Variant, ObjectError>>,
+            class_only,
+        ),
     ));
     table.push((
         "reset",

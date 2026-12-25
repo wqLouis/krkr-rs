@@ -92,6 +92,10 @@ impl Env {
         self._dir.write(name, text.as_bytes());
     }
 
+    fn write_storage_bytes(&self, name: &str, bytes: &[u8]) {
+        self._dir.write(name, bytes);
+    }
+
     fn run(&self, script: &str) {
         self.engine
             .exec_script(script, "scripts-ex-test")
@@ -682,6 +686,95 @@ fn safe_eval_storage_rejects_a_non_constant_storage() {
     env.write_storage("code.tjs", "this.answer");
     let error = env.error("Scripts.safeEvalStorage('code.tjs', '', %[answer: 42]);");
     assert!(error.contains("syntax error"), "{error}");
+}
+
+/// `safeEvalStorage` opens the storage through `TVPCreateTextStreamForRead`
+/// with the mode string (`reference/cpp/plugins/scriptsEx.cpp:931`); the
+/// text stream seeks to the `oN` byte offset parsed by `parseModeNumber`
+/// (`reference/cpp/core/base/BinaryStream.h:22-39`,
+/// `reference/cpp/core/base/TextStream.cpp:75-78`), ignoring other letters.
+#[test]
+fn safe_eval_storage_applies_the_mode_offset() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.write_storage("offset.tjs", "SKIP:42");
+    env.run(
+        "var direct = Scripts.safeEvalStorage('offset.tjs', 'o5'); \
+         var embedded = Scripts.safeEvalStorage('offset.tjs', 'xbo5z');",
+    );
+    assert_eq!(env.int("direct"), 42);
+    assert_eq!(env.int("embedded"), 42);
+}
+
+/// The mode's offset may not exceed the storage length; a past-end offset is a
+/// typed error rather than a clamped read
+/// (`reference/cpp/core/base/TextStream.cpp:75-78`,
+/// `reference/cpp/core/base/BinaryStream.h:22-39`).
+#[test]
+fn safe_eval_storage_mode_offset_past_end_is_a_typed_error() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.write_storage("short.tjs", "42");
+    let error = env.error("Scripts.safeEvalStorage('short.tjs', 'o5');");
+    assert!(error.contains("offset"), "unexpected error: {error}");
+    assert!(error.contains("beyond"), "unexpected error: {error}");
+}
+
+/// `parseModeNumber(mode, 'o', 255, 0)` reads at most 255 digits
+/// (`reference/cpp/core/base/BinaryStream.h:30-36`), so a longer digit run
+/// is capped and cannot overflow. An `o` with no digit after it is rejected
+/// (`reference/cpp/core/base/BinaryStream.h:25-29`,
+/// `reference/cpp/core/base/TextStream.cpp:75`).
+#[test]
+fn safe_eval_storage_mode_offset_caps_digits_and_saturates() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.write_storage("short.tjs", "42");
+
+    // The 256th digit is ignored: the first 255 digits are all zero, so the
+    // offset is zero.
+    let capped = format!("o{}9", "0".repeat(255));
+    env.run(&format!(
+        "var value = Scripts.safeEvalStorage('short.tjs', '{capped}');"
+    ));
+    assert_eq!(env.int("value"), 42);
+
+    // A 300-digit offset saturates rather than overflowing and is then refused
+    // as past the end.
+    let long = format!("o{}", "9".repeat(300));
+    let error = env.error(&format!("Scripts.safeEvalStorage('short.tjs', '{long}');"));
+    assert!(error.contains("offset"), "unexpected error: {error}");
+    assert!(error.contains("beyond"), "unexpected error: {error}");
+
+    let error = env.error("Scripts.safeEvalStorage('short.tjs', 'o');");
+    assert!(error.contains("digits"), "unexpected error: {error}");
+}
+
+/// `safeEvalStorage` reads through `TVPCreateTextStreamForRead`
+/// (`reference/cpp/plugins/scriptsEx.cpp:931`), whose decoder honours the
+/// configured `Scripts.textEncoding` (`reference/cpp/core/base/TextStream.cpp:141-145`,
+/// `:418-430`; `reference/cpp/core/base/ScriptMgnIntf.cpp:1537-1549`).
+#[test]
+fn safe_eval_storage_honours_the_configured_text_encoding() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    // CP932 `'あ'`, which wraps to `(const)['あ']`.
+    env.write_storage_bytes("encoded.tjs", b"'\x82\xa0'");
+
+    // With no override the automatic decoder detects CP932.
+    env.run("var detected = Scripts.safeEvalStorage('encoded.tjs');");
+    assert_eq!(env.string("detected"), "あ");
+
+    // The configured decoder overrides detection: Latin-1 maps the two bytes
+    // to U+0082 and U+00A0.
+    env.run("Scripts.textEncoding = 'latin1';");
+    env.run("var decoded = Scripts.safeEvalStorage('encoded.tjs');");
+    assert_eq!(env.string("decoded"), "\u{82}\u{a0}");
+
+    // An unsupported configured spelling is a typed error.
+    env.run("Scripts.textEncoding = 'no-such-encoding';");
+    let error = env.error("Scripts.safeEvalStorage('encoded.tjs');");
+    assert!(error.contains("not supported"), "unexpected error: {error}");
 }
 
 // ---------------------------------------------------------------------------

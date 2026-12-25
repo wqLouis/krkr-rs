@@ -103,8 +103,11 @@ impl EngineStreams {
     /// or another storage media.
     fn write_path(&self, name: &TjsString) -> Result<PathBuf, StreamError> {
         let text = tjs_text(name).map_err(|_| StreamError::CannotOpen { name: name.clone() })?;
-        if text.contains('>') || has_foreign_media_prefix(&text) {
+        if has_foreign_media_prefix(&text) {
             return Err(StreamError::CannotOpen { name: name.clone() });
+        }
+        if text.contains('>') {
+            return Err(StreamError::CannotWriteToArchive);
         }
         self.local_path(&text)
     }
@@ -123,9 +126,7 @@ impl EngineStreams {
             match storage.read(lookup) {
                 Ok(bytes) => return Ok(bytes),
                 Err(StorageReadError::NotFound(_)) => {}
-                Err(_) => {
-                    return Err(StreamError::CannotOpen { name: name.clone() });
-                }
+                Err(error) => return Err(StreamError::Storage(error.to_string())),
             }
         }
         if lookup.contains('>') {

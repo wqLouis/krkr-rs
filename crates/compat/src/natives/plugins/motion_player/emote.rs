@@ -154,7 +154,7 @@ fn module_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "setMaxTextureSize",
-            native_seam::static_member(move |_class, arguments, _objthis| {
+            native_seam::hidden_member(move |_class, arguments, _objthis| {
                 // The stub stores nothing.
                 require(arguments, 2, "setMaxTextureSize")?;
                 Ok(Variant::Void)

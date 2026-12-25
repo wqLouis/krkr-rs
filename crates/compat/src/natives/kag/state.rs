@@ -32,7 +32,9 @@
 //!   inline tags like any other text line, and the walk emits its
 //!   characters one by one.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::parser::{Bracket, Event};
 
@@ -285,7 +287,7 @@ pub type TagOutput = (String, Vec<(String, String)>);
 /// `Clone` supports the reference `assign` copy
 /// (`tTJSNI_KAGParser::operator=`, `KAGParser.cpp:395-466`), which copies
 /// the whole walk state between two parser instances.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct KagParserState {
     // scenario
     events: Vec<Event>,
@@ -330,7 +332,7 @@ pub struct KagParserState {
     /// Active macro-argument levels, innermost last. Each level is an
     /// ordered `(name, value)` list so `*` injection and the
     /// `macroParams` property preserve source order.
-    macro_args: Vec<Vec<(String, String)>>,
+    macro_args: Rc<RefCell<Vec<Vec<(String, String)>>>>,
     macro_args_base: usize,
     recording_macro: bool,
     recording_macro_name: String,
@@ -361,6 +363,47 @@ pub struct KagParserState {
     pub debug_level: i32,
 }
 
+impl Clone for KagParserState {
+    fn clone(&self) -> Self {
+        Self {
+            events: self.events.clone(),
+            labels: self.labels.clone(),
+            raw_lines: self.raw_lines.clone(),
+            event_cols: self.event_cols.clone(),
+            comment_or_label_lines: self.comment_or_label_lines.clone(),
+            storage_name: self.storage_name.clone(),
+            storage_short_name: self.storage_short_name.clone(),
+            label_error: self.label_error,
+            pending_errors: self.pending_errors.clone(),
+            event_index: self.event_index,
+            char_index: self.char_index,
+            cur_line: self.cur_line,
+            cur_pos: self.cur_pos,
+            pending_rs: self.pending_rs,
+            splice_stack: self.splice_stack.clone(),
+            cur_label: self.cur_label.clone(),
+            cur_page: self.cur_page.clone(),
+            macros: self.macros.clone(),
+            param_macros: self.param_macros.clone(),
+            macro_args: Rc::new(RefCell::new((*self.macro_args.borrow()).clone())),
+            macro_args_base: self.macro_args_base,
+            recording_macro: self.recording_macro,
+            recording_macro_name: self.recording_macro_name.clone(),
+            recording_macro_str: self.recording_macro_str.clone(),
+            exclude_level: self.exclude_level,
+            if_level: self.if_level,
+            exclude_level_stack: self.exclude_level_stack.clone(),
+            if_level_executed_stack: self.if_level_executed_stack.clone(),
+            call_stack: self.call_stack.clone(),
+            interrupted: self.interrupted,
+            ignore_cr: self.ignore_cr,
+            process_special_tags: self.process_special_tags,
+            multi_line_tag_enabled: self.multi_line_tag_enabled,
+            debug_level: self.debug_level,
+        }
+    }
+}
+
 impl Default for KagParserState {
     /// The reference constructor defaults: special tags are processed, the
     /// debug level is `tkdlSimple`, and `ExcludeLevel` starts at -1 (not
@@ -386,7 +429,7 @@ impl Default for KagParserState {
             cur_page: String::new(),
             macros: BTreeMap::new(),
             param_macros: BTreeMap::new(),
-            macro_args: Vec::new(),
+            macro_args: Rc::new(RefCell::new(Vec::new())),
             macro_args_base: 0,
             recording_macro: false,
             recording_macro_name: String::new(),
@@ -558,7 +601,8 @@ impl KagParserState {
         self.exclude_level_stack.clear();
         self.if_level_executed_stack.clear();
         self.if_level = 0;
-        self.pop_macro_args_to(self.macro_args_base);
+        let base = self.macro_args_base;
+        self.pop_macro_args_to(base);
     }
 
     /// Clear the scenario and every per-scenario state (reference `Clear`
@@ -574,7 +618,7 @@ impl KagParserState {
         self.storage_name.clear();
         self.storage_short_name.clear();
         self.rewind();
-        self.macro_args.clear();
+        self.macro_args.borrow_mut().clear();
         self.macro_args_base = 0;
         self.call_stack.clear();
     }
@@ -585,7 +629,11 @@ impl KagParserState {
     pub fn assign_from(&mut self, src: &KagParserState) {
         let process_special_tags = self.process_special_tags;
         let interrupted = self.interrupted;
+        let macro_args = Rc::clone(&self.macro_args);
+        let source_args = (*src.macro_args.borrow()).clone();
         *self = src.clone();
+        self.macro_args = macro_args;
+        *self.macro_args.borrow_mut() = source_args;
         self.process_special_tags = process_special_tags;
         self.interrupted = interrupted;
     }
@@ -1049,7 +1097,7 @@ impl KagParserState {
         // was processed, so they are inserted verbatim (no `&`/`%` re-eval).
         let inject = macro_entity.is_some() && !self.recording_macro && self.exclude_level == -1;
         let injected: Option<Vec<(String, String)>> = if inject {
-            self.macro_args.last().cloned()
+            self.macro_args.borrow().last().cloned()
         } else {
             None
         };
@@ -1419,11 +1467,12 @@ impl KagParserState {
     /// top macro-args list (reference attribute processing). `None` means
     /// "no value" (the attribute is omitted).
     fn resolve_macro_arg(&self, rest: &str) -> Option<String> {
-        if self.macro_args.is_empty() {
+        let macro_args = self.macro_args.borrow();
+        if macro_args.is_empty() {
             // No macro arguments: the value is kept as-is (without `%`).
             return Some(rest.to_string());
         }
-        let top = self.macro_args.last().expect("checked non-empty");
+        let top = macro_args.last().expect("checked non-empty");
         // Later entries win (the reference writes them into a dictionary
         // in order).
         let lookup = |name: &str| {
@@ -1439,14 +1488,15 @@ impl KagParserState {
     }
 
     fn push_macro_args(&mut self, params: &[(String, String)]) {
-        self.macro_args.push(params.to_vec());
+        self.macro_args.borrow_mut().push(params.to_vec());
     }
 
     fn pop_macro_args(&mut self) -> Result<(), String> {
-        if self.macro_args.is_empty() {
+        let mut macro_args = self.macro_args.borrow_mut();
+        if macro_args.is_empty() {
             return Err(MSG_SYNTAX.to_string());
         }
-        self.macro_args.pop();
+        macro_args.pop();
         Ok(())
     }
 
@@ -1456,7 +1506,7 @@ impl KagParserState {
     }
 
     fn pop_macro_args_to(&mut self, base: usize) {
-        self.macro_args.truncate(base);
+        self.macro_args.borrow_mut().truncate(base);
     }
 
     fn finish_recording(&mut self) {
@@ -1515,14 +1565,14 @@ impl KagParserState {
             splice: self.splice_stack.clone(),
             pending_rs: self.pending_rs,
             macro_args_base: self.macro_args_base,
-            macro_args_depth: self.macro_args.len(),
+            macro_args_depth: self.macro_args.borrow().len(),
             exclude_level: self.exclude_level,
             if_level: self.if_level,
             exclude_level_stack: self.exclude_level_stack.clone(),
             if_level_executed_stack: self.if_level_executed_stack.clone(),
         };
         self.call_stack.push(entry);
-        self.macro_args_base = self.macro_args.len();
+        self.macro_args_base = self.macro_args.borrow().len();
     }
 
     fn pop_call_stack(
@@ -1656,11 +1706,9 @@ impl KagParserState {
             encode_bool_stack(&self.if_level_executed_stack),
         ));
         v.push(("macroArgStackBase".into(), self.macro_args_base.to_string()));
-        v.push((
-            "macroArgStackDepth".into(),
-            self.macro_args.len().to_string(),
-        ));
-        for (i, args) in self.macro_args.iter().enumerate() {
+        let macro_args = self.macro_args.borrow();
+        v.push(("macroArgStackDepth".into(), macro_args.len().to_string()));
+        for (i, args) in macro_args.iter().enumerate() {
             for (j, (k, val)) in args.iter().enumerate() {
                 v.push((format!("macroArgs.{i}.{j}.name"), k.clone()));
                 v.push((format!("macroArgs.{i}.{j}.value"), val.clone()));
@@ -1805,7 +1853,7 @@ impl KagParserState {
         // single ordered pass pairs them up; the argument name is the *value*
         // of the `.name` entry — `store` writes
         // `macroArgs.{i}.{j}.name = <arg name>` at `state.rs:1306`)
-        self.macro_args.clear();
+        self.macro_args.borrow_mut().clear();
         if let Some(v) = get_int("macroArgStackDepth") {
             let depth = v as usize;
             for i in 0..depth {
@@ -1823,7 +1871,7 @@ impl KagParserState {
                         }
                     }
                 }
-                self.macro_args.push(list);
+                self.macro_args.borrow_mut().push(list);
             }
         }
         if let Some(v) = get_int("macroArgStackBase") {
@@ -1997,7 +2045,13 @@ impl KagParserState {
     }
 
     pub fn macro_args_depth(&self) -> usize {
-        self.macro_args.len()
+        self.macro_args.borrow().len()
+    }
+
+    /// The shared macro-argument stack handle, so a property read can reach
+    /// the current macro parameters without borrowing the parser payload.
+    pub fn macro_args_handle(&self) -> Rc<RefCell<Vec<Vec<(String, String)>>>> {
+        Rc::clone(&self.macro_args)
     }
 
     /// The KAGParserEx `paramMacros` dictionary content: macro name → ordered
@@ -2017,8 +2071,8 @@ impl KagParserState {
 
     /// Every macro-argument level as ordered `(name, value)` lists (the
     /// reference `MacroArgs` vector of dictionaries).
-    pub fn macro_args_entries(&self) -> &[Vec<(String, String)>] {
-        &self.macro_args
+    pub fn macro_args_entries(&self) -> Vec<Vec<(String, String)>> {
+        (*self.macro_args.borrow()).clone()
     }
 
     /// The call stack in the reference `tCallStackData` field set
@@ -2073,14 +2127,6 @@ impl KagParserState {
     /// share, `KAGParser.cpp:2471-2481`).
     pub fn set_macros(&mut self, entries: Vec<(String, String)>) {
         self.macros = entries.into_iter().collect();
-    }
-
-    /// The top macro-args dictionary (`macroParams`/`mp`) as ordered
-    /// `Vec<(name, value)>`, or `None` when no macro arguments are on the
-    /// stack (the reference then reports `null`, `KAGParser.cpp:2191-2196` +
-    /// `2499-2501`).
-    pub fn macro_params_entries(&self) -> Option<&[(String, String)]> {
-        self.macro_args.last().map(Vec::as_slice)
     }
 
     pub fn interrupt(&mut self) {

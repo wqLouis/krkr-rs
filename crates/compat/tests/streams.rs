@@ -15,9 +15,7 @@
 
 mod common;
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::vm_lock;
@@ -26,20 +24,6 @@ use engine::Storage;
 use fs::FileSystem;
 use testkit::build_xp3;
 use tjs::{Tjs2Engine, TjsValue};
-
-// The binary stream factories live in cpp/streams.cpp; this helper reads a
-// whole stream through the same wired factory the VM uses.
-unsafe extern "C" {
-    fn tjs2_test_read_binary_stream_all(
-        name_utf8: *const c_char,
-        mode_utf8: *const c_char,
-        out_data: *mut *mut u8,
-        out_len: *mut usize,
-        out_error: *mut *mut c_char,
-    ) -> c_int;
-    fn tjs2_free_storage_bytes(data: *mut c_void);
-    fn tjs2_free_string(s: *mut c_char);
-}
 
 /// A unique temporary game directory, removed on drop.
 struct GameDir(PathBuf);
@@ -142,42 +126,28 @@ impl Env {
     }
 
     /// Read a whole binary stream through the wired read factory.
+    ///
+    /// The reference helper subtracts the position the mode's `oN` seek left
+    /// the stream at from the whole stream size before reading
+    /// (reference/tjs-vm/streams.cpp:1503-1539).
     fn try_read_binary(&self, name: &str, mode: &str) -> Result<Vec<u8>, String> {
-        let name = CString::new(name).expect("name is NUL-free");
-        let mode = CString::new(mode).expect("mode is NUL-free");
-        let mut data: *mut u8 = ptr::null_mut();
-        let mut len: usize = 0;
-        let mut error: *mut c_char = ptr::null_mut();
-        // SAFETY: the C strings live for the call; the helper writes a malloc'd
-        // buffer into `data`/`len` and, on failure, a malloc'd message.
-        let rc = unsafe {
-            tjs2_test_read_binary_stream_all(
-                name.as_ptr(),
-                mode.as_ptr(),
-                &mut data,
-                &mut len,
-                &mut error,
-            )
-        };
-        if rc != 0 {
-            let message = if error.is_null() {
-                String::new()
-            } else {
-                // SAFETY: the helper stores a NUL-terminated malloc'd string.
-                unsafe { CStr::from_ptr(error) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            if !error.is_null() {
-                // SAFETY: the helper allocated it with malloc.
-                unsafe { tjs2_free_string(error) };
-            }
-            return Err(message);
+        use tjs::vm::runtime::stream;
+        use tjs::vm::runtime::string::TjsString;
+
+        let name = TjsString::from(name);
+        let mode = TjsString::from(mode);
+        let mut stream =
+            stream::open_binary_read(&name, &mode).map_err(|error| error.to_string())?;
+        let size = stream.size().map_err(|error| error.to_string())?;
+        let position = stream.position().map_err(|error| error.to_string())?;
+        let remaining = size.saturating_sub(position);
+        let len = usize::try_from(remaining)
+            .map_err(|error| format!("stream size does not fit: {error}"))?;
+        let mut bytes = vec![0u8; len];
+        let read = stream.read(&mut bytes).map_err(|error| error.to_string())?;
+        if read != len {
+            return Err(format!("short read: {read} of {len} bytes"));
         }
-        // SAFETY: the helper returns `len` readable bytes in a malloc'd buffer.
-        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-        // SAFETY: the helper allocated the buffer with malloc.
-        unsafe { tjs2_free_storage_bytes(data as *mut c_void) };
         Ok(bytes)
     }
 

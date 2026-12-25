@@ -219,7 +219,7 @@ fn cache_keys(path: &str) -> Vec<String> {
 /// encrypted `keybinder.tjs` dereferences them unconditionally.
 fn resource_ctor(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, ObjectError> {
     require(arguments, 2, "ResourceManager")?;
-    if !matches!(arguments[0], Variant::Object(_)) {
+    if !matches!(&arguments[0], Variant::Object(closure) if !closure.is_null()) {
         return Ok(Variant::Void);
     }
     let binding = resolve(engine).ok_or_else(|| engine_error(super::helpers::NO_BINDING))?;
@@ -235,9 +235,7 @@ fn resource_ctor(engine: *mut c_void, arguments: &[Variant]) -> Result<Variant, 
     ] {
         let defined = match host.member(window.raw_id(), name) {
             Ok(value) => !matches!(value, TjsValue::Void),
-            Err(error) => {
-                return Err(engine_error(format!("ResourceManager: {error}")));
-            }
+            Err(_) => false,
         };
         if defined {
             continue;

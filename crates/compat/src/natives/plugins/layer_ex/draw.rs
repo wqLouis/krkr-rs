@@ -832,7 +832,15 @@ fn seam_instance(
     kind: LayerExClass,
     what: &str,
 ) -> Result<Rc<dyn NativeObject>, ObjectError> {
-    let object = object_of(value, what)?;
+    let Some(object) = (match value {
+        Variant::Object(closure) => closure.object(),
+        _ => None,
+    }) else {
+        return Err(engine_error(format!(
+            "{what}: the argument is not of the {} type",
+            kind.name()
+        )));
+    };
     let (_resolved, ctx) = context(engine, what)?;
     let class = {
         let classes = super::appearance::layer_ex_classes(&ctx);

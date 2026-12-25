@@ -452,7 +452,7 @@ pub(super) fn focus_neighbor(
     }
     match target {
         Some(target) => object_variant(&ctx, host.engine(), ObjectKind::Layer, target),
-        None => Ok(Variant::Void),
+        None => Ok(Variant::Object(tjs::vm::runtime::variant::Closure::null())),
     }
 }
 

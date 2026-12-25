@@ -92,21 +92,12 @@ pub struct CompatServices {
     /// A host that has its own store attaches it before the surface is
     /// installed; the default store is enough for a host that does not.
     script_globals: SharedGlobals,
-    /// Scratch buffers for `Plugins.getList()`'s returned `VAL_ARRAY`.
-    linked_array: RefCell<(Vec<*const std::ffi::c_char>, Vec<Vec<u8>>)>,
 }
 
 impl CompatServices {
     /// Create an empty service set.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Borrow the scratch buffers for `Plugins.getList()`.
-    pub(crate) fn linked_array_scratch(
-        &self,
-    ) -> RefMut<'_, (Vec<*const std::ffi::c_char>, Vec<Vec<u8>>)> {
-        self.linked_array.borrow_mut()
     }
 
     /// Attach the L2 scene graph (state) the visual natives will compose.

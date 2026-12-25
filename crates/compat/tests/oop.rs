@@ -752,18 +752,15 @@ fn exec_storage_class_is_reachable_through_global() {
         0,
         "an object operand is still not a class-name string"
     );
-    // A crossed instance is published behind an engine dictionary that mirrors
-    // the Rust object, so its name list starts with the dictionary's own name
-    // and `Scripts.getClassNames` on a crossed instance is not the engine's
-    // descendant-first list; the engine's own instance carries only the names
-    // its class body and its extends-calls added, most derived first
+    // A crossed instance carries only the names its class body and its
+    // extends-calls added, most derived first, like the engine's own instance
     // (ScriptMgnIntf.cpp:1497, tjsObject.cpp:2233, tjsInterCodeExec.cpp:2252).
-    // A class question walks the whole list, so the extra name changes none of
-    // the answers above — the record below keeps the divergence visible.
+    // A class question walks that list, so the container an engine-side anchor
+    // would have been made as is not one of its class names.
     assert_eq!(
         env.eval_int("stored3 instanceof \"Dictionary\""),
-        1,
-        "the anchor's own name is on the same list"
+        0,
+        "the crossed instance carries only its own class chain"
     );
 }
 

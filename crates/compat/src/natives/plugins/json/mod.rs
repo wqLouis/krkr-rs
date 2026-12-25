@@ -67,42 +67,13 @@ use tjs::vm::runtime::natives::registry;
 use tjs::vm::runtime::object::ObjectError;
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
-use tjs::{DetachedValue, RetainedValue, Tjs2Engine, TjsValue};
+use tjs::{DetachedValue, MemberRead, Tjs2Engine, TjsValue};
 
 use super::super::system::resolve;
 use crate::native_util::{engine_error, variant_i64, variant_string};
 use crate::natives::construct;
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
-
-/// Name of the TJS helper that distinguishes TJS `null` from other objects.
-///
-/// The safe engine API collapses `null` and a real object into
-/// `TjsValue::Object`, so the serializer asks the VM directly.
-const NULL_HELPER_NAME: &str = "__krkr_json_is_null";
-
-/// TJS helper installed once per engine.
-///
-/// The ABI installs every plugin helper as a global, but the reference
-/// registers no free function here (`reference/cpp/plugins/json/jsonPlugin.cpp:98-103`
-/// attaches only the four `Scripts` members), so [`register`] installs this
-/// function, retains it, and removes the global binding.
-const NULL_HELPER_SOURCE: &str = "function __krkr_json_is_null(v) { return v === null; }";
-
-// ---------------------------------------------------------------------------
-// per-VM dispatch state
-// ---------------------------------------------------------------------------
-
-/// Retained id of [`NULL_HELPER_NAME`].
-///
-/// The helper is defined as a script global so the VM compiles it, then
-/// retained and its global binding deleted. The engine's retained map dies
-/// with the VM, so the id is deliberately leaked on the Rust side — dropping
-/// the engine releases the C++ retention.
-#[derive(Default)]
-struct JsonState {
-    null_helper: Option<tjs::Tjs2ValueId>,
-}
 
 // ---------------------------------------------------------------------------
 // typed errors
@@ -491,41 +462,37 @@ fn owned_from_variant(
                     None => retain_host_object(engine, object, &services.script_globals())
                         .map_err(|e| JsonError::Engine(e.to_string()))?,
                 };
-                if is_null(engine, services, &retained)? {
-                    TjsOwned::Void
-                } else {
-                    TjsOwned::Object(retained)
-                }
+                TjsOwned::Object(retained)
             }
         },
     })
 }
 
-/// Read an engine result into a [`TjsOwned`].
-fn owned_from_tjs(
-    engine: &Tjs2Engine,
-    services: &CompatServices,
-    value: TjsValue,
-) -> Result<TjsOwned, JsonError> {
+/// Read a member through [`Tjs2Engine::member_read`] into a [`TjsOwned`].
+///
+/// `member_read` keeps the member's object retention and folds absent, `void`
+/// and `null` into [`MemberRead::Void`], so a null member never reaches an
+/// object-retention path.
+fn owned_from_member(value: MemberRead) -> Result<TjsOwned, JsonError> {
     Ok(match value {
-        TjsValue::Void => TjsOwned::Void,
-        TjsValue::Integer(value) => TjsOwned::Integer(value),
-        TjsValue::Real(value) => TjsOwned::Real(value),
-        TjsValue::String(value) => TjsOwned::String(value),
+        MemberRead::Void => TjsOwned::Void,
+        MemberRead::Object(object) => TjsOwned::Object(object),
         // The string getter's default writes `null`; octets are not part of
         // the JSON value model.
-        TjsValue::Octet(_) => TjsOwned::Void,
-        TjsValue::Object => {
-            let object = engine.retain_value_detached(&TjsValue::Object)?;
-            if is_null(engine, services, &object)? {
-                TjsOwned::Void
-            } else {
-                TjsOwned::Object(object)
-            }
-        }
-        TjsValue::Retained(_) => {
+        MemberRead::Octet(_) => TjsOwned::Void,
+        MemberRead::Scalar(TjsValue::Void) => TjsOwned::Void,
+        MemberRead::Scalar(TjsValue::Integer(value)) => TjsOwned::Integer(value),
+        MemberRead::Scalar(TjsValue::Real(value)) => TjsOwned::Real(value),
+        MemberRead::Scalar(TjsValue::String(value)) => TjsOwned::String(value),
+        MemberRead::Scalar(TjsValue::Octet(_)) => TjsOwned::Void,
+        MemberRead::Scalar(TjsValue::Object) => {
             return Err(JsonError::Engine(
-                "unexpected retained value in an engine result".into(),
+                "object member did not carry a retained handle".into(),
+            ));
+        }
+        MemberRead::Scalar(TjsValue::Retained(_)) => {
+            return Err(JsonError::Engine(
+                "unexpected retained value in a member read".into(),
             ));
         }
     })
@@ -576,33 +543,6 @@ fn json_to_owned(engine: &Tjs2Engine, json: &Json) -> Result<TjsOwned, JsonError
 // TJS inspection helpers
 // ---------------------------------------------------------------------------
 
-/// Whether `value` is TJS `null` (the safe API reports it as an object).
-fn is_null(
-    engine: &Tjs2Engine,
-    services: &CompatServices,
-    value: &DetachedValue,
-) -> Result<bool, JsonError> {
-    let helper = {
-        let state = services.state::<JsonState>();
-        state.null_helper
-    }
-    .ok_or_else(|| JsonError::Engine("null helper is not installed".into()))?;
-    let function = engine.duplicate_retained(helper)?;
-    let argument = engine.duplicate_retained(value.raw_id())?;
-    let result = engine.call_detached(
-        &function,
-        &[TjsValue::Retained(argument.raw_id().as_ptr() as u64)],
-    )?;
-    match result {
-        TjsValue::Integer(value) => Ok(value != 0),
-        TjsValue::Void => Ok(false),
-        TjsValue::Real(value) => Ok(value != 0.0),
-        other => Err(JsonError::Engine(format!(
-            "null check returned {other:?}, expected a boolean"
-        ))),
-    }
-}
-
 /// The `count` property of a TJS `Array`.
 fn array_count(engine: &Tjs2Engine, array: &DetachedValue) -> Result<i64, JsonError> {
     match engine.member(array.raw_id(), "count")? {
@@ -640,7 +580,6 @@ fn class_names_contain(
 /// `[key0, value0, key1, value1, ...]` exactly as `EnumMembers` visits it.
 fn enumerate_members(
     engine: &Tjs2Engine,
-    services: &CompatServices,
     target: &DetachedValue,
 ) -> Result<Vec<(String, TjsOwned)>, JsonError> {
     let flat = construct::array(engine)?;
@@ -665,8 +604,8 @@ fn enumerate_members(
                 )));
             }
         };
-        let value = engine.member(flat.raw_id(), &(index + 1).to_string())?;
-        let owned = owned_from_tjs(engine, services, value)?;
+        let value = engine.member_read(flat.raw_id(), &(index + 1).to_string())?;
+        let owned = owned_from_member(value)?;
         entries.push((key, owned));
         index += 2;
     }
@@ -680,17 +619,15 @@ fn enumerate_members(
 /// The reference `IWriter`/`getVariantString` (see `Writer.hpp`).
 struct JsonWriter<'a> {
     engine: &'a Tjs2Engine,
-    services: &'a CompatServices,
     newline: &'static str,
     indent: usize,
     out: String,
 }
 
 impl<'a> JsonWriter<'a> {
-    fn new(engine: &'a Tjs2Engine, services: &'a CompatServices, newline: i64) -> Self {
+    fn new(engine: &'a Tjs2Engine, newline: i64) -> Self {
         Self {
             engine,
-            services,
             newline: if newline == 0 { "\r\n" } else { "\n" },
             indent: 0,
             out: String::new(),
@@ -732,8 +669,10 @@ impl<'a> JsonWriter<'a> {
                 self.out.push(',');
                 self.newline();
             }
-            let value = self.engine.member(array.raw_id(), &index.to_string())?;
-            self.write_value(&owned_from_tjs(self.engine, self.services, value)?)?;
+            let value = self
+                .engine
+                .member_read(array.raw_id(), &index.to_string())?;
+            self.write_value(&owned_from_member(value)?)?;
         }
         self.indent -= 1;
         self.newline();
@@ -745,7 +684,7 @@ impl<'a> JsonWriter<'a> {
         self.out.push('{');
         self.indent += 1;
         self.newline();
-        let entries = enumerate_members(self.engine, self.services, dict)?;
+        let entries = enumerate_members(self.engine, dict)?;
         for (index, (key, value)) in entries.iter().enumerate() {
             if index != 0 {
                 self.out.push(',');
@@ -945,7 +884,7 @@ fn native_save_json(engine: *mut c_void, arguments: &[Variant]) -> Result<Varian
     let services = unsafe { ctx.services() };
     let owned = owned_from_variant(resolved.engine(), services, value)
         .map_err(|error| engine_error(format!("Scripts.saveJSON: {error}")))?;
-    let mut writer = JsonWriter::new(resolved.engine(), services, newline);
+    let mut writer = JsonWriter::new(resolved.engine(), newline);
     writer
         .write_value(&owned)
         .map_err(|error| engine_error(format!("Scripts.saveJSON: {error}")))?;
@@ -975,7 +914,7 @@ fn native_to_json_string(
     let services = unsafe { ctx.services() };
     let owned = owned_from_variant(resolved.engine(), services, value)
         .map_err(|error| engine_error(format!("Scripts.toJSONString: {error}")))?;
-    let mut writer = JsonWriter::new(resolved.engine(), services, newline);
+    let mut writer = JsonWriter::new(resolved.engine(), newline);
     writer
         .write_value(&owned)
         .map_err(|error| engine_error(format!("Scripts.toJSONString: {error}")))?;
@@ -990,43 +929,8 @@ fn native_to_json_string(
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     // SAFETY: `ctx` is only created for a bound, live engine.
     let engine = unsafe { ctx.engine() };
-    engine
-        .exec_script(NULL_HELPER_SOURCE, "json")
-        .map_err(|error| {
-            CompatError::Register(format!("json: could not install the null helper: {error}"))
-        })?;
-    let scope = crate::script::ScriptScope::new(engine, ctx);
-    let helper = match scope
-        .evaluate(NULL_HELPER_NAME, "json", Default::default())
-        .map_err(|error| {
-            CompatError::Register(format!("json: could not resolve the null helper: {error}"))
-        })? {
-        RetainedValue::Object(object) => {
-            let id = object.raw_id();
-            std::mem::forget(object);
-            id
-        }
-        RetainedValue::Value(value) => {
-            return Err(CompatError::Register(format!(
-                "json: the null helper is not a function ({value:?})"
-            )));
-        }
-    };
-    scope
-        .run(
-            &format!("delete {NULL_HELPER_NAME};"),
-            "json",
-            Default::default(),
-        )
-        .map_err(|error| {
-            CompatError::Register(format!(
-                "json: could not remove the null helper global: {error}"
-            ))
-        })?;
     // SAFETY: `ctx` is only created for a bound, live engine.
     let services = unsafe { ctx.services() };
-    services.state::<JsonState>().null_helper = Some(helper);
-
     let raw = engine.raw() as *mut c_void;
     let globals = services.script_globals();
     for (name, f) in [

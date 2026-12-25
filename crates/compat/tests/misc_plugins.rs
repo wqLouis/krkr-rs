@@ -24,9 +24,7 @@
 
 mod common;
 
-use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 use common::vm_lock;
 use compat::CompatHost;
@@ -34,35 +32,20 @@ use engine::Storage;
 use fs::FileSystem;
 use tjs::{Tjs2Engine, TjsValue};
 
-// The built-in `saveStruct` text-stream reader lives in `cpp/streams.cpp`
-// (the same decoder the VM's `loadStruct` uses).
-unsafe extern "C" {
-    fn tjs2_read_text_stream_all(
-        path_utf8: *const c_char,
-        mode_utf8: *const c_char,
-        out_utf8: *mut *mut c_char,
-    ) -> c_int;
-    fn tjs2_free_string(s: *mut c_char);
-}
-
 /// Decode a file written by the built-in `saveStruct` through the VM's own
 /// text-stream reader.
 fn decode_save_text(path: &Path) -> String {
-    let path_c = CString::new(path.to_string_lossy().as_bytes()).expect("path is NUL-free");
-    let mode_c = CString::new("").expect("empty mode is NUL-free");
-    let mut out: *mut c_char = ptr::null_mut();
-    // SAFETY: both C strings live for the call; the helper writes a malloc'd
-    // NUL-terminated UTF-8 string into `out`.
-    let rc = unsafe { tjs2_read_text_stream_all(path_c.as_ptr(), mode_c.as_ptr(), &mut out) };
-    assert_eq!(rc, 0, "tjs2_read_text_stream_all failed for {path:?}");
-    assert!(!out.is_null(), "the reader returned a null string");
-    // SAFETY: out is a NUL-terminated malloc'd string owned by us.
-    let text = unsafe { CStr::from_ptr(out) }
-        .to_string_lossy()
-        .into_owned();
-    // SAFETY: the helper allocated it with malloc; free it exactly once.
-    unsafe { tjs2_free_string(out) };
-    text
+    use tjs::vm::runtime::stream;
+    use tjs::vm::runtime::string::TjsString;
+
+    let name = TjsString::from(path.to_string_lossy().into_owned());
+    let mode = TjsString::new();
+    let mut stream = stream::open_text_read(&name, &mode)
+        .unwrap_or_else(|error| panic!("text stream open failed for {path:?}: {error}"));
+    let text = stream
+        .read_all()
+        .unwrap_or_else(|error| panic!("text stream decode failed for {path:?}: {error}"));
+    String::from_utf16(text.as_utf16()).expect("the save text is valid UTF-16")
 }
 
 /// A unique temporary game directory, removed on drop.

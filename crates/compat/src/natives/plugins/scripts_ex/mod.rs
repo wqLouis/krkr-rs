@@ -49,7 +49,7 @@ use crate::binding;
 use crate::collections::Map;
 use crate::native_util::{engine_error, variant_string};
 use crate::natives::construct;
-use crate::natives::scripts::{run_text, script_options};
+use crate::natives::scripts::{configured_encoding, run_text, script_options};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 
@@ -170,20 +170,22 @@ fn retain_object(
     }
 }
 
-/// Retain the object an argument names.
+/// Retain the value an argument names, keeping its receiver — including the
+/// absence of one — intact.
 fn retained_argument(
     engine: &Tjs2Engine,
-    services: &CompatServices,
     value: &Variant,
     what: &str,
 ) -> Result<DetachedValue, String> {
     let Variant::Object(closure) = value else {
         return Err(format!("{what}: the argument is not an object"));
     };
-    let object = closure
+    closure
         .object()
         .ok_or_else(|| format!("{what}: the argument is not an object"))?;
-    retain_object(engine, services, object)
+    engine
+        .retain_closure(closure)
+        .map_err(|error| format!("{what}: {error}"))
 }
 
 /// An argument as the value this module's helpers walk.
@@ -793,11 +795,13 @@ fn safe_eval_storage(
     let bytes = storage
         .read(strip_file_media(&name))
         .map_err(|error| format!("scripts_ex: safeEvalStorage '{name}': {error}"))?;
-    let bytes = match mode_offset(&mode) {
-        Some(offset) => &bytes[offset.min(bytes.len())..],
-        None => &bytes[..],
-    };
-    let text = crate::text::decode_text(bytes, crate::text::TextEncoding::Detect)
+    let bytes = apply_mode_offset(&name, &bytes, &mode)?;
+    let encoding = configured_encoding(services);
+    let encoding = encoding.as_deref().map_or(
+        crate::text::TextEncoding::Detect,
+        crate::text::TextEncoding::Named,
+    );
+    let text = crate::text::decode_text(bytes, encoding)
         .map_err(|error| format!("scripts_ex: safeEvalStorage '{name}': {error}"))?;
     let wrapped = format!("(const)[{text}]");
     let shortname = storage_name(&name);
@@ -819,27 +823,48 @@ fn safe_eval_storage(
     }
 }
 
-/// Parse a text-stream mode string for the `oN` byte offset.
-fn mode_offset(mode: &str) -> Option<usize> {
+/// Parse a text-stream mode string for the `oN` byte offset; other letters
+/// are ignored. An `o` without a following digit is an error, and at most 255
+/// digits are read with saturating arithmetic.
+fn mode_offset(mode: &str) -> Result<Option<usize>, String> {
     let bytes = mode.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'o' {
             if !bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
-                return None;
+                return Err(format!("mode {mode:?} has no digits after 'o'"));
             }
             let mut value = 0usize;
-            for &byte in &bytes[index + 1..] {
+            for &byte in bytes[index + 1..].iter().take(255) {
                 if !byte.is_ascii_digit() {
                     break;
                 }
-                value = value * 10 + usize::from(byte - b'0');
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(byte - b'0'));
             }
-            return Some(value);
+            return Ok(Some(value));
         }
         index += 1;
     }
-    None
+    Ok(None)
+}
+
+/// Slice `bytes` at the mode's `oN` byte offset, refusing an offset past the
+/// end.
+fn apply_mode_offset<'a>(name: &str, bytes: &'a [u8], mode: &str) -> Result<&'a [u8], String> {
+    let Some(offset) = mode_offset(mode)
+        .map_err(|error| format!("scripts_ex: safeEvalStorage '{name}': {error}"))?
+    else {
+        return Ok(bytes);
+    };
+    if offset > bytes.len() {
+        return Err(format!(
+            "scripts_ex: safeEvalStorage '{name}': offset {offset} is beyond the storage length {}",
+            bytes.len()
+        ));
+    }
+    Ok(&bytes[offset..])
 }
 
 /// Base name of a storage path (reference `TVPExtractStorageName`), which
@@ -1040,7 +1065,7 @@ fn scripts_get_object_keys(
         let target = arguments
             .first()
             .ok_or("Scripts.getObjectKeys: requires 1 argument")?;
-        let target = retained_argument(engine, services, target, "Scripts.getObjectKeys")?;
+        let target = retained_argument(engine, target, "Scripts.getObjectKeys")?;
         get_object_keys(engine, services, &target)
     })
 }
@@ -1053,7 +1078,7 @@ fn scripts_get_object_count(
         let target = arguments
             .first()
             .ok_or("Scripts.getObjectCount: requires 1 argument")?;
-        let target = retained_argument(engine, services, target, "Scripts.getObjectCount")?;
+        let target = retained_argument(engine, target, "Scripts.getObjectCount")?;
         get_object_count(engine, services, &target)
     })
 }
@@ -1137,20 +1162,35 @@ fn scripts_foreach(
     arguments: &[Variant],
     objthis: Option<&dyn Dispatch>,
 ) -> Result<Variant, ObjectError> {
-    let objthis = objthis
-        .and_then(|object| object.engine_id())
-        .map_or(ptr::null_mut(), |id| id.as_ptr());
     dispatch(engine, "Scripts.foreach", |engine, services| {
         if arguments.len() < 2 {
             return Err("Scripts.foreach requires at least 2 arguments".into());
         }
-        let target = retained_argument(engine, services, &arguments[0], "Scripts.foreach")?;
-        let function = retained_argument(engine, services, &arguments[1], "Scripts.foreach")?;
+        let target = retained_argument(engine, &arguments[0], "Scripts.foreach")?;
+        let function = retained_argument(engine, &arguments[1], "Scripts.foreach")?;
         let extra = arguments[2..]
             .iter()
             .map(|value| owned_from_variant(engine, services, value))
             .collect::<Result<Vec<_>, _>>()?;
-        run_foreach(engine, services, &target, function, extra, objthis)
+        let mut anchor = None;
+        let objthis = match objthis {
+            Some(object) => match object.engine_id() {
+                Some(id) => id.as_ptr(),
+                None => {
+                    let handle = object.owned_handle().ok_or_else(|| {
+                        "Scripts.foreach: the receiver has no engine handle".to_string()
+                    })?;
+                    let retained = retain_object(engine, services, &handle)?;
+                    let id = retained.raw_id().as_ptr();
+                    anchor = Some(retained);
+                    id
+                }
+            },
+            None => ptr::null_mut(),
+        };
+        let answer = run_foreach(engine, services, &target, function, extra, objthis);
+        drop(anchor);
+        answer
     })
 }
 
@@ -1168,7 +1208,7 @@ fn scripts_prop_set(engine: *mut c_void, arguments: &[Variant]) -> Result<Varian
         if arguments.len() < 3 {
             return Err("Scripts.propSet requires at least 3 arguments".into());
         }
-        let target = retained_argument(engine, services, &arguments[0], "Scripts.propSet")?;
+        let target = retained_argument(engine, &arguments[0], "Scripts.propSet")?;
         // An integer key reads as its decimal form, so `PropSet` routes to the
         // array's numeric lookup.
         let key = variant_string(&arguments[1]);
@@ -1186,7 +1226,7 @@ fn scripts_prop_get(engine: *mut c_void, arguments: &[Variant]) -> Result<Varian
         if arguments.len() < 2 {
             return Err("Scripts.propGet requires at least 2 arguments".into());
         }
-        let target = retained_argument(engine, services, &arguments[0], "Scripts.propGet")?;
+        let target = retained_argument(engine, &arguments[0], "Scripts.propGet")?;
         let key = variant_string(&arguments[1]);
         let flag = arguments
             .get(2)

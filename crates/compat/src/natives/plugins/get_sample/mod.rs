@@ -550,19 +550,19 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
 
     add(
         "getSample",
-        native_seam::static_member(move |class, arguments, objthis| {
+        native_seam::hidden_member(move |class, arguments, objthis| {
             get_sample_body(engine, class, arguments, objthis)
         }),
     )?;
     add(
         "setDefaultCounts",
-        native_seam::static_member(move |_class, arguments, _objthis| {
+        native_seam::hidden_member(move |_class, arguments, _objthis| {
             set_default_counts_body(engine, arguments)
         }),
     )?;
     add(
         "setDefaultAheads",
-        native_seam::static_member(move |_class, arguments, _objthis| {
+        native_seam::hidden_member(move |_class, arguments, _objthis| {
             set_default_aheads_body(engine, arguments)
         }),
     )?;
@@ -578,7 +578,7 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     add("sampleAhead", params_member(engine, Field::Ahead))?;
     add(
         "finalize",
-        native_seam::static_member(move |class, _arguments, objthis| {
+        native_seam::hidden_member(move |class, _arguments, objthis| {
             finalize_body(engine, class, objthis)
         }),
     )?;

@@ -463,9 +463,18 @@ pub(crate) fn native_instance_id(
         let readers = payload_readers(class)?;
         if let Some(read) = readers.seam
             && let Some(instance) = seam_instance(host, object, class)?
-            && let Some(id) = read(instance.payload())
         {
-            return Ok(Some(id));
+            if let Some(id) = read(instance.payload()) {
+                return Ok(Some(id));
+            }
+            if *class == "Layer"
+                && let Some(resolved) = crate::binding::resolve(host.raw())
+                && let Some(id) = crate::native_util::services(&resolved.ctx())
+                    .layer_index()
+                    .id_for_instance(instance.as_ref())
+            {
+                return Ok(Some(id));
+            }
         }
         if let Some(read) = readers.engine
             && let Some(payload) = host.native_instance_payload(object, class)?

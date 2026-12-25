@@ -253,6 +253,8 @@ fn layer_has_content(scene: &Scene, id: u32) -> bool {
 #[derive(Default)]
 pub(crate) struct LayerInst {
     id: Option<u32>,
+    /// Whether the scene record and owned resources were already released.
+    released: bool,
     /// Set by the native constructor (`super.Layer(...)`). Before it runs the
     /// layer exists but is detached from its window and parent; `id` is
     /// already allocated so the reference's pre-`Construct` member writes
@@ -317,6 +319,17 @@ pub(super) fn layer_seam_payload_id(payload: &dyn Any) -> Option<u32> {
 pub(crate) struct LayerIndex {
     /// The payload-bearing object behind each scene id, held weakly.
     instances: crate::collections::Map<u32, Weak<dyn NativeObject>>,
+}
+
+impl LayerIndex {
+    /// The scene id of a live payload-bearing layer instance.
+    pub(crate) fn id_for_instance(&self, instance: &dyn NativeObject) -> Option<u32> {
+        let key = instance.dispatch().object_id()?;
+        self.instances.iter().find_map(|(&id, weak)| {
+            let candidate = weak.upgrade()?;
+            (candidate.dispatch().object_id() == Some(key)).then_some(id)
+        })
+    }
 }
 
 /// A retained script object as a member result.
@@ -520,12 +533,16 @@ fn make_instance(class: &Rc<NativeClass>, engine: *mut c_void) -> Rc<NativeInsta
 
 /// Release everything a layer's payload owns.
 ///
-/// The id is taken first, so the release is idempotent: a second call finds
-/// nothing to do.
+/// The released flag makes the release idempotent; the id stays in the payload
+/// so an invalidated layer still resolves as a Layer argument.
 fn release_layer(engine: *mut c_void, inst: &mut LayerInst) {
-    let Some(id) = inst.id.take() else {
+    if inst.released {
+        return;
+    }
+    let Some(id) = inst.id else {
         return;
     };
+    inst.released = true;
     // The layer can no longer hand out its cached `Font` object, so release
     // it now rather than when the script object drops.
     drop(inst.font_object.borrow_mut().take());
@@ -722,9 +739,10 @@ fn install_layer_constructor(
     receiver: &Rc<dyn Dispatch>,
     engine: *mut c_void,
 ) -> Result<(), ObjectError> {
-    let bound_receiver = Rc::clone(receiver);
+    let bound_receiver = Rc::downgrade(receiver);
     class.install_named_constructor(receiver, move |arguments, instance| {
-        construct_and_bind(engine, arguments, instance, &bound_receiver)?;
+        let receiver = bound_receiver.upgrade().ok_or(ObjectError::InvalidObject)?;
+        construct_and_bind(engine, arguments, instance, &receiver)?;
         Ok(Variant::Void)
     })
 }
@@ -797,6 +815,9 @@ fn assign_images_member(engine: *mut c_void) -> MemberFn {
         let Some(value) = arguments.first() else {
             return Err(engine_error("Layer.assignImages requires 1 argument"));
         };
+        if !matches!(value, Variant::Object(closure) if !closure.is_null()) {
+            return Err(engine_error("Layer.assignImages: not a Layer object"));
+        }
         let (resolved, ctx) = bound(engine).map_err(engine_error)?;
         let source = object_argument_id(
             resolved.engine(),
@@ -823,6 +844,14 @@ fn copy_from_bitmap_member(engine: *mut c_void) -> MemberFn {
                 "Layer.copyFromBitmapToMainImage requires a Bitmap argument",
             ));
         };
+        if matches!(value, Variant::Object(closure) if closure.is_null()) {
+            return Ok(Variant::Void);
+        }
+        if !matches!(value, Variant::Object(_)) {
+            return Err(engine_error(
+                "Layer.copyFromBitmapToMainImage: not a Bitmap",
+            ));
+        }
         let (resolved, ctx) = bound(engine).map_err(engine_error)?;
         let Some(bitmap_id) = object_argument_id(
             resolved.engine(),
@@ -867,8 +896,12 @@ fn copy_from_bitmap_member(engine: *mut c_void) -> MemberFn {
 
 /// `Layer.getLayerAt(x, y [, excludeSelf [, getDisabled]])` — the frontmost
 /// layer at the point, as a Layer object (or `null`).
+///
+/// The hit test delivers `onHitTest` synchronously, and a handler may call
+/// native members on this same layer. The member therefore resolves its scene
+/// id without holding the payload borrow across the hit test.
 fn get_layer_at_member(engine: *mut c_void) -> MemberFn {
-    native_seam::refused_instance::<LayerInst>(move |payload, arguments, _objthis| {
+    native_seam::hidden_member(move |class, arguments, objthis| {
         if arguments.len() < 2 {
             return Err(engine_error("Layer.getLayerAt requires 2 arguments"));
         }
@@ -877,7 +910,26 @@ fn get_layer_at_member(engine: *mut c_void) -> MemberFn {
         let exclude_self = arguments.get(2).is_some_and(variant_truthy);
         let get_disabled = arguments.get(3).is_some_and(variant_truthy);
         let (resolved, ctx) = bound(engine).map_err(engine_error)?;
-        let id = layer_id(payload, "getLayerAt")?;
+        let instance = objthis
+            .and_then(|objthis| class.instance_for_lookup(Some(objthis)))
+            .ok_or_else(|| {
+                engine_error(
+                    "native instance method called on an object that is not an instance of this native class",
+                )
+            })?;
+        let cell = payload_cell::<LayerInst>(instance.as_ref())?;
+        let id = match cell.try_borrow() {
+            Ok(inst) => layer_id(&inst, "getLayerAt")?,
+            Err(_) => {
+                let services = crate::native_util::services(&ctx);
+                services
+                    .layer_index()
+                    .id_for_instance(instance.as_ref())
+                    .ok_or_else(|| {
+                        engine_error("Layer.getLayerAt: this layer is not constructed")
+                    })?
+            }
+        };
         // The hit test reads a layer's main image: an image whose decode has
         // not landed yet is waited for first.
         let window = scene_ref(&ctx)
@@ -893,7 +945,7 @@ fn get_layer_at_member(engine: *mut c_void) -> MemberFn {
             .and_then(|layer| duplicate_object(&ctx, resolved.engine(), ObjectKind::Layer, layer));
         match object {
             Some(object) => detached_variant(resolved.engine(), object),
-            None => Ok(Variant::Void),
+            None => Ok(Variant::Object(Closure::null())),
         }
     })
 }
@@ -987,7 +1039,7 @@ fn parent_member(engine: *mut c_void) -> MemberFn {
             });
             match object {
                 Some(object) => detached_variant(resolved.engine(), object),
-                None => Ok(Variant::Void),
+                None => Ok(Variant::Object(Closure::null())),
             }
         },
         Some(move |payload: &mut LayerInst, value: &Variant| {
@@ -1854,17 +1906,32 @@ fn with_layer_write_blur(
     value: &Variant,
     f: impl FnOnce(&mut LayerState, &Variant) -> bool,
     off: impl FnOnce(&LayerState) -> bool,
+    receiver: Option<&dyn Dispatch>,
 ) -> Result<(), ObjectError> {
     let id = inst
         .id
         .ok_or_else(|| engine_error("Layer: this layer is not constructed"))?;
     let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
-    let scene = scene_mut(&ctx).map_err(engine_error)?;
-    let changed = match scene.update_layer(id, |layer| f(layer, value)) {
-        Some(changed) => changed,
-        None => return Err(engine_error("Layer: layer no longer exists")),
+    let changed = {
+        let scene = scene_mut(&ctx).map_err(engine_error)?;
+        let changed = match scene.update_layer(id, |layer| f(layer, value)) {
+            Some(changed) => changed,
+            None => return Err(engine_error("Layer: layer no longer exists")),
+        };
+        changed && scene.layer(id).is_some_and(off)
     };
-    if changed && scene.layer(id).is_some_and(off) {
+    if !changed {
+        return Ok(());
+    }
+    if let Some(receiver) = receiver {
+        receiver.defer(Box::new(move || {
+            let Ok((_resolved, ctx)) = bound(engine) else {
+                return Ok(Variant::Void);
+            };
+            blur_tree(&ctx, id);
+            Ok(Variant::Void)
+        }))?;
+    } else {
         blur_tree(&ctx, id);
     }
     Ok(())
@@ -2001,8 +2068,9 @@ macro_rules! layer_blur_off_prop {
             engine: *mut c_void,
             inst: &mut LayerInst,
             value: &Variant,
+            receiver: Option<&dyn Dispatch>,
         ) -> Result<Variant, ObjectError> {
-            with_layer_write_blur(engine, inst, value, $setter, $off)?;
+            with_layer_write_blur(engine, inst, value, $setter, $off, receiver)?;
             Ok(Variant::Void)
         }
     };
@@ -3137,6 +3205,22 @@ macro_rules! layer_write_prop {
     };
 }
 
+/// A writable property whose setter schedules a focus blur after its payload
+/// borrow ends.
+macro_rules! layer_write_blur_prop {
+    ($engine:expr, $get:expr, $set:expr) => {
+        native_seam::property_with_receiver::<LayerInst>(
+            move |payload: &LayerInst, _receiver| $get($engine, payload),
+            Some(
+                move |payload: &mut LayerInst, value: &Variant, receiver: Option<&dyn Dispatch>| {
+                    $set($engine, payload, value, receiver)
+                },
+            ),
+            class_only,
+        )
+    };
+}
+
 /// The one class object and member table this class publishes.
 fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
     let table: Vec<(&'static str, MemberFn)> = vec![
@@ -3167,7 +3251,7 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ("fillRect", rust_member(engine, layer_fill_rect)),
         (
             "visible",
-            layer_write_prop!(engine, layer_visible_get, layer_visible_set),
+            layer_write_blur_prop!(engine, layer_visible_get, layer_visible_set),
         ),
         (
             "opacity",
@@ -3251,7 +3335,7 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "focusable",
-            layer_write_prop!(engine, layer_focusable_get, layer_focusable_set),
+            layer_write_blur_prop!(engine, layer_focusable_get, layer_focusable_set),
         ),
         (
             "joinFocusChain",
@@ -3263,7 +3347,7 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "enabled",
-            layer_write_prop!(engine, layer_enabled_get, layer_enabled_set),
+            layer_write_blur_prop!(engine, layer_enabled_get, layer_enabled_set),
         ),
         (
             "cached",
@@ -3398,7 +3482,13 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
             neighbor_member(engine, Scene::prev_focusable),
         ),
         ("children", children_member(engine)),
-        ("finalize", native_seam::finalizer()),
+        (
+            "finalize",
+            native_seam::instance(move |payload: &mut LayerInst, _arguments, _objthis| {
+                release_layer(engine, payload);
+                Ok(Variant::Void)
+            }),
+        ),
         // The pixel family.
         // A member whose source argument is a script object resolves it and
         // hands the body its scene id; the rest take numbers only.
@@ -3735,6 +3825,12 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
             Ok(Variant::Object(Closure::bound(receiver)))
         })),
     );
+    class.set_default_constructor(move |class, _arguments| {
+        let instance = make_instance(class, engine);
+        let receiver: Rc<dyn Dispatch> = instance.clone();
+        install_layer_constructor(class, &receiver, engine)?;
+        Ok(Variant::Object(Closure::bound(receiver)))
+    });
     class.set_base_constructor(move |class, receiver| {
         let instance = make_instance(class, engine);
         let native: Rc<dyn NativeObject> = instance.clone();

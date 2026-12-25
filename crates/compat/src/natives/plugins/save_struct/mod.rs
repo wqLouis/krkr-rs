@@ -15,17 +15,10 @@
 //!
 //! The reference attaches these with `NCB_ATTACH_CLASS`. Its `ArrayAdd`
 //! members use no static flag (`reference/cpp/plugins/saveStruct.cpp:310-313`),
-//! so the port registers them as objthis-only instance members
-//! ([`CompatCtx::register_instance_members`](crate::CompatCtx::register_instance_members))
-//! and adds the same names to the Rust class registry, which the classes
-//! reached through the Rust global read
-//! and the callbacks receive the array they were invoked on. Its `DictAdd`
-//! members carry `TJS_STATICMEMBER` (`reference/cpp/plugins/saveStruct.cpp:364-366`),
-//! so the port attaches them with
-//! `native_util::register_builtin_static_members`, and the same two names are
-//! added to the Rust class registry as static members
-//! they live on the `Dictionary` class object and are not copied onto
-//! instances.
+//! so the port registers them as hidden instance members on `Array`. Its
+//! `DictAdd` members carry `TJS_STATICMEMBER`, so the port registers them as
+//! static members on `Dictionary`: they live on the class object
+//! and are not copied onto instances.
 //!
 //! # The serialized form
 //!
@@ -77,12 +70,13 @@
 
 mod scripts_member;
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::rc::Rc;
 
 use api::fs::FsPath;
+use tjs::RetainedValue;
 use tjs::native_seam::{self, MemberFn, NativeClass};
 use tjs::vm::runtime::bridge::scope_global;
 use tjs::vm::runtime::engine as runtime_engine;
@@ -91,10 +85,8 @@ use tjs::vm::runtime::natives::registry;
 use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError, invalid_object_context};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
-use tjs::{NativeInstanceMembers, NativeObjThisMethodDef, RetainedValue, TjsValue, Value};
 
-use super::super::system::{resolve, set_string_out, tjs_string_to_integer, value_as_i64};
-use crate::native_util::{args, report_error, set_void, value_as_string};
+use super::super::system::{resolve, tjs_string_to_integer};
 use crate::natives::scripts::{run_text, script_options};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError};
@@ -112,7 +104,6 @@ const NAMESPACE_NAME: &str = "__krkr_save_struct_ns";
 /// removed. The state keeps the object itself alive for the member calls.
 #[derive(Default)]
 struct SaveStructState {
-    namespace: Option<tjs::Tjs2ValueId>,
     object: Option<Rc<dyn Dispatch>>,
 }
 
@@ -223,49 +214,6 @@ __krkr_save_struct_ns.__krkr_save_struct_serialize = function(obj, nl) {
     return this.__krkr_save_struct_variant(obj, nl);
 };
 "#;
-
-// ---------------------------------------------------------------------------
-// Serialization
-// ---------------------------------------------------------------------------
-
-/// Retain `objthis` and run the installed serializer on it.
-///
-/// The retained object is consumed by the argument conversion (the C++ side
-/// copies the retained variant into the call frame), so the local handle's
-/// drop afterwards is a safe no-op.
-fn serialize_object(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    newline: i64,
-) -> Result<String, String> {
-    let Some(resolved) = resolve(engine) else {
-        return Err("compat context is not bound".to_string());
-    };
-    let ctx = resolved.ctx();
-    // SAFETY: `resolved` is only produced for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let namespace = {
-        let state = services.state::<SaveStructState>();
-        state.namespace
-    }
-    .ok_or_else(|| "saveStruct: the serializer is not installed".to_string())?;
-    let host = resolved.engine();
-    let object = host
-        .retain_object_detached(objthis)
-        .map_err(|error| error.to_string())?;
-    let result = host.call_member(
-        namespace,
-        SERIALIZER_NAME,
-        &[
-            TjsValue::Retained(object.raw_id().as_ptr() as u64),
-            TjsValue::Integer(newline),
-        ],
-    )?;
-    match result {
-        TjsValue::String(text) => Ok(text),
-        other => Err(format!("serializer returned {other:?}, expected a string")),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Output paths
@@ -575,203 +523,6 @@ fn dict_to_struct_string_member(
     Ok(Variant::String(TjsString::from(content)))
 }
 
-/// `Array.save2(filename [, utf [, newline]])` — reference `ArrayAdd::save2`.
-///
-/// Writes each element's string form followed by the configured newline. The
-/// reference reads every element through `tTJSVariant::GetString`, which only
-/// accepts strings, so a non-string element is an error.
-extern "C" fn array_save2(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(filename) = argv.first() else {
-        return report_error(out_error, "Array.save2 requires 1 argument");
-    };
-    let filename = value_as_string(filename);
-    // The reference ignores the `utf` flag (index 1) and reads the newline
-    // selector from index 2.
-    let newline = newline_for(argv.get(2).map(value_as_i64).unwrap_or(0));
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Array.save2: compat context is not bound");
-    };
-    let host = resolved.engine();
-    let object = match host.retain_object_detached(objthis) {
-        Ok(object) => object,
-        Err(error) => return report_error(out_error, &format!("Array.save2: {error}")),
-    };
-    let count = match host.member(object.raw_id(), "count") {
-        Ok(TjsValue::Integer(count)) => count,
-        Ok(other) => {
-            return report_error(
-                out_error,
-                &format!("Array.save2: Array.count is not an integer ({other:?})"),
-            );
-        }
-        Err(error) => return report_error(out_error, &format!("Array.save2: {error}")),
-    };
-    let mut content = String::new();
-    for index in 0..count {
-        let value = match host.member(object.raw_id(), &index.to_string()) {
-            Ok(value) => value,
-            Err(error) => {
-                return report_error(out_error, &format!("Array.save2: element {index}: {error}"));
-            }
-        };
-        match value {
-            TjsValue::String(text) => content.push_str(&text),
-            other => {
-                return report_error(
-                    out_error,
-                    &format!("Array.save2: element {index} is not a string ({other:?})"),
-                );
-            }
-        }
-        content.push_str(newline);
-    }
-    let ctx = resolved.ctx();
-    if let Err(error) = write_struct_file(&ctx, &filename, &content) {
-        return report_error(out_error, &format!("Array.save2: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-/// `Array.saveStruct2(filename [, utf [, newline]])` — reference
-/// `ArrayAdd::saveStruct2`.
-extern "C" fn array_save_struct2(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(filename) = argv.first() else {
-        return report_error(out_error, "Array.saveStruct2 requires 1 argument");
-    };
-    let filename = value_as_string(filename);
-    let newline = argv.get(2).map(value_as_i64).unwrap_or(0);
-    let Some(resolved) = resolve(engine) else {
-        return report_error(out_error, "Array.saveStruct2: compat context is not bound");
-    };
-    let content = match serialize_object(engine, objthis, newline) {
-        Ok(content) => content,
-        Err(error) => return report_error(out_error, &format!("Array.saveStruct2: {error}")),
-    };
-    let ctx = resolved.ctx();
-    if let Err(error) = write_struct_file(&ctx, &filename, &content) {
-        return report_error(out_error, &format!("Array.saveStruct2: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-/// `Array.toStructString([newline])` — reference `ArrayAdd::toStructString`.
-extern "C" fn array_to_struct_string(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let newline = argv.first().map(value_as_i64).unwrap_or(0);
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Array.toStructString: compat context is not bound",
-        );
-    };
-    let content = match serialize_object(engine, objthis, newline) {
-        Ok(content) => content,
-        Err(error) => return report_error(out_error, &format!("Array.toStructString: {error}")),
-    };
-    let ctx = resolved.ctx();
-    set_string_out(&ctx, out, &content);
-    0
-}
-
-// ---------------------------------------------------------------------------
-// Dictionary members (`DictAdd`)
-// ---------------------------------------------------------------------------
-
-/// `Dictionary.saveStruct2(filename [, utf [, newline]])` — reference
-/// `DictAdd::saveStruct2`.
-extern "C" fn dict_save_struct2(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let Some(filename) = argv.first() else {
-        return report_error(out_error, "Dictionary.saveStruct2 requires 1 argument");
-    };
-    let filename = value_as_string(filename);
-    let newline = argv.get(2).map(value_as_i64).unwrap_or(0);
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Dictionary.saveStruct2: compat context is not bound",
-        );
-    };
-    let content = match serialize_object(engine, objthis, newline) {
-        Ok(content) => content,
-        Err(error) => {
-            return report_error(out_error, &format!("Dictionary.saveStruct2: {error}"));
-        }
-    };
-    let ctx = resolved.ctx();
-    if let Err(error) = write_struct_file(&ctx, &filename, &content) {
-        return report_error(out_error, &format!("Dictionary.saveStruct2: {error}"));
-    }
-    set_void(out);
-    0
-}
-
-/// `Dictionary.toStructString([newline])` — reference
-/// `DictAdd::toStructString`.
-extern "C" fn dict_to_struct_string(
-    engine: *mut c_void,
-    objthis: *mut c_void,
-    argc: c_int,
-    argv: *const Value,
-    out: *mut Value,
-    out_error: *mut *mut c_char,
-) -> c_int {
-    // SAFETY: the trampoline guarantees `argc` valid `Value` entries.
-    let argv = unsafe { args(argv, argc) };
-    let newline = argv.first().map(value_as_i64).unwrap_or(0);
-    let Some(resolved) = resolve(engine) else {
-        return report_error(
-            out_error,
-            "Dictionary.toStructString: compat context is not bound",
-        );
-    };
-    let content = match serialize_object(engine, objthis, newline) {
-        Ok(content) => content,
-        Err(error) => {
-            return report_error(out_error, &format!("Dictionary.toStructString: {error}"));
-        }
-    };
-    let ctx = resolved.ctx();
-    set_string_out(&ctx, out, &content);
-    0
-}
-
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
@@ -808,19 +559,17 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
                 "saveStruct: could not retain the serializer namespace: {error:?}"
             ))
         })?;
-    let namespace_id = match retained {
+    match retained {
         RetainedValue::Object(object) => {
-            let id = object.raw_id();
             // The engine owns the C++ retention and frees it at destruction.
             std::mem::forget(object);
-            id
         }
         RetainedValue::Value(value) => {
             return Err(CompatError::Register(format!(
                 "saveStruct: the serializer namespace is not an object ({value:?})"
             )));
         }
-    };
+    }
     let Variant::Object(closure) = answer else {
         return Err(CompatError::Register(format!(
             "saveStruct: the serializer namespace is not an object ({answer:?})"
@@ -847,7 +596,6 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     })?;
     // SAFETY: `ctx` is only created for a bound, live engine.
     let mut state = unsafe { ctx.services() }.state::<SaveStructState>();
-    state.namespace = Some(namespace_id);
     state.object = Some(Rc::clone(namespace));
     drop(state);
 
@@ -897,46 +645,6 @@ pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
             dict_to_struct_string_member(raw_engine, class, arguments, objthis)
         }),
     )?;
-
-    ctx.register_instance_members(&NativeInstanceMembers {
-        class_name: "Array",
-        methods: vec![
-            NativeObjThisMethodDef {
-                name: "save2",
-                f: array_save2,
-            },
-            NativeObjThisMethodDef {
-                name: "saveStruct2",
-                f: array_save_struct2,
-            },
-            NativeObjThisMethodDef {
-                name: "toStructString",
-                f: array_to_struct_string,
-            },
-        ],
-        properties: vec![],
-    })?;
-
-    // The reference registers `DictAdd`'s members with `TJS_STATICMEMBER`
-    // (`reference/cpp/plugins/saveStruct.cpp:364-366`), so they live on the
-    // `Dictionary` class object and instances never copy or enumerate them.
-    crate::native_util::register_builtin_static_members(
-        // SAFETY: `ctx` is only created for a bound, live engine.
-        unsafe { ctx.engine() },
-        "Dictionary",
-        &[
-            NativeObjThisMethodDef {
-                name: "saveStruct2",
-                f: dict_save_struct2,
-            },
-            NativeObjThisMethodDef {
-                name: "toStructString",
-                f: dict_to_struct_string,
-            },
-        ],
-        &[],
-    )
-    .map_err(CompatError::Register)?;
 
     // The `Scripts` member writes the second text form; its own module
     // installs the traversal helper and the member.

@@ -469,12 +469,16 @@ fn invoke_action(
     } else {
         TjsString::from(action_name.as_str())
     };
+    let receiver = closure
+        .objthis()
+        .cloned()
+        .or_else(|| Some(Rc::clone(object)));
     let result = tjs::vm::runtime::bridge::call_in_scope(
         &services.script_globals(),
         &action,
         &member,
         &[event_arg],
-        closure.objthis(),
+        receiver.as_ref(),
     );
     restore(action);
     result.map(|_| ())
@@ -485,20 +489,27 @@ fn timer_on_timer(
     engine: *mut c_void,
     inst: &mut TimerInst,
     _arguments: &[Variant],
+    objthis: Option<&dyn Dispatch>,
 ) -> Result<Variant, ObjectError> {
-    let Ok((_resolved, ctx)) = bound(engine) else {
-        return Err(engine_error("Timer.onTimer: compat context is not bound"));
-    };
     let Some(id) = inst.id else {
         log::trace!("Timer.onTimer: the timer is not constructed; nothing to dispatch");
         return Ok(Variant::Void);
     };
-    // SAFETY: the caller resolved `ctx` from the installed binding.
-    let services = unsafe { ctx.services() };
     let target = inst.self_dispatch.as_ref().and_then(Weak::upgrade);
-    if let Err(error) = invoke_action(services, id, target) {
-        log::warn!("Timer {id:?}: action dispatch failed ({error}); the timer stays enabled");
-    }
+    let Some(receiver) = objthis else {
+        return Err(engine_error("Timer.onTimer: missing receiver"));
+    };
+    receiver.defer(Box::new(move || {
+        let Ok((_resolved, ctx)) = bound(engine) else {
+            return Err(engine_error("Timer.onTimer: compat context is not bound"));
+        };
+        // SAFETY: the caller resolved `ctx` from the installed binding.
+        let services = unsafe { ctx.services() };
+        if let Err(error) = invoke_action(services, id, target) {
+            log::warn!("Timer {id:?}: action dispatch failed ({error}); the timer stays enabled");
+        }
+        Ok(Variant::Void)
+    }))?;
     Ok(Variant::Void)
 }
 
@@ -923,8 +934,8 @@ fn timer_class(engine: *mut c_void) -> Rc<NativeClass> {
         ),
         (
             "onTimer",
-            native_seam::instance::<TimerInst>(move |inst, arguments, _objthis| {
-                timer_on_timer(engine, inst, arguments)
+            native_seam::instance::<TimerInst>(move |inst, arguments, objthis| {
+                timer_on_timer(engine, inst, arguments, objthis)
             }),
         ),
         (

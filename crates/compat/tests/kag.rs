@@ -1905,7 +1905,8 @@ fn state_accessors_and_call_label() {
     state.debug_level = 2;
     assert_eq!(state.debug_level, 2);
     assert!(state.macros_entries().is_empty());
-    assert!(state.macro_params_entries().is_none());
+    let macro_args = state.macro_args_handle();
+    assert_eq!(macro_args.borrow().len(), state.macro_args_depth());
     state.interrupt();
     state.reset_interrupt();
 }

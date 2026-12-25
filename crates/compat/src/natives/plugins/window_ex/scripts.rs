@@ -66,8 +66,12 @@ fn retained_to_variant(host: &Tjs2Engine, value: RetainedValue) -> Result<Varian
         RetainedValue::Value(TjsValue::Octet(bytes)) => {
             Ok(Variant::Octet(tjs::vm::runtime::octet::Octet::from(bytes)))
         }
-        RetainedValue::Value(TjsValue::Object | TjsValue::Retained(_)) => Ok(Variant::Void),
+        RetainedValue::Value(TjsValue::Object) => Ok(Variant::Object(Closure::null())),
+        RetainedValue::Value(TjsValue::Retained(_)) => Ok(Variant::Void),
         RetainedValue::Object(dv) => {
+            if host.retained_is_null(dv.raw_id()).map_err(engine_error)? {
+                return Ok(Variant::Object(Closure::null()));
+            }
             let handle = CHandle::new(Rc::new(host.share()), dv)?;
             Ok(Variant::Object(Closure::bound(Rc::new(handle))))
         }

@@ -16,6 +16,7 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use tjs::native_seam::{self, MemberFn, NativeClass, NativeInstance, NativeObject};
+use tjs::vm::runtime::bridge::{SharedGlobals, call_in_scope};
 use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
@@ -231,6 +232,7 @@ fn invoke_action(
     id: u64,
     taken: TakenAction,
     target: Option<&Rc<dyn Dispatch>>,
+    globals: &SharedGlobals,
 ) -> Result<(), ObjectError> {
     let Variant::Object(closure) = &taken.action else {
         restore_action(state, id, taken.action);
@@ -251,18 +253,15 @@ fn invoke_action(
             return Err(error);
         }
     };
-    let result = match &taken.action_name {
-        Some(name) => object.func_call(
-            &TjsString::from(name.as_str()),
-            Some(&[event]),
-            Some(object.as_ref()),
-        ),
-        None => object.func_call(
-            &TjsString::new(),
-            Some(&[event]),
-            closure.objthis().map(|receiver| receiver.as_ref()),
-        ),
+    let receiver = closure
+        .objthis()
+        .cloned()
+        .or_else(|| Some(Rc::clone(&object)));
+    let member = match &taken.action_name {
+        Some(name) => TjsString::from(name.as_str()),
+        None => TjsString::new(),
     };
+    let result = call_in_scope(globals, &taken.action, &member, &[event], receiver.as_ref());
     restore_action(state, id, taken.action);
     result
         .map(|_| ())
@@ -332,11 +331,12 @@ fn install_constructor(
 }
 
 /// The one class object and member table this class publishes.
-fn async_trigger_class(state: SharedState) -> Rc<NativeClass> {
+fn async_trigger_class(state: SharedState, globals: SharedGlobals) -> Rc<NativeClass> {
     let ctor_state = state.clone();
     let trigger_state = state.clone();
     let cancel_state = state.clone();
     let fire_state = state.clone();
+    let fire_globals = globals;
     let cached_state = state.clone();
     let mode_state = state.clone();
     let final_state = state.clone();
@@ -389,11 +389,14 @@ fn async_trigger_class(state: SharedState) -> Rc<NativeClass> {
                     // The action runs game script, so it waits for this
                     // member's payload borrow to end.
                     let queue = Rc::clone(&fire_state);
+                    let globals = Rc::clone(&fire_globals);
                     owning_dispatch(payload)?.defer(Box::new(move || {
                         let Some(taken) = take_action(&queue, id) else {
                             return Ok(Variant::Void);
                         };
-                        if let Err(error) = invoke_action(&queue, id, taken, target.as_ref()) {
+                        if let Err(error) =
+                            invoke_action(&queue, id, taken, target.as_ref(), &globals)
+                        {
                             log::warn!("AsyncTrigger.onFire: {error}");
                         }
                         Ok(Variant::Void)
@@ -507,13 +510,13 @@ fn async_trigger_class(state: SharedState) -> Rc<NativeClass> {
 /// remaining fires still run.
 pub fn async_trigger_poll(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     let state = services(ctx).state::<AsyncTriggerStateHandle>().0.clone();
+    let globals = services(ctx).script_globals();
     let ready = state.borrow_mut().take_pending();
     let on_fire = TjsString::from("onFire");
     for fire in ready {
         let started = Instant::now();
-        let result = fire
-            .source
-            .func_call(&on_fire, Some(&[]), Some(fire.source.as_ref()));
+        let receiver = Variant::Object(Closure::bound(Rc::clone(&fire.source)));
+        let result = call_in_scope(&globals, &receiver, &on_fire, &[], None);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         if elapsed_ms >= ASYNC_DISPATCH_LOG_MS {
             log::debug!(
@@ -544,6 +547,7 @@ pub(crate) fn trigger_count(services: &CompatServices) -> usize {
 /// Publish the `AsyncTrigger` class through the Rust member table.
 pub fn register(ctx: &mut CompatCtx) -> Result<(), CompatError> {
     let state = AsyncTriggerStateHandle::default();
+    let globals = services(ctx).script_globals();
     *services(ctx).state::<AsyncTriggerStateHandle>() = state.clone();
-    ctx.register_rust_class(async_trigger_class(state.0))
+    ctx.register_rust_class(async_trigger_class(state.0, globals))
 }

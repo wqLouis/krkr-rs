@@ -19,13 +19,15 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::engine_api::Scene;
 use crate::engine_api::{
     DecodedImageMode, EffectDraw, RuleMask, ScrollFrom, ScrollStay, Trans, TransError, TransKind,
 };
-use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::Variant;
 use tjs::{DetachedValue, TjsValue};
 
@@ -112,8 +114,14 @@ pub(super) fn begin_transition(
             .ok_or_else(|| "Layer.beginTransition: transwith is not a Layer".to_string())?,
             _ => return Err("Layer.beginTransition: transwith is required".into()),
         };
-        // The options object is retained once for every reader below.
-        let options = option_object(host.engine(), arguments.get(3))?;
+        // The options object is retained once for every reader below, and
+        // its raw dispatch is kept for the members whose value is code.
+        let option_value = arguments.get(3);
+        let options = option_object(host.engine(), option_value)?;
+        let option_dispatch = match option_value {
+            Some(Variant::Object(closure)) => closure.object().cloned(),
+            _ => None,
+        };
         // `StartTransition` rejects a second transition on the same layer up
         // front, then the mutual-source cycle.
         {
@@ -186,7 +194,8 @@ pub(super) fn begin_transition(
                 "Layer.beginTransition: Transition source and destination must have image".into(),
             );
         }
-        let (self_update, callback) = transition_options(host.engine(), options.as_ref())?;
+        let (self_update, callback) =
+            transition_options(host.engine(), options.as_ref(), option_dispatch.as_ref())?;
         // Caching is enabled for both layers while a whole-subtree transition
         // runs; the frame step renders each subtree into its cache. Without
         // children the frame step blends the two main images into the
@@ -683,9 +692,13 @@ fn options_time(host: &tjs::Tjs2Engine, options: Option<&DetachedValue>) -> Opti
 fn transition_options(
     host: &tjs::Tjs2Engine,
     options: Option<&DetachedValue>,
+    options_object: Option<&Rc<dyn Dispatch>>,
 ) -> Result<(bool, Option<DetachedValue>), String> {
     let Some(object) = options else {
         return Ok((false, None));
+    };
+    let Some(options_object) = options_object else {
+        return Err("Layer.beginTransition: the options object cannot be read".to_string());
     };
     let self_update = match host.member(object.raw_id(), "selfupdate") {
         Ok(TjsValue::Void) => false,
@@ -702,13 +715,11 @@ fn transition_options(
             false
         }
     };
-    let callback = match host.member(object.raw_id(), "callback") {
-        Ok(TjsValue::Void) => None,
-        Ok(TjsValue::Object) => Some(host.retain_value_detached(&TjsValue::Object).map_err(
-            |error| {
-                format!("Layer.beginTransition: cannot retain the transition callback: {error}")
-            },
-        )?),
+    let callback = match option_member(options_object, "callback") {
+        Ok(Variant::Void) => None,
+        Ok(Variant::Object(closure)) => Some(host.retain_closure(&closure).map_err(|error| {
+            format!("Layer.beginTransition: cannot retain the transition callback: {error}")
+        })?),
         Ok(other) => {
             return Err(format!(
                 "Layer.beginTransition: transition option callback must be a function, got {other:?}"
@@ -720,6 +731,30 @@ fn transition_options(
         }
     };
     Ok((self_update, callback))
+}
+
+/// Read one member of the options object directly, without the engine's
+/// member-read receiver binding, and serve an object value's default member
+/// when it has one.
+fn option_member(object: &Rc<dyn Dispatch>, name: &str) -> Result<Variant, String> {
+    let key = TjsString::from(name);
+    let value = object
+        .prop_get(&key, MemberFlags::NONE, Some(object.as_ref()))
+        .map_err(|error| error.to_string())?;
+    let Variant::Object(closure) = &value else {
+        return Ok(value);
+    };
+    let Some(held) = closure.object() else {
+        return Ok(value);
+    };
+    let receiver = closure.objthis().unwrap_or(object);
+    match held.prop_get_default(Some(receiver.as_ref())) {
+        Ok(answer) => Ok(answer),
+        Err(
+            ObjectError::InvalidType | ObjectError::NotImplemented | ObjectError::InvalidObject,
+        ) => Ok(value),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Call the transition tick callback and convert its result with the

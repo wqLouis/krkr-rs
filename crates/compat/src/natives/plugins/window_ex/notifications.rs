@@ -279,7 +279,7 @@ pub(crate) fn name_for(number: i64) -> Option<&'static str> {
 /// Build the `Window._Notifications` dictionary. Both directions are
 /// emitted (name -> number and number -> name), exactly like the reference.
 pub(crate) fn build_dictionary(engine: &Tjs2Engine) -> Result<RetainedValue, String> {
-    let dictionary = Rc::new(Dictionary::new());
+    let dictionary = Dictionary::new_rc();
     for (name, value) in NOTIFICATIONS {
         dictionary
             .prop_set(

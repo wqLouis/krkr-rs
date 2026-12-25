@@ -1001,6 +1001,13 @@ macro_rules! stretch_method {
             payload: &LayerInst,
             a: &[Variant],
         ) -> Result<Variant, ObjectError> {
+            if a.len() < 9 {
+                return Err(super::engine_error(concat!(
+                    "Layer.",
+                    $method,
+                    " requires 9 arguments"
+                )));
+            }
             let id = super::layer_id(payload, $method)?;
             let (host, ctx) = super::bound(engine).map_err(super::engine_error)?;
             stretch_op(a, id, &ctx, host.engine(), $method, $kind).map_err(super::engine_error)?;

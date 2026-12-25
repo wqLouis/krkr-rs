@@ -12,13 +12,16 @@
 
 #![allow(unsafe_code)]
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 
 use tjs::native_seam::{self, MemberFn, NativeObject};
 use tjs::vm::runtime::bridge::{CHandle, SharedGlobals, retain_host_object};
-use tjs::vm::runtime::object::Dispatch;
+use tjs::vm::runtime::object::{
+    Dispatch, MemberFlags, MirrorChanges, NamedConstructor, PropertyCall,
+};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{
@@ -86,10 +89,22 @@ struct MenuState {
     class: Option<Weak<tjs::NativeClass>>,
 }
 
+/// The per-item flags `windowEx.dll` attaches to a `MenuItem`.
+///
+/// Every item carries its own flags, so a released item's flags are released
+/// with its payload.
+#[derive(Default)]
+pub(crate) struct MenuItemExFlags {
+    pub(crate) right_justify: bool,
+    pub(crate) bmp_item: bool,
+    pub(crate) bmp_checked: bool,
+    pub(crate) bmp_unchecked: bool,
+}
+
 /// The payload of one instance. The fields are shared so a constructor member
 /// can fill in an instance that already received member writes.
 #[derive(Default)]
-struct MenuItemInst {
+pub(crate) struct MenuItemInst {
     id: Option<u64>,
     attached: bool,
     self_object: Option<Weak<dyn Dispatch>>,
@@ -97,6 +112,8 @@ struct MenuItemInst {
     /// roots its object. A member body records its script deliveries here,
     /// and the instance runs them once its payload borrow is released.
     self_dispatch: Option<Weak<dyn Dispatch>>,
+    /// The flags `windowEx.dll` keeps for this item.
+    pub(crate) ex: MenuItemExFlags,
 }
 
 /// The instance that owns one payload cell.
@@ -494,6 +511,7 @@ fn new_node(services: &CompatServices, self_object: Option<Rc<dyn Dispatch>>) ->
         attached: false,
         self_object: None,
         self_dispatch: None,
+        ex: MenuItemExFlags::default(),
     }
 }
 
@@ -580,10 +598,221 @@ fn install_constructor(
     })
 }
 
+/// A `MenuItem` object: the runtime instance plus the native teardown an
+/// invalidation owes the menu tree.
+///
+/// The script's `invalidate` reaches [`Dispatch::invalidate`] and nothing
+/// else, so the object answers it itself: it invalidates the node's children
+/// through the VM (running each child's script `finalize` before its own
+/// native teardown) and only then flips its own validity.
+struct MenuItemObject {
+    engine: *mut c_void,
+    instance: Rc<NativeInstance<MenuItemInst>>,
+}
+
+impl MenuItemObject {
+    fn id(&self) -> Option<u64> {
+        payload_cell::<MenuItemInst>(self.instance.as_ref())
+            .ok()
+            .and_then(|cell| cell.borrow().id)
+    }
+}
+
+impl NativeObject for MenuItemObject {
+    fn dispatch(&self) -> &dyn Dispatch {
+        self
+    }
+
+    fn payload(&self) -> &dyn Any {
+        self.instance.payload()
+    }
+
+    fn any(&self) -> &dyn Any {
+        self
+    }
+
+    fn call_member(
+        &self,
+        member: usize,
+        arguments: &[Variant],
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.call_member(member, arguments, objthis)
+    }
+}
+
+impl Dispatch for MenuItemObject {
+    fn defer(&self, call: tjs::native_seam::DeferredCall) -> Result<(), ObjectError> {
+        self.instance.defer(call)
+    }
+
+    fn property_pair(
+        &self,
+        name: &TjsString,
+    ) -> Option<(Rc<dyn PropertyCall>, Rc<dyn PropertyCall>)> {
+        self.instance.property_pair(name)
+    }
+
+    fn define_native_property(
+        &self,
+        name: &TjsString,
+        value: Variant,
+        getter: Rc<dyn PropertyCall>,
+        setter: Rc<dyn PropertyCall>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance
+            .define_native_property(name, value, getter, setter, objthis)
+    }
+
+    fn engine_id(&self) -> Option<Tjs2ValueId> {
+        self.instance.engine_id()
+    }
+
+    fn object_id(&self) -> Option<u64> {
+        self.instance.object_id()
+    }
+
+    fn mirror_generation(&self) -> Option<u64> {
+        self.instance.mirror_generation()
+    }
+
+    fn mirror_changes(&self, generation: u64) -> Result<Option<MirrorChanges>, ObjectError> {
+        self.instance.mirror_changes(generation)
+    }
+
+    fn prop_get(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.prop_get(name, flags, objthis)
+    }
+
+    fn prop_set(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.prop_set(name, flags, value, objthis)
+    }
+
+    fn delete_member(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.delete_member(name, flags, objthis)
+    }
+
+    fn enum_members(
+        &self,
+        flags: MemberFlags,
+        callback: &mut dyn FnMut(&TjsString, u32, &Variant) -> bool,
+    ) -> Result<(), ObjectError> {
+        self.instance.enum_members(flags, callback)
+    }
+
+    fn is_instance_of(
+        &self,
+        class: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<bool, ObjectError> {
+        self.instance.is_instance_of(class, objthis)
+    }
+
+    fn class_names(&self) -> Vec<TjsString> {
+        self.instance.class_names()
+    }
+
+    fn add_class_name(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.instance.add_class_name(name)
+    }
+
+    fn text_type(&self) -> Option<TjsString> {
+        self.instance.text_type()
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.instance.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.instance.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.instance.set_call_missing()
+    }
+
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        self.instance.owned_handle()
+    }
+
+    fn set_named_constructor(&self, construct: NamedConstructor) -> Result<(), ObjectError> {
+        self.instance.set_named_constructor(construct)
+    }
+
+    fn named_constructor(&self) -> Option<NamedConstructor> {
+        self.instance.named_constructor()
+    }
+
+    fn rust_member(&self, name: &TjsString) -> Option<Variant> {
+        self.instance.rust_member(name)
+    }
+
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.instance.func_member(name, objthis)
+    }
+
+    fn func_call(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.func_call(name, argv, objthis)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.instance.is_valid()
+    }
+
+    fn invalidate(&self) -> bool {
+        if !self.instance.is_valid() {
+            return false;
+        }
+        if let Some(id) = self.id() {
+            invalidate_node(self.engine, id);
+        }
+        self.instance.invalidate()
+    }
+
+    fn calls_finalizer(&self) -> bool {
+        self.instance.calls_finalizer()
+    }
+
+    fn begin_invalidation(&self) -> bool {
+        self.instance.begin_invalidation()
+    }
+
+    fn finish_invalidation(&self) {
+        self.instance.finish_invalidation()
+    }
+}
+
 fn make_instance(
     class: &Rc<tjs::NativeClass>,
     engine: *mut c_void,
-) -> Result<Rc<NativeInstance<MenuItemInst>>, ObjectError> {
+) -> Result<Rc<MenuItemObject>, ObjectError> {
     let payload = prepare_payload(engine)?;
     let id = payload.id;
     let drop_engine = engine;
@@ -597,14 +826,14 @@ fn make_instance(
             }
         })),
     );
-    let dispatch: Rc<dyn Dispatch> = instance.clone();
-    instance
-        .payload()
-        .downcast_ref::<RefCell<MenuItemInst>>()
-        .ok_or(ObjectError::InvalidObject)?
+    let object = Rc::new(MenuItemObject { engine, instance });
+    let native: Rc<dyn NativeObject> = object.clone();
+    class.index_for(object.as_ref() as &dyn Dispatch, &native);
+    let dispatch: Rc<dyn Dispatch> = object.clone();
+    payload_cell::<MenuItemInst>(object.as_ref())?
         .borrow_mut()
         .self_dispatch = Some(Rc::downgrade(&dispatch));
-    Ok(instance)
+    Ok(object)
 }
 
 // ---------------------------------------------------------------------------
@@ -1241,11 +1470,17 @@ fn rust_class(engine: *mut c_void, state: MenuClassState) -> Rc<tjs::NativeClass
     let mut table: Vec<(&'static str, MemberFn)> = vec![
         (
             "textToKeycode",
-            native_seam::value(move |_class| text_to_keycode.clone()),
+            native_seam::class_property(
+                move || Ok(text_to_keycode.clone()),
+                None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+            ),
         ),
         (
             "keycodeToText",
-            native_seam::value(move |_class| keycode_to_text.clone()),
+            native_seam::class_property(
+                move || Ok(keycode_to_text.clone()),
+                None::<fn(&Variant) -> Result<Variant, ObjectError>>,
+            ),
         ),
         ("caption", member_property(engine, caption_get, caption_set)),
         (
@@ -1336,7 +1571,8 @@ fn rust_class(engine: *mut c_void, state: MenuClassState) -> Rc<tjs::NativeClass
         let native: Rc<dyn NativeObject> = instance.clone();
         class.index_for(receiver.as_ref(), &native);
         install_constructor(class, receiver, engine)?;
-        Ok(Some(instance))
+        let dispatch: Rc<dyn Dispatch> = instance;
+        Ok(Some(dispatch))
     });
     class
 }

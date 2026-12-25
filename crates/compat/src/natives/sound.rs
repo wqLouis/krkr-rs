@@ -151,7 +151,8 @@ use crate::engine_api::{
 };
 use tjs::native_seam::{self, DropHook, MemberFn, NativeClass, NativeInstance, NativeObject};
 use tjs::vm::runtime::bridge::{CHandle, scope_global};
-use tjs::vm::runtime::object::{CustomObject, Dispatch, MemberFlags, ObjectError};
+use tjs::vm::runtime::dictionary::Dictionary;
+use tjs::vm::runtime::object::{Dispatch, MemberFlags, ObjectError};
 use tjs::vm::runtime::string::TjsString;
 use tjs::vm::runtime::variant::{Closure, Variant};
 use tjs::{DetachedValue, RetainedValue, Tjs2Engine, Tjs2ValueId, TjsValue};
@@ -2086,7 +2087,7 @@ fn action_event(
     target: Option<&Rc<dyn Dispatch>>,
     member: Option<(&str, Variant)>,
 ) -> Result<Variant, ObjectError> {
-    let event: Rc<dyn Dispatch> = Rc::new(CustomObject::new([TjsString::from("Dictionary")]));
+    let event: Rc<dyn Dispatch> = Dictionary::new_rc();
     event.prop_set(
         &TjsString::from("type"),
         MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
@@ -2177,14 +2178,10 @@ fn forward_action(
     let event_handle = retain_handle(host, event_object)?;
     let owner = retain_handle(host, action)?;
     // The event crosses as a retained handle: the call's copy consumes the
-    // retention, so the release below is the idempotent one.
-    let event_id = event_handle.raw_id().as_ptr() as usize as u64;
-    // The reference never inspects this `FuncCall` result
-    // (`EventIntf.h:227-234`): a plain object without an `action` member, a
-    // throwing callback, and an already-invalidated action owner are all
-    // swallowed by the delivery seam. The call must still happen; only its
-    // failure is ignored.
+    // retention, so releasing it after the call is idempotent. The deferred
+    // delivery owns both handles until the callback has run.
     owning_dispatch(payload)?.defer(Box::new(move || {
+        let event_id = event_handle.raw_id().as_ptr() as usize as u64;
         if let Err(error) =
             host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)])
         {
