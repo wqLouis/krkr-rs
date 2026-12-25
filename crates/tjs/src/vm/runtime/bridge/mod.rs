@@ -1304,7 +1304,7 @@ pub fn retain_host_object(
     _globals: &SharedGlobals,
 ) -> Result<DetachedValue, ObjectError> {
     match engine
-        .retain_rust_object(Rc::clone(object))
+        .retain_object(Rc::clone(object))
         .map_err(|_| ObjectError::CallNotServed)?
     {
         crate::RetainedValue::Object(value) => Ok(value),

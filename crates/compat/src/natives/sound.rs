@@ -1044,7 +1044,7 @@ pub(crate) fn retain_handle(
     host: &Tjs2Engine,
     object: Rc<dyn Dispatch>,
 ) -> Result<DetachedValue, ObjectError> {
-    match host.retain_rust_object(object) {
+    match host.retain_object(object) {
         Ok(RetainedValue::Object(handle)) => Ok(handle),
         Ok(RetainedValue::Value(_)) => Err(engine_error(
             "WaveSoundBuffer: the object retained no handle",

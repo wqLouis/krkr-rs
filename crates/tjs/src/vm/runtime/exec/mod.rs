@@ -310,7 +310,7 @@ fn deliver_unwind(
         match throw::deliver(&unwind, frame, entry.register, machine) {
             Ok(()) => {
                 crate::vm::runtime::engine::emit_log(
-                    crate::LOG_DEBUG as i32,
+                    crate::LOG_DEBUG,
                     &throw::boundary_message(&unwind),
                 );
                 return Ok(entry.target);

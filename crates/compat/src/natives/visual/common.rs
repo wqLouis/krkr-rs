@@ -313,7 +313,7 @@ pub(crate) fn duplicate_object(
                 );
                 return None;
             };
-            match host.retain_rust_object(Rc::clone(&object)) {
+            match host.retain_object(Rc::clone(&object)) {
                 Ok(RetainedValue::Object(value)) => Some(value),
                 Ok(RetainedValue::Value(_)) => {
                     log::error!(

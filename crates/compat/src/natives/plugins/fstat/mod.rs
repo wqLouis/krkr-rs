@@ -288,7 +288,7 @@ fn retained_object_value(
     method: &str,
 ) -> Result<TjsValue, ObjectError> {
     let retained = host
-        .retain_rust_object(Rc::clone(object))
+        .retain_object(Rc::clone(object))
         .map_err(|error| engine_error(format!("Storages.{method}: {error}")))?;
     let RetainedValue::Object(retained) = retained else {
         return Err(engine_error(format!(

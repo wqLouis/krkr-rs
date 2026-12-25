@@ -256,7 +256,7 @@ pub(super) fn argument_id(
     what: &str,
 ) -> Result<Option<u32>, ObjectError> {
     let retained = host
-        .retain_rust_object(Rc::clone(object))
+        .retain_object(Rc::clone(object))
         .map_err(|error| engine_error(format!("{what}: {error}")))?;
     let RetainedValue::Object(retained) = retained else {
         return Err(engine_error(format!(

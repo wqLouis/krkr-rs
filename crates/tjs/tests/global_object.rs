@@ -10,7 +10,7 @@
 //!
 //! # Where the expectations come from
 //!
-//! The recorded answers were taken from the engine itself, one `exec_script_cpp` per
+//! The recorded answers were taken from the engine itself, one `exec_script` per
 //! text, with the text this file runs. They are the oracle for the cases that
 //! pin a language rule rather than a class's member table: what `typeof` makes
 //! of an absent bare name, of an absent member and of a member that holds

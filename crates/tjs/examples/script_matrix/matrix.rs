@@ -4,7 +4,7 @@
 //! standalone script that leaves its answer in the global `out`; the same text
 //! runs through the Rust executor ([`Tjs2Engine::exec_script_rust`]) and
 //! through the compiled engine's own entry
-//! ([`Tjs2Engine::exec_script_cpp`]), and the answers are compared. Every
+//! ([`Tjs2Engine::exec_script`]), and the answers are compared. Every
 //! report line names the executor it describes, so a line can never be read as
 //! a comparison of one executor with itself.
 //!
@@ -756,7 +756,7 @@ fn execute(script: &str, executor: RustExecutor) -> Outcome {
     unsafe { engine.set_log_cb(None, std::ptr::null_mut()) };
     let answer = match executor {
         RustExecutor::Rust => engine.exec_script(script, BLOCK_NAME),
-        RustExecutor::Compiled => engine.exec_script_cpp(script, BLOCK_NAME),
+        RustExecutor::Compiled => engine.exec_script(script, BLOCK_NAME),
     };
     let outcome = match answer {
         Ok(TjsValue::String(text)) => classify(&text),

@@ -398,7 +398,7 @@ fn dispatch_callback(ctx: &CompatCtx, host: &Tjs2Engine, layer_id: u32, member: 
     // body then runs with the scope it was written in as its `this`, which is
     // where its `var`s live. A named call — or a call that hands it a receiver
     // — writes those names on the receiver instead.
-    let answer = match host.retain_rust_object(Rc::clone(function)) {
+    let answer = match host.retain_object(Rc::clone(function)) {
         Ok(RetainedValue::Object(retained)) => host.call_value(retained.raw_id(), &[], None),
         Ok(RetainedValue::Value(_)) => {
             log::warn!("compat.layer: LayerExMovie: {member} is not a callable");

@@ -262,7 +262,7 @@ fn main() {
         let outcome = if probe.expression {
             engine.eval(probe.script, "frame_bridge_probe")
         } else {
-            engine.exec_script_cpp(probe.script, "frame_bridge_probe")
+            engine.exec_script(probe.script, "frame_bridge_probe")
         };
         if let Err(error) = outcome {
             table.push_str(&format!(

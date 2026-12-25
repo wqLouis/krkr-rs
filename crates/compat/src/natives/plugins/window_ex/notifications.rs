@@ -299,5 +299,5 @@ pub(crate) fn build_dictionary(engine: &Tjs2Engine) -> Result<RetainedValue, Str
             .map_err(|error| error.to_string())?;
     }
     let object: Rc<dyn Dispatch> = dictionary;
-    engine.retain_rust_object(object)
+    engine.retain_object(object)
 }

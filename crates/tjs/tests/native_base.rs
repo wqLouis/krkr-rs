@@ -169,7 +169,7 @@ fn a_script_class_extends_a_native_class() {
             .register_native_class_instance(&probe_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script_cpp(SCRIPT, "native_base_engine")
+            .exec_script(SCRIPT, "native_base_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), ENGINE_ANSWER);
     }
@@ -247,7 +247,7 @@ fn a_missing_class_member_does_not_fall_through_to_the_global_object() {
             .register_native_class_instance(&probe_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script_cpp(MISSING_MEMBER_SCRIPT, "missing_member_engine")
+            .exec_script(MISSING_MEMBER_SCRIPT, "missing_member_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), MISSING_MEMBER_ANSWER);
     }
@@ -304,7 +304,7 @@ fn a_native_property_write_survives_a_later_native_call() {
             .register_native_class_instance(&probe_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script_cpp(NATIVE_PROPERTY_SCRIPT, "native_property_engine")
+            .exec_script(NATIVE_PROPERTY_SCRIPT, "native_property_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), NATIVE_PROPERTY_ANSWER);
     }
@@ -361,7 +361,7 @@ fn a_base_property_reads_the_native_member_of_a_subclass_instance() {
             .register_native_class_instance(&probe_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script_cpp(SUPER_PROPERTY_SCRIPT, "native_super_property_engine")
+            .exec_script(SUPER_PROPERTY_SCRIPT, "native_super_property_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), SUPER_PROPERTY_ANSWER);
     }
@@ -421,7 +421,7 @@ fn a_base_property_writes_the_native_member_of_a_subclass_instance() {
             .register_native_class_instance(&probe_builder())
             .expect("the native class registers");
         let answer = engine
-            .exec_script_cpp(SUPER_PROPERTY_WRITE_SCRIPT, "native_super_write_engine")
+            .exec_script(SUPER_PROPERTY_WRITE_SCRIPT, "native_super_write_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), SUPER_PROPERTY_WRITE_ANSWER);
     }

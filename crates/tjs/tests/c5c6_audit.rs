@@ -15,7 +15,7 @@ fn vm_lock() -> MutexGuard<'static, ()> {
 fn both(name: &str, script: &str) -> (String, String) {
     let _lock = vm_lock();
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, name) {
+    let compiled = match engine.exec_script(script, name) {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),

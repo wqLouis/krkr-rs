@@ -524,8 +524,25 @@ pub fn eval_with_own_global(
     run_block(engine, block, globals, name, expression, options, None)
 }
 
-/// Runs a built block's top-level context against the scope's global object.
+/// Runs a built block's top-level context against the scope's global object,
+/// with the engine's installed log callback active.
 fn run_block(
+    engine: Rc<Tjs2Engine>,
+    block: Block,
+    globals: SharedGlobals,
+    name: &str,
+    source: &str,
+    options: ScriptOptions,
+    own_global: Option<Rc<GlobalObject>>,
+) -> Result<Variant, ScriptFailure> {
+    let sink = engine.log_sink();
+    with_log_sink(sink, move || {
+        run_block_in_sink(engine, block, globals, name, source, options, own_global)
+    })
+}
+
+/// Runs a built block with the script entry's log sink already installed.
+fn run_block_in_sink(
     engine: Rc<Tjs2Engine>,
     block: Block,
     globals: SharedGlobals,

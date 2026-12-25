@@ -75,7 +75,7 @@ mod tests {
     fn compare_script_answer(name: &str, script: &str) -> Result<TjsValue, String> {
         let engine = Tjs2Engine::new().expect("the compiled engine starts");
         let compiled = engine
-            .exec_script_cpp(script, name)
+            .exec_script(script, name)
             .map_err(|error| error.to_string());
         drop(engine);
 

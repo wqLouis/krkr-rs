@@ -1438,6 +1438,8 @@ impl Dispatch for MissingProperty {
     }
 }
 
+type OwnerProvider = Box<dyn Fn() -> Option<Rc<dyn Dispatch>>>;
+
 /// The object a script dictionary and a plain script object both are.
 ///
 /// The members are a [`MemberMap`], so enumeration follows the object's bucket
@@ -1479,7 +1481,7 @@ pub struct CustomObject {
     this: RefCell<Option<std::rc::Weak<CustomObject>>>,
     /// The handle of the enclosing wrapper object, when this store is embedded
     /// in one.
-    owner: RefCell<Option<Box<dyn Fn() -> Option<Rc<dyn Dispatch>>>>>,
+    owner: RefCell<Option<OwnerProvider>>,
     /// Native base instances attached during subclass initialization.
     bases: RefCell<Vec<Rc<dyn Dispatch>>>,
     /// The object that queues deferred deliveries during a native member call
@@ -2460,23 +2462,21 @@ impl Dispatch for CustomObject {
                 None => None,
             };
             let can_call_on_machine = objthis.is_none() || owned_receiver.is_some();
-            if can_call_on_machine {
-                if let Some(handle) = self.owned_handle() {
-                    let value = Variant::Object(Closure::new(handle));
-                    if let Some(answer) =
-                        crate::vm::runtime::exec::call::with_active_machine(|machine| {
-                            crate::vm::runtime::exec::call::call_named_error(
-                                machine,
-                                &value,
-                                name,
-                                argv.unwrap_or(&[]),
-                                owned_receiver.as_ref(),
-                                true,
-                            )
-                        })
-                    {
-                        return answer;
-                    }
+            if can_call_on_machine && let Some(handle) = self.owned_handle() {
+                let value = Variant::Object(Closure::new(handle));
+                if let Some(answer) =
+                    crate::vm::runtime::exec::call::with_active_machine(|machine| {
+                        crate::vm::runtime::exec::call::call_named_error(
+                            machine,
+                            &value,
+                            name,
+                            argv.unwrap_or(&[]),
+                            owned_receiver.as_ref(),
+                            true,
+                        )
+                    })
+                {
+                    return answer;
                 }
             }
         }

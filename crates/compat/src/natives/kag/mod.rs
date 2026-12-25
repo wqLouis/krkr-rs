@@ -64,7 +64,7 @@ use crate::script::{ScriptOptions, ScriptScope};
 use crate::storage::strip_file_media;
 use crate::{CompatCtx, CompatError, CompatServices};
 use state::{
-    Environ, EvalResult, KagParserState, LabelCallback, ScenarioLoadCallback,
+    Environ, EvalResult, KagParserState, LabelCallback, MacroArgStack, ScenarioLoadCallback,
     ScenarioLoadedCallback, ScriptCallback, TagCallback,
 };
 
@@ -204,7 +204,7 @@ struct DictCache {
 /// live behind their own shared handle.
 struct KagInstanceShared {
     /// The macro-argument stack, shared with the parser state.
-    macro_args: Rc<RefCell<Vec<Vec<(String, String)>>>>,
+    macro_args: MacroArgStack,
     /// The `macroParams`/`mp` dictionary and its content.
     macro_args_cache: RefCell<DictCache>,
 }

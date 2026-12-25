@@ -70,7 +70,7 @@ fn compare(register: fn(&Tjs2Engine), script: &str, expected: &str) {
         let engine = Tjs2Engine::new().expect("the engine starts");
         register(&engine);
         let answer = engine
-            .exec_script_cpp(script, "c4_shape_engine")
+            .exec_script(script, "c4_shape_engine")
             .expect("the engine runs the script");
         assert_eq!(text(answer), expected, "the engine's answer");
     }

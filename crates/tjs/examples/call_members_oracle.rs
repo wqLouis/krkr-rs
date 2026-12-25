@@ -118,7 +118,7 @@ fn fixture_path() -> PathBuf {
 /// The kind and text one probe answers.
 fn answer(engine: &Tjs2Engine, expression: &str, probe: &str) -> (String, String) {
     let script = wrapped(expression);
-    let answer = match engine.exec_script_cpp(&script, probe) {
+    let answer = match engine.exec_script(&script, probe) {
         Ok(TjsValue::String(answer)) => answer,
         Ok(other) => fail(format_args!(
             "probe {probe}: the answer is not a text: {other:?}"

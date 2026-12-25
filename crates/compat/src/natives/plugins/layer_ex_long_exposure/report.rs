@@ -77,7 +77,7 @@ fn member_integer(host: &Tjs2Engine, id: Tjs2ValueId, name: &str) -> Result<i64,
 /// does not carry reads as zero.
 fn ranges_from_object(host: &Tjs2Engine, object: &Rc<dyn Dispatch>) -> Result<Ranges, String> {
     let retained = host
-        .retain_rust_object(Rc::clone(object))
+        .retain_object(Rc::clone(object))
         .map_err(|error| format!("LongExposure.stat: {error}"))?;
     let RetainedValue::Object(retained) = retained else {
         return Err("LongExposure.stat: the ranges argument is not an object".to_string());

@@ -51,6 +51,8 @@ pub type ObjThisPropertySetter =
 /// Runs when a payload is dropped.
 pub type DropHook<P> = Rc<dyn Fn(&mut P)>;
 
+type InvalidateHook<P> = Rc<dyn Fn(&RefCell<P>)>;
+
 /// A script delivery recorded while a payload borrow is live.
 pub type DeferredCall = Box<dyn FnOnce() -> Result<Variant, ObjectError>>;
 
@@ -2551,7 +2553,7 @@ pub struct NativeInstance<P: 'static> {
     /// Cleanup the class attaches to the payload's release.
     on_drop: RefCell<Option<DropHook<P>>>,
     /// Teardown a class runs when the object is invalidated.
-    on_invalidate: RefCell<Option<Rc<dyn Fn(&RefCell<P>)>>>,
+    on_invalidate: RefCell<Option<InvalidateHook<P>>>,
     /// Whether this object's invalidation is already running.
     invalidating: Cell<bool>,
     /// Whether an outer invalidation owns the finalizer run for this object.
@@ -2604,7 +2606,7 @@ impl<P: 'static> NativeInstance<P> {
 
     /// Attaches the teardown run when the object is invalidated.
     pub(crate) fn set_invalidate_hook(&self, hook: impl Fn(&RefCell<P>) + 'static) {
-        let hook: Rc<dyn Fn(&RefCell<P>)> = Rc::new(hook);
+        let hook: InvalidateHook<P> = Rc::new(hook);
         self.on_invalidate.replace(Some(hook));
     }
 

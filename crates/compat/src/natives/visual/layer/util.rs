@@ -264,7 +264,7 @@ fn native_class_id(host: &Tjs2Engine, value: &Variant, class: &str) -> Result<Op
     let Some(object) = super::object_of(value) else {
         return Ok(None);
     };
-    let retained = host.retain_rust_object(std::rc::Rc::clone(object))?;
+    let retained = host.retain_object(std::rc::Rc::clone(object))?;
     let RetainedValue::Object(retained) = retained else {
         return Ok(None);
     };

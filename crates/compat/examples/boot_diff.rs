@@ -2,7 +2,7 @@
 //!
 //! `startup.tjs` runs on each executor, each on a fresh engine with the same
 //! mount and the same compatibility services: the Rust production path and the
-//! engine's own `exec_script_cpp` entry. A wrapper around
+//! engine's own `exec_script` entry. A wrapper around
 //! `Scripts.execStorage` records every script the boot loads, in load order,
 //! with that script's outcome and its own wall time; the wrapper rethrows a
 //! failure so the startup keeps its own control flow. The two records are then
@@ -523,7 +523,7 @@ fn run_engine_chain(storage: &mut Storage) -> Result<Chain, String> {
         .map_err(|error| format!("the recorder did not install: {error}"))?;
     let started = now_ns();
     let startup_text = read_script(storage, "startup.tjs")?;
-    let startup = match engine.exec_script_cpp(&startup_text, "startup.tjs") {
+    let startup = match engine.exec_script(&startup_text, "startup.tjs") {
         Ok(_) => String::from("ok"),
         Err(error) => format!("raise:{}", error_text(&error)),
     };

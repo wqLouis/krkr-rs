@@ -561,11 +561,9 @@ fn focused_layer_set(
             let object = closure.object().ok_or_else(|| {
                 engine_error("BitmapLayerTreeOwner.focusedLayer: the value is not an object")
             })?;
-            let retained = host
-                .retain_rust_object(Rc::clone(object))
-                .map_err(|error| {
-                    engine_error(format!("BitmapLayerTreeOwner.focusedLayer: {error}"))
-                })?;
+            let retained = host.retain_object(Rc::clone(object)).map_err(|error| {
+                engine_error(format!("BitmapLayerTreeOwner.focusedLayer: {error}"))
+            })?;
             let RetainedValue::Object(retained) = retained else {
                 return Err(engine_error(
                     "BitmapLayerTreeOwner.focusedLayer: the value is not an object",

@@ -9,7 +9,7 @@
 //! each is pinned below: `this.<name>`, the bare name, and a `var` declaration.
 //!
 //! Every expectation is the engine's own. The recorded answer above each
-//! assertion was taken from the engine itself, one `exec_script_cpp` per text,
+//! assertion was taken from the engine itself, one `exec_script` per text,
 //! with the text this file runs, and the test asks the engine again on every
 //! run, so the record cannot drift from the oracle it came from.
 //!
@@ -58,7 +58,7 @@ fn answer(script: &str) -> String {
 /// The text the engine answers `script` with.
 fn engine_answer(script: &str) -> String {
     let engine = Tjs2Engine::new().expect("the engine starts");
-    match engine.exec_script_cpp(script, "property_member") {
+    match engine.exec_script(script, "property_member") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the engine answered {other:?}\n{script}"),
         Err(error) => panic!("the engine did not run the script: {error:?}\n{script}"),

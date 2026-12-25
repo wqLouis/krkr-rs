@@ -1394,7 +1394,7 @@ mod tests {
             let script = format!("function w(x) {{ return x; }}\nreturn (int)w({expression});");
             let engine = Tjs2Engine::new().expect("the compiled engine starts");
             let answer = engine
-                .exec_script_cpp(&script, "real_integer_boundary")
+                .exec_script(&script, "real_integer_boundary")
                 .expect("the compiled engine answers the conversion");
             drop(engine);
             let TjsValue::Integer(expected) = answer else {

@@ -2,7 +2,7 @@
 //!
 //! The tree carries two executors over one front end. The production path is
 //! the Rust executor behind `Scripts.execStorage`; the comparison side is the
-//! vendored engine's own entry, the handle's `exec_script_cpp`, which compiles
+//! vendored engine's own entry, the handle's `exec_script`, which compiles
 //! and runs the script through `tjs2_exec_script`. Both are reachable from the
 //! compat crate, so the audit is a plain A/B: mount the game the way the app
 //! does, read one script from the mounted storage, decode it once with the
@@ -393,7 +393,7 @@ fn run_rust(storage: &mut Storage, name: &str) -> String {
 }
 
 /// Runs the script through the engine's own entry — the handle's
-/// `exec_script_cpp` — on a fresh engine and a fresh compatibility host, over
+/// `exec_script` — on a fresh engine and a fresh compatibility host, over
 /// the same decoded text.
 fn run_engine(storage: &mut Storage, text: &str) -> String {
     let engine = match Tjs2Engine::new() {
@@ -404,7 +404,7 @@ fn run_engine(storage: &mut Storage, text: &str) -> String {
         Ok(host) => host,
         Err(error) => return format!("!install:{error}"),
     };
-    let answer = match engine.exec_script_cpp(text, BLOCK_NAME) {
+    let answer = match engine.exec_script(text, BLOCK_NAME) {
         Ok(TjsValue::Void) => String::from("ok:void:"),
         Ok(TjsValue::Integer(value)) => format!("ok:Integer:{value}"),
         // the script language's real-to-text rule, so the two sides compare

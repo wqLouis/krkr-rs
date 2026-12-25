@@ -394,7 +394,7 @@ fn record_the_engine_answers() {
             panic!("probe {probe}: the setup was rejected: {error}");
         }
         let script = format!("try {{ {body} }} catch (e) {{ return \"!raise\\t\" + e.message; }}");
-        let answer = match engine.exec_script_cpp(&script, probe) {
+        let answer = match engine.exec_script(&script, probe) {
             Ok(TjsValue::String(answer)) => answer,
             Ok(other) => panic!("probe {probe}: the answer is not a text: {other:?}"),
             Err(error) => panic!("probe {probe}: the script failed: {error}"),

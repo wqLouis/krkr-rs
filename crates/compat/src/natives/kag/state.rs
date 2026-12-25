@@ -40,6 +40,11 @@ use super::parser::{Bracket, Event};
 
 use super::kvp;
 
+/// Active macro-argument levels, innermost last. Each level is an ordered
+/// `(name, value)` list so `*` injection and `macroParams` preserve source
+/// order.
+pub(crate) type MacroArgStack = Rc<RefCell<Vec<Vec<(String, String)>>>>;
+
 // Error messages mirroring the reference (KAGParser.cpp).
 pub const MSG_NO_LINE: &str = "Readed scenario file %1 is empty.";
 pub const MSG_SYNTAX: &str = "Syntax error.'[' match to ']', \" match to \", 'macro' march to 'endmacro'. \
@@ -329,10 +334,8 @@ pub struct KagParserState {
     /// `paramMacros` property) and spliced into a tag whenever one of its
     /// parameter names matches a key.
     param_macros: BTreeMap<String, Vec<(String, String)>>,
-    /// Active macro-argument levels, innermost last. Each level is an
-    /// ordered `(name, value)` list so `*` injection and the
-    /// `macroParams` property preserve source order.
-    macro_args: Rc<RefCell<Vec<Vec<(String, String)>>>>,
+    /// Active macro-argument levels, innermost last.
+    macro_args: MacroArgStack,
     macro_args_base: usize,
     recording_macro: bool,
     recording_macro_name: String,
@@ -2050,7 +2053,7 @@ impl KagParserState {
 
     /// The shared macro-argument stack handle, so a property read can reach
     /// the current macro parameters without borrowing the parser payload.
-    pub fn macro_args_handle(&self) -> Rc<RefCell<Vec<Vec<(String, String)>>>> {
+    pub fn macro_args_handle(&self) -> MacroArgStack {
         Rc::clone(&self.macro_args)
     }
 

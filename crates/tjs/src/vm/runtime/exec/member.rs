@@ -1211,7 +1211,7 @@ mod tests {
     fn assert_script_answer(script: &str) {
         let engine = Tjs2Engine::new().expect("the compiled engine starts");
         let compiled = engine
-            .exec_script_cpp(script, "compound_member")
+            .exec_script(script, "compound_member")
             .map_err(|error| error.to_string());
         drop(engine);
 

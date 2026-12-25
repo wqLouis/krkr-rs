@@ -466,7 +466,7 @@ fn main() {
     table.push_str(HEADER);
     table.push('\n');
     for &(probe, script) in PROBES {
-        match engine.exec_script_cpp(script, "regexp_members") {
+        match engine.exec_script(script, "regexp_members") {
             Ok(TjsValue::String(text)) => match text.split_once(':') {
                 Some((kind, value)) => {
                     table.push_str(&format!("{probe}\t{kind}\t{}\n", escaped(value)));

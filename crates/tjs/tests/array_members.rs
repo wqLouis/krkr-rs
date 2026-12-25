@@ -1903,7 +1903,7 @@ for (var i = 0; i < a.count; i = i + 1) {
 return a.count + ":" + text;
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "array_sort_partial") {
+    let compiled = match engine.exec_script(script, "array_sort_partial") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -1945,7 +1945,7 @@ for (var i = 0; i < a.count; i = i + 1) {
 return a.count + ":" + text;
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "array_stable_sort_partial") {
+    let compiled = match engine.exec_script(script, "array_stable_sort_partial") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -2035,7 +2035,7 @@ text = text + "," + b.count;
 return text;
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "array_length_wrap") {
+    let compiled = match engine.exec_script(script, "array_length_wrap") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -2070,7 +2070,7 @@ try {
 return text;
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "dictionary_assign_odd_array") {
+    let compiled = match engine.exec_script(script, "dictionary_assign_odd_array") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -2107,7 +2107,7 @@ a.sort(function (left, right) { return left > right; });
 return type + ":" + a.join(",");
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "array_sort_deleted_count") {
+    let compiled = match engine.exec_script(script, "array_sort_deleted_count") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -2148,7 +2148,7 @@ return a.count + ":" + a.join(",") + "|" + b.join(",") + "|"
     + "|" + e.find(2, 9007199254740993);
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "array_argument_width") {
+    let compiled = match engine.exec_script(script, "array_argument_width") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -2185,7 +2185,7 @@ try {
 return text;
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "class_member_null_call") {
+    let compiled = match engine.exec_script(script, "class_member_null_call") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),
@@ -2229,7 +2229,7 @@ try {
 return copy.count + ":" + copy.join(",") + "|" + message;
 "#;
     let engine = Tjs2Engine::new().expect("the engine starts");
-    let compiled = match engine.exec_script_cpp(script, "assign_invalidated_array_items") {
+    let compiled = match engine.exec_script(script, "assign_invalidated_array_items") {
         Ok(TjsValue::String(text)) => text,
         Ok(other) => panic!("the compiled engine answered {other:?}"),
         Err(error) => panic!("the compiled engine raised: {error}"),

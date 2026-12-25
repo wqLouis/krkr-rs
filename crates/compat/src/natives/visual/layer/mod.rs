@@ -379,7 +379,7 @@ pub(super) fn option_object(
     let Some(object) = value.and_then(object_of) else {
         return Ok(None);
     };
-    match host.retain_rust_object(Rc::clone(object)) {
+    match host.retain_object(Rc::clone(object)) {
         Ok(RetainedValue::Object(retained)) => Ok(Some(retained)),
         Ok(RetainedValue::Value(_)) => Ok(None),
         Err(error) => Err(error),
@@ -421,7 +421,7 @@ pub(super) fn object_argument_id(
                 }
             }
             let retained = host
-                .retain_rust_object(Rc::clone(object))
+                .retain_object(Rc::clone(object))
                 .map_err(engine_error)?;
             let RetainedValue::Object(retained) = retained else {
                 return Err(engine_error(message));

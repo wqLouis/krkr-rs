@@ -500,7 +500,7 @@ fn object_argument_id(
                 return Ok(None);
             };
             let retained = host
-                .retain_rust_object(Rc::clone(object))
+                .retain_object(Rc::clone(object))
                 .map_err(engine_error)?;
             let RetainedValue::Object(retained) = retained else {
                 return Ok(None);

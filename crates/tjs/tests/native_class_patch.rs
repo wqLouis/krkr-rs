@@ -28,7 +28,7 @@ fn compare(name: &str, script: &str) -> String {
     let script = format!("{script}\nreturn out;");
     let engine = Tjs2Engine::new().expect("the compiled engine starts");
     let compiled = engine
-        .exec_script_cpp(&script, name)
+        .exec_script(&script, name)
         .map_err(|error| error.to_string());
     drop(engine);
 
@@ -561,7 +561,7 @@ fn the_catch_object_comes_from_the_global_exception_name() {
         let script = format!("{script}\nreturn out;");
         let engine = Tjs2Engine::new().expect("the compiled engine starts");
         let compiled = engine
-            .exec_script_cpp(&script, name)
+            .exec_script(&script, name)
             .map(answer_text)
             .map_err(|error| error.to_string());
         drop(engine);

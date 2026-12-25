@@ -145,7 +145,7 @@ fn is_layer(host: &Tjs2Engine, value: &Variant, what: &str) -> Result<bool, Obje
         return Ok(false);
     };
     let retained = host
-        .retain_rust_object(Rc::clone(object))
+        .retain_object(Rc::clone(object))
         .map_err(|error| engine_error(format!("{what}: {error}")))?;
     let RetainedValue::Object(retained) = retained else {
         return Ok(false);

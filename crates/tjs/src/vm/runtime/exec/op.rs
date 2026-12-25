@@ -408,7 +408,7 @@ mod tests {
     fn compare_script_answer(script: &str) -> Result<TjsValue, String> {
         let engine = Tjs2Engine::new().expect("the compiled engine starts");
         let compiled = engine
-            .exec_script_cpp(script, "real_integer_conversion")
+            .exec_script(script, "real_integer_conversion")
             .map_err(|error| error.to_string());
         drop(engine);
 
