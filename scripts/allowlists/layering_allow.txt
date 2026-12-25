@@ -37,7 +37,4 @@ crates/tjs/src/vm/runtime/exec/mod.rs:49:unsafe-allow-outside-ffi — the run lo
 # baseline the existing per-file gaps so the guard still fails on a *new* file
 # or a new rule; they are file-level because the per-site list is long and
 # churns.  New missing notes inside a listed file are not caught.
-crates/compat/src/natives/plugins/motion_player/emote.rs:*:unsafe-no-safety-note — debt: property *const Value deref; unsafe-inventory §2.6
-crates/compat/src/natives/plugins/motion_player/helpers.rs:*:unsafe-no-safety-note — debt: inst_ref/inst_mut plus property derefs; unsafe-inventory §2.6
-crates/compat/src/natives/plugins/motion_player/player_members.rs:*:unsafe-no-safety-note — debt: property *const Value deref; unsafe-inventory §2.6
 crates/compat/src/natives/scripts.rs:*:unsafe-no-safety-note — debt: wired services/storage deref; unsafe-inventory §2.6

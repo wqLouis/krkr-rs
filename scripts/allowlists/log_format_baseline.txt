@@ -152,7 +152,6 @@
 {"anchor": "System.shellExecute: no shell is available; returning true without launching", "path": "crates/compat/src/natives/system.rs", "reason": "the record predates the convention; the migration is in TODO.md"}
 {"anchor": "System.system: no command is run; returning 0", "path": "crates/compat/src/natives/system.rs", "reason": "the record predates the convention; the migration is in TODO.md"}
 {"anchor": "System.clearGraphicCache: released {freed} unused bitmap(s)", "path": "crates/compat/src/natives/system.rs", "reason": "the record predates the convention; the migration is in TODO.md"}
-{"anchor": "System.readRegValue({key:?}): {e}", "path": "crates/compat/src/natives/system.rs", "reason": "the record predates the convention; the migration is in TODO.md"}
 {"anchor": "System: default member {name}: {error}", "path": "crates/compat/src/natives/system.rs", "reason": "the record predates the convention; the migration is in TODO.md"}
 {"anchor": "System: default member {name}: {error}", "path": "crates/compat/src/natives/system.rs", "reason": "the record predates the convention; the migration is in TODO.md"}
 {"anchor": "BitmapLayerTreeOwner: could not duplicate a retained object: {error}", "path": "crates/compat/src/natives/tree_owner.rs", "reason": "the record predates the convention; the migration is in TODO.md"}

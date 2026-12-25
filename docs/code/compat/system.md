@@ -305,8 +305,9 @@ argument validation.
 7. **`touchDevice` is a constant** and does not reflect real touch hardware.
 8. **`desktop*` raise** when the host fact is not installed — deliberately,
    so a missing fact is never mistaken for a real value.
-9. **`readRegValue` evaluates `RegisterData.tjs` as an expression** and walks
-   the key in-script, so a miss yields void instead of raising.
+9. **`readRegValue` loads `RegisterData.tjs` through the shared storage loader**
+   (binary structure, bytecode, or decoded text) and walks the key, so a miss
+   yields void instead of raising.
 
 ---
 

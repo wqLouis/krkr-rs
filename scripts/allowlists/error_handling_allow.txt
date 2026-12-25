@@ -102,11 +102,9 @@ crates/compat/src/natives/visual/layer/mod.rs:2256:scene.main_image_pixel_buffer
 crates/compat/src/natives/visual/layer/mod.rs:2312:scene.province_image_pixel_buffer(id) as i64 — `Layer.provinceImageBuffer`; the reference ProvinceImage address (LayerIntf.cpp:3027), opaque
 crates/compat/src/natives/visual/layer/mod.rs:2341:scene.province_image_pixel_buffer_for_write(id) as i64 — `Layer.provinceImageBufferForWrite`; the reference ProvinceImage address, opaque
 crates/compat/src/natives/visual/draw_device.rs:120:std::ptr::from_ref(inst) as usize as i64 — `DrawDevice.interface`; the reference `reinterpret_cast<tjs_int64>(GetDevice())` (BasicDrawDevice.cpp:886-896), opaque
-crates/compat/src/natives/sound/phase_vocoder.rs:137:instance as usize as i64 — `PhaseVocoder.interface`; an opaque token resolved in-tree bit-exactly via `as usize` with no sign test (sound.rs:772-773)
 
 # The receiver is a pointer but the cast is on a numeric value read through
 # it, not on the address (review-trigger false positives).
-crates/compat/src/natives/sound/phase_vocoder.rs:150:payload.config.window as i64 — `window` is the FFT size in samples, not the payload address
 crates/compat/src/natives/system.rs:1744:&*ptr }.graphic_cache_limit() as i32 — dereferences the pointer to a numeric cache limit; the cast is on the field, not the address
 
 # --- pointer-flow/pointer-compare review triggers that are not addresses
@@ -117,7 +115,7 @@ crates/compat/src/natives/system.rs:1744:&*ptr }.graphic_cache_limit() as i32 �
 crates/compat/src/binding.rs:104:binding.engine_raw == engine as usize — the process binding compares the raw engine pointer it stored at install; an opaque identity check with no sign test or narrowing, valid on every target (audit §4 rank 3)
 crates/compat/src/resource.rs:921:if ptr >= self.image.len() { — `ptr` is the byte cursor `item.offset as usize` into the image, not an address
 crates/compat/src/resource.rs:928:if out.is_empty() || ptr >= self.image.len() { — `ptr` is the byte cursor `item.offset as usize` into the image, not an address
-crates/tjs/src/lib.rs:1923:if out.ty != VAL_RETAINED || out.retained == 0 { — `retained` is the ABI retained-object index, an opaque token the reference also compares to 0
+crates/tjs/src/lib.rs:1243:if out.retained == 0 { — `retained` is the ABI retained-object index, an opaque token the reference also compares to 0
 
 # --- wildcard `Err(_)`/`Err(..)` arms that map a reference-defined absence
 #     to its documented default (the `error-swallow` rule).  Each is the
@@ -133,12 +131,12 @@ crates/compat/src/natives/plugins/fstat/mod.rs:361:Err(_) => DiskInfo { — the 
 crates/compat/src/natives/plugins/fstat/mod.rs:1075:Err(_) => return Ok(()), — the reference `_dirtree` returns void on an unreadable directory
 crates/compat/src/natives/plugins/layer_ex/font.rs:495:Err(_) => break, — a non-zero-index load failure ends the candidate loop; index 0 already raised above
 crates/compat/src/natives/plugins/motion_player/mod.rs:254:Err(_) => false, — a `typeof` evaluation failure means the global is not defined
+crates/compat/src/natives/plugins/motion_player/resource.rs:238:Err(_) => false, — the ResourceManager construction probe treats an unreadable key-binder member as absent, then creates the dictionary
 crates/compat/src/natives/plugins/scripts_ex/mod.rs:718:Err(_) => Ok(Owned::Object(object)), — a missing `clone` is one of the error codes the reference compares away
 crates/compat/src/natives/plugins/text_render/state.rs:222:Ok(TjsValue::Void) | Err(_) => None, — a missing dictionary member and TJS void are the reference `getprop` absence
 crates/compat/src/natives/plugins/window_ex/system.rs:83:Err(_) => (false, None), — a failed `System.metrics` read is the "absent" case
 crates/compat/src/natives/plugins/window_ex/system.rs:309:Ok(_) | Err(_) => 0, — the `getIntValue` default for a missing/non-numeric member
 crates/compat/src/natives/system.rs:1467:Err(_) => FALLBACK_EXE_NAME.to_string(), — `System.exeName` falls back to the emulated executable name (D18)
-crates/compat/src/natives/system.rs:2210:Err(_) => return Ok(None), — a missing `RegisterData.tjs` clears the result, matching the reference
 crates/compat/src/natives/tree_owner.rs:332:Err(_) => false, — a failed handler call is a false callback result, as the reference treats a missing handler
 crates/compat/src/natives/visual/bitmap.rs:722:Ok(_) | Err(_) => return Ok(type_name.to_string()), — a missing `bpp` uses the handler default, as a failed `PropGet` does in the reference
 crates/compat/src/natives/visual/layer/focus.rs:200:Err(_) => false, — a scene that cannot be borrowed has no live layer, so no focus event fires
@@ -148,18 +146,18 @@ crates/platform/media/src/tlg.rs:78:Err(_) => return false, — `bytes[11..15]` 
 crates/platform/render/src/vulkan/device.rs:278:Err(_) => false, — a failed extension-property query means the extension is unavailable
 crates/platform/fs/src/xp3.rs:1001:.unwrap_or(char::REPLACEMENT_CHARACTER) — an unpaired surrogate in an entry name decodes to the replacement character: the lossy decode the name normalizer performs
 # --- the interpreter's register-access proof (exec/frame.rs) ----------------
-crates/tjs/src/vm/runtime/exec/frame.rs:738:debug-assert — release correctness is the decoder's typed fault: `Stream::decode` refuses a slot outside its context's window and `Frame::new` refuses a block whose length is not that window's, so the release path never relies on the assertion; it repeats the proof in debug builds only
-crates/tjs/src/vm/runtime/exec/frame.rs:754:debug-assert — the same proof on the mutable access; the release path is the decode-time refusal
-crates/tjs/src/vm/runtime/exec/frame.rs:1023:debug-assert — the same decode-time proof again, at the frame's own register accessor; the refusal is the decoder's typed fault and the assertion only repeats it in debug builds
+crates/tjs/src/vm/runtime/exec/frame.rs:740:debug-assert — release correctness is the decoder's typed fault: `Stream::decode` refuses a slot outside its context's window and `Frame::new` refuses a block whose length is not that window's, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/frame.rs:756:debug-assert — the same proof on the mutable access; the release path is the decode-time refusal
+crates/tjs/src/vm/runtime/exec/frame.rs:1025:debug-assert — the same decode-time proof again, at the frame's own register accessor; the refusal is the decoder's typed fault and the assertion only repeats it in debug builds
 # --- engine->Rust callable: null and identity guards the ABI permits --------
 crates/tjs/src/vm/runtime/bridge/host_function.rs:275:pointer-flow — an identity check that the callback's engine is the one the function was made on; both sides are opaque pointers from the same install
 
 # --- a thrown value that carries no readable message ------------------------
-crates/tjs/src/vm/runtime/engine.rs:214:error-swallow — a thrown value may carry no readable message at all, and the text of such a value is the plain one, so the refusal IS the answer and nothing is dropped
-crates/tjs/src/vm/runtime/engine.rs:216:error-swallow — the same rule on the second shape; failing to read a message is what makes the value carry none
+crates/tjs/src/vm/runtime/engine.rs:239:error-swallow — a thrown value may carry no readable message at all, and the text of such a value is the plain one, so the refusal IS the answer and nothing is dropped
+crates/tjs/src/vm/runtime/engine.rs:241:error-swallow — the same rule on the second shape; failing to read a message is what makes the value carry none
 
 # --- the interpreter's operand-read proof (exec/mod.rs) --------------------
-crates/tjs/src/vm/runtime/exec/mod.rs:331:debug-assert — release correctness is the decoder's typed refusal: `Stream::decode` validates every constant index against `code.data.len()`, so the release path never relies on the assertion; it repeats the proof in debug builds only
-crates/tjs/src/vm/runtime/exec/mod.rs:393:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only
-crates/tjs/src/vm/runtime/exec/mod.rs:725:debug-assert — release correctness is the decoder's typed refusal: `Stream::write` appends `tag::END_STREAM` after the last instruction and validates every jump target against instruction starts, so `at` always indexes inside the stream; the assertion repeats the proof in debug builds only
-crates/tjs/src/lib.rs:944:pointer-flow — the value tested here is a tagged table id, not a pointer: the high bit says which table owns the value, so a zero tag means "the compiled table", and no pointer is dereferenced or compared against null
+crates/tjs/src/vm/runtime/exec/mod.rs:338:debug-assert — release correctness is the decoder's typed refusal: `Stream::decode` validates every constant index against `code.data.len()`, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/mod.rs:400:debug-assert — release correctness is the decoder's typed refusal: the stream's own writer refuses an instruction that is not the length its tag names, and decode refuses a jump or entry target that is not an instruction start, so the release path never relies on the assertion; it repeats the proof in debug builds only
+crates/tjs/src/vm/runtime/exec/mod.rs:733:debug-assert — release correctness is the decoder's typed refusal: `Stream::write` appends `tag::END_STREAM` after the last instruction and validates every jump target against instruction starts, so `at` always indexes inside the stream; the assertion repeats the proof in debug builds only
+crates/tjs/src/lib.rs:554:pointer-flow — the value tested here is a tagged table id, not a pointer: the high bit says which table owns the value, so a zero tag means "the compiled table", and no pointer is dereferenced or compared against null

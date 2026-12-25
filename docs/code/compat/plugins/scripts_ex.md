@@ -180,8 +180,11 @@ makes the read safe: the literal admits constants only, so a storage that is
 not a constant raises instead of running.
 
 The `mode` argument is honoured for its `oN` byte offset
-(`reference/cpp/core/base/TextStream.cpp:75`). The `context` argument is the
-execution context of the evaluated expression.
+(`reference/cpp/core/base/TextStream.cpp:75`): up to 255 digits are read, an
+`o` without digits is refused, and an offset past the storage end is a typed
+error. Text decoding uses the configured `Scripts.textEncoding` fallback, or
+automatic detection when it is unset. The `context` argument is the execution
+context of the evaluated expression.
 
 ### `rehash`
 

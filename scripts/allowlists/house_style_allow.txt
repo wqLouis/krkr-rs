@@ -43,7 +43,6 @@ crates/compat/src/ctx.rs:275:The caller must not hold any other reference derive
 crates/compat/src/natives/plugins/xp3_filter/mod.rs:444:single-threaded, so no other reference is live here. — Rust borrow, not a citation
 crates/compat/src/natives/storages.rs:260:and the VM is single-threaded, so no other reference is live here. — Rust borrow, not a citation
 crates/compat/src/natives/visual/common.rs:46:reference count zero and run its invalidate/destructor when its script — our own refcount, not a citation
-crates/compat/src/natives/visual/layer/mod.rs:1018:Install the fresh copy, then release the layer's reference to the — our own refcount, not a citation
 crates/platform/render/src/scene.rs:208:Returns a mutable reference to the node for — Rust mutable borrow, not a citation
 crates/platform/render/src/vulkan/mod.rs:1338:beyond the reference count). Kept solely so the instance outlives the — our own refcount, not a citation
 crates/platform/render/src/vulkan/mod.rs:1398:no GPU work may reference the old surface while it is replaced. — English verb, not a citation

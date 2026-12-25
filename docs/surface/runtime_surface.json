@@ -433,23 +433,6 @@
       "removeLoggingHandler",
       "startLogToFile"
     ],
-    "Debug.console": [
-      "Console",
-      "bringAfter",
-      "finalize",
-      "getPlacement",
-      "getRect",
-      "maximize",
-      "restoreMaximize",
-      "setPlacement",
-      "setPos",
-      "visible"
-    ],
-    "Debug.controller": [
-      "Controller",
-      "finalize",
-      "visible"
-    ],
     "Dictionary": [
       "Dictionary",
       "assign",
@@ -2389,6 +2372,7 @@
       "zFactor"
     ],
     "Plugins": [
+      "Plugins",
       "getList",
       "link",
       "unlink"
@@ -2414,16 +2398,6 @@
       "finalize",
       "p",
       "type"
-    ],
-    "RandomGenerator": [
-      "RandomGenerator",
-      "finalize",
-      "random",
-      "random32",
-      "random63",
-      "random64",
-      "randomize",
-      "serialize"
     ],
     "Rect": [
       "Rect",
