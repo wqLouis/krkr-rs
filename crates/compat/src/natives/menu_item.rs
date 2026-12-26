@@ -673,6 +673,31 @@ impl Dispatch for MenuItemObject {
         self.instance.object_id()
     }
 
+    fn call_generation(&self) -> Option<u64> {
+        self.instance.call_generation()
+    }
+
+    fn is_host_proxy(&self) -> bool {
+        self.instance.is_host_proxy()
+    }
+
+    fn fallback(&self) -> Option<Rc<dyn Dispatch>> {
+        self.instance.fallback()
+    }
+
+    fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
+        self.instance.set_fallback(fallback)
+    }
+
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.define_member(name, value, objthis)
+    }
+
     fn mirror_generation(&self) -> Option<u64> {
         self.instance.mirror_generation()
     }
@@ -690,6 +715,32 @@ impl Dispatch for MenuItemObject {
         self.instance.prop_get(name, flags, objthis)
     }
 
+    fn prop_get_with(
+        &self,
+        site: Option<&tjs::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.prop_get_with(site, name, flags, objthis)
+    }
+
+    fn prop_get_default(&self, objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        self.instance.prop_get_default(objthis)
+    }
+
+    fn prop_set_default(
+        &self,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.prop_set_default(value, objthis)
+    }
+
+    fn is_property_object(&self) -> bool {
+        self.instance.is_property_object()
+    }
+
     fn prop_set(
         &self,
         name: &TjsString,
@@ -698,6 +749,28 @@ impl Dispatch for MenuItemObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         self.instance.prop_set(name, flags, value, objthis)
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.instance.prop_set_through(name, flags, value, objthis)
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&tjs::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.instance
+            .prop_set_through_with(site, name, flags, value, objthis)
     }
 
     fn delete_member(
@@ -761,6 +834,10 @@ impl Dispatch for MenuItemObject {
         self.instance.named_constructor()
     }
 
+    fn retain_base(&self, base: Rc<dyn Dispatch>) {
+        self.instance.retain_base(base)
+    }
+
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
         self.instance.rust_member(name)
     }
@@ -780,6 +857,37 @@ impl Dispatch for MenuItemObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
         self.instance.func_call(name, argv, objthis)
+    }
+
+    fn func_call_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn tjs::vm::runtime::object::CallerFrame,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.instance
+            .func_call_with_caller(name, argv, objthis, caller)
+    }
+
+    fn create_new(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.create_new(name, argv, objthis)
+    }
+
+    fn create_new_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn tjs::vm::runtime::object::CallerFrame,
+    ) -> Result<Variant, ObjectError> {
+        self.instance
+            .create_new_with_caller(name, argv, objthis, caller)
     }
 
     fn is_valid(&self) -> bool {

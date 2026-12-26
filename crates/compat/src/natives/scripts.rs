@@ -1246,7 +1246,7 @@ fn native_set_call_missing(
     engine: *mut c_void,
     arguments: &[Variant],
 ) -> Result<Variant, ObjectError> {
-    let resolved = bound(engine, "setCallMissing")?;
+    let _resolved = bound(engine, "setCallMissing")?;
     let Some(first) = arguments.first() else {
         return Err(engine_error("Scripts.setCallMissing requires 1 argument"));
     };
@@ -1261,21 +1261,8 @@ fn native_set_call_missing(
     let Some(object) = closure.object() else {
         return Ok(Variant::Void);
     };
-    let engine = resolved.engine();
-    let ctx = resolved.ctx();
-    // SAFETY: `bound` only succeeds for the installed, live binding.
-    let services = unsafe { ctx.services() };
-    let retained;
-    let id = match object.engine_id() {
-        Some(id) => id,
-        None => {
-            retained = retain_host_object(engine, object, &services.script_globals())
-                .map_err(|error| engine_error(format!("Scripts.setCallMissing: {error}")))?;
-            retained.raw_id()
-        }
-    };
-    engine
-        .set_call_missing(id)
+    object
+        .set_call_missing()
         .map_err(|error| engine_error(format!("Scripts.setCallMissing: {error}")))?;
     Ok(Variant::Void)
 }

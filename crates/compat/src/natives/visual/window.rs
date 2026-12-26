@@ -245,6 +245,18 @@ impl Dispatch for WindowObject {
         self.instance.property_pair(name)
     }
 
+    fn define_native_property(
+        &self,
+        name: &TjsString,
+        value: Variant,
+        getter: Rc<dyn tjs::vm::runtime::object::PropertyCall>,
+        setter: Rc<dyn tjs::vm::runtime::object::PropertyCall>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance
+            .define_native_property(name, value, getter, setter, objthis)
+    }
+
     fn engine_id(&self) -> Option<Tjs2ValueId> {
         self.instance.engine_id()
     }
@@ -258,6 +270,31 @@ impl Dispatch for WindowObject {
     /// this surface around it.
     fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
         self.instance.owned_handle()
+    }
+
+    fn call_generation(&self) -> Option<u64> {
+        self.instance.call_generation()
+    }
+
+    fn is_host_proxy(&self) -> bool {
+        self.instance.is_host_proxy()
+    }
+
+    fn fallback(&self) -> Option<Rc<dyn Dispatch>> {
+        self.instance.fallback()
+    }
+
+    fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
+        self.instance.set_fallback(fallback)
+    }
+
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.define_member(name, value, objthis)
     }
 
     /// The member a named call reaches, answered by the instance's store.
@@ -285,6 +322,32 @@ impl Dispatch for WindowObject {
         self.instance.prop_get(name, flags, objthis)
     }
 
+    fn prop_get_with(
+        &self,
+        site: Option<&tjs::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        self.instance.prop_get_with(site, name, flags, objthis)
+    }
+
+    fn prop_get_default(&self, objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        self.instance.prop_get_default(objthis)
+    }
+
+    fn prop_set_default(
+        &self,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.instance.prop_set_default(value, objthis)
+    }
+
+    fn is_property_object(&self) -> bool {
+        self.instance.is_property_object()
+    }
+
     fn prop_set(
         &self,
         name: &TjsString,
@@ -293,6 +356,28 @@ impl Dispatch for WindowObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<(), ObjectError> {
         self.instance.prop_set(name, flags, value, objthis)
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.instance.prop_set_through(name, flags, value, objthis)
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&tjs::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        self.instance
+            .prop_set_through_with(site, name, flags, value, objthis)
     }
 
     fn delete_member(
@@ -328,6 +413,37 @@ impl Dispatch for WindowObject {
         self.instance.add_class_name(name)
     }
 
+    fn text_type(&self) -> Option<TjsString> {
+        self.instance.text_type()
+    }
+
+    fn set_object_type(&self, text: Option<TjsString>) -> Result<(), ObjectError> {
+        self.instance.set_object_type(text)
+    }
+
+    fn set_class_display(&self, name: &TjsString) -> Result<(), ObjectError> {
+        self.instance.set_class_display(name)
+    }
+
+    fn set_call_missing(&self) -> Result<(), ObjectError> {
+        self.instance.set_call_missing()
+    }
+
+    fn set_named_constructor(
+        &self,
+        construct: tjs::vm::runtime::object::NamedConstructor,
+    ) -> Result<(), ObjectError> {
+        self.instance.set_named_constructor(construct)
+    }
+
+    fn named_constructor(&self) -> Option<tjs::vm::runtime::object::NamedConstructor> {
+        self.instance.named_constructor()
+    }
+
+    fn retain_base(&self, base: Rc<dyn Dispatch>) {
+        self.instance.retain_base(base)
+    }
+
     fn is_valid(&self) -> bool {
         self.instance.is_valid()
     }
@@ -340,6 +456,18 @@ impl Dispatch for WindowObject {
             release_window(self.engine, id, device);
         }
         self.instance.invalidate()
+    }
+
+    fn calls_finalizer(&self) -> bool {
+        self.instance.calls_finalizer()
+    }
+
+    fn begin_invalidation(&self) -> bool {
+        self.instance.begin_invalidation()
+    }
+
+    fn finish_invalidation(&self) {
+        self.instance.finish_invalidation()
     }
 
     fn func_member(
@@ -359,6 +487,17 @@ impl Dispatch for WindowObject {
         self.instance.func_call(name, argv, objthis)
     }
 
+    fn func_call_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn tjs::vm::runtime::object::CallerFrame,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.instance
+            .func_call_with_caller(name, argv, objthis, caller)
+    }
+
     fn create_new(
         &self,
         name: &TjsString,
@@ -366,6 +505,17 @@ impl Dispatch for WindowObject {
         objthis: Option<&dyn Dispatch>,
     ) -> Result<Variant, ObjectError> {
         self.instance.create_new(name, argv, objthis)
+    }
+
+    fn create_new_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn tjs::vm::runtime::object::CallerFrame,
+    ) -> Result<Variant, ObjectError> {
+        self.instance
+            .create_new_with_caller(name, argv, objthis, caller)
     }
 }
 
