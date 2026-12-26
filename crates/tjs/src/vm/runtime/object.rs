@@ -337,9 +337,17 @@ impl StoredValue {
             && let Some(receiver) = closure.objthis()
             && receiver.object_id() == Some(object_id)
         {
+            // A view that stands in front of the object reports the object's id
+            // but is a temporary handle of its own; the receiver kept weakly is
+            // the object the handle names, so the view's death does not drop the
+            // receiver.
+            let owner = receiver
+                .owned_handle()
+                .filter(|owner| owner.object_id() == Some(object_id))
+                .unwrap_or_else(|| Rc::clone(receiver));
             return Self {
                 value: Variant::Object(closure.rebind(None)),
-                weak_receiver: Some(Rc::downgrade(receiver)),
+                weak_receiver: Some(Rc::downgrade(&owner)),
             };
         }
         Self {

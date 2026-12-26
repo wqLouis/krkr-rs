@@ -105,6 +105,62 @@ fn window_builder() -> NativeInstanceBuilder<'static> {
     }
 }
 
+/// A function value a member holds with no receiver of its own takes the
+/// receiver of the frame that calls it through this proxy, not the proxy: a
+/// bare call reaches the object behind the context
+/// (`reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:659-672`,
+/// `:2116`, `reference/krkr2/cpp/core/tjs2/tjsVariant.h:530-541`).
+///
+/// The function expression is stored unbound on the instance; the bare call in
+/// `bareCall` goes through `%-2`, whose proxy hands the frame's `this` to the
+/// callee. A dotted call goes through the value `this`, which names the same
+/// object.
+const BARE_UNBOUND_MEMBER: &str = r#"
+class Holder {
+    var _self;
+    var _fn;
+    function Holder() {
+        _self = this;
+        _fn = function () { return this == _self; };
+    }
+    function bareCall() { return _fn(); }
+    function dottedCall() { return this._fn(); }
+}
+var held = new Holder();
+return (held.bareCall() ? 1 : 0) * 10 + (held.dottedCall() ? 1 : 0);
+"#;
+
+const BARE_UNBOUND_MEMBER_ANSWER: i64 = 11;
+
+#[test]
+fn a_bare_call_of_an_unbound_member_passes_the_receiver_not_the_view() {
+    let _lock = vm_lock();
+    {
+        let engine = Tjs2Engine::new().expect("the engine starts");
+        assert_eq!(
+            engine
+                .exec_script(BARE_UNBOUND_MEMBER, "bare_receiver_engine")
+                .expect("the engine runs the script"),
+            TjsValue::Integer(BARE_UNBOUND_MEMBER_ANSWER),
+            "the recorded engine answer"
+        );
+    }
+    let engine = Rc::new(Tjs2Engine::new().expect("the engine starts"));
+    let answer = run_with_members_options(
+        Rc::clone(&engine),
+        BARE_UNBOUND_MEMBER,
+        "bare_receiver_rust",
+        global_members(),
+        ScriptOptions::default(),
+    )
+    .unwrap_or_else(|failure| panic!("the Rust executor failed: {}", failure.diagnostic()));
+    assert_eq!(
+        answer.to_integer().expect("the answer is an integer"),
+        BARE_UNBOUND_MEMBER_ANSWER,
+        "the bare call passes the receiver, not the this-context view"
+    );
+}
+
 #[test]
 fn a_bare_name_in_a_class_member_reaches_the_global_object() {
     let _lock = vm_lock();

@@ -166,7 +166,9 @@ pub fn publish_members(context: Option<&ContextObject>, frame: &mut Frame) -> Re
 /// Every member that is not static is written onto the receiver, and a member
 /// whose value is an object has its receiver rebound to the destination, so a
 /// class's functions become the instance's methods. The walk ignores properties:
-/// it publishes the values, not what a property would answer.
+/// it publishes the values, not what a property would answer. A receiver with
+/// its missing handler enabled sees an absent member's write through that
+/// handler before the member is defined.
 fn publish(context: &ContextObject, frame: &mut Frame) -> Result<(), Unwind> {
     let destination = match frame.receiver() {
         Some(destination) => destination,
@@ -188,7 +190,12 @@ fn publish(context: &ContextObject, frame: &mut Frame) -> Result<(), Unwind> {
                 }
                 other => other.clone(),
             };
-            match destination.define_member(name, &copied, Some(destination.as_ref())) {
+            match destination.prop_set(
+                name,
+                MemberFlags::ENSURE | MemberFlags::IGNORE_PROPERTY,
+                &copied,
+                Some(destination.as_ref()),
+            ) {
                 Ok(()) => true,
                 Err(error) => {
                     failure = Some(error);
@@ -612,6 +619,65 @@ impl Dispatch for ContextObject {
         self.members.set_call_missing()
     }
 
+    fn func_member(
+        &self,
+        name: &TjsString,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Option<Result<Variant, ObjectError>> {
+        self.members.func_member(name, objthis)
+    }
+
+    /// Calls the context through the machine whose call is dispatching.
+    ///
+    /// A call that names a member reaches the member the name finds, with the
+    /// class's base classes and the missing handler answering as they do for a
+    /// read; a call that names none runs the context's own code with the
+    /// receiver the call hands it.
+    fn func_call(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        if !self.members.is_valid() {
+            return Err(ObjectError::InvalidObject);
+        }
+        if name.is_empty() {
+            match self.kind {
+                ContextType::Property => return Err(ObjectError::InvalidType),
+                ContextType::SuperClassGetter => return Ok(Variant::Void),
+                ContextType::TopLevel
+                | ContextType::Function
+                | ContextType::ExprFunction
+                | ContextType::PropertySetter
+                | ContextType::PropertyGetter
+                | ContextType::Class => {}
+            }
+        }
+        let arguments = argv.unwrap_or(&[]);
+        let owned_receiver = objthis.and_then(Dispatch::owned_handle);
+        let can_call_on_machine = objthis.is_none() || owned_receiver.is_some();
+        if can_call_on_machine && let Some(handle) = self.owned_handle() {
+            let value = Variant::Object(Closure::new(handle));
+            if let Some(answer) = super::call::with_active_machine(|machine| {
+                super::call::call_named_error(
+                    machine,
+                    &value,
+                    name,
+                    arguments,
+                    owned_receiver.as_ref(),
+                    true,
+                )
+            }) {
+                return answer;
+            }
+        }
+        if !name.is_empty() {
+            return self.members.func_call(name, argv, objthis);
+        }
+        Err(ObjectError::CallNotServed)
+    }
+
     fn is_valid(&self) -> bool {
         self.members.is_valid()
     }
@@ -637,13 +703,15 @@ impl std::fmt::Debug for ContextObject {
     }
 }
 
-/// Calls the constructor of a construction in the object the construction made.
+/// Calls the constructor of a construction with the receiver its closure
+/// carries, or the construction's object when the closure carries none.
 ///
 /// The answer is dropped, because a construction answers the object it made and
-/// not what its constructor answered. A value that carries no code carries no
-/// constructor body either, so a member that is not a function is not a failure
-/// of the construction. A raise out of the constructor's own code does travel:
-/// it is the code's failure and not the reach's.
+/// not what its constructor answered. A value that cannot be called is not a
+/// failure of the construction, and a call that fails before it runs carries its
+/// error back only as the engine's own returned status; a raise out of the
+/// constructor's own code does travel, because it is the code's failure and not
+/// the reach's.
 fn call_constructor(
     machine: &Machine,
     constructor: &Variant,
@@ -656,20 +724,35 @@ fn call_constructor(
     let Some(object) = closure.object() else {
         return Ok(());
     };
-    let Some(context) = object.context() else {
-        return Ok(());
-    };
-    // a property is not code a call runs: a read of it is the value it stands for
-    if context.kind() == ContextType::Property {
-        return Ok(());
+    if let Some(context) = object.context() {
+        // a property is not code a call runs: a read of it is the value it stands for
+        if context.kind() == ContextType::Property {
+            return Ok(());
+        }
+        let receiver = closure
+            .objthis()
+            .cloned()
+            .unwrap_or_else(|| Rc::clone(instance));
+        return machine
+            .call_context(context, Some(receiver), argv)
+            .map(|_answer| ());
     }
-    // The construction's object is the constructor's `this`, whatever receiver
-    // the class's closure carried when it was published.
-    let receiver = Rc::clone(instance);
-    // running the constructor is the construction's, and its answer is not
-    machine
-        .call_context(context, Some(receiver), argv)
-        .map(|_answer| ())
+    let mut arguments = Vec::with_capacity(argv.len());
+    argv.gathered(&mut arguments).map_err(Unwind::from)?;
+    let empty = TjsString::new();
+    // The constructor's value takes the call itself: a native function or another
+    // callable object runs with the closure's receiver, or the construction's
+    // object when it carries none. The call's returned status is not the
+    // construction's, as the engine drops the constructor's result.
+    let _ = super::call::call_named(
+        machine,
+        constructor,
+        &empty,
+        &arguments,
+        Some(instance),
+        false,
+    );
+    Ok(())
 }
 
 #[cfg(test)]

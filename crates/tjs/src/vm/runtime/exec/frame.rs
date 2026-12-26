@@ -447,6 +447,12 @@ impl Dispatch for ObjThisContext {
         self.primary.is_valid()
     }
 
+    /// The view's handle is the object it stands in front of, so a function
+    /// member read through it binds to that object.
+    fn owned_handle(&self) -> Option<Rc<dyn Dispatch>> {
+        self.primary.owned_handle()
+    }
+
     /// An invalidation reaches the primary and nothing else.
     fn invalidate(&self) -> bool {
         self.primary.invalidate()
@@ -875,7 +881,9 @@ impl Frame {
                         Rc::clone(receiver),
                         Some(Rc::clone(fallback)),
                     ));
-                    block[context_index].replace(object_or_null(Some(context)));
+                    // The view carries no receiver of its own: a member operation
+                    // on it hands the frame's receiver to it.
+                    block[context_index].replace(Variant::Object(Closure::new(context)));
                 }
                 _ => {
                     let target = receiver.or(fallback);
@@ -1545,6 +1553,74 @@ mod tests {
             context.prop_get(&TjsString::from("nope"), MemberFlags::NONE, None),
             Err(ObjectError::MemberNotFound)
         ));
+    }
+
+    /// The view a receiver with a global behind it builds carries no receiver
+    /// of its own: the variant holds the proxy alone, while the fallback pair
+    /// names the receiver and the global
+    /// (`reference/krkr2/cpp/core/tjs2/tjsVariant.cpp:524-532`,
+    /// `reference/krkr2/cpp/core/tjs2/tjsInterCodeExec.cpp:659-672`).
+    #[test]
+    fn a_receiver_with_an_object_behind_it_stores_an_unbound_view() {
+        let code = Code {
+            variable_reserve_count: 2,
+            ..Code::default()
+        }
+        .decoded()
+        .expect("the stream decodes");
+        let this: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let global: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let frame = Frame::new(
+            block_of(&code),
+            &code,
+            Some(this),
+            Some(global),
+            Argv::values(&[]),
+        )
+        .expect("a frame");
+        let Variant::Object(closure) = frame.reg(REG_CONTEXT).expect("a context") else {
+            panic!("ra[-2] is not an object");
+        };
+        assert!(
+            closure.object().is_some(),
+            "ra[-2] holds the this-context view"
+        );
+        assert!(
+            closure.objthis().is_none(),
+            "the view carries no receiver of its own; a member operation on it passes the frame's receiver"
+        );
+    }
+
+    /// A closure a member stores while its receiver is a this-context view keeps
+    /// the object the view stands in front of as its receiver after the view is
+    /// gone: the view is not the receiver the function belongs to.
+    #[test]
+    fn a_member_stored_with_a_view_receiver_binds_the_object_behind_it() {
+        let holder = Rc::new(CustomObject::new(Vec::new()));
+        holder.set_self(&holder);
+        let holder_handle: Rc<dyn Dispatch> = holder.clone();
+        let global: Rc<dyn Dispatch> = Rc::new(CustomObject::new(Vec::new()));
+        let view: Rc<dyn Dispatch> = Rc::new(ObjThisContext::new(
+            holder_handle.clone(),
+            Some(global.clone()),
+        ));
+        let stored = Variant::Object(Closure::bound(view));
+        holder
+            .define_member(&TjsString::from("m"), &stored, None)
+            .expect("the member is stored");
+        let read = holder
+            .prop_get(&TjsString::from("m"), MemberFlags::NONE, None)
+            .expect("the member is read");
+        let Variant::Object(closure) = read else {
+            panic!("the member is not an object");
+        };
+        assert!(closure.object().is_some());
+        assert!(
+            closure
+                .objthis()
+                .is_some_and(|receiver| Rc::ptr_eq(&receiver, &holder_handle)),
+            "the receiver is the object behind the view, not the view"
+        );
     }
 
     /// A member walk of the view is not served

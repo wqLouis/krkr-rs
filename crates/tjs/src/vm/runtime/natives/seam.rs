@@ -2766,6 +2766,22 @@ impl<P: 'static> Dispatch for NativeInstance<P> {
         self.members.mirror_generation()
     }
 
+    fn call_generation(&self) -> Option<u64> {
+        self.members.call_generation()
+    }
+
+    fn is_host_proxy(&self) -> bool {
+        self.members.is_host_proxy()
+    }
+
+    fn fallback(&self) -> Option<Rc<dyn Dispatch>> {
+        self.members.fallback()
+    }
+
+    fn set_fallback(&self, fallback: Option<Rc<dyn Dispatch>>) {
+        self.members.set_fallback(fallback);
+    }
+
     fn mirror_changes(&self, generation: u64) -> Result<Option<MirrorChanges>, ObjectError> {
         self.members.mirror_changes(generation)
     }
@@ -2785,38 +2801,67 @@ impl<P: 'static> Dispatch for NativeInstance<P> {
         answer.map(|value| crate::vm::runtime::object::bind_member_receiver(value, receiver))
     }
 
+    fn prop_get_with(
+        &self,
+        site: Option<&crate::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Variant, ObjectError> {
+        let answer = self.members.prop_get_with(site, name, flags, objthis);
+        self.drain_deferred()?;
+        let receiver: Option<&dyn Dispatch> = match objthis {
+            Some(receiver) => Some(receiver),
+            None => Some(self),
+        };
+        answer.map(|value| crate::vm::runtime::object::bind_member_receiver(value, receiver))
+    }
+
+    fn prop_get_default(&self, objthis: Option<&dyn Dispatch>) -> Result<Variant, ObjectError> {
+        self.members.prop_get_default(objthis)
+    }
+
+    fn prop_set_default(
+        &self,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.members.prop_set_default(value, objthis)
+    }
+
+    fn is_property_object(&self) -> bool {
+        self.members.is_property_object()
+    }
+
     /// The member a named call reaches on this instance.
     ///
     /// A callable this instance's store holds answers with the receiver the
     /// store recorded for it, and the engine cannot name that receiver by
     /// itself: the class-named constructor member a subclass call reaches is
-    /// the one such value. A name the store does not hold is left to the class
-    /// table and the anchor, which is what a member read already does.
+    /// the one such value. Only the instance's own member store is probed: a
+    /// missing name is left to the call's member lookup, so the missing handler
+    /// runs once for the call.
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
-        let value = match self
+        let Ok(Some(value)) = self
             .members
-            .prop_get(name, MemberFlags::IGNORE_PROPERTY, None)
-        {
-            Ok(value) => value,
-            Err(
-                ObjectError::MemberNotFound
-                | ObjectError::MemberMustExist
-                | ObjectError::CallNotServed
-                | ObjectError::InvalidType
-                | ObjectError::ParameterCount
-                | ObjectError::ArgumentOutOfRange
-                | ObjectError::NotImplemented
-                | ObjectError::InvalidObject
-                | ObjectError::NoIdentity
-                | ObjectError::NoCanonicalId
-                | ObjectError::Engine(_),
-            ) => return None,
+            .read_own(name, MemberFlags::IGNORE_PROPERTY, None, None)
+        else {
+            return None;
         };
         let Variant::Object(closure) = &value else {
             return None;
         };
         closure.objthis()?;
         Some(value)
+    }
+
+    fn define_member(
+        &self,
+        name: &TjsString,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<(), ObjectError> {
+        self.members.define_member(name, value, objthis)
     }
 
     /// The handle this instance is held by, so a caller that only borrowed it
@@ -2845,6 +2890,33 @@ impl<P: 'static> Dispatch for NativeInstance<P> {
         self.members.prop_set(name, flags, value, objthis)?;
         self.drain_deferred()?;
         Ok(())
+    }
+
+    fn prop_set_through(
+        &self,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        let answer = self.members.prop_set_through(name, flags, value, objthis);
+        self.drain_deferred()?;
+        answer
+    }
+
+    fn prop_set_through_with(
+        &self,
+        site: Option<&crate::vm::runtime::cache::MemberSite>,
+        name: &TjsString,
+        flags: MemberFlags,
+        value: &Variant,
+        objthis: Option<&dyn Dispatch>,
+    ) -> Result<Option<Closure>, ObjectError> {
+        let answer = self
+            .members
+            .prop_set_through_with(site, name, flags, value, objthis);
+        self.drain_deferred()?;
+        answer
     }
 
     fn delete_member(
@@ -2894,6 +2966,10 @@ impl<P: 'static> Dispatch for NativeInstance<P> {
 
     fn set_call_missing(&self) -> Result<(), ObjectError> {
         self.members.set_call_missing()
+    }
+
+    fn retain_base(&self, base: Rc<dyn Dispatch>) {
+        self.members.retain_base(base);
     }
 
     fn is_valid(&self) -> bool {
@@ -2947,6 +3023,27 @@ impl<P: 'static> Dispatch for NativeInstance<P> {
         let answer = self.members.func_call(name, argv, objthis);
         self.drain_deferred()?;
         answer
+    }
+
+    fn func_call_with_caller(
+        &self,
+        name: &TjsString,
+        argv: Option<&[Variant]>,
+        objthis: Option<&dyn Dispatch>,
+        caller: &mut dyn crate::vm::runtime::object::CallerFrame,
+    ) -> Option<Result<Variant, ObjectError>> {
+        let answer = self
+            .members
+            .func_call_with_caller(name, argv, objthis, caller);
+        match answer {
+            Some(answer) => {
+                if let Err(error) = self.drain_deferred() {
+                    return Some(Err(error));
+                }
+                Some(answer)
+            }
+            None => None,
+        }
     }
 }
 

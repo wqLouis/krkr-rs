@@ -112,12 +112,13 @@ use super::string::TjsString;
 use super::variant::{Closure, Variant};
 use crate::Tjs2ValueId;
 
-/// Whether `projected` is the engine copy of `owned`, whose receiver the
-/// engine cannot hold.
+/// Whether `projected` is the engine copy of `owned`, whose receiver or
+/// script context the engine cannot hold.
 ///
 /// A value with no receiver is complete in the engine, so its projection is
 /// adopted as it is. A value with a receiver keeps the owned form while the
-/// engine copy still names the same object.
+/// engine copy still names the same object. A script context keeps the owned
+/// form while the engine copy is its lossy Function handle.
 fn keeps_receiver(owned: &Variant, projected: &Variant) -> bool {
     let (Variant::Object(owned), Variant::Object(projected)) = (owned, projected) else {
         return false;
@@ -125,7 +126,18 @@ fn keeps_receiver(owned: &Variant, projected: &Variant) -> bool {
     let (Some(owned_object), Some(projected_object)) = (owned.object(), projected.object()) else {
         return false;
     };
-    owned.objthis().is_some() && Rc::ptr_eq(owned_object, projected_object)
+    if owned.objthis().is_some() && Rc::ptr_eq(owned_object, projected_object) {
+        return true;
+    }
+    let projected_function = projected_object
+        .class_names()
+        .iter()
+        .any(|class| class.eq_str("Function"));
+    owned_object.context().is_some()
+        && projected_object.context().is_none()
+        && projected_object.engine_id().is_none()
+        && !projected_object.is_host_proxy()
+        && projected_function
 }
 
 /// The failure an absent name is reported as.
@@ -482,6 +494,25 @@ impl GlobalObject {
         }
     }
 
+    /// Records `name` for the engine's copy when the write left a member on
+    /// the object.
+    ///
+    /// A missing handler that consumed the write without creating a member
+    /// leaves nothing to project.
+    fn record_written(&self, name: &TjsString) -> Result<(), ObjectError> {
+        if self.fallback.is_none() {
+            return Ok(());
+        }
+        if self
+            .members
+            .read_own(name, MemberFlags::IGNORE_PROPERTY, None, None)?
+            .is_some()
+        {
+            self.record_write(name);
+        }
+        Ok(())
+    }
+
     fn write(
         &self,
         name: &TjsString,
@@ -493,8 +524,9 @@ impl GlobalObject {
     ) -> Result<Option<Closure>, ObjectError> {
         let old = self
             .members
-            .prop_get(name, MemberFlags::IGNORE_PROPERTY, None)
-            .ok();
+            .read_own(name, MemberFlags::IGNORE_PROPERTY, None, None)
+            .ok()
+            .flatten();
         let wrapped = Self::identified(value);
         let value = wrapped.as_ref().unwrap_or(value);
         // A name in the store is the one this write changes. The ensuring flag
@@ -513,9 +545,7 @@ impl GlobalObject {
             Ok(Some(held)) => Ok(Some(held)),
             Ok(None) => {
                 self.stash_old_value(&old);
-                if self.fallback.is_some() {
-                    self.record_write(name);
-                }
+                self.record_written(name)?;
                 Ok(None)
             }
             // the name is not a member yet: a class name the object publishes is
@@ -540,7 +570,7 @@ impl GlobalObject {
                         Ok(Some(held)) => Ok(Some(held)),
                         Ok(None) => {
                             self.stash_old_value(&old);
-                            self.record_write(name);
+                            self.record_written(name)?;
                             Ok(None)
                         }
                         Err(error) => Err(error),
@@ -632,15 +662,18 @@ impl GlobalObject {
         };
         let mut failure = None;
         for name in names {
-            let written = match self
-                .members
-                .prop_get(&name, MemberFlags::IGNORE_PROPERTY, None)
-            {
-                Ok(value) => self.project(&name, &value),
-                // the member left the object after it was written
-                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => Ok(()),
-                Err(error) => Err(error),
-            };
+            let written =
+                match self
+                    .members
+                    .read_own(&name, MemberFlags::IGNORE_PROPERTY, None, None)
+                {
+                    Ok(Some(value)) => self.project(&name, &value),
+                    // the member left the object after it was written
+                    Ok(None) | Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
             if let Err(error) = written {
                 self.mark_pending(&name);
                 if failure.is_none() {
@@ -850,6 +883,13 @@ impl Dispatch for GlobalObject {
                     self.note_lookup(name);
                     return Ok(value);
                 }
+                Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !flags.contains(MemberFlags::ENSURE) {
+            match self.members.prop_get_with(None, name, flags, objthis) {
+                Ok(value) => return Ok(value),
                 Err(ObjectError::MemberNotFound | ObjectError::MemberMustExist) => {}
                 Err(error) => return Err(error),
             }
@@ -1091,9 +1131,10 @@ impl Dispatch for GlobalObject {
     /// is answered here: a name of a value that is not callable is left to the
     /// call entry, which reports the name with the refusal.
     fn rust_member(&self, name: &TjsString) -> Option<Variant> {
-        match self.members.prop_get(name, MemberFlags::NONE, None) {
-            Ok(value @ Variant::Object(_)) => return Some(value),
-            Ok(_) => return None,
+        match self.members.read_own(name, MemberFlags::NONE, None, None) {
+            Ok(Some(value @ Variant::Object(_))) => return Some(value),
+            Ok(Some(_)) => return None,
+            Ok(None) => {}
             Err(
                 ObjectError::MemberNotFound
                 | ObjectError::MemberMustExist

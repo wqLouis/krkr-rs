@@ -101,6 +101,9 @@ struct ActiveCall {
 thread_local! {
     static ACTIVE_CALLS: RefCell<Vec<ActiveCall>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_MACHINE: Cell<*const Machine> = const { Cell::new(std::ptr::null()) };
+    /// The value a script threw across a native boundary for the call whose
+    /// lookup is running, cleared when a call value enters.
+    static CALL_PENDING_THROWN: RefCell<Option<Variant>> = const { RefCell::new(None) };
 }
 
 /// Makes one machine current for the duration of a call on this thread.
@@ -773,6 +776,9 @@ fn call_value<'a>(
     construct: bool,
     caller: &mut Caller<'_, '_, '_>,
 ) -> Result<Variant, Unwind> {
+    CALL_PENDING_THROWN.with(|slot| {
+        slot.borrow_mut().take();
+    });
     let callee = as_callee(value)?;
     // the receiver the callee is handed: the value's own, else the one the call
     // hands over. Both are borrowed: a value stored in a register keeps its own
@@ -1019,6 +1025,9 @@ fn script_failure(unwind: Unwind) -> ObjectError {
     let message = super::throw::boundary_message(&unwind);
     if let Some(thrown) = unwind.thrown_value() {
         crate::vm::runtime::natives::exception::set_pending_thrown(&message, thrown.clone());
+        CALL_PENDING_THROWN.with(|slot| {
+            *slot.borrow_mut() = Some(thrown.clone());
+        });
     }
     ObjectError::Engine(TjsString::from(message))
 }
@@ -1694,14 +1703,30 @@ fn call_fault(error: ObjectError, name: Option<&TjsString>) -> Unwind {
         ObjectError::InvalidType => Raise::NotCallable.into(),
         ObjectError::ArgumentOutOfRange => Unwind::raised(Raise::ScriptError)
             .with_text(TjsString::from(ObjectError::ArgumentOutOfRange.to_string())),
-        // The engine ran the call and reported its own failure; its message is
-        // the raise's text.
-        ObjectError::Engine(text) => Unwind::raised(Raise::ScriptError).with_text(text),
+        // The engine ran the call and reported its own failure; a throw the
+        // missing handler made is restored from the pending slot, otherwise
+        // the message is the raise's text.
+        ObjectError::Engine(text) => engine_failure_unwind(text),
         ObjectError::NoIdentity => Unwind::raised(Raise::ScriptError)
             .with_text(TjsString::from(ObjectError::NoIdentity.to_string())),
         ObjectError::NoCanonicalId => Unwind::raised(Raise::ScriptError)
             .with_text(TjsString::from(ObjectError::NoCanonicalId.to_string())),
     }
+}
+
+/// The unwind an engine failure becomes: a value a script threw across a native
+/// boundary is restored from the pending slot under the message, and any other
+/// engine failure keeps its message as the raise's text.
+fn engine_failure_unwind(text: TjsString) -> Unwind {
+    let call_thrown = CALL_PENDING_THROWN.with(|slot| slot.borrow_mut().take());
+    let exception_pending = crate::vm::runtime::natives::exception::take_pending_thrown(&text);
+    if let Some(thrown) = exception_pending {
+        return Unwind::thrown(thrown);
+    }
+    if let Some(thrown) = call_thrown {
+        return Unwind::thrown(thrown);
+    }
+    Unwind::raised(Raise::ScriptError).with_text(text)
 }
 
 /// The raise for a value that names no object to call.
@@ -1736,6 +1761,10 @@ fn lookup_fault(error: ObjectError, name: &TjsString) -> Unwind {
         // a name the object declares as a property has no call implementation,
         // which the engine raises rather than failing the machine
         ObjectError::NotImplemented => not_implemented(),
+        // A throw the missing handler makes crosses the lookup as its message;
+        // the pending slot holds the value the script threw, so the failure
+        // carries that value itself into the caller's catch.
+        ObjectError::Engine(text) => engine_failure_unwind(text),
         other => Unwind::from(other),
     }
 }
