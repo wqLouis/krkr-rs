@@ -23,7 +23,7 @@ The static gate sequence is `cargo fmt` → `stateless` → `error-handling` →
 `house-style` → `log-format` → `layering` → `storage-boundary` →
 `native-construction` → `lifecycle-order` → `storage-media` →
 `callback-objthis` → `native-arity` → `void-getter` →
-`native-instance-lookup` → `c4-parity` → `cargo clippy` →
+`native-instance-lookup` → `receiver-boundary` → `c4-parity` → `cargo clippy` →
 `cargo clippy platform-android` → `android-target` → `apk-surface` →
 `surface-lock` → `l4-parity --no-doc` →
 `native-parity --no-doc` → `plugin-parity --no-doc` → `host-facts` → `ci` →
@@ -117,7 +117,7 @@ Deleting one makes that check's self-test fail.
 `stateless`, `error-handling`, `house-style`, `log-format`, `layering`,
 `storage-boundary`, `native-construction`, `lifecycle-order`, `storage-media`,
 `callback-objthis`, `native-arity`, `void-getter`, `native-instance-lookup`,
-`host-facts`, `android-target`, `apk-surface`, `ci`, `surface-lock`, `bench`,
+`receiver-boundary`, `host-facts`, `android-target`, `apk-surface`, `ci`, `surface-lock`, `bench`,
 `l4-parity`, `c4-parity`, `native-parity`, `plugin-parity`, `doc-lists`, the
 `extract-xp3` helper, and `gate`.
 
@@ -198,6 +198,15 @@ must stay the valid-only class lookup, and the four method/property/constructor
 dispatch bodies must keep using the invalidation-guarded `GetNativePtr()`.
 Its fixture self-test applies four mutations and requires the matching rule to
 fire.
+
+`receiver-boundary` pins the native/script receiver and closure boundary:
+closure metadata retention in the runtime, native-callable member receiver
+binding from `binds_member_receiver` with classless-host-only script context
+binding, `Window`
+action target and owner dispatch, `Layer` event owner forwarding, sound
+missing-action suppression, and the named Rust regression tests on the Rust
+executor paths. Its fixture self-test mutates a clean fixture tree for every
+rule and requires the matching rule to fire.
 
 ## Environment
 

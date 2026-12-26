@@ -38,25 +38,26 @@ It runs the steps below in this order and stops at the first failure:
 | 12 | `native-arity` | check | the reference's zero-argument natives are not rejected |
 | 13 | `void-getter` | check | a native getter does not return a raw void where the reference returns an object |
 | 14 | `native-instance-lookup` | check | invalidated instances resolve by class; dispatch keeps the invalidation guard |
-| 15 | `c4-parity` | check | the C4 matrix: every C++ instruction and object operation has a Rust arm and a corpus case that proves it ran |
-| 16 | `cargo clippy --workspace --all-targets -- -D warnings` | cargo | the host build |
-| 17 | `cargo clippy -p platform --features platform-android --all-targets -- -D warnings` | cargo | the Android feature on the host |
-| 18 | `android-target` | check | no desktop-only backend leaks into the Android graph, or vice versa |
-| 19 | `apk-surface` | check | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script it cannot run resolves |
-| 20 | `surface-lock` | check | the live VM dispatch dump matches the committed baseline (D29) |
-| 21 | `l4-parity --no-doc` | check | the TJS2 class surface, the message table and the VM capabilities vs the reference |
-| 22 | `native-parity --no-doc` | check | the native class surface vs the reference |
-| 23 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
-| 24 | `host-facts` | check | every host seam has a production installer |
-| 25 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
-| 26 | `doc-lists` | check | the pages that list the gate's steps match the gate |
+| 15 | `receiver-boundary` | check | native/script receiver and closure boundary invariants |
+| 16 | `c4-parity` | check | the C4 matrix: every C++ instruction and object operation has a Rust arm and a corpus case that proves it ran |
+| 17 | `cargo clippy --workspace --all-targets -- -D warnings` | cargo | the host build |
+| 18 | `cargo clippy -p platform --features platform-android --all-targets -- -D warnings` | cargo | the Android feature on the host |
+| 19 | `android-target` | check | no desktop-only backend leaks into the Android graph, or vice versa |
+| 20 | `apk-surface` | check | the Android keep rules name every JNI field the engine reads, keep only classes the manifest starts, and the release script it cannot run resolves |
+| 21 | `surface-lock` | check | the live VM dispatch dump matches the committed baseline (D29) |
+| 22 | `l4-parity --no-doc` | check | the TJS2 class surface, the message table and the VM capabilities vs the reference |
+| 23 | `native-parity --no-doc` | check | the native class surface vs the reference |
+| 24 | `plugin-parity --no-doc` | check | the plugin surface vs the reference |
+| 25 | `host-facts` | check | every host seam has a production installer |
+| 26 | `ci` | check | the release workflow contract (v* → Linux + Android in parallel → one release) |
+| 27 | `doc-lists` | check | the pages that list the gate's steps match the gate |
 
 The `cargo` steps are the integrator's, and a worker may not run cargo at all,
 so a worker may run a compiler-free check but never the build gate.
 `gate --no-cargo` runs the checks only, and `gate --keep-going` reports every
 failure instead of stopping at the first one.
 
-Steps 10, 12, 21, 22 and 23 — `storage-media`, `native-arity`, `l4-parity`,
+Steps 10, 12, 22, 23 and 24 — `storage-media`, `native-arity`, `l4-parity`,
 `native-parity` and `plugin-parity` — read the reference checkout, which is not
 part of this repository. It is `<repo>/reference` unless the run names another one:
 `krkr-gate --reference PATH <check>` sets `KRKR_REFERENCE` for the run, and
@@ -118,6 +119,7 @@ uv run --project scripts krkr-gate callback-objthis
 uv run --project scripts krkr-gate native-arity
 uv run --project scripts krkr-gate void-getter
 uv run --project scripts krkr-gate native-instance-lookup
+uv run --project scripts krkr-gate receiver-boundary
 uv run --project scripts krkr-gate c4-parity
 uv run --project scripts krkr-gate host-facts
 uv run --project scripts krkr-gate android-target
@@ -177,6 +179,20 @@ Its fixture self-test applies four mutations (lookup uses the dispatch
 accessor, lookup accessor grows the dispatch guard, a dispatch body drops the
 guarded accessor, and the dispatch accessor loses its invalidation guard) and
 requires the matching rule to fire.
+
+`receiver-boundary` pins the native/script receiver and closure boundary:
+`Closure::bound` and `CHandle` preserve the retained closure metadata, engine
+member reads bind native callables through `held.binds_member_receiver()` and
+bind script contexts only for classless host objects outside property context,
+`Window`
+action dispatch retains the actual script receiver and targets the event
+correctly, `Layer` native event members forward to the constructor's action
+owner through `event_member` and `dispatch_action_event`, sound action
+dispatch ignores a missing `action` member without warning on every other
+failure, and the four Rust regression test files keep their named non-ignored
+tests on the Rust executor paths. Its fixture self-test applies mutations
+covering every rule to a clean fixture tree and requires the matching rule to
+fire.
 
 ---
 
