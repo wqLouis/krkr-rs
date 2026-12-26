@@ -2184,6 +2184,7 @@ fn forward_action(
         let event_id = event_handle.raw_id().as_ptr() as usize as u64;
         if let Err(error) =
             host.call_member(owner.raw_id(), "action", &[TjsValue::Retained(event_id)])
+            && !is_missing_member(&error)
         {
             log::warn!(
                 "compat.sound: {} action dispatch failed: {error}",
@@ -2201,6 +2202,16 @@ fn action_object(owner: &Variant) -> Option<Rc<dyn Dispatch>> {
         return None;
     };
     closure.object().cloned()
+}
+
+/// Whether a member call failed because the member does not exist.
+///
+/// An owner with no `action` member is an ordinary no-op at the action call
+/// site; only a genuine dispatch failure is reported.
+fn is_missing_member(error: &str) -> bool {
+    (error.starts_with("Member \"") && error.ends_with("\" does not exist"))
+        || error == "the member must exist"
+        || error == "the member does not exist"
 }
 
 // ---------------------------------------------------------------------------
