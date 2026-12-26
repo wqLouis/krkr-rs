@@ -266,6 +266,9 @@ pub(crate) struct LayerInst {
     /// Reference `tTJSNI_BaseLayer::CursorX_Work` (`LayerIntf.cpp:347`): the
     /// pending X `SetCursorX` stores for the next `SetCursorY`.
     cursor_x_work: i32,
+    /// The constructor's first argument retained as the action owner whose
+    /// `action` member receives the native event dispatches.
+    action_owner: Option<DetachedValue>,
     /// The type number the script wrote into `layer.type`.
     ///
     /// The number is the layer's own: a value that names no type reads back
@@ -543,6 +546,7 @@ fn release_layer(engine: *mut c_void, inst: &mut LayerInst) {
         return;
     };
     inst.released = true;
+    inst.action_owner = None;
     // The layer can no longer hand out its cached `Font` object, so release
     // it now rather than when the script object drops.
     drop(inst.font_object.borrow_mut().take());
@@ -654,6 +658,13 @@ fn construct_layer(
         .map(|value| object_argument_id(host, value, &["Layer"], "Layer"))
         .transpose()?
         .flatten();
+    let action_owner = match arguments.first() {
+        Some(Variant::Object(closure)) if !closure.is_null() => Some(
+            host.retain_closure(closure)
+                .map_err(|error| engine_error(format!("Layer: {error}")))?,
+        ),
+        _ => None,
+    };
     let scene = scene_mut(&ctx).map_err(engine_error)?;
     let window = match window {
         Some(id) if scene.window(id).is_some() => id,
@@ -700,6 +711,7 @@ fn construct_layer(
         inst.type_value = blend::LT_OPAQUE;
     }
     inst.attached = true;
+    inst.action_owner = action_owner;
     log::trace!("Layer created: id={id} parent={parent:?}");
     Ok(())
 }
@@ -3190,6 +3202,21 @@ fn rust_member(
     )
 }
 
+type LayerEventMemberFn = fn(
+    *mut c_void,
+    &mut LayerInst,
+    &[Variant],
+    Option<&dyn Dispatch>,
+) -> Result<Variant, ObjectError>;
+
+fn event_member(engine: *mut c_void, body: LayerEventMemberFn) -> MemberFn {
+    native_seam::refused_instance::<LayerInst>(
+        move |payload: &mut LayerInst, arguments, objthis| {
+            body(engine, payload, arguments, objthis)
+        },
+    )
+}
+
 /// A read-only `Layer` property entry built from its `native_seam` getter.
 macro_rules! layer_read_prop {
     ($engine:expr, $get:expr) => {
@@ -3696,57 +3723,57 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         // The event handlers.
         (
             "onBeforeFocus",
-            rust_member(engine, events::on_before_focus),
+            event_member(engine, events::on_before_focus),
         ),
-        ("onBlur", rust_member(engine, events::on_blur)),
-        ("onClick", rust_member(engine, events::on_click)),
+        ("onBlur", event_member(engine, events::on_blur)),
+        ("onClick", event_member(engine, events::on_click)),
         (
             "onDoubleClick",
-            rust_member(engine, events::on_double_click),
+            event_member(engine, events::on_double_click),
         ),
-        ("onFocus", rust_member(engine, events::on_focus)),
+        ("onFocus", event_member(engine, events::on_focus)),
         ("onHitTest", rust_member(engine, events::on_hit_test)),
-        ("onKeyDown", rust_member(engine, events::on_key_down)),
-        ("onKeyPress", rust_member(engine, events::on_key_press)),
-        ("onKeyUp", rust_member(engine, events::on_key_up)),
-        ("onMouseDown", rust_member(engine, events::on_mouse_down)),
-        ("onMouseEnter", rust_member(engine, events::on_mouse_enter)),
-        ("onMouseLeave", rust_member(engine, events::on_mouse_leave)),
-        ("onMouseMove", rust_member(engine, events::on_mouse_move)),
-        ("onMouseUp", rust_member(engine, events::on_mouse_up)),
-        ("onMouseWheel", rust_member(engine, events::on_mouse_wheel)),
-        ("onMultiTouch", rust_member(engine, events::on_multi_touch)),
+        ("onKeyDown", event_member(engine, events::on_key_down)),
+        ("onKeyPress", event_member(engine, events::on_key_press)),
+        ("onKeyUp", event_member(engine, events::on_key_up)),
+        ("onMouseDown", event_member(engine, events::on_mouse_down)),
+        ("onMouseEnter", event_member(engine, events::on_mouse_enter)),
+        ("onMouseLeave", event_member(engine, events::on_mouse_leave)),
+        ("onMouseMove", event_member(engine, events::on_mouse_move)),
+        ("onMouseUp", event_member(engine, events::on_mouse_up)),
+        ("onMouseWheel", event_member(engine, events::on_mouse_wheel)),
+        ("onMultiTouch", event_member(engine, events::on_multi_touch)),
         (
             "onNodeDisabled",
-            rust_member(engine, events::on_node_disabled),
+            event_member(engine, events::on_node_disabled),
         ),
         (
             "onNodeEnabled",
-            rust_member(engine, events::on_node_enabled),
+            event_member(engine, events::on_node_enabled),
         ),
-        ("onPaint", rust_member(engine, events::on_paint)),
+        ("onPaint", event_member(engine, events::on_paint)),
         (
             "onSearchNextFocusable",
-            rust_member(engine, events::on_search_next_focusable),
+            event_member(engine, events::on_search_next_focusable),
         ),
         (
             "onSearchPrevFocusable",
-            rust_member(engine, events::on_search_prev_focusable),
+            event_member(engine, events::on_search_prev_focusable),
         ),
-        ("onTouchDown", rust_member(engine, events::on_touch_down)),
-        ("onTouchMove", rust_member(engine, events::on_touch_move)),
+        ("onTouchDown", event_member(engine, events::on_touch_down)),
+        ("onTouchMove", event_member(engine, events::on_touch_move)),
         (
             "onTouchRotate",
-            rust_member(engine, events::on_touch_rotate),
+            event_member(engine, events::on_touch_rotate),
         ),
         (
             "onTouchScaling",
-            rust_member(engine, events::on_touch_scaling),
+            event_member(engine, events::on_touch_scaling),
         ),
-        ("onTouchUp", rust_member(engine, events::on_touch_up)),
+        ("onTouchUp", event_member(engine, events::on_touch_up)),
         (
             "onTransitionCompleted",
-            rust_member(engine, events::on_transition_completed),
+            event_member(engine, events::on_transition_completed),
         ),
         // The focus family.
         (

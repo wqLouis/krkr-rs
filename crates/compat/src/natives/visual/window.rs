@@ -1440,52 +1440,157 @@ fn reset_mouse_velocity(engine: *mut c_void, payload: &WindowInst) -> Result<Var
 
 /// One named member of the action event dictionary and the positional
 /// argument it is copied from.
-type EventMember = (&'static str, usize);
+pub(crate) type EventMember = (&'static str, usize);
+
+/// Retain the actual script receiver of a native member call as an object
+/// value, whether the engine or the runtime owns it.
+pub(crate) fn retain_receiver(
+    host: &Tjs2Engine,
+    globals: &SharedGlobals,
+    object: &dyn Dispatch,
+    what: &str,
+) -> Result<DetachedValue, ObjectError> {
+    if let Some(id) = object.engine_id() {
+        return host
+            .duplicate_retained(id)
+            .map_err(|error| engine_error(format!("{what}: {error}")));
+    }
+    let handle = object
+        .owned_handle()
+        .ok_or_else(|| engine_error(format!("{what}: the receiver has no identity")))?;
+    retain_host_object(host, &handle, globals)
+        .map_err(|error| engine_error(format!("{what}: {error}")))
+}
 
 /// Copy one argument into an event-dictionary member, keeping its type.
 fn set_event_member(
     host: &Tjs2Engine,
-    globals: &SharedGlobals,
     event: Tjs2ValueId,
     name: &str,
     value: &Variant,
+    what: &str,
 ) -> Result<(), ObjectError> {
     let write = |value: TjsValue| {
         host.set_member(event, name, &value)
-            .map_err(|error| engine_error(format!("Window: {error}")))
+            .map_err(|error| engine_error(format!("{what}: {error}")))
     };
     match value {
         Variant::Void => write(TjsValue::Void),
         Variant::Integer(number) => write(TjsValue::Integer(*number)),
         Variant::Real(number) => write(TjsValue::Real(*number)),
         Variant::String(text) => write(TjsValue::String(text.to_string())),
-        Variant::Octet(_) => Err(engine_error("value is an octet, not a script value")),
-        Variant::Object(_) => {
-            let retained = retain_object(host, globals, value)?;
+        Variant::Octet(_) => Err(engine_error(format!(
+            "{what}: value is an octet, not a script value"
+        ))),
+        Variant::Object(closure) => {
+            let retained = if closure.is_null() {
+                host.retain_null()
+            } else {
+                host.retain_closure(closure)
+            }
+            .map_err(|error| engine_error(format!("{what}: {error}")))?;
             let id = retained.raw_id().as_ptr() as u64;
-            let result = host.set_member(event, name, &TjsValue::Retained(id));
+            let result = host
+                .set_member(event, name, &TjsValue::Retained(id))
+                .map_err(|error| engine_error(format!("{what}: {error}")));
             drop(retained);
-            result.map_err(|error| engine_error(format!("Window: {error}")))
+            result
         }
     }
 }
 
-/// The object an action event is dispatched to.
+/// The action event's owner, target and naming.
+pub(crate) struct ActionEvent<'a> {
+    /// The object whose `action` member is called.
+    pub(crate) owner: &'a DetachedValue,
+    /// The object written to the event's `target` member.
+    pub(crate) target: &'a DetachedValue,
+    /// The member name used in diagnostics, e.g. `Window.onMouseMove`.
+    pub(crate) what: &'a str,
+    /// The event `type`, e.g. `onMouseMove`.
+    pub(crate) event_type: &'a str,
+}
+
+/// Build the action event dictionary, copy the named members into it, and
+/// queue `owner.action(event)`.
 ///
-/// The event belongs to the object the engine delivered it to; a receiver the
-/// runtime holds is the window object itself.
+/// The dictionary carries `type` and `target`; each handler adds the members
+/// its event names. The call runs game script, so it waits for the member's
+/// payload borrow to end, and its result is discarded.
+pub(crate) fn dispatch_action_event(
+    host: &'static Tjs2Engine,
+    defer: &dyn Dispatch,
+    event: ActionEvent<'_>,
+    arguments: &[Variant],
+    members: &[EventMember],
+) -> Result<(), ObjectError> {
+    let ActionEvent {
+        owner,
+        target,
+        what,
+        event_type,
+    } = event;
+    if !object_is_valid(host, owner) {
+        return Ok(());
+    }
+    let dictionary = event_dictionary(host)
+        .map_err(|error| engine_error(format!("{what}: cannot build the event: {error}")))?;
+    host.set_member(
+        dictionary.raw_id(),
+        "type",
+        &TjsValue::String(event_type.to_string()),
+    )
+    .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    let target_copy = host
+        .duplicate_retained(target.raw_id())
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    let target_id = target_copy.raw_id().as_ptr() as u64;
+    let result = host.set_member(
+        dictionary.raw_id(),
+        "target",
+        &TjsValue::Retained(target_id),
+    );
+    drop(target_copy);
+    result.map_err(|error| engine_error(format!("{what}: {error}")))?;
+    for &(name, index) in members {
+        if let Some(value) = arguments.get(index) {
+            set_event_member(host, dictionary.raw_id(), name, value, what)?;
+        }
+    }
+    let event_copy = host
+        .duplicate_retained(dictionary.raw_id())
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    let owner_copy = host
+        .duplicate_retained(owner.raw_id())
+        .map_err(|error| engine_error(format!("{what}: {error}")))?;
+    let failure = format!("{what}: the action dispatch failed");
+    defer.defer(Box::new(move || {
+        let result = host.call_member(
+            owner_copy.raw_id(),
+            "action",
+            &[TjsValue::Retained(event_copy.raw_id().as_ptr() as u64)],
+        );
+        if let Err(error) = result {
+            log::debug!("compat.layer: {failure}: {error}");
+        }
+        drop(event_copy);
+        drop(owner_copy);
+        Ok(Variant::Void)
+    }))?;
+    drop(dictionary);
+    Ok(())
+}
+
+/// The object an action event is dispatched to: the actual script receiver
+/// when the call carries one, otherwise the window object itself.
 fn action_target(
     host: &Tjs2Engine,
     globals: &SharedGlobals,
     payload: &WindowInst,
     objthis: Option<&dyn Dispatch>,
 ) -> Result<DetachedValue, ObjectError> {
-    if let Some(object) = objthis
-        && let Some(id) = object.engine_id()
-    {
-        return host
-            .duplicate_retained(id)
-            .map_err(|error| engine_error(format!("Window: {error}")));
+    if let Some(object) = objthis {
+        return retain_receiver(host, globals, object, "Window");
     }
     let object = owning_dispatch(payload)?;
     retain_host_object(host, &object, globals)
@@ -1494,11 +1599,7 @@ fn action_target(
 
 /// Build the action event dictionary, copy the named members into it and queue
 /// `owner.action(event)`.
-///
-/// The dictionary carries `type` and `target`; each handler adds the members
-/// its event names. The call runs game script, so it waits for this member's
-/// payload borrow to end, and its result is discarded.
-fn dispatch_action_event(
+fn forward_action_event(
     engine: *mut c_void,
     payload: &WindowInst,
     objthis: Option<&dyn Dispatch>,
@@ -1510,48 +1611,20 @@ fn dispatch_action_event(
     let host = resolved.engine();
     let globals = services(&ctx).script_globals();
     let owner = action_target(host, &globals, payload, objthis)?;
-    if !object_is_valid(host, &owner) {
-        return Ok(Variant::Void);
-    }
-    let event = event_dictionary(host).map_err(|error| {
-        engine_error(format!(
-            "Window.{event_type}: cannot build the event: {error}"
-        ))
-    })?;
-    host.set_member(
-        event.raw_id(),
-        "type",
-        &TjsValue::String(event_type.to_string()),
-    )
-    .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
-    let target = host
-        .duplicate_retained(owner.raw_id())
-        .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
-    let target_id = target.raw_id().as_ptr() as u64;
-    host.set_member(event.raw_id(), "target", &TjsValue::Retained(target_id))
-        .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
-    for &(name, index) in members {
-        if let Some(value) = arguments.get(index) {
-            set_event_member(host, &globals, event.raw_id(), name, value)?;
-        }
-    }
-    let event_copy = host
-        .duplicate_retained(event.raw_id())
-        .map_err(|error| engine_error(format!("Window.{event_type}: {error}")))?;
-    let failure = format!("Window.{event_type}: the action dispatch failed");
-    owning_dispatch(payload)?.defer(Box::new(move || {
-        let result = host.call_member(
-            owner.raw_id(),
-            "action",
-            &[TjsValue::Retained(event_copy.raw_id().as_ptr() as u64)],
-        );
-        if let Err(error) = result {
-            log::debug!("compat.layer: {failure}: {error}");
-        }
-        drop(event_copy);
-        drop(owner);
-        Ok(Variant::Void)
-    }))?;
+    let receiver = owning_dispatch(payload)?;
+    let what = format!("Window.{event_type}");
+    dispatch_action_event(
+        host,
+        receiver.as_ref(),
+        ActionEvent {
+            owner: &owner,
+            target: &owner,
+            what: &what,
+            event_type,
+        },
+        arguments,
+        members,
+    )?;
     Ok(Variant::Void)
 }
 
@@ -1568,7 +1641,7 @@ fn action_event(
                 "Window.{event}: requires {argcount} arguments"
             )));
         }
-        dispatch_action_event(engine, payload, objthis, event, arguments, members)
+        forward_action_event(engine, payload, objthis, event, arguments, members)
     })
 }
 
