@@ -73,8 +73,18 @@ impl Closure {
     }
 
     /// A value of one object that is its own receiver.
+    ///
+    /// A view over a retained closure keeps the binding the closure carried:
+    /// a distinct receiver stays attached, and a function with no receiver of
+    /// its own stays unbound so a call reaches it with the caller's receiver.
     pub fn bound(object: Rc<dyn Dispatch>) -> Self {
-        Self::of(Handles::Bound(object))
+        if object.closure_unbound() {
+            return Self::new(object);
+        }
+        match object.closure_receiver() {
+            Some(receiver) => Self::with(Some(object), Some(receiver)),
+            None => Self::of(Handles::Bound(object)),
+        }
     }
 
     /// A value of the two handles.

@@ -935,6 +935,17 @@ pub trait Dispatch {
         None
     }
 
+    /// The receiver a closure built over this object runs on, when it differs
+    /// from the object itself.
+    fn closure_receiver(&self) -> Option<Rc<dyn Dispatch>> {
+        None
+    }
+
+    /// Whether a closure built over this object carries no receiver of its own.
+    fn closure_unbound(&self) -> bool {
+        false
+    }
+
     /// Constructs an object.
     ///
     /// `name` is the member the construction names, or the empty name when the
@@ -1281,6 +1292,14 @@ impl Dispatch for Identified {
 
     fn context(&self) -> Option<&crate::vm::runtime::exec::ContextObject> {
         self.inner.context()
+    }
+
+    fn closure_receiver(&self) -> Option<Rc<dyn Dispatch>> {
+        self.inner.closure_receiver()
+    }
+
+    fn closure_unbound(&self) -> bool {
+        self.inner.closure_unbound()
     }
 
     fn create_new(

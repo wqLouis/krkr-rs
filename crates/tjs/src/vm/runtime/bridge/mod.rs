@@ -496,8 +496,11 @@ pub struct CHandle {
     /// The Rust object this handle stands in front of, when it is a proxy for
     /// one that crossed into the engine.
     host: Option<Rc<dyn Dispatch>>,
-    /// The receiver a published native function keeps for its Rust context.
+    /// The receiver a retained closure or a published native function keeps.
     receiver: Option<Rc<dyn Dispatch>>,
+    /// Whether the retained value is a callable that carried no receiver of
+    /// its own.
+    closure_unbound: bool,
     /// Whether the engine object is an anchor, whose dictionary members only
     /// mirror the Rust object's.
     mirror: bool,
@@ -655,7 +658,29 @@ impl CHandle {
             && anchor
             && dictionary
             && (host.is_some() || engine.identities().is_receiver_anchor(canonical));
-        let receiver = root.function_receiver(canonical);
+        let mut closure_receiver = None;
+        let mut closure_unbound = false;
+        if let Some(handle) = crate::handle_from_id(id) {
+            let held = engine
+                .core()
+                .value_handle(handle)
+                .map_err(|_| ObjectError::InvalidObject)?;
+            if let Variant::Object(closure) = held {
+                let distinct = match (closure.object(), closure.objthis()) {
+                    (Some(object), Some(receiver)) if !Rc::ptr_eq(object, receiver) => {
+                        Some(Rc::clone(receiver))
+                    }
+                    _ => None,
+                };
+                closure_unbound = distinct.is_none()
+                    && closure.objthis().is_none()
+                    && closure
+                        .object()
+                        .is_some_and(|object| object.context().is_some());
+                closure_receiver = distinct;
+            }
+        }
+        let receiver = root.function_receiver(canonical).or(closure_receiver);
         Ok(Self {
             retained: Rc::new(value),
             canonical,
@@ -667,6 +692,7 @@ impl CHandle {
             crossings: Rc::clone(&root.crossings),
             host,
             receiver,
+            closure_unbound,
             mirror,
             direct: discovered_host,
             log,
@@ -2129,6 +2155,7 @@ impl Dispatch for CHandle {
             crossings: Rc::clone(&self.crossings),
             host: self.host.clone(),
             receiver: self.receiver.clone(),
+            closure_unbound: self.closure_unbound,
             mirror: self.mirror,
             direct: self.direct,
             log: self.log.clone(),
@@ -2496,6 +2523,14 @@ impl Dispatch for CHandle {
 
     fn context(&self) -> Option<&crate::vm::runtime::exec::ContextObject> {
         self.host.as_ref().and_then(|host| host.context())
+    }
+
+    fn closure_receiver(&self) -> Option<Rc<dyn Dispatch>> {
+        self.receiver.clone()
+    }
+
+    fn closure_unbound(&self) -> bool {
+        self.closure_unbound
     }
 
     fn func_call(

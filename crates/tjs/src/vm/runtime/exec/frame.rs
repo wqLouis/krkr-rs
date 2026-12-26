@@ -1618,7 +1618,7 @@ mod tests {
         assert!(
             closure
                 .objthis()
-                .is_some_and(|receiver| Rc::ptr_eq(&receiver, &holder_handle)),
+                .is_some_and(|receiver| Rc::ptr_eq(receiver, &holder_handle)),
             "the receiver is the object behind the view, not the view"
         );
     }
