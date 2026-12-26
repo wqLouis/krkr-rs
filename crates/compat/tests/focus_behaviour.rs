@@ -32,6 +32,25 @@ fn focus_from_nothing_fires_only_on_focus_with_null_and_direction() {
     assert_eq!(env.eval_int("a.focused"), 1);
 }
 
+/// The `onFocus` handler runs synchronously before `focus()` returns and can
+/// read the layer it is firing on: the reference holds the layer's native
+/// instance and reads its state directly
+/// (`reference/cpp/core/visual/LayerManager.cpp:786-790`,
+/// `reference/cpp/core/visual/LayerIntf.cpp:3715-3727`).
+#[test]
+fn an_on_focus_handler_can_read_the_layer_being_focused() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    env.run(
+        "var w = new Window(); \
+         var a = new Layer(w, null); a.name = 'a'; a.focusable = true; a.visible = true; \
+         var seen = ''; \
+         a.onFocus = function() { seen = a.name + ':' + a.focused + ':' + this.name; }; \
+         a.focus();",
+    );
+    assert_eq!(env.eval_ok("seen"), TjsValue::String("a:1:a".into()));
+}
+
 /// Moving focus from A to B fires A's `onBlur` **before** B's `onFocus`
 /// (`reference/cpp/core/visual/LayerManager.cpp:786-790`); A's `onBlur`
 /// argument is the **incoming** layer (`:787`, member `focused` at

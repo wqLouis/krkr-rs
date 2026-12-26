@@ -1010,7 +1010,17 @@ pub(crate) fn call_named_error(
     with_caller(machine, &mut caller, |caller| {
         call_value(machine, value, name, argv, receiver, false, caller)
     })
-    .map_err(|unwind| ObjectError::Engine(TjsString::from(super::throw::boundary_message(&unwind))))
+    .map_err(script_failure)
+}
+
+/// Turns a script failure into the object error a native member reports,
+/// keeping a thrown exception object reachable when a script catches it.
+fn script_failure(unwind: Unwind) -> ObjectError {
+    let message = super::throw::boundary_message(&unwind);
+    if let Some(thrown) = unwind.thrown_value() {
+        crate::vm::runtime::natives::exception::set_pending_thrown(&message, thrown.clone());
+    }
+    ObjectError::Engine(TjsString::from(message))
 }
 
 /// Calls the missing handler of an object with the arguments a member
@@ -1055,9 +1065,7 @@ pub(crate) fn call_missing_handler(
     });
     match answer {
         Ok(value) => Ok(Some(value)),
-        Err(unwind) => Err(ObjectError::Engine(TjsString::from(
-            super::throw::boundary_message(&unwind),
-        ))),
+        Err(unwind) => Err(script_failure(unwind)),
     }
 }
 

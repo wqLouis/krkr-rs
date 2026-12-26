@@ -1622,15 +1622,23 @@ fn layer_focus(
     engine: *mut c_void,
     inst: &mut LayerInst,
     arguments: &[Variant],
+    receiver: Option<&dyn Dispatch>,
 ) -> Result<Variant, ObjectError> {
-    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
     let direction = arguments
         .first()
         .is_none_or(crate::native_util::variant_bool);
     let Some(id) = inst.id else {
         return Err(engine_error("Layer.focus: this layer is not constructed"));
     };
-    focus_layer(&ctx, id, direction);
+    let (_resolved, ctx) = bound(engine).map_err(engine_error)?;
+    if let Some(receiver) = receiver {
+        receiver.defer(Box::new(move || {
+            focus_layer(&ctx, id, direction);
+            Ok(Variant::Void)
+        }))?;
+    } else {
+        focus_layer(&ctx, id, direction);
+    }
     Ok(Variant::Void)
 }
 
@@ -3237,7 +3245,12 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
             rust_member(engine, layer_independ_main_image),
         ),
         ("bringToFront", rust_member(engine, layer_bring_to_front)),
-        ("focus", rust_member(engine, layer_focus)),
+        (
+            "focus",
+            native_seam::instance(move |payload: &mut LayerInst, arguments, objthis| {
+                layer_focus(engine, payload, arguments, objthis)
+            }),
+        ),
         ("update", rust_member(engine, layer_update)),
         ("setClip", rust_member(engine, layer_set_clip)),
         (
@@ -3739,16 +3752,16 @@ fn layer_class(engine: *mut c_void) -> Rc<NativeClass> {
         (
             "focusNext",
             native_seam::refused_instance::<LayerInst>(
-                move |payload: &mut LayerInst, _arguments, _objthis| {
-                    focus::focus_neighbor(engine, payload, true)
+                move |payload: &mut LayerInst, _arguments, objthis| {
+                    focus::focus_neighbor(engine, payload, true, objthis)
                 },
             ),
         ),
         (
             "focusPrev",
             native_seam::refused_instance::<LayerInst>(
-                move |payload: &mut LayerInst, _arguments, _objthis| {
-                    focus::focus_neighbor(engine, payload, false)
+                move |payload: &mut LayerInst, _arguments, objthis| {
+                    focus::focus_neighbor(engine, payload, false, objthis)
                 },
             ),
         ),

@@ -24,7 +24,7 @@
 use std::ffi::c_void;
 
 use crate::engine_api::Scene;
-use tjs::vm::runtime::object::ObjectError;
+use tjs::vm::runtime::object::{Dispatch, ObjectError};
 use tjs::vm::runtime::variant::Variant;
 use tjs::{Tjs2Engine, TjsValue};
 
@@ -423,6 +423,7 @@ pub(super) fn focus_neighbor(
     engine: *mut c_void,
     payload: &LayerInst,
     forward: bool,
+    receiver: Option<&dyn Dispatch>,
 ) -> Result<Variant, ObjectError> {
     let id = layer_id(payload, if forward { "focusNext" } else { "focusPrev" })?;
     let (host, ctx) = bound(engine).map_err(engine_error)?;
@@ -445,15 +446,25 @@ pub(super) fn focus_neighbor(
             _ => first_focusable(scene, window, domain),
         }
     };
-    if let Some(target) = target {
-        // The move fires `onBlur`/`onFocus` synchronously; the search above
-        // already yields a node-focusable layer, so the guard passes.
-        focus_layer(&ctx, target, forward);
-    }
-    match target {
+    let answer = match target {
         Some(target) => object_variant(&ctx, host.engine(), ObjectKind::Layer, target),
         None => Ok(Variant::Object(tjs::vm::runtime::variant::Closure::null())),
+    };
+    if let Some(target) = target {
+        // The move fires `onBlur`/`onFocus`; the search above already yields a
+        // node-focusable layer, so the guard passes. Running the events once
+        // this member's payload borrow ends keeps a handler on the same layer
+        // from failing with a busy read.
+        if let Some(receiver) = receiver {
+            receiver.defer(Box::new(move || {
+                focus_layer(&ctx, target, forward);
+                Ok(Variant::Void)
+            }))?;
+        } else {
+            focus_layer(&ctx, target, forward);
+        }
     }
+    answer
 }
 
 /// `setAttentionPos(left, top)`.

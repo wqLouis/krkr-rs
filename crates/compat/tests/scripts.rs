@@ -200,6 +200,41 @@ fn set_call_missing_installs_a_handler() {
 }
 
 #[test]
+fn a_missing_handler_exception_keeps_its_value() {
+    let _lock = vm_lock();
+    let env = Env::new();
+    // Reference: `tTJSCustomObject::CallGetMissing` and `CallSetMissing` call
+    // the `missing` member without catching its throw, so a script handler's
+    // thrown value reaches the caller's `catch` unchanged
+    // (`reference/krkr2/cpp/core/tjs2/tjsObject.cpp:413-451`,
+    // `:453-490`; the read and write lookups that invoke it are
+    // `:1295-1302` and `:1366-1375`).
+    env.engine
+        .exec_script(
+            "var markerObject = new Dictionary();\n\
+             markerObject.missing = function(set, name, prop) {\n\
+                 throw %[ kind: 'MissingMarker', name: name ];\n\
+             };\n\
+             Scripts.setCallMissing(markerObject);\n\
+             var getClass = '', setClass = '', getMessage = '', setMessage = '';\n\
+             try { var ignored = markerObject.absent; } catch (e) { getClass = e.kind; getMessage = e.name; }\n\
+             try { markerObject.other = 1; } catch (e) { setClass = e.kind; setMessage = e.name; }",
+            "test",
+        )
+        .unwrap();
+    assert_eq!(
+        env.eval_ok("getClass"),
+        TjsValue::String("MissingMarker".into())
+    );
+    assert_eq!(env.eval_ok("getMessage"), TjsValue::String("absent".into()));
+    assert_eq!(
+        env.eval_ok("setClass"),
+        TjsValue::String("MissingMarker".into())
+    );
+    assert_eq!(env.eval_ok("setMessage"), TjsValue::String("other".into()));
+}
+
+#[test]
 fn set_call_missing_installs_a_handler_on_an_array() {
     let _lock = vm_lock();
     let env = Env::new();
