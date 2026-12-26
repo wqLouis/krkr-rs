@@ -72,6 +72,7 @@ use crate::vm::runtime::natives::registry::NativeRegistry;
 use crate::vm::runtime::number::Number;
 use crate::vm::runtime::object::{CallerFrame, Dispatch, Identified, MemberFlags, ObjectError};
 use crate::vm::runtime::octet::Octet;
+use crate::vm::runtime::retained::RetainedId;
 use crate::vm::runtime::string::TjsString;
 use crate::vm::runtime::variant::{Closure, Variant};
 use host_function::{HostFunction, dispatch_host_function, release_host_function};
@@ -116,7 +117,10 @@ pub struct GlobalMembers {
     /// identity.
     functions: RefCell<HashMap<PublishedFunctionKey, Rc<DetachedValue>>>,
     /// The receiver each published native function keeps for its Rust context.
-    function_receivers: RefCell<HashMap<Tjs2ValueId, Rc<dyn Dispatch>>>,
+    ///
+    /// The key is the engine's own retained id for the function value, which
+    /// is the same for every duplicate host handle a call hands back.
+    function_receivers: RefCell<HashMap<RetainedId, Rc<dyn Dispatch>>>,
     /// The global object of this scope, once its first script call made it.
     global: RefCell<Option<Rc<GlobalObject>>>,
     /// The class registry the scope's globals publish.
@@ -267,12 +271,12 @@ impl GlobalMembers {
     }
 
     /// The receiver a published native function keeps, when it has one.
-    fn function_receiver(&self, id: Tjs2ValueId) -> Option<Rc<dyn Dispatch>> {
+    fn function_receiver(&self, id: RetainedId) -> Option<Rc<dyn Dispatch>> {
         self.function_receivers.borrow().get(&id).cloned()
     }
 
     /// Remembers the receiver a published native function keeps.
-    fn cache_function_receiver(&self, id: Tjs2ValueId, receiver: Rc<dyn Dispatch>) {
+    fn cache_function_receiver(&self, id: RetainedId, receiver: Rc<dyn Dispatch>) {
         self.function_receivers.borrow_mut().insert(id, receiver);
     }
 
@@ -660,11 +664,18 @@ impl CHandle {
             && (host.is_some() || engine.identities().is_receiver_anchor(canonical));
         let mut closure_receiver = None;
         let mut closure_unbound = false;
+        let mut value_key = None;
         if let Some(handle) = crate::handle_from_id(id) {
             let held = engine
                 .core()
                 .value_handle(handle)
                 .map_err(|_| ObjectError::InvalidObject)?;
+            value_key = Some(
+                engine
+                    .core()
+                    .resolve_handle(handle)
+                    .map_err(|_| ObjectError::InvalidObject)?,
+            );
             if let Variant::Object(closure) = held {
                 let distinct = match (closure.object(), closure.objthis()) {
                     (Some(object), Some(receiver)) if !Rc::ptr_eq(object, receiver) => {
@@ -680,7 +691,12 @@ impl CHandle {
                 closure_receiver = distinct;
             }
         }
-        let receiver = root.function_receiver(canonical).or(closure_receiver);
+        let receiver = value_key
+            .and_then(|key| root.function_receiver(key))
+            .or(closure_receiver);
+        // A retained closure that reaches a receiver — its own or the
+        // receiver cached for the published function — is not unbound.
+        let closure_unbound = closure_unbound && receiver.is_none();
         Ok(Self {
             retained: Rc::new(value),
             canonical,
@@ -1687,7 +1703,8 @@ fn function_object(
             .map_err(|_| ObjectError::CallNotServed)?;
         child_of(globals, id).set_host(Rc::clone(object));
         if let Some(receiver) = receiver {
-            root.cache_function_receiver(id, Rc::clone(receiver));
+            let receiver_key = value_cache_key(engine, id).ok_or(ObjectError::InvalidObject)?;
+            root.cache_function_receiver(receiver_key, Rc::clone(receiver));
         }
         return engine
             .duplicate_retained(id)
@@ -1714,11 +1731,22 @@ fn function_object(
     root.cache_function(key, Rc::new(function));
     child_of(globals, id).set_host(Rc::clone(object));
     if let Some(receiver) = receiver {
-        root.cache_function_receiver(id, Rc::clone(receiver));
+        let receiver_key = value_cache_key(engine, id).ok_or(ObjectError::InvalidObject)?;
+        root.cache_function_receiver(receiver_key, Rc::clone(receiver));
     }
     engine
         .duplicate_retained(id)
         .map_err(|_| ObjectError::CallNotServed)
+}
+
+/// The stable engine id behind a host handle, when the handle names one.
+///
+/// Duplicating a retained value adds a fresh host handle over the same engine
+/// retention, so the host handle cannot key anything that must survive the
+/// duplicate; the retention's own id can.
+fn value_cache_key(engine: &Tjs2Engine, id: Tjs2ValueId) -> Option<RetainedId> {
+    let handle = crate::handle_from_id(id)?;
+    engine.core().resolve_handle(handle).ok()
 }
 
 /// Copies a Rust object's class names and the members it changed onto its
@@ -2630,7 +2658,7 @@ mod mirror_receiver_tests {
     use crate::vm::runtime::engine::{
         ScriptOptions, eval_with_members_options, run_with_members_options,
     };
-    use crate::vm::runtime::object::CustomObject;
+    use crate::vm::runtime::object::{CustomObject, Dispatch};
     use crate::vm::runtime::test_support::vm_lock;
 
     /// A function value compiled in `globals`.
@@ -2756,6 +2784,40 @@ mod mirror_receiver_tests {
             .call_detached(&mirrored, &[])
             .expect("the mirrored call");
         assert_eq!(hits(&object), 2, "the written member ran on its object");
+    }
+
+    /// A published callable's receiver is keyed by the retention itself, so a
+    /// duplicate host handle over the same engine function reaches it.
+    ///
+    /// reference/krkr2/cpp/core/tjs2/tjsVariant.h:179-199
+    #[test]
+    fn a_published_callable_receiver_survives_a_duplicate_handle() {
+        let _lock = vm_lock();
+        let engine = Rc::new(Tjs2Engine::new().expect("engine"));
+        let globals = global_members();
+        let Variant::Object(closure) = function(
+            &engine,
+            &globals,
+            "function() { this.hits = this.hits + 1; }",
+        ) else {
+            panic!("the expression did not answer a function");
+        };
+        let callable = closure.object().cloned().expect("the function object");
+        let holder = object_with_hits();
+        let published =
+            function_object(&engine, &callable, Some(&holder), &globals).expect("published");
+        let duplicate = engine
+            .duplicate_retained(published.raw_id())
+            .expect("duplicate");
+        let handle =
+            CHandle::with_root(Rc::clone(&engine), duplicate, Rc::clone(&globals)).expect("handle");
+        let resolved = handle
+            .closure_receiver()
+            .expect("the receiver cache reaches a duplicate handle");
+        assert!(
+            Rc::ptr_eq(&resolved, &holder),
+            "the duplicate handle keeps the published receiver"
+        );
     }
 
     // reference/krkr2/cpp/core/tjs2/tjsObject.cpp:1276-1311

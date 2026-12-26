@@ -78,13 +78,15 @@ impl Closure {
     /// a distinct receiver stays attached, and a function with no receiver of
     /// its own stays unbound so a call reaches it with the caller's receiver.
     pub fn bound(object: Rc<dyn Dispatch>) -> Self {
+        if let Some(receiver) = object.closure_receiver()
+            && !Rc::ptr_eq(&object, &receiver)
+        {
+            return Self::with(Some(object), Some(receiver));
+        }
         if object.closure_unbound() {
             return Self::new(object);
         }
-        match object.closure_receiver() {
-            Some(receiver) => Self::with(Some(object), Some(receiver)),
-            None => Self::of(Handles::Bound(object)),
-        }
+        Self::of(Handles::Bound(object))
     }
 
     /// A value of the two handles.
